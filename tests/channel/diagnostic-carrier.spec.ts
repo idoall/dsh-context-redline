@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
@@ -33,6 +33,7 @@ import {
   authorizeCarrier,
   carrierConfigFingerprint,
   carrierContentFingerprint,
+  carrierDecisionSnapshotFingerprint,
   createCarrierPreview,
   parseCarrierOperation,
 } from '../../src/shared/redline-carrier'
@@ -410,6 +411,83 @@ describe('carrier start is gated by the reviewed diagnostic revision', () => {
       confirmationToken: reviewed.draftRevision,
     }))
     assert.equal(ops.creates.length, 1)
+  })
+})
+
+describe('per-item decision audit (why an item did not travel)', () => {
+  test('the plan lists every item and its destination; the ledger freezes that list', async () => {
+    const ops = await boot()
+    await writeDecisions(ops, file => applyDiagnosticDecision(file, {
+      key: eventKey(ops.sessionId, USER_SEQ, 'user/message'), action: 'trim',
+      findingId: 'f-large', ruleId: 'D02', reason: 'D02:large-text', decidedAt: '2026-10-17T00:00:00.000Z',
+    }))
+    const preview = await plan(ops)
+    const snapshot = preview.decisionSnapshot as { key: string; action: string; reason?: string }[]
+    assert.equal(snapshot.length, 2, '每一条来源都有去向，不只是被排除的')
+    const trimmed = snapshot.find(entry => entry.key === eventKey(ops.sessionId, USER_SEQ, 'user/message'))
+    assert.equal(trimmed?.action, 'trimmed', '被接受裁剪的那一条要说是"被裁剪"')
+    assert.equal(trimmed?.reason, 'D02:large-text', '而且带理由')
+    const carried = snapshot.find(entry => entry.key === eventKey(ops.sessionId, ASSISTANT_SEQ, 'assistant/message'))
+    assert.equal(carried?.action, 'keep')
+
+    value(await call(ops, {
+      op: 'carrier.start', sessionId: ops.sessionId, humanTask: '继续完成当前任务',
+      confirmationToken: preview.draftRevision,
+    }))
+    const names = readdirSync(join(ops.home, REDLINE_DATA_DIR_NAME)).filter(name => name.startsWith('redline-carrier-'))
+    assert.equal(names.length, 1)
+    const ledger = JSON.parse(readFileSync(join(ops.home, REDLINE_DATA_DIR_NAME, names[0]!), 'utf8')) as {
+      executionInput: { decisionSnapshot: unknown; decisionSnapshotFingerprint: string }
+    }
+    assert.deepEqual(ledger.executionInput.decisionSnapshot, snapshot, '台账里冻结的就是审过的那份清单')
+    assert.equal(
+      ledger.executionInput.decisionSnapshotFingerprint,
+      carrierDecisionSnapshotFingerprint(snapshot as never),
+      '而且带确定性指纹，事后被改能查出来',
+    )
+  })
+
+  test('a tampered or half-frozen snapshot is refused; a ledger without one still reads', async () => {
+    const config = { agentPreset: 'p', provider: 'pr', model: 'm', reasoningEffort: 'high', inheritedFrom: 'source-session-explicit-config' }
+    const snapshot = [
+      { key: 'event:s:11:user/message', action: 'trimmed' as const, reason: 'D02:large-text' },
+      { key: 'event:s:12:assistant/message', action: 'keep' as const },
+    ]
+    const build = (executionInput: Record<string, unknown>) => {
+      const preview = createCarrierPreview({
+        opId: 'op-audit', carrierId: 'session-redline-audit', mainSessionId: 's',
+        plannedTitle: 't', surfaceAsOfSeq: 1, surfaceFingerprint: 'f', manifestFingerprint: 'm',
+        promptRequestId: 'p', returnRequestId: 'r',
+        previewExecutionInput: executionInput as never,
+      })
+      return authorizeCarrier(preview, {
+        userConfirmedAt: 't', manifestFingerprint: 'm',
+        configFingerprint: carrierConfigFingerprint(config),
+        sourceSessionId: 's', returnSessionId: 's',
+      }, executionInput as never)
+    }
+    const base = {
+      deliveryContent: '正文', contentFingerprint: carrierContentFingerprint('正文'),
+      workspaceId: 'w', cwd: '/w', confirmedConfig: config,
+      attachments: [] as { id: string; fingerprint: string }[],
+    }
+
+    // 有快照 + 指纹：可读。
+    const good = build({ ...base, decisionSnapshot: snapshot, decisionSnapshotFingerprint: carrierDecisionSnapshotFingerprint(snapshot) })
+    assert.equal(parseCarrierOperation(JSON.stringify(good), 'op-audit').ok, true)
+
+    // 快照被改（action 换成别的）但指纹没跟着改：必须拒绝。
+    const tampered = JSON.parse(JSON.stringify(good)) as { executionInput: { decisionSnapshot: { action: string }[] } }
+    tampered.executionInput.decisionSnapshot[0]!.action = 'keep'
+    assert.equal(parseCarrierOperation(JSON.stringify(tampered), 'op-audit').ok, false)
+
+    // 只有快照、没有指纹（或反过来）：形状不自洽，拒绝。
+    const half = build({ ...base, decisionSnapshot: snapshot })
+    assert.equal(parseCarrierOperation(JSON.stringify(half), 'op-audit').ok, false)
+
+    // 老台账（完全没有这两个字段）必须照旧可读。
+    const legacy = build(base)
+    assert.equal(parseCarrierOperation(JSON.stringify(legacy), 'op-audit').ok, true)
   })
 })
 

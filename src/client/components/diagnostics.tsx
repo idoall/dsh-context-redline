@@ -447,7 +447,11 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
 
       blockedText === null || report === null
         ? null
-        : h('div', { className: 'redline-diag-gate', 'data-redline-diag-gate': gate.blockedReason ?? '' }, blockedText),
+        : h('div', {
+          className: 'redline-diag-gate',
+          'data-redline-diag-gate': gate.blockedReason ?? '',
+          'data-redline-gate-kind': gate.kind,
+        }, blockedText),
 
       noticeBlock,
       coverageBlock,

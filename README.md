@@ -130,6 +130,22 @@ Context checkup boundaries:
 - 8192 codepoints is a plain-text hint (not tokens, not a usefulness verdict); D01 80% / 95% is a capacity reminder only; unknown is not 0.
 - No health score and no billing-savings claim; entries are reported as facts, never as a quality verdict.
 
+## Where this sits in an orchestration stack
+
+This plugin is deliberately **not** an orchestration engine. It is the deterministic control surface for one step of an agent workflow: what context is carried into a zero-history carrier session, and what comes back.
+
+Enterprise agent orchestration argues that controllability must live outside the model. Measured against its five criteria, this plugin is:
+
+| Criterion | What this plugin actually does |
+|---|---|
+| **Interceptable** | an unaccepted suggestion never changes delivery; the confirmed final text is the only authority; any change to the source, drafts or decisions invalidates the old confirmation |
+| **Reproducible** | diagnostics are pure: no clock and no random ids in the rules, versioned rules, deterministic fingerprints |
+| **Auditable** | a decision file records who / when / why; the carrier ledger freezes the exact bytes, the config, and a per-item destination list, so "why is this item missing?" can be answered afterwards |
+| **Resumable** | the ledger recovers in three states, replays only the frozen input, and never re-runs diagnostics or resends a message |
+| **Reusable** | rules and formats are versioned, and an old decision set goes *stale* instead of silently migrating onto a new surface |
+
+It stays out of these on purpose — they belong to a different product: model tools, LLM or embedding calls, automatic trimming, rewriting the source session, history search, and any continuity engine.
+
 ## Development
 
 ```sh

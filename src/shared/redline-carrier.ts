@@ -22,6 +22,22 @@ export interface CarrierConfirmedConfig {
   readonly inheritedFrom: string
 }
 
+/**
+ * 一条来源在**这次投递**里的最终去向（`docs/16` §4.1/§6.4 的条目级审计）。
+ *
+ * 为什么必须冻结它：确认之后，台账只留下"最终正文 + 指纹"，于是"某一条为什么没进新会话"
+ * 只能去翻会过期、会被清除的本地决定文件。有了这份快照，事后可以只凭台账逐条回答
+ * "带上了 / 被人工改了 / 被删了 / 被体检裁剪了（理由是什么）"。
+ *
+ * ⚠️ 只存**身份 + 动作 + 理由**，不存正文：正文已经在 deliveryContent 里，
+ *    多存一份既没必要，也会把审计字段变成第二个正文来源。
+ */
+export interface CarrierDecisionSnapshotEntry {
+  readonly key: string
+  readonly action: 'keep' | 'edited' | 'deleted' | 'trimmed'
+  readonly reason?: string
+}
+
 export interface CarrierExecutionInput {
   readonly deliveryContent: string
   readonly contentFingerprint: string
@@ -41,6 +57,13 @@ export interface CarrierExecutionInput {
    * 恢复只重放这份 `executionInput`，**绝不重跑诊断**。
    */
   readonly diagnosticRevision?: string
+  /**
+   * 这次投递的**逐条决策快照**（可选，旧台账没有它）。
+   * 顺序 = manifest 的稳定顺序；内容被改会被 `decisionSnapshotFingerprint` 抓出来。
+   */
+  readonly decisionSnapshot?: readonly CarrierDecisionSnapshotEntry[]
+  /** 上面那份快照的确定性指纹；两者必须同时存在或同时缺席。 */
+  readonly decisionSnapshotFingerprint?: string
   readonly attachments: readonly { readonly id: string; readonly fingerprint: string }[]
 }
 
@@ -156,6 +179,21 @@ export function carrierConfigFingerprint(config: CarrierConfirmedConfig): string
   return stableHash(JSON.stringify(config))
 }
 
+/**
+ * 决策快照的确定性指纹。
+ *
+ * ⚠️ 逐条按固定字段顺序重建再序列化：`reason` 缺席时**不写这个键**（不是写 `undefined`），
+ * 这样"内存里的快照"与"从磁盘读回来的快照"算出同一个指纹。
+ */
+export function carrierDecisionSnapshotFingerprint(snapshot: readonly CarrierDecisionSnapshotEntry[]): string {
+  const canonical = snapshot.map(entry => ({
+    key: entry.key,
+    action: entry.action,
+    ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+  }))
+  return stableHash(JSON.stringify(canonical))
+}
+
 function next(op: CarrierOperation, patch: Partial<CarrierOperation>): CarrierOperation {
   return deepFreeze({ ...clone(op), ...clone(patch), revision: op.revision + 1 })
 }
@@ -269,6 +307,21 @@ function validExecutionInput(value: unknown, configFingerprint?: unknown): value
   // 体检决定版本是**可选**字段：旧 ledger 没有它，必须继续可读；有它时必须是字符串。
   // ⚠️ 空串是合法值（"本次预览没有任何有效决定"），所以这里不能用 `isString`（它拒绝空串）。
   if (input.diagnosticRevision !== undefined && typeof input.diagnosticRevision !== 'string') return false
+  // 决策快照同样是可选字段；有就必须自洽（逐条形状 + 指纹逐字对上），否则按损坏拒绝。
+  if (input.decisionSnapshot !== undefined) {
+    if (!Array.isArray(input.decisionSnapshot)) return false
+    for (const entry of input.decisionSnapshot) {
+      const item = record(entry)
+      if (item === null || !isString(item.key)) return false
+      if (item.action !== 'keep' && item.action !== 'edited' && item.action !== 'deleted' && item.action !== 'trimmed') return false
+      if (item.reason !== undefined && typeof item.reason !== 'string') return false
+    }
+    if (!isString(input.decisionSnapshotFingerprint)) return false
+    const snapshot = input.decisionSnapshot as readonly CarrierDecisionSnapshotEntry[]
+    if (input.decisionSnapshotFingerprint !== carrierDecisionSnapshotFingerprint(snapshot)) return false
+  } else if (input.decisionSnapshotFingerprint !== undefined) {
+    return false
+  }
   if (input.returnConfig !== undefined && (!validConfig(input.returnConfig)
     || input.returnConfigFingerprint !== carrierConfigFingerprint(input.returnConfig))) return false
   if (input.runtimeAnchor !== undefined

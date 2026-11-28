@@ -27,7 +27,7 @@ import { randomUuid } from '../ids'
 import type { ChildIndexRow, ChildRow } from '../childSessions'
 import type { ChildCapacity } from '../../shared/redline-capacity'
 import { splitTaskRow } from '../../shared/redline-supervisor'
-import { planCountsOf } from '../redlineChannel'
+import { planCountsOf, planDecisionSnapshotOf } from '../redlineChannel'
 import type { AnchorInput, AnchorPlan, AnchorStarted, CarrierAnchorMode, CarrierModelOption, ChildPlan, ChildStarted, GuardPrepareInput, GuardPrepared, RedlineResult, RepoFacts } from '../redlineChannel'
 
 export interface ChildCardProps {
@@ -1109,6 +1109,14 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     // 默认方案的条目统计（`docs/19` §6.4）：**宿主**算的那一份（`buildManifest().counts`）。
     // `trimmed` 已经排除被人工编辑/明确保留/删除覆盖的裁剪 —— 客户端不重算，只显示。
     const counts = plan !== null && plan.counts !== undefined ? planCountsOf(plan.counts) : null
+    // 条目级审计（`docs/16` §4.1/§6.4）：只列**没被带进去**的条目 —— 被删除的、被体检裁剪的。
+    // 这是"某一条为什么不在新会话里"的直接答案；`null`（老宿主/形状不对）就整段不显示，绝不猜。
+    const snapshot = plan !== null && plan.decisionSnapshot !== undefined
+      ? planDecisionSnapshotOf(plan.decisionSnapshot)
+      : null
+    const excludedEntries = snapshot === null
+      ? null
+      : snapshot.filter(entry => entry.action === 'deleted' || entry.action === 'trimmed')
     // 最终全文被人手改过之后：条目统计降级为"仅默认方案参考"（§4.1 第三层）。
     const finalEdited = plan !== null && plan.prompt !== null && finalText !== plan.prompt
     const refused = plan !== null && (plan.refusal !== null || finalText.trim() === '' || (!legacyPlan && selectedModel === undefined))
@@ -1290,6 +1298,31 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     : null,
                   finalEdited
                     ? h('span', { className: 'redline-cap', 'data-redline-plan-counts-degraded': '1' }, t('child.counts.defaultOnly'))
+                    : null),
+                // 逐条去向：回答"这一条为什么没进新会话"。默认折叠，避免几百条把确认框撑爆。
+                excludedEntries === null
+                  ? null
+                  : h('details', {
+                    className: 'redline-plan-excluded',
+                    'data-redline-plan-excluded': String(excludedEntries.length),
+                  },
+                  h('summary', null, excludedEntries.length === 0
+                    ? t('child.excluded.none')
+                    : t('child.excluded.title', { count: excludedEntries.length })),
+                  excludedEntries.length === 0
+                    ? null
+                    : h('ul', null, excludedEntries.slice(0, 50).map(entry => h('li', {
+                      key: entry.key,
+                      'data-redline-plan-excluded-key': entry.key,
+                      'data-redline-plan-excluded-action': entry.action,
+                    },
+                    h('code', null, entry.key),
+                    h('span', null, entry.action === 'deleted'
+                      ? ' · ' + t('child.excluded.deleted')
+                      : ' · ' + t('child.excluded.trimmed', { reason: entry.reason ?? '' }))))),
+                  excludedEntries.length > 50
+                    ? h('div', { className: 'redline-cap', 'data-redline-plan-excluded-more': String(excludedEntries.length - 50) },
+                      t('child.excluded.more', { count: excludedEntries.length - 50 }))
                     : null)),
             // 空任务时宿主会拒绝（`redline/empty-task`）：按钮禁用即可，**不再把那句拒绝话术打在弹窗里**
             // （用户 2026-10-08：「子会话的第一句话必须由你自己写……可以去掉」）。

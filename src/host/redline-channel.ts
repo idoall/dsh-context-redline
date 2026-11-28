@@ -89,10 +89,12 @@ import {
 } from '../shared/redline-diagnostics'
 import {
   authorizeCarrier,
+  carrierDecisionSnapshotFingerprint,
   createCarrierPreview,
   setTitleStatus,
   transitionCarrierTask,
   type CarrierConfirmedConfig,
+  type CarrierDecisionSnapshotEntry,
   type CarrierExecutionInput,
   type CarrierOperation,
 } from '../shared/redline-carrier'
@@ -539,6 +541,11 @@ interface CarrierPlanValue {
   readonly diagnosticRevision: string
   /** 存在决定文件、但已与当前来源/草稿/规则不匹配时为 true（决定不生效）。 */
   readonly diagnosticStale: boolean
+  /**
+   * 逐条去向（`docs/16` §4.1/§6.4 的条目级审计）：**每一条来源**这次是带上、被改、
+   * 被删还是被体检裁剪，以及裁剪的理由。宿主算，客户端只显示 —— 同一条合并算法。
+   */
+  readonly decisionSnapshot: readonly CarrierDecisionSnapshotEntry[]
 }
 
 /**
@@ -1115,6 +1122,7 @@ async function prepareCarrierPlan(
       manifestFingerprint: manifest.manifestFingerprint,
       items: [], carriedSeqs: [], excludedSeqs: deletedSeqsOf(drafts.value), prompt: null, metrics: null,
       counts: manifest.counts, diagnosticRevision: applied.revision, diagnosticStale: applied.stale,
+      decisionSnapshot: [],
       refusal: { code: REDLINE_ERROR.emptyTask, message: REDLINE_ERROR_MESSAGE[REDLINE_ERROR.emptyTask] },
     })
   }
@@ -1129,6 +1137,13 @@ async function prepareCarrierPlan(
   const workspace = await registry.resolveByPath(cwd)
   if (workspace === undefined) return missingSourceWorkspaceError(cwd)
   const ids = fixedCarrierIds(operationId)
+  // 逐条去向：`manifest.decision` 已经是**唯一那套合并算法**的结果（删除 > 明确保留 > 人工编辑 >
+  // 已接受裁剪 > 默认保留），这里只做"身份 + 动作 + 理由"的投影，不重算任何优先级。
+  const decisionSnapshot: CarrierDecisionSnapshotEntry[] = manifest.decision.map(entry => ({
+    key: entry.key,
+    action: entry.action,
+    ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+  }))
   const executionInput: CarrierExecutionInput = {
     deliveryContent: prompt,
     contentFingerprint: stableFingerprint(prompt),
@@ -1140,6 +1155,9 @@ async function prepareCarrierPlan(
     ...(anchorMode === 'runtime' ? { runtimeAnchor: anchor, runtimeAnchorFingerprint: stableFingerprint(anchor) } : {}),
     // 冻结"这份正文是按哪个体检决定版本预览的"；确认后改决定不能让旧确认生效（§6.4）。
     diagnosticRevision: applied.revision,
+    // 冻结"逐条为什么进/没进"，事后只凭台账就能复原现场（条目级审计）。
+    decisionSnapshot,
+    decisionSnapshotFingerprint: carrierDecisionSnapshotFingerprint(decisionSnapshot),
     attachments: [],
   }
   const task = humanTask.trim()
@@ -1207,6 +1225,7 @@ async function prepareCarrierPlan(
     counts,
     diagnosticRevision: applied.revision,
     diagnosticStale: applied.stale,
+    decisionSnapshot,
     refusal: null,
     preview,
   })

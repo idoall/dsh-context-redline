@@ -44,9 +44,20 @@ export type DiagnosticsStatus = 'idle' | 'loading' | 'ready' | 'incomplete' | 'e
 /** 一条决定被拒绝的原因（机器码 → 界面翻成 `diag.gate.<reason>`）。 */
 export type DiagnosticBlockReason = 'no-report' | 'incomplete' | 'stale' | 'read-only' | 'turn-open' | 'not-live'
 
+/**
+ * 拒绝的两种性质 —— 界面上必须说清，用户才知道"等一会儿能不能做"：
+ *   · `hard`：**现在**什么都不许写（会话不在本进程 / 轮次未闭合 / 报告只读）。与这一条无关，
+ *     等状态变了就行；
+ *   · `soft`：**这次**不能这么做（覆盖不完整 → 不许新增裁剪；决定过期 → 只能清除）。
+ *     别的动作仍然可以做。
+ */
+export type DiagnosticGateKind = 'hard' | 'soft'
+
 export interface DiagnosticGate {
   readonly allow: readonly DiagnosticDecideAction[]
   readonly blockedReason: DiagnosticBlockReason | null
+  /** `blockedReason === null` 时没有意义（恒为 `'hard'`，不会被展示）。 */
+  readonly kind: DiagnosticGateKind
 }
 
 const SEVERITY_RANK = { high: 0, notice: 1, info: 2 } as const
@@ -106,13 +117,19 @@ export function diagnosticGateOf(
   decisions: DiagnosticDecisionState | null,
   turn: TurnState,
 ): DiagnosticGate {
-  if (report === null) return { allow: [], blockedReason: 'no-report' }
-  if (!turn.known) return { allow: [], blockedReason: 'not-live' }
-  if (turn.open) return { allow: [], blockedReason: 'turn-open' }
-  if (report.readOnly) return { allow: ['clear'], blockedReason: 'read-only' }
-  if (decisions !== null && decisions.stale) return { allow: ['clear'], blockedReason: 'stale' }
-  if (report.incomplete) return { allow: ['keep', 'dismiss', 'clear'], blockedReason: 'incomplete' }
-  return { allow: ['trim', 'keep', 'dismiss', 'clear'], blockedReason: null }
+  if (report === null) return { allow: [], blockedReason: 'no-report', kind: 'hard' }
+  if (!turn.known) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
+  if (turn.open) return { allow: [], blockedReason: 'turn-open', kind: 'hard' }
+  // ⚠️ 顺序很重要：宿主的 `readOnly` 是"轮次/存活/覆盖"三件事的**并集**，
+  //    所以不能先判 `readOnly` 再判 `incomplete` —— 否则一份"覆盖不完整"的报告会被
+  //    说成"会话运行中或未加载"（原因说错），还会把宿主明明允许的"保留/忽略"一起禁掉。
+  //    这里按**成因**逐个判，`readOnly` 只作最后的兜底。
+  if (!report.live) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
+  if (report.turnKnown === false) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
+  if (decisions !== null && decisions.stale) return { allow: ['clear'], blockedReason: 'stale', kind: 'soft' }
+  if (report.incomplete) return { allow: ['keep', 'dismiss', 'clear'], blockedReason: 'incomplete', kind: 'soft' }
+  if (report.readOnly) return { allow: ['clear'], blockedReason: 'read-only', kind: 'hard' }
+  return { allow: ['trim', 'keep', 'dismiss', 'clear'], blockedReason: null, kind: 'hard' }
 }
 
 /** 来源身份的字符串形式 → 事件身份（定位与按身份读全文需要）。非事件形状返回 null。 */

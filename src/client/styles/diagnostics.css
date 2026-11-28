@@ -106,6 +106,10 @@
 /* 承载会话卡确认框里的"默认方案统计"（C16）。类名落在本表，因为它是体检决定的下游读数。 */
 .redline-plan-counts { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; font-size: 10px; line-height: 1.5; }
 .redline-plan-counts-legacy { color: var(--dsw-alias-label-tertiary); }
+.redline-plan-excluded { margin-top: 6px; font-size: 10px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }
+.redline-plan-excluded > summary { cursor: pointer; }
+.redline-plan-excluded > ul { display: flex; flex-direction: column; gap: 2px; margin: 6px 0 0; padding-left: 16px; }
+.redline-plan-excluded code { font-size: 10px; }
 
 /* 键盘焦点：整卡可见的焦点环（默认 outline 在暗底上偏弱）。 */
 .redline-diag button:focus-visible { outline: 2px solid var(--redline-diag-info); outline-offset: 1px; }

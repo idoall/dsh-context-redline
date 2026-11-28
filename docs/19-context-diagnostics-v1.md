@@ -145,7 +145,11 @@ source 观察与决定 mutation/plan/start 使用统一的 session 级序列化�
 
 确认后冻结最终正文、配置和所审诊断版本。恢复只使用 executionInput，绝不重跑诊断。新字段 optional，旧 ledger 原样可读；不改变 fixed ID/result attribution/return 路径。
 
-默认方案显示 carried/deleted/effective trimmed/explicit kept 数量；counts 不包括被人工编辑覆盖的 trim。token 缩减不是账单节省。最终文本被改动后以实际文本字节/字符数展示，条目统计明确降级为默认方案参考。
+默认方案显示 carried/deleted/effective trimmed/explicit kept 数量；counts 不包括被人工编辑覆盖的 trim。
+
+**实施补充（2026-10-20，条目级审计）**：确认时额外把**逐条去向清单**（每条来源身份 + 动作 + 裁剪理由，**不含正文**）连同指纹一起冻结进台账，
+并在确认框里以折叠清单呈现"本次没有带进去的条目"。理由：`counts` 只能回答"少了几条"，回答不了"少的是哪条、为什么"；
+而这正是 §4.1 第三层与 §4.2 证据定位要的可复原性。它是可选字段，旧台账原样可读、原样恢复；不改变投递权威与恢复语义。token 缩减不是账单节省。最终文本被改动后以实际文本字节/字符数展示，条目统计明确降级为默认方案参考。
 
 ## 7. UI 合同
 
@@ -167,6 +171,6 @@ source 观察与决定 mutation/plan/start 使用统一的 session 级序列化�
 - [manifest](<../src/redline/manifest.ts>) 的 trimmed/kept 是纯函数能力，不等于正式 UI 已启用。
 - [当前 plan](<../src/host/redline-channel.ts#L549-L693>) 尚未接诊断决定；本任务负责接线。
 - [现有能力表](<../src/shared/redline-ability.ts#L93-L115>) 是迁移副本能力，不是 live replacement 权限表。旧注释不能覆盖实际行为。
-- 研究阶段的 seed spike（`tests/spike/carrier-seed.spec.ts`，从未纳入版本库）仍是研究证据，不是范围内实现；保护用户原有未提交内容。
+- 研究阶段的 seed spike（`tests/spike/carrier-seed.spec.ts`）已随本线纳入版本库，仅作研究证据，不是范围内实现；保护用户原有未提交内容。
 
 未来 AI 重建、历史材料选择、持续 Agent 都是后续独立需求；完成 V1 后停止，不自动继续路线图。

@@ -359,6 +359,40 @@ Lead 自查缺陷 4 | carrier.plan 用**严格捕获**的指纹去判**体检决
 修复后复跑：./node_modules/.bin/vitest run --project edit --project channel → exit 0；tsc --noEmit → exit 0；oxlint → 0 errors
 ```
 
+## 追加：条目级审计与门禁语义（2026-10-20，用户授权）
+
+起因：一份企业级编排的分享（QCon）用"可拦截 / 可复现 / 可审计 / 可续跑 / 可复用"五条判据衡量 agent 系统。
+用它量本插件，四条满足，**可审计差一层**：台账只冻结了"最终正文 + 指纹"，回答不了"某一条为什么没进新会话"。
+同时发现一个**真 bug**（见下），两件事一起做。
+
+### 1) 条目级审计：逐条去向冻结进台账
+- 冻结内容：每一条来源的 `key + action + reason(裁剪理由)`，**不含正文**（正文已在 deliveryContent），外加确定性指纹。
+- 落点：`CarrierExecutionInput.decisionSnapshot` / `decisionSnapshotFingerprint`（**可选**，旧台账原样可读、原样恢复）；
+  宿主在 `carrier.plan` 里从**唯一那套** `buildManifest().decision` 投影出来，并在 `carrier.plan` 的回答里一并给出。
+- 界面：确认框里一段折叠的「本次没有带进去的条目（N 条）」，逐条显示精确身份与去向（删除 / 体检裁剪 + 理由）；
+  超过 50 条折叠提示"完整清单已冻结在台账里"。老宿主没有这个字段 ⟹ 整段不显示，绝不猜。
+- 断言：`tests/channel/diagnostic-carrier.spec.ts`「the plan lists every item and its destination; the ledger freezes that list」
+  「a tampered or half-frozen snapshot is refused; a ledger without one still reads」（改过 / 只冻结一半 → 拒绝；老台账 → 可读）；
+  `tests/client-logic/diagnostics.spec.ts`「plan 的逐条去向必须先验形状」。
+- 红灯证据（变异）：把快照从 executionInput 里去掉 → channel lane 4 条失败（含指纹校验与台账冻结断言），还原后复绿。
+
+### 2) 真 bug：`incomplete` 报告被当成了"只读"
+- 症状：宿主的 `readOnly` 是"轮次 / 存活 / 覆盖"三件事的**并集**，所以一份**覆盖不完整**的报告 `readOnly` 也是 true。
+  客户端的门禁按 `readOnly → stale → incomplete` 的顺序判，于是**先命中"只读"**：
+  ① 文案说错原因（"会话运行中或未加载"，实际是覆盖不完整）；② 把宿主明明允许的"保留 / 忽略"一起禁掉。
+- 为什么测试没抓到：客户端两份夹具都把"覆盖不完整"的报告写成 `readOnly: false`，与生产不符（fixture 绿、生产错）。
+- 修复：按**成因**逐个判（不在本进程 / 轮次未闭合 / 边界读不出 / stale / 覆盖不完整 / 只读兜底），
+  并给门禁加 `kind: 'hard' | 'soft'`：`hard` = 现在什么都不许写（与这一条无关，等状态变）；`soft` = 这次不能这么做（别的动作还在）。
+  界面上用 `data-redline-gate-kind` 标出来，文案也改写成"与这一条无关 / 重新体检后就可以裁剪"。
+- 断言：`tests/client-logic/diagnostics.spec.ts` 的 incomplete 夹具改为**生产口径**（`readOnly: true`）并断言 `blockedReason='incomplete'`、`kind='soft'`；
+  新增「硬门禁与软分流必须分得开」；`tests/client-ui/diagnostics.spec.tsx` 断言 incomplete → `soft`、轮次未闭合 → `hard` 且裁剪按钮不可点。
+- 红灯证据（变异）：把顺序改回 `readOnly` 先判 → client-logic 2 条失败，还原后复绿。
+
+### 3) 文档
+README 中英文各加一节「在编排体系里的位置」：五条判据逐条对应本插件做了什么，以及**有意不做**的清单
+（模型工具 / LLM 调用 / 自动裁剪 / 改写来源会话 / 历史检索 / continuity）。用户指南加「某一条为什么没进新会话」。
+生命周期与合同各记一条实施补充（可选字段、旧台账兼容、不改变投递权威与恢复语义）。
+
 ## 全门禁记录（C20，全部实跑）
 
 命令与退出码（在最终工作区上按 AGENTS.md 顺序执行）：

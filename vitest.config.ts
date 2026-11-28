@@ -20,6 +20,10 @@ import { defineConfig } from 'vitest/config'
 //   host    — upstream's own lane (fold/projection). Environment-dependent feed;
 //             NOT a gate, but run it once whenever an upstream file is touched.
 //   client  — upstream's own lane (React components, jsdom). NOT a gate.
+//   spike   — decision support for an unimplemented design option (a carrier
+//             session seeded with the edited context). Exercises the real
+//             `@deepseek-ai/dsh-session` seed boundary; owns no src/ module, so
+//             it is NOT a gate lane. Promote or delete it with the decision.
 //
 // A new test directory needs its own project here, or `vitest run <dir>`
 // reports "no test files found".
@@ -68,6 +72,13 @@ export default defineConfig({
         test: {
           name: 'host',
           include: ['tests/host/**/*.spec.ts', 'tests/shared/**/*.spec.ts'],
+          environment: 'node',
+        },
+      },
+      {
+        test: {
+          name: 'spike',
+          include: ['tests/spike/**/*.spec.ts'],
           environment: 'node',
         },
       },

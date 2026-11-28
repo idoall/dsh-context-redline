@@ -34,6 +34,9 @@ return: not-prepared -> pending-send -> sending -> accepted / uncertain
 `executionInput` 冻结：
 
 - 最终发送全文及指纹；
+- **逐条去向清单及指纹**（可选字段，旧台账没有它）：每一条来源这次是带上、被人工改、被删除还是被体检裁剪，以及裁剪的理由。
+  它只存身份 + 动作 + 理由，**不存正文**；被改动会被指纹查出来。这样"某一条为什么没进新会话"只凭台账就能回答，
+  不必依赖会过期、会被清除的本地决定文件。
 - 工作区 ID 与 cwd；
 - 新会话 preset / provider / model / reasoning effort；
 - 来源会话冷恢复配置及独立指纹；

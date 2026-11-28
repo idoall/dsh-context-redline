@@ -214,6 +214,8 @@ describe('C15 · loading / ready / empty / incomplete / error / stale', () => {
   test('incomplete：说明覆盖不完整与原因，禁用新的裁剪并给出理由（keep/dismiss 仍可用）', async () => {
     const incomplete = report({
       incomplete: true,
+      // 生产口径：宿主的 readOnly 是"轮次/存活/覆盖"的并集，覆盖不完整时它也是 true。
+      readOnly: true,
       coverage: {
         checkedEvents: 2000, uncheckedEvents: 40, complete: false, textBytesChecked: 300,
         limits: { maxEvents: 2000, maxTextBytes: 4194304 },
@@ -231,8 +233,32 @@ describe('C15 · loading / ready / empty / incomplete / error / stale', () => {
     }
     const trim = query<HTMLButtonElement>(m.container, '[data-redline-diag-trim]')
     assert.equal(trim.disabled, true, '不完整 ⟹ 不能接受新的裁剪')
-    assert.ok(body.includes(DICT_EN['diag.gate.incomplete']), '禁用要带理由')
+    assert.ok(body.includes(DICT_EN['diag.gate.incomplete']), '禁用要带理由（而且理由是"覆盖"，不是"只读"）')
+    assert.equal(
+      query(m.container, '[data-redline-diag-gate]').getAttribute('data-redline-gate-kind'),
+      'soft',
+      '软分流：只是这次不能裁剪',
+    )
     assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-diag-keep]').disabled, false)
+    await m.unmount()
+  })
+
+  test('轮次未闭合：这是"现在不能提交"（硬门禁），与这一条无关，且不给裁剪按钮', async () => {
+    stubOps({
+      'diagnostic.read': () => ok({ report: report(), decisions: decisions() }),
+      'turnState': () => ok({ known: true, open: true }),
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1', onLocate: () => true }))
+    await run(m)
+    const gate = query(m.container, '[data-redline-diag-gate]')
+    assert.equal(gate.getAttribute('data-redline-gate-kind'), 'hard', '硬门禁：现在什么都不许写')
+    assert.ok((gate.textContent ?? '').includes(DICT_EN['diag.gate.turn-open']))
+    assert.ok((gate.textContent ?? '').includes('nothing to do with this item'), '要说清"与这一条无关"')
+    // 硬门禁下裁剪动作要么被宿主从 actions 里撤掉（真实运行中会话就是如此），要么按钮被禁用；
+    // 两种情况都不允许“看起来能点”。
+    for (const button of queryAll<HTMLButtonElement>(m.container, '[data-redline-diag-trim]')) {
+      assert.equal(button.disabled, true, '硬门禁下裁剪按钮不可点')
+    }
     await m.unmount()
   })
 

@@ -178,6 +178,11 @@ export interface ChildPlan {
    */
   diagnosticRevision?: string
   /**
+   * 逐条去向（宿主算的条目级审计）：每一条来源这次是带上、被改、被删还是被体检裁剪。
+   * 老宿主没有这个字段 ⟹ 界面对这一段**什么都不显示**，绝不猜。
+   */
+  decisionSnapshot?: readonly ChildPlanDecisionEntry[]
+  /**
    * 这个会话有决定文件、但已不再匹配当前来源/草稿/规则 ⟹ 决定**不生效**。
    * 界面必须这么说，并且不许提供"沿用旧报告"的按钮（`docs/19` §7）。
    */
@@ -185,6 +190,32 @@ export interface ChildPlan {
 }
 
 /** 默认方案的条目统计（宿主直传；缺字段/形状不对时 `planCountsOf` 回 `null`）。 */
+/** 一条来源在这次投递里的最终去向（只含身份 + 动作 + 理由，没有任何正文）。 */
+export interface ChildPlanDecisionEntry {
+  readonly key: string
+  readonly action: 'keep' | 'edited' | 'deleted' | 'trimmed'
+  readonly reason?: string
+}
+
+/**
+ * 通道读来的逐条去向：进渲染前**先验形状**（本项目的老教训：喂错形状会把面板渲染炸掉）。
+ * 任何一条不合规就当"没有这份清单"，宁可少显示也不误导。
+ */
+export function planDecisionSnapshotOf(raw: unknown): ChildPlanDecisionEntry[] | null {
+  if (!Array.isArray(raw)) return null
+  const out: ChildPlanDecisionEntry[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return null
+    const bag = item as Record<string, unknown>
+    if (typeof bag.key !== 'string' || bag.key === '') return null
+    const action = bag.action
+    if (action !== 'keep' && action !== 'edited' && action !== 'deleted' && action !== 'trimmed') return null
+    if (bag.reason !== undefined && typeof bag.reason !== 'string') return null
+    out.push({ key: bag.key, action, ...(bag.reason === undefined ? {} : { reason: bag.reason }) })
+  }
+  return out
+}
+
 export interface ChildPlanCounts {
   readonly total: number
   readonly carried: number

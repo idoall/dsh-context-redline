@@ -20,7 +20,7 @@ import {
   type DiagnosticFinding,
   type DiagnosticReport,
 } from '../../src/shared/redline-diagnostics'
-import { clearDiagnostics, decideDiagnostic, readDiagnostics } from '../../src/client/redlineChannel'
+import { clearDiagnostics, decideDiagnostic, planDecisionSnapshotOf, readDiagnostics } from '../../src/client/redlineChannel'
 import {
   DIAGNOSTIC_FINDINGS_PAGE,
   diagnosticEventSeqOf,
@@ -272,8 +272,12 @@ describe('C14 · 决定门禁（incomplete 禁裁剪 / stale 不生效 / 轮次�
   })
 
   test('coverage 不完整：禁止新的 trim，但仍可保留/忽略/撤销（理由可显示）', () => {
+    // ⚠️ 生产夹具：宿主的 `readOnly` 是"轮次/存活/覆盖"三件事的并集，所以一份
+    //    覆盖不完整的报告 **readOnly 也是 true**。如果先判 readOnly，就会把原因说错成
+    //    "会话运行中或未加载"，还会把宿主明明允许的 keep/dismiss 一起禁掉。
     const incomplete = report({
       incomplete: true,
+      readOnly: true,
       coverage: {
         checkedEvents: 3, uncheckedEvents: 40, complete: false, textBytesChecked: 1,
         limits: { maxEvents: 2000, maxTextBytes: 4 * 1024 * 1024 }, unknownReasons: ['event-limit-exceeded'],
@@ -281,7 +285,40 @@ describe('C14 · 决定门禁（incomplete 禁裁剪 / stale 不生效 / 轮次�
     })
     const gate = diagnosticGateOf(incomplete, { revision: 0, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }, TURN_IDLE)
     assert.deepEqual([...gate.allow].sort(), ['clear', 'dismiss', 'keep'])
-    assert.equal(gate.blockedReason, 'incomplete')
+    assert.equal(gate.blockedReason, 'incomplete', '原因是覆盖，不是"只读"')
+    assert.equal(gate.kind, 'soft', '不完整是"这次不能裁剪"，不是"现在什么都不许做"')
+  })
+
+  test('硬门禁与软分流必须分得开（用户要知道"等一会儿能不能做"）', () => {
+    const base = { revision: 0, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }
+    // 硬：现在什么都不许写（与这一条无关）
+    assert.equal(diagnosticGateOf(report(), base, TURN_OPEN).kind, 'hard')
+    assert.equal(diagnosticGateOf(report(), base, TURN_NOT_LIVE).kind, 'hard')
+    assert.equal(diagnosticGateOf(report({ readOnly: true }), base, TURN_IDLE).kind, 'hard')
+    assert.deepEqual(diagnosticGateOf(report(), base, TURN_OPEN).allow, [], '硬门禁一个动作都不放')
+    // 软：这次不能这么做，但别的动作还在
+    assert.equal(diagnosticGateOf(report({ incomplete: true, readOnly: true }), base, TURN_IDLE).kind, 'soft')
+    assert.equal(
+      diagnosticGateOf(report(), { ...base, stale: true, revision: 3 }, TURN_IDLE).kind,
+      'soft',
+    )
+    assert.deepEqual(diagnosticGateOf(report(), { ...base, stale: true, revision: 3 }, TURN_IDLE).allow, ['clear'])
+  })
+
+  test('plan 的逐条去向必须先验形状：任何一条不合规就当没有（不猜）', () => {
+    const good = [
+      { key: 'event:s:1:user/message', action: 'keep' },
+      { key: 'event:s:2:user/message', action: 'trimmed', reason: 'D02:large-text' },
+      { key: 'event:s:3:user/message', action: 'deleted' },
+    ]
+    assert.deepEqual(planDecisionSnapshotOf(good), good)
+    assert.deepEqual(planDecisionSnapshotOf([]), [])
+    for (const bad of [
+      undefined, null, 'nope', {}, [null], [{ key: '', action: 'keep' }],
+      [{ key: 'k', action: 'kept' }], [{ key: 'k', action: 'keep', reason: 3 }],
+    ]) {
+      assert.equal(planDecisionSnapshotOf(bad), null, JSON.stringify(bad))
+    }
   })
 
   test('stale 决定不生效：trim/keep/dismiss 全禁，只允许清除（旧报告按钮必须没有）', () => {
