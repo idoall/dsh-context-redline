@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import { notesExcerptOf, notesSnapshot, planEvidence, type EvidencePiece } from '../../src/host/goal-supervisor/evidence'
+import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, type EvidencePiece } from '../../src/host/goal-supervisor/evidence'
 
 function piece(path: string, text: string, kind: 'tracked' | 'untracked' = 'tracked'): EvidencePiece {
   return { path, text, kind, totalBytes: Buffer.byteLength(text, 'utf8') }
@@ -108,5 +108,49 @@ describe('goal-supervisor notes excerpt', () => {
     assert.ok(excerpt.text.includes('H'.repeat(200)))
     assert.ok(excerpt.text.includes('T'.repeat(200)))
     assert.ok(excerpt.snapshot.declaration === null)
+  })
+})
+
+describe('goal-supervisor notes: the latest claim wins', () => {
+  // The real R5 shape: the main session appends a new `## 完成声明` each time the
+  // judge asks for more evidence, so a notes file ends up with several claims and
+  // only the LAST one describes the current attempt.
+  const multi = [
+    '# T5 · 收尾',
+    'F'.repeat(1000),
+    '## 完成声明',
+    'FIRST_CLAIM_PAYLOAD',
+    '',
+    '## 完成声明',
+    'SECOND_CLAIM_PAYLOAD',
+  ].join('\n')
+
+  test('the snapshot takes the LAST declaration, not the first', () => {
+    const snapshot = notesSnapshot(multi)
+    assert.ok(snapshot.declaration?.includes('SECOND_CLAIM_PAYLOAD'), '最新声明才是本轮主张')
+    assert.ok(!snapshot.declaration?.includes('FIRST_CLAIM_PAYLOAD'), '旧声明不得冒充最新声明')
+  })
+
+  test('the excerpt carries the latest claim and drops the superseded one', () => {
+    const excerpt = notesExcerptOf(multi)
+    assert.ok(excerpt.text.includes('SECOND_CLAIM_PAYLOAD'), excerpt.text.slice(-200))
+    assert.ok(!excerpt.text.includes('FIRST_CLAIM_PAYLOAD'), '被覆盖的旧声明不应再进摘要')
+  })
+})
+
+describe('goal-supervisor candidate path list', () => {
+  test('git-visible changes come first so an ignored tree cannot cut them off', () => {
+    // The real R5 shape: 16 `x9-sim/**` files plus 100 `tmp/x9-re-190/**`
+    // artifacts, alphabetically sorted, sliced to 30 — `t` sorts before `x`, so
+    // every tracked change (including the UAT screenshot) was cut off the list.
+    const changed = ['x9-sim/src/config.rs', 'x9-sim/docs/uat-v90.png']
+    const ignored = Array.from({ length: 40 }, (_, index) => `tmp/x9-re-190/evidence/cache/${index}.tmp`)
+    const listed = mergeCandidatePaths(changed, ignored, 30)
+    assert.deepEqual(listed.slice(0, 2), changed, '在 scope 内的 git 可见改动必须排在前面')
+    assert.equal(listed.length, 30)
+  })
+
+  test('dedupes a path that is both changed and ignored', () => {
+    assert.deepEqual(mergeCandidatePaths(['a.ts'], ['a.ts', 'b/c.tmp'], 10), ['a.ts', 'b/c.tmp'])
   })
 })

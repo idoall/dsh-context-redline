@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { markFirstMessageDelivered, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
-import { IDLE_STALL_LIMIT, auditTask, auditTurn, canResume, imageCandidates, mergeRuntimeConfig, needsVisualEvidence, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
+import { IDLE_STALL_LIMIT, auditTask, auditTurn, canResume, evaluatorBlockHint, imageCandidates, mergeRuntimeConfig, needsVisualEvidence, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
 import { rollbackRun } from '../../src/host/goal-supervisor/rollback'
 import { renderAnchor } from '../../src/host/goal-supervisor/anchor'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
@@ -2928,5 +2928,27 @@ describe('goal-supervisor progress judge semantics', () => {
     assert.equal(state.tasks[0]?.status, 'BLOCKED')
     assert.match(state.tasks[0]?.blocked?.reason ?? '', /无法判断/)
     assert.doesNotMatch(state.tasks[0]?.blocked?.reason ?? '', /同一思路打转/)
+  })
+})
+
+describe('goal-supervisor evaluator outage copy', () => {
+  test('a timeout names the switch that actually fixes it', () => {
+    // The R5 shape: three 120s timeouts blocked the task, and the card only said
+    // "check the model configuration" — the fix is a cheaper or different judge.
+    const hint = evaluatorBlockHint('评估器连续 3 次不可用：评估调用失败：调用超时（60s×2）（模型 dimagent-oauth/glm-5.3-flash）')
+    assert.match(hint.suffix, /评估回退/)
+    assert.match(hint.next, /降低评估等级|配置评估回退|换更快的评估模型/)
+    assert.match(hint.next, /继续运行/)
+  })
+
+  test('MAX_TOKENS keeps the lower-effort advice', () => {
+    const hint = evaluatorBlockHint('评估器连续 3 次不可用：评估调用失败：输出达到 maxTokens 上限（MAX_TOKENS）')
+    assert.match(hint.suffix, /降到 High/)
+    assert.match(hint.next, /降到 High/)
+  })
+
+  test('an empty response keeps the switch-model advice', () => {
+    const hint = evaluatorBlockHint('评估器连续 3 次不可用：模型未返回任何文本（EMPTY_RESPONSE）')
+    assert.match(hint.next, /换一个评估模型/)
   })
 })

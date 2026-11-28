@@ -1268,3 +1268,140 @@ describe('goal-supervisor evaluator', () => {
   })
 
 })
+
+describe('goal-supervisor evaluator system prompt', () => {
+  const payload = JSON.stringify({
+    goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+  })
+
+  function ctxWithSystem(systems: string[]) {
+    return {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => ({
+            config: { provider: 'p', model: 'm', temperature: 0 },
+            stream: (input: { system?: string }) => (async function* () {
+              systems.push(typeof input.system === 'string' ? input.system : '')
+              yield { type: 'text-delta', index: 0, text: payload }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+            })(),
+          }),
+        }
+      },
+    }
+  }
+
+  test('a run without visual evidence is told not to demand a visual witness', async () => {
+    // The R5 shape: the run never enabled visual evidence, so `visual_witness`
+    // is absent from the payload — yet SYSTEM kept ordering the judge to judge
+    // the screenshot from it and to answer `insufficient` without it.
+    const systems: string[] = []
+    const result = await evaluateTask(ctxWithSystem(systems) as never, agent, state(), task(), candidate)
+    assert.equal(result.verdict, 'pass')
+    assert.equal(systems.length, 1)
+    assert.ok(!systems[0]?.includes('CANDIDATE.visual_witness'), '未启用视觉取证时不得要求 visual_witness')
+    assert.match(systems[0] ?? '', /未启用视觉取证/)
+  })
+
+  test('an enabled visual run keeps the witness rule', async () => {
+    const systems: string[] = []
+    await evaluateTask(ctxWithSystem(systems) as never, agent, state({ visual: { enabled: true } }), task(), candidate)
+    assert.match(systems[0] ?? '', /CANDIDATE\.visual_witness/)
+  })
+})
+
+describe('goal-supervisor evaluator timeout handling', () => {
+  const payload = JSON.stringify({
+    goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+  })
+
+  test('a timeout goes to the configured fallback instead of repeating the same route', async () => {
+    const attempts: string[] = []
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async (config: { provider: string; model: string }) => ({
+            config,
+            stream: (input: { signal: AbortSignal }) => (async function* () {
+              attempts.push(`${config.provider}/${config.model}`)
+              if (config.provider === 'p') {
+                await new Promise((_resolve, reject) => {
+                  input.signal.addEventListener('abort', () => reject(new Error('aborted')))
+                })
+              }
+              yield { type: 'text-delta', index: 0, text: payload }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+            })(),
+          }),
+        }
+      },
+    }
+    const ledger = state({
+      evaluator: { provider: 'p', model: 'm' },
+      evaluatorFallback: { provider: 'p2', model: 'm2' },
+    })
+    const result = await evaluateTask(ctx as never, agent, ledger, task(), candidate, { timeoutMs: 20 })
+    assert.equal(result.verdict, 'pass')
+    assert.deepEqual(attempts, ['p/m', 'p2/m2'], '有回退路由时不得在同路由上再白等一个完整预算')
+    assert.deepEqual(result.fallbacks, [{ from: 'p/m', to: 'p2/m2', code: 'TIMEOUT' }])
+  })
+
+  test('a timed-out explicit effort retries the same route at the lowest effort', async () => {
+    const efforts: (string | undefined)[] = []
+    let calls = 0
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async (
+            _config: unknown,
+            _signal: AbortSignal,
+            configure: (controls: Record<string, unknown>, info: Record<string, unknown>) => Record<string, unknown>,
+          ) => ({
+            config: { provider: 'p', model: 'm' },
+            stream: (input: { signal: AbortSignal }) => (async function* () {
+              calls += 1
+              const controls = configure({}, { reasoning: { efforts: [{ id: 'low' }, { id: 'max' }] } })
+              efforts.push(typeof controls.reasoningEffort === 'string' ? controls.reasoningEffort : undefined)
+              if (calls === 1) {
+                await new Promise((_resolve, reject) => {
+                  input.signal.addEventListener('abort', () => reject(new Error('aborted')))
+                })
+              }
+              yield { type: 'text-delta', index: 0, text: payload }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+            })(),
+          }),
+        }
+      },
+    }
+    const ledger = state({ evaluator: { provider: 'p', model: 'm', reasoningEffort: 'max' } })
+    const result = await evaluateTask(ctx as never, agent, ledger, task(), candidate, { timeoutMs: 20 })
+    assert.equal(result.verdict, 'pass')
+    assert.deepEqual(efforts, ['max', 'low'], '超时重试必须降档，不能原样再烧一次同样的预算')
+    assert.deepEqual(result.fallbacks, [{ from: 'p/m (max)', to: 'p/m (auto-lower-effort)', code: 'TIMEOUT' }])
+  })
+
+  test('two timed-out attempts are named as such, not as a single budget', async () => {
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => ({
+            config: { provider: 'p', model: 'm' },
+            stream: (input: { signal: AbortSignal }) => (async function* () {
+              await new Promise((_resolve, reject) => {
+                input.signal.addEventListener('abort', () => reject(new Error('aborted')))
+              })
+            })(),
+          }),
+        }
+      },
+    }
+    const result = await evaluateTask(ctx as never, agent, state(), task(), candidate, { timeoutMs: 20 })
+    assert.equal(result.unavailable, true)
+    assert.match(result.reason ?? '', /20ms×2/, `必须写明试了两次：${result.reason}`)
+  })
+})

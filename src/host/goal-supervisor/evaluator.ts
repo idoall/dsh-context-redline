@@ -204,8 +204,24 @@ const SYSTEM = '你是独立任务审计员。你没有工具，也看不到主�
   + 'diff_omitted 里的文件是「预算没展示」，不是「没有改动」；diff_truncated 表示该文件只展示了前缀。需要被省略文件的证据时，把它写进 missing 点名，不要因此判 pass，也不要断言它没有改。'
   + '逐条结合 DETERMINISTIC_EVIDENCE 判断任务验收；没有证据就是 insufficient，绝不因为“看起来做了”而 pass。'
   + '检查：目标对应、范围（只改了 scope 内文件）、证据、完成度。'
-  + 'CANDIDATE.visual_witness 是另一个模型对截图的“观察记录”，只作证据、不是结论；result=unavailable 表示没有可用视觉证据，视觉类验收条目应判 unknown 或 insufficient，绝不可据此 pass。'
-  + '不要输出思考过程；只输出 JSON：'
+
+/**
+ * The visual rule only applies to a run that actually enabled the witness.
+ *
+ * The R5 shape: `visual.enabled` was never set, so the payload has no
+ * `visual_witness` at all — yet the judge was told to read it and to answer
+ * `insufficient` without it, which it did three times while demanding a field
+ * the plugin could not produce. A run without the witness must instead judge the
+ * visual acceptance from the evidence it does have.
+ */
+const VISUAL_RULE = 'CANDIDATE.visual_witness 是另一个模型对截图的“观察记录”，只作证据、不是结论；result=unavailable 表示没有可用视觉证据，视觉类验收条目应判 unknown 或 insufficient，绝不可据此 pass。'
+const NO_VISUAL_RULE = '本 run 未启用视觉取证：payload 不含任何截图观察记录，也不要向缺失的字段索要内容；视觉类验收条目只能按 deterministic_evidence 与文字证据判断，缺证据就判 insufficient 并在 missing 里写清缺什么。'
+
+export function systemPromptOf(state: Pick<GuardState, 'visual'>): string {
+  return `${SYSTEM}${state.visual?.enabled === true ? VISUAL_RULE : NO_VISUAL_RULE}${JSON_INSTRUCTION}`
+}
+
+const JSON_INSTRUCTION = '不要输出思考过程；只输出 JSON：'
   + '{goal_hash, verdict: pass|fail|insufficient, criteria:[{id,status:met|unmet|unknown,why}], violations:[{type,why}], missing:[], correction, next_action}'
 
 function promptOf(state: GuardState, task: GuardTask, candidate: EvalCandidate): string {
@@ -438,8 +454,47 @@ export function resolveEvaluatorRoute(
 
 /** One route's outcome: a verdict, or the classified reason it could not produce one. */
 type RouteOutcome =
-  | { readonly ok: true; readonly evaluation: SupervisorEval; readonly downgraded?: boolean }
+  | { readonly ok: true; readonly evaluation: SupervisorEval; readonly downgraded?: 'MAX_TOKENS' | 'TIMEOUT' }
   | { readonly ok: false; readonly failure: string; readonly code?: string }
+
+/** The two budget problems that a same-route retry can actually lower. */
+type DowngradeCode = 'MAX_TOKENS' | 'TIMEOUT'
+
+/**
+ * What a timed-out attempt should do next.
+ *
+ * `switch` — a fallback route is configured: the operator already named the
+ * recovery, so spending a second full budget on the same route is pure waiting
+ * (the R5 shape: 3 outages × 2 × 60s = 6 minutes before the block).
+ * `downgrade` — no alternate, but an explicit effort was selected: the retry
+ * drops to the adapter's lowest effort, exactly like the MAX_TOKENS path.
+ * `retry` — no alternate and no explicit effort: a transient hang may recover
+ * and the retry is the only lever left (the pre-existing contract).
+ */
+export function timeoutNextStep(
+  route: Pick<ModelRoute, 'reasoningEffort'>,
+  hasAlternate: boolean,
+  downgraded: DowngradeCode | undefined,
+): 'switch' | 'downgrade' | 'retry' {
+  if (hasAlternate) return 'switch'
+  const explicit = route.reasoningEffort !== undefined && route.reasoningEffort.trim() !== ''
+  if (explicit && downgraded === undefined) return 'downgrade'
+  return 'retry'
+}
+
+/** `调用超时（60s）` / `调用超时（60s×2）`: the attempt count is part of the fact. */
+function timeoutFailure(timeoutMs: number, attempts: number): string {
+  const budget = timeoutLabel(timeoutMs)
+  return attempts > 1 ? `调用超时（${budget}×${attempts}）` : `调用超时（${budget}）`
+}
+
+/** What one route needs beyond its own model: the call's system text and its place in the chain. */
+interface RouteCallContext {
+  /** SYSTEM text; the visual rule depends on whether this run enabled the witness. */
+  readonly system: string
+  /** True when a fallback route is configured behind this one. */
+  readonly hasAlternate: boolean
+}
 
 /** Run one model route with the per-attempt budget and the truncation retry. */
 async function tryEvaluatorRoute(
@@ -448,31 +503,36 @@ async function tryEvaluatorRoute(
   prompt: string,
   state: GuardState,
   timeoutMs: number,
+  context: RouteCallContext,
 ): Promise<RouteOutcome> {
   const modelId = routeLabel(route)
   let failure = UNPARSEABLE
   let failureCode: string | undefined
   let inputTokens = 0
   let outputTokens = 0
-  let downgraded = false
+  /** Which budget problem justified the effort downgrade, when one happened. */
+  let downgraded: DowngradeCode | undefined
+  /** Attempts actually made on this route, so the reason can count them. */
+  let attempts = 0
   // No explicit output cap: reasoning tokens share the budget with the JSON
   // reply, and a fixed cap (4000/8000) starved a max-effort judge on a large
   // task until the run called it "evaluator unavailable". The model's own
   // default is exactly what a normal conversation gets; the timeout still
   // bounds latency.
   for (let round = 0; round < 2; round += 1) {
+    attempts += 1
     const attempt = AbortSignal.timeout(timeoutMs)
     try {
       const prepared = await prepareCall(
         { provider: route.provider, model: route.model, temperature: 0 },
         attempt,
-        configureFor(route, downgraded),
+        configureFor(route, downgraded !== undefined),
       )
       const assembler = new BlockAssembler()
       const stream = prepared.stream({
         ...prepared.config,
         signal: attempt,
-        system: SYSTEM,
+        system: context.system,
         messages: [createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }) as never],
         tools: [],
       })
@@ -481,14 +541,23 @@ async function tryEvaluatorRoute(
       outputTokens = assembler.usage?.outputTokens ?? 0
       const terminalError = finishFailure(assembler.finish)
       if (terminalError !== null) {
-        failure = attempt.aborted
-          ? `调用超时（${timeoutLabel(timeoutMs)}）`
+        const timedOut = attempt.aborted
+        failure = timedOut
+          ? timeoutFailure(timeoutMs, attempts)
           : terminalError.code === 'EMPTY_RESPONSE'
             ? '模型未返回任何文本（EMPTY_RESPONSE）'
             : describeEvalFailure(terminalError)
-        failureCode = attempt.aborted ? 'TIMEOUT' : terminalError.code
+        failureCode = timedOut ? 'TIMEOUT' : terminalError.code
         // Retrying a quota/auth/model problem on the same route cannot help.
         if (isDefinitiveFailure(failureCode)) break
+        if (timedOut) {
+          const next = timeoutNextStep(route, context.hasAlternate, downgraded)
+          if (next === 'switch') break
+          if (next === 'downgrade') {
+            downgraded = 'TIMEOUT'
+            continue
+          }
+        }
         continue
       }
       if (assembler.finish.kind === 'max-tokens') {
@@ -498,8 +567,8 @@ async function tryEvaluatorRoute(
         // reasoning, so the JSON never starts. Retry THIS route once at the
         // adapter's lowest effort before declaring the evaluator unavailable —
         // that is a configuration problem, not a run-level failure.
-        if (!downgraded && route.reasoningEffort !== undefined && route.reasoningEffort.trim() !== '') {
-          downgraded = true
+        if (downgraded === undefined && route.reasoningEffort !== undefined && route.reasoningEffort.trim() !== '') {
+          downgraded = 'MAX_TOKENS'
           continue
         }
         // Truly at the model's own ceiling: asking the same route again cannot
@@ -537,7 +606,7 @@ async function tryEvaluatorRoute(
       const reason = verdictReason(parsed.evaluation)
       return {
         ok: true,
-        ...(downgraded ? { downgraded: true } : {}),
+        ...(downgraded === undefined ? {} : { downgraded }),
         evaluation: {
           ...parsed.evaluation,
           unavailable: false,
@@ -552,11 +621,12 @@ async function tryEvaluatorRoute(
       // `AbortSignal.timeout()` throws a DOMException whose `code` is the NUMBER
       // 23, which the string-only classifier used to read as "no code" — so a
       // deadline never switched the fallback route.
-      failureCode = attempt.aborted
+      const timedOut = attempt.aborted
+      failureCode = timedOut
         ? 'TIMEOUT'
         : typeof code === 'string' && code !== '' ? code : undefined
-      failure = attempt.aborted
-        ? `调用超时（${timeoutLabel(timeoutMs)}）`
+      failure = timedOut
+        ? timeoutFailure(timeoutMs, attempts)
         : error instanceof Error && error.message.trim() !== ''
           ? describeEvalFailure({
             message: error.message.trim().slice(0, 200),
@@ -564,6 +634,11 @@ async function tryEvaluatorRoute(
           })
           : String(error).slice(0, 200)
       if (isDefinitiveFailure(failureCode)) break
+      if (timedOut) {
+        const next = timeoutNextStep(route, context.hasAlternate, downgraded)
+        if (next === 'switch') break
+        if (next === 'downgrade') downgraded = 'TIMEOUT'
+      }
     }
   }
   return { ok: false, failure: failure === UNPARSEABLE ? failure : `评估调用失败：${failure}`, ...(failureCode === undefined ? {} : { code: failureCode }) }
@@ -594,6 +669,7 @@ export async function evaluateTask(
     return insufficient(`评估模型不可用：${missing}`, { unavailable: true })
   }
   const prompt = promptOf(state, task, candidate)
+  const system = systemPromptOf(state)
   const timeoutMs = options.timeoutMs ?? EVALUATOR_TIMEOUT_MS
   const fallbacks: EvalFallback[] = []
   let lastFailure = '评估模型不可用'
@@ -601,12 +677,15 @@ export async function evaluateTask(
   const startedAt = Date.now()
   for (let index = 0; index < routes.length; index += 1) {
     const route = routes[index]
-    const outcome = await tryEvaluatorRoute(prepareCall, route, prompt, state, timeoutMs)
+    const outcome = await tryEvaluatorRoute(prepareCall, route, prompt, state, timeoutMs, {
+      system,
+      hasAlternate: index + 1 < routes.length,
+    })
     lastModel = routeLabel(route)
     if (outcome.ok) {
       const evaluation = outcome.evaluation
-      if (outcome.downgraded === true) {
-        fallbacks.push({ from: routeLabel(route), to: downgradedLabel(route), code: 'MAX_TOKENS' })
+      if (outcome.downgraded !== undefined) {
+        fallbacks.push({ from: routeLabel(route), to: downgradedLabel(route), code: outcome.downgraded })
       }
       return {
         ...evaluation,
@@ -681,7 +760,8 @@ export async function evaluateProgress(
   for (let index = 0; index < routes.length; index += 1) {
     const route = routes[index]
     lastModel = routeLabel(route)
-    let downgraded = false
+    const hasAlternate = index + 1 < routes.length
+    let downgraded: DowngradeCode | undefined
     // Same reasoning as the task judge: no artificial cap, the model default
     // is the budget and the timeout bounds the wait.
     for (let round = 0; round < 2; round += 1) {
@@ -690,7 +770,7 @@ export async function evaluateProgress(
         const prepared = await llm.prepareCall(
           { provider: route.provider, model: route.model, temperature: 0 },
           attempt,
-          configureFor(route, downgraded),
+          configureFor(route, downgraded !== undefined),
         )
         const assembler = new BlockAssembler()
         const stream = prepared.stream({
@@ -703,11 +783,20 @@ export async function evaluateProgress(
         for await (const chunk of stream) assembler.push(chunk as never)
         const terminalError = finishFailure(assembler.finish)
         if (terminalError !== null) {
-          failure = attempt.aborted
-            ? `调用超时（${timeoutLabel(timeoutMs)}）`
+          const timedOut = attempt.aborted
+          failure = timedOut
+            ? timeoutFailure(timeoutMs, round + 1)
             : terminalError.code === 'EMPTY_RESPONSE' ? '模型未返回任何文本（EMPTY_RESPONSE）' : describeEvalFailure(terminalError)
-          failureCode = attempt.aborted ? 'TIMEOUT' : terminalError.code
+          failureCode = timedOut ? 'TIMEOUT' : terminalError.code
           if (isDefinitiveFailure(failureCode)) break
+          if (timedOut) {
+            const next = timeoutNextStep(route, hasAlternate, downgraded)
+            if (next === 'switch') break
+            if (next === 'downgrade') {
+              downgraded = 'TIMEOUT'
+              continue
+            }
+          }
           continue
         }
         if (assembler.finish.kind === 'max-tokens') {
@@ -715,8 +804,8 @@ export async function evaluateProgress(
           failureCode = 'MAX_TOKENS'
           // Same recovery as the task judge: one retry at the lowest effort
           // before an explicit high/Max selection can block the run.
-          if (!downgraded && route.reasoningEffort !== undefined && route.reasoningEffort.trim() !== '') {
-            downgraded = true
+          if (downgraded === undefined && route.reasoningEffort !== undefined && route.reasoningEffort.trim() !== '') {
+            downgraded = 'MAX_TOKENS'
             continue
           }
           break
@@ -748,8 +837,8 @@ export async function evaluateProgress(
           failureCode = 'UNPARSEABLE'
           continue
         }
-        if (downgraded) {
-          fallbacks.push({ from: routeLabel(route), to: downgradedLabel(route), code: 'MAX_TOKENS' })
+        if (downgraded !== undefined) {
+          fallbacks.push({ from: routeLabel(route), to: downgradedLabel(route), code: downgraded })
         }
         return {
           verdict,
@@ -760,11 +849,12 @@ export async function evaluateProgress(
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code
         // See `tryEvaluatorRoute`: a timeout's DOMException code is numeric.
-        failureCode = attempt.aborted
+        const timedOut = attempt.aborted
+        failureCode = timedOut
           ? 'TIMEOUT'
           : typeof code === 'string' && code !== '' ? code : undefined
-        failure = attempt.aborted
-          ? `调用超时（${timeoutLabel(timeoutMs)}）`
+        failure = timedOut
+          ? timeoutFailure(timeoutMs, round + 1)
           : error instanceof Error && error.message.trim() !== ''
             ? describeEvalFailure({
               message: error.message.trim().slice(0, 200),
@@ -772,6 +862,11 @@ export async function evaluateProgress(
             })
             : String(error).slice(0, 200)
         if (isDefinitiveFailure(failureCode)) break
+        if (timedOut) {
+          const next = timeoutNextStep(route, hasAlternate, downgraded)
+          if (next === 'switch') break
+          if (next === 'downgrade') downgraded = 'TIMEOUT'
+        }
       }
     }
     if (index + 1 < routes.length) {

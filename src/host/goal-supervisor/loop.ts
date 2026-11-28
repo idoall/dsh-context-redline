@@ -27,9 +27,9 @@ import { checkpointRefOf } from './create'
 import {
   changedPaths, changedPathsSince, commitPaths, committedPathsSince, hasGit, hasRef, headBlob, headCommit,
   ignoredScopeExcerpt, ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
-  scopeDiffPieces, scopeDiffStat, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint,
+  scopeDiffPieces, scopeDiffStat, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint, untrackedPaths,
 } from './git'
-import { notesExcerptOf, notesSnapshot, planEvidence } from './evidence'
+import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence } from './evidence'
 import { isNetworkUse, probeEnv, runProbe, runProbes, type ProbeOutcome } from './probes'
 import { processScopeRequests } from './scope'
 import { captureBlockedPatch } from './patch'
@@ -52,6 +52,37 @@ export const STREAK_LIMIT = 3
 export const UNVERIFIABLE_LIMIT = 1
 /** Consecutive evaluator outages (`unavailable`) tolerated before blocking the task. */
 export const EVAL_UNAVAILABLE_LIMIT = 3
+
+/**
+ * The fix the block card must name for one evaluator outage.
+ *
+ * The card used to answer every outage with "check the model configuration,
+ * network or output format", which is not actionable when the real cause is a
+ * judge whose one-shot JSON call exceeds the per-attempt budget: the operator
+ * needs to lower the effort, configure a fallback, or pick a faster model — and
+ * then press continue. Kept pure so the copy is testable without a live audit.
+ */
+export function evaluatorBlockHint(reason: string): { readonly suffix: string; readonly next: string } {
+  if (reason.includes('MAX_TOKENS')) {
+    return {
+      suffix: '；把评估等级降到 High（或配置评估回退）后可继续',
+      next: '评估器的推理吃满了输出预算：把「独立评估模型」的等级降到 High，或配置评估回退后点「继续运行」',
+    }
+  }
+  if (reason.includes('超时') || reason.includes('TIMEOUT')) {
+    return {
+      suffix: '；降低评估等级、配置评估回退或换更快的评估模型后可继续',
+      next: '评估调用超时：降低评估等级、配置评估回退或换更快的评估模型后点「继续运行」',
+    }
+  }
+  if (reason.includes('EMPTY_RESPONSE')) {
+    return {
+      suffix: '；换一个评估模型后可继续',
+      next: '该模型对一次性 JSON 评估返回空文本：换一个评估模型后点「继续运行」',
+    }
+  }
+  return { suffix: '', next: '检查模型配置、网络或输出格式后点「继续运行」重试' }
+}
 /**
  * Consecutive audits with nothing to do before the task blocks.
  *
@@ -275,7 +306,14 @@ async function buildEvalCandidate(
     .sort()
   const ignored = await ignoredScopeSnapshot(deps.cwd, task.scope, guardDir)
   const ignoredRecent = sortIgnoredScopeByRecency(ignored)
-  const mergedChanged = [...new Set([...changed, ...ignored.map(file => file.path)])].sort()
+  // Git-visible work first, ignored artifacts after it. Sorting both pools
+  // together put `tmp/**` ahead of `x9-sim/**` and the 30-entry cap cut every
+  // tracked change — the acceptance evidence — off the list the judge reads.
+  const listedPaths = mergeCandidatePaths(changed, ignoredRecent.map(file => file.path), 30)
+  // Untracked files come from git, not from the text excerpt: a binary (a
+  // screenshot) has no excerpt and no `git diff --stat` row, so deriving the
+  // list from `pieces` erased it from every deterministic surface at once.
+  const untracked = await untrackedPaths(deps.cwd, changed)
   // Per-file pieces first: the budget is decided per file (floor + rank + cap),
   // not by clipping one concatenated blob from the front. The old shape let a
   // 10 KB README diff hide `config.rs` for six consecutive evaluations.
@@ -288,10 +326,7 @@ async function buildEvalCandidate(
     cap: EVIDENCE_CAP,
     priorityText,
   })
-  const diffStat = await scopeDiffStat(
-    deps.cwd, task.baseCommit, changed,
-    pieces.filter(piece => piece.kind === 'untracked').map(piece => piece.path),
-  )
+  const diffStat = await scopeDiffStat(deps.cwd, task.baseCommit, changed, untracked)
   const ignoredExcerpt = await ignoredScopeExcerpt(deps.cwd, ignored, IGNORED_EXCERPT_BUDGET)
   const diffExcerpt = [plan.text, ignoredExcerpt].filter(part => part !== '').join('\n\n')
   let notesExcerpt = ''
@@ -302,7 +337,7 @@ async function buildEvalCandidate(
     candidate: {
       ...base,
       probes: probeEvidence,
-      changedPaths: mergedChanged.slice(0, 30),
+      changedPaths: listedPaths,
       ...(ignoredRecent.length === 0
         ? {}
         : { ignoredScopePaths: ignoredRecent.slice(0, 30).map(file => `${file.path} (${file.size} B)`) }),
@@ -1676,17 +1711,14 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
           updatedAt: Date.now(),
         }
         if (streak >= EVAL_UNAVAILABLE_LIMIT) {
-          // Truncation is a budget/config problem the human can fix in the card,
-          // so the block carries the fix instead of a generic "retry".
-          const truncated = reason.includes('MAX_TOKENS')
+          // Every outage carries the switch that actually fixes it: a budget
+          // problem (MAX_TOKENS) needs a lower effort, a slow judge needs a
+          // cheaper / different route, an empty reply needs another model.
+          const hint = evaluatorBlockHint(reason)
           return await blockTask(
             deps, retrying, liveTask,
-            `评估器连续 ${EVAL_UNAVAILABLE_LIMIT} 次不可用：${reason}${evaluated.model === '' ? '' : `（模型 ${evaluated.model}）`}${truncated ? '；把评估等级降到 High（或配置评估回退）后可继续' : ''}`,
-            truncated
-              ? '评估器的推理吃满了输出预算：把「独立评估模型」的等级降到 High，或配置评估回退后点「继续运行」'
-              : evaluated.reason?.includes('EMPTY_RESPONSE') === true
-                ? '该模型对一次性 JSON 评估返回空文本：换一个评估模型后点「继续运行」'
-                : '检查模型配置、网络或输出格式后点「继续运行」重试',
+            `评估器连续 ${EVAL_UNAVAILABLE_LIMIT} 次不可用：${reason}${evaluated.model === '' ? '' : `（模型 ${evaluated.model}）`}${hint.suffix}`,
+            hint.next,
             events,
           )
         }

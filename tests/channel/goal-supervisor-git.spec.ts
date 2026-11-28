@@ -7,9 +7,9 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import {
-  changedPaths, changedPathsSince, commitPaths, dirtyHashes, globsOverlap, hasRef, headCommit, matchesGlob, normalizeScopePath,
-  pathInScope, pluginCommitShas, resetPaths, restorePaths, restoreTrackedToHead, revertCommit, rollbackToCheckpoint,
-  tagCheckpoint,
+  changedPaths, changedPathsSince, commitPaths, dirtyHashes, globsOverlap, hasRef, headCommit, ignoredScopeSnapshot,
+  matchesGlob, normalizeScopePath, pathInScope, pluginCommitShas, resetPaths, restorePaths, restoreTrackedToHead,
+  revertCommit, rollbackToCheckpoint, scopeDiffPieces, scopeDiffStat, tagCheckpoint, untrackedPaths,
 } from '../../src/host/goal-supervisor/git'
 
 const run = promisify(execFile)
@@ -1029,5 +1029,40 @@ describe('goal-supervisor attribution edge cases', () => {
     const hashes = await dirtyHashes(cwd, 'docs/guard/run')
     assert.equal(Object.keys(hashes).length, 225, 'every pre-existing dirty path must enter the baseline')
     assert.ok(Object.hasOwn(hashes, 'cache/f-224.tmp'))
+  })
+})
+
+describe('goal-supervisor evidence surfaces', () => {
+  test('an untracked binary is listed as untracked even though it has no text excerpt', async () => {
+    // The R5 shape: `x9-sim/docs/uat-v90.png` is a new untracked PNG. The text
+    // extractor skips it (NUL bytes) and `git diff --stat` only covers tracked
+    // files, so it disappeared from every deterministic list the judge reads.
+    const cwd = await repo()
+    await mkdir(join(cwd, 'shots'), { recursive: true })
+    await writeFile(join(cwd, 'shots/uat.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]))
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await run('git', ['add', 'a.ts'], { cwd })
+    const changed = await changedPaths(cwd, 'docs/guard/run')
+    const pieces = await scopeDiffPieces(cwd, undefined, changed)
+    const untracked = await untrackedPaths(cwd, changed)
+    const stat = await scopeDiffStat(cwd, undefined, changed, untracked)
+    assert.ok(!pieces.some(piece => piece.path === 'shots/uat.png'), '二进制没有文本摘录是正确的')
+    assert.deepEqual(untracked, ['shots/uat.png'], '未跟踪二进制必须出现在未跟踪清单里')
+    assert.match(stat, /shots\/uat\.png \([0-9]+ B, untracked\)/, stat)
+  })
+
+  test('a deep cache tree cannot push shallow artifacts out of the ignored snapshot', async () => {
+    // The R5 shape: `tmp/x9-re-190` holds 173 files; the alphabetical depth-first
+    // walk descended into `chrome-profile/Default/**` first and spent the whole
+    // 100-file budget, so the deliverable `uat-v90.png` never entered the snapshot.
+    const cwd = await repo()
+    await writeFile(join(cwd, '.gitignore'), 'ignored/\n')
+    await mkdir(join(cwd, 'ignored/realdata/chrome-profile/Default'), { recursive: true })
+    for (const name of ['a', 'b', 'c', 'd']) {
+      await writeFile(join(cwd, 'ignored/realdata/chrome-profile/Default', name), 'x')
+    }
+    await writeFile(join(cwd, 'ignored/realdata/uat.png'), Buffer.from([0x01, 0x00, 0x02]))
+    const files = await ignoredScopeSnapshot(cwd, ['ignored'], 'docs/guard/run', { maxFiles: 3 })
+    assert.ok(files.some(file => file.path === 'ignored/realdata/uat.png'), files.map(file => file.path).join(','))
   })
 })

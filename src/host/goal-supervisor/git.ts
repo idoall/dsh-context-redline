@@ -381,6 +381,23 @@ export async function scopeDiffPieces(
 }
 
 /**
+ * Untracked files among the given paths, binary ones included.
+ *
+ * `scopeDiffPieces` can only carry text (a NUL byte means "binary"), and
+ * `git diff --stat` only covers tracked paths, so an untracked screenshot fell
+ * out of every deterministic list the judge reads — it answered `insufficient`
+ * naming a file the plugin had silently erased. `ls-files --others` is the
+ * authoritative untracked set, whatever the file's bytes look like.
+ */
+export async function untrackedPaths(cwd: string, paths: readonly string[]): Promise<string[]> {
+  const target = paths.slice(0, 40)
+  if (target.length === 0 || !(await hasGit(cwd))) return []
+  const result = await run(cwd, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...target])
+  if (result.code !== 0) return []
+  return result.stdout.split('\u0000').filter(entry => entry !== '')
+}
+
+/**
  * Shape-of-the-change summary: `git diff --stat` plus untracked sizes.
  *
  * The excerpt is a budgeted sample. This is the cheap, complete answer to "what
@@ -469,41 +486,49 @@ export async function ignoredScopeSnapshot(
   if (roots.size === 0) return []
 
   const seen = new Map<string, IgnoredScopeFile>()
-  const walk = async (rel: string, depth: number): Promise<void> => {
-    if (seen.size >= maxFiles || depth > maxDepth) return
-    const normalized = normalizeScopePath(rel)
-    if (normalized === '' || normalized === '.' || inGuardDir(normalized, guardDir)) return
+  // Breadth-first, not depth-first: a deep cache tree next to the deliverables
+  // (`…/chrome-profile/Default/**` sorting before `…/uat-v90.png`) used to spend
+  // the whole file budget before a single shallow artifact was reached, so the
+  // screenshot the acceptance named never entered the snapshot. Shallow entries
+  // are collected first, which is also what "the newest artifacts" usually means.
+  const queue: { readonly rel: string; readonly depth: number }[] =
+    [...roots].sort().map(rel => ({ rel, depth: 0 }))
+  // A directory listing may hold thousands of names; bound the lstat work even
+  // when nothing is in scope, so an ignored build tree cannot stall an audit.
+  const scanCap = Math.max(maxFiles, maxFiles * 20)
+  let scanned = 0
+  // `for…of` over an array visits entries appended during iteration, which is
+  // exactly the breadth-first walk: children enqueued here are visited after
+  // every sibling at the current depth.
+  for (const entry of queue) {
+    if (seen.size >= maxFiles || scanned >= scanCap) break
+    if (entry.depth > maxDepth) continue
+    const normalized = normalizeScopePath(entry.rel)
+    if (normalized === '' || normalized === '.' || inGuardDir(normalized, guardDir)) continue
     let info: Awaited<ReturnType<typeof lstat>>
+    scanned += 1
     try {
       info = await lstat(join(cwd, normalized))
     } catch {
-      return
+      continue
     }
-    if (info.isSymbolicLink()) return
+    if (info.isSymbolicLink()) continue
     if (info.isDirectory()) {
       let entries: string[]
       try {
         entries = (await readdir(join(cwd, normalized))).sort()
       } catch {
-        return
+        continue
       }
-      for (const name of entries) {
-        if (seen.size >= maxFiles) break
-        await walk(`${normalized}/${name}`, depth + 1)
-      }
-      return
+      for (const name of entries) queue.push({ rel: `${normalized}/${name}`, depth: entry.depth + 1 })
+      continue
     }
-    if (!info.isFile()) return
-    if (!pathInScope(normalized, scope)) return
+    if (!info.isFile()) continue
+    if (!pathInScope(normalized, scope)) continue
     const fingerprint = info.size <= IGNORED_TEXT_READ_LIMIT
       ? await hashPath(cwd, normalized)
       : `stat:${info.size}:${Math.trunc(info.mtimeMs)}`
     seen.set(normalized, { path: normalized, size: info.size, fingerprint, mtimeMs: info.mtimeMs })
-  }
-
-  for (const root of [...roots].sort()) {
-    if (seen.size >= maxFiles) break
-    await walk(root, 0)
   }
   return [...seen.values()].sort((left, right) => left.path.localeCompare(right.path))
 }

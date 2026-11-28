@@ -172,7 +172,32 @@ export function planEvidence(pieces: readonly EvidencePiece[], limits: EvidenceL
   return { text: sections.join('\n\n'), omitted, truncated }
 }
 
-const DECLARATION_HEADER = /^#{2,}\s*完成声明\s*$/m
+/**
+ * The `changed_paths` list the judge reads: git-visible work first, then the
+ * gitignored in-scope artifacts (already newest-first), deduped and capped.
+ *
+ * Sorting both sets together was the bug: `tmp/...` sorts before `x9-sim/...`,
+ * so a 100-entry ignored tree filled every slot of a 30-entry cap and the
+ * tracked changes — the acceptance evidence itself — were cut off the list.
+ */
+export function mergeCandidatePaths(
+  changed: readonly string[],
+  ignored: readonly string[],
+  limit: number,
+): string[] {
+  if (limit <= 0) return []
+  const listed: string[] = []
+  const seen = new Set<string>()
+  for (const path of [...changed, ...ignored]) {
+    if (path === '' || seen.has(path)) continue
+    seen.add(path)
+    listed.push(path)
+    if (listed.length >= limit) break
+  }
+  return listed
+}
+
+const DECLARATION_HEADER = /^#{2,}\s*完成声明\s*$/gm
 
 export interface NotesSnapshot {
   /** The last `## 完成声明` section (to the end of the file), or null. */
@@ -197,8 +222,16 @@ function sha256(text: string): string {
  * position-independent.
  */
 export function notesSnapshot(text: string): NotesSnapshot {
-  const match = DECLARATION_HEADER.exec(text)
-  const declaration = match === null ? null : text.slice(match.index).trimEnd()
+  // The LAST declaration is this attempt's claim. A session that appends a new
+  // `## 完成声明` after each rejected evidence round (the R5 shape: five claims)
+  // would otherwise have the judge keep reading the superseded first one, while
+  // the declaration hash below covers everything from it to EOF and therefore
+  // changes on every append — a re-evaluation that could never see what changed.
+  let start = -1
+  for (const match of text.matchAll(DECLARATION_HEADER)) {
+    if (typeof match.index === 'number') start = match.index
+  }
+  const declaration = start < 0 ? null : text.slice(start).trimEnd()
   return {
     declaration,
     declarationHash: declaration === null || declaration.trim() === '' ? '' : sha256(declaration),
