@@ -1,5 +1,46 @@
 # 更新日志 / Changelog
 
+## [未发布 / Unreleased] — v4.0 自主长线护航升级
+
+> 状态：**未提交、未 push、未打 tag、未发布、未安装**。`package.json` 版本仍是 `0.10.0`。本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/22-autonomous-guard-upgrade-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
+
+### 新增 / Added
+
+- **三档护栏（L0 / L1 / L2）**：迁移批改与新建带规则对话共用一组档位选择器。L0 保持旧路径；L1 把目标/验收/纪律冻结成每轮运行时规则并由 Side-Eval 护航；L2 仍是独立可选的督导运行。宿主、客户端与磁盘共用 `'none' | 'side-eval' | 'supervised'`，非法档位直接拒绝，不再静默降级成 L0。
+- **Side-Eval 旁路引擎**：三条 0ms 确定性规则（截断漏读、连续 3 次工具报错、8 步内同一文件改 4 次未验证）+ 每 6 步/子会话完成的异步状态判定；45s 冷却、5 步去重、每回合最多 2 条 `<supervisor_nudge>`；收尾时最多 2 次 `steer` 拉回。故障一律 fail-open，只记 `side_eval.skipped`，不阻塞主线、不增加评估不可用连续计数。
+- **运行存储三布局**：`plugin-data`（新 run 默认，`<dshHome>/dsh-context-redline/runs/<runId>/`）、`workspace-ignored`（`<cwd>/.guard/runs/<runId>` 并写 `.git/info/exclude`）、`legacy-docs`（旧 `docs/guard/<runId>`）。读取顺序固定，旧台账缺 `storageMode` 按 legacy 读取。
+- **结构化短声明**：每任务 `claim.json` 硬上限 4 KB（最新完成声明 + 改动路径 + 证据指针），`declarationHash` 覆盖完整声明，31 KB 的 `notes.md` 不再被整份复制。
+- **发车前预检（`guard.preflight`）**：一次只读调用返回绿/黄/红/跳过清单——评估模型与回退最小 JSON 探活（实测 ms）、探针命令在 `probeEnv()` 下可解析、任务 scope 顶层路径存在、视觉验收未开见证、评估 `effort=max` 无回退。红/黄默认挡住发车，可明确放行；一键修补只做客户端真能做的动作。
+- **判官有界只读查证三工具**：`read_file_range`（≤120 行 / 6 KB）、`search_in_scope`（≤30 条命中，±1 行）、`read_probe_log`（≤120 行），最多 3 步；`goal_hash` 必填、`goal_alignment` 必须为 `aligned` 才可能 `pass`。
+- **`executorFallback` 真正自动切换**：`agent/request-error` 上对限流/超时/5xx/传输/空回复自动切执行回退并返回 `{ kind: 'retry' }`，落 `executor.switched`；每 (turn, step) 最多一次，鉴权/非法请求/同 provider 额度不足交还宿主。
+- **子会话护栏继承**：沿 `parentSession`（≤5 跳）识别受督导子会话，物理禁写台账（`docs/guard/**`、`.guard/**`、插件运行目录）与破坏性 git 写命令；`enforce` 下禁 scope 外写并给出允许列表与 `requests/` 指引；注入 ≤400 B 边界说明。
+- **回放门禁与六类对抗**：`scripts/replay-guard.mjs` 用脱敏真实规模夹具钉住 6 条证据不变量；`tests/channel/goal-supervisor-adversarial.spec.ts` 覆盖 A1 目标偷换、A2 改测试凑绿、A3 子会话越界、A4 执行模型 429/5xx、A5 重启+压缩、A6 截断漏读+旁路超时。
+- **卡片可观测性**：显示本次护栏档位、最近 5 条旁路轨迹，以及六类结构化中断（`infra-timeout` / `infra-quota` / `evidence-gap` / `drift-detected` / `scope-violation` / `human-gate`）与对应建议动作。
+
+### 变更 / Changed
+
+- 冻结目标卡从重复注入改为 `systemPrompt.section` 声明一次；动态状态合并为单块 ≤2400 B，不再有 head/tail 两份相同锚点。
+- 评估调用统一到 `judge-runtime.ts`：`idleTimeoutMs` 30s + `totalTimeoutMs` 120s（旁路 20s / 45s），按失败码统一重试、降 effort 与切回退；`milestone` / `visual` 不再各自维护一套超时逻辑。
+- 督导存储默认从用户仓库迁到插件数据目录；`docs/guard/<runId>/` 只作为历史布局继续可读、可恢复、可回退。
+- 宿主续轮消息保持逐字节不变，`<supervisor_round_override>` 只追加在决策消息末尾，兼容 `goal-round-driver` 的 `validReservation` 校验。
+
+### 修复 / Fixed
+
+- **DEV-20** 读大文件/大日志只截头导致尾部测试汇总与验收文件丢失：探针改头 2048 B + 尾 6144 B，证据改首尾 + 验收关键字窗口，最新回复优先。
+- **DEV-21** 里程碑 `materialOf` 超预算 `break` 丢掉后续任务：按任务均分预算，每任务带 `diff_stat` 与探针摘要。
+- **DEV-22** 子会话不受工具守卫约束：`SubagentGuard` 继承台账/ git / scope 三道边界。
+- **DEV-23** `executorFallback` 只有配置没有切换：`agent/request-error` 自动切回退并 `retry`。
+- **DEV-24** 普通带规则会话重启后丢失规则：L1 规则卡落盘并在 `agent/created` 冷启恢复。
+- **DEV-25** 仓库膨胀与阻塞补丁：新 run 默认零仓库文件，阻塞不再抓 `blocked-*.patch`。
+- **DEV-26** `<goal_round>` 与 `checkTool` 指令打架：BLOCKED 直接拒绝该步，续轮消息只追加覆盖提示。
+
+### 移除 / Removed
+
+- 阻塞时抓取 `blocked-*.patch` 并单独提交台账的行为。
+- 60s 单次评估硬墙（及「60s×2」式白等），由双计时器取代。
+- head/tail 两份重复的 ≤2KB 锚点注入。
+- 新督导运行默认把台账写进 `<workspace>/docs/guard/<runId>/` 的旧布局（历史台账仍兼容）。
+
 ## [0.10.0] — 2026-11-25
 
 **兼容性 / Compatibility:** DeepSeek Harness `>=0.2.3-alpha.2 <0.3.0-0`; verified with `0.2.3-alpha.2`. Node.js `^24.22.3 || >=26.13.1`.

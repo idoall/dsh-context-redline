@@ -39,7 +39,8 @@ const workspaces: string[] = []
 
 afterEach(() => {
   for (const id of ['session-anchor-u15-l1', 'session-anchor-u15-l1-context', 'session-anchor-u15-both',
-    'session-anchor-u15-corrupt', 'session-anchor-u15-fallback', 'session-anchor-u15-off']) {
+    'session-anchor-u15-corrupt', 'session-anchor-u15-fallback', 'session-anchor-u15-off',
+    'session-anchor-u15-guard-cold', 'session-anchor-u15-guard-off', 'u15-l2-guard', 'session-ordinary-u15-guard']) {
     forgetSessionAttachments(id)
   }
   for (const dir of homes.splice(0)) rmSync(dir, { recursive: true, force: true })
@@ -87,17 +88,22 @@ interface AgentCtxHarness {
   readonly sections: Contribution[]
   readonly contexts: Contribution[]
   readonly hooks: Record<string, ((...args: unknown[]) => unknown)[]>
+  /** Every `tools.guard` callback this ctx received (L1 must install exactly one). */
+  readonly guards: ((exec: Record<string, unknown>) => string | undefined)[]
   readonly offs: string[]
   readonly gets: string[]
   readonly ctx: { get(name: string): unknown, on(name: string, handler: (...args: unknown[]) => unknown): unknown }
 }
 
 /** One agent ctx: captures prompt contributions and every host hook. */
-function agentCtxHarness(surfaces: { section?: boolean, context?: boolean } = { section: true, context: true }): AgentCtxHarness {
+function agentCtxHarness(
+  surfaces: { section?: boolean, context?: boolean, tools?: boolean } = { section: true, context: true },
+): AgentCtxHarness {
   const contributions: Contribution[] = []
   const sections: Contribution[] = []
   const contexts: Contribution[] = []
   const hooks: Record<string, ((...args: unknown[]) => unknown)[]> = {}
+  const guards: ((exec: Record<string, unknown>) => string | undefined)[] = []
   const offs: string[] = []
   const gets: string[] = []
   const systemPrompt = {
@@ -108,17 +114,27 @@ function agentCtxHarness(surfaces: { section?: boolean, context?: boolean } = { 
       ? { context: (input: Contribution) => { contexts.push(input); return () => { offs.push('context') } } }
       : {}),
   }
+  const tools = surfaces.tools === true
+    ? {
+      guard(fn: (exec: Record<string, unknown>) => string | undefined) {
+        guards.push(fn)
+        return () => { offs.push('tools') }
+      },
+    }
+    : undefined
   const ctx = {
     get(name: string) {
       gets.push(name)
-      return name === 'systemPrompt' ? systemPrompt : undefined
+      if (name === 'systemPrompt') return systemPrompt
+      if (name === 'tools') return tools
+      return undefined
     },
     on(event: string, handler: (...args: unknown[]) => unknown) {
       hooks[event] = [...(hooks[event] ?? []), handler]
       return () => { offs.push(event) }
     },
   }
-  return { contributions, sections, contexts, hooks, offs, gets, ctx }
+  return { contributions, sections, contexts, hooks, guards, offs, gets, ctx }
 }
 
 interface WatcherHarness {
@@ -255,6 +271,106 @@ describe('L1 cold start recovery (U15)', () => {
     const persisted = JSON.parse(readFileSync(cardPath, 'utf8')) as { activeExecutor?: unknown, updatedAt: number, goalHash: string }
     assert.deepEqual(persisted.activeExecutor, { provider: 'fallback-p', model: 'fallback-m', reasoningEffort: 'high' })
     assert.ok(persisted.updatedAt >= 1_700_000_000_000)
+  })
+})
+
+
+/**
+ * The one hard rule L1 keeps (docs/21 §4.1): the model may not rewrite the
+ * card it was created with. Everything else is a normal conversation.
+ */
+describe('L1 goal-only tool guard (U15 / docs/21 §4.1)', () => {
+  test('cold start denies create_goal and every update_goal action, and allows normal tools', async () => {
+    const home = await homeDir()
+    const cwd = await workspaceDir()
+    const sessionId = 'session-anchor-u15-guard-cold'
+    await writeL1Card(home, sessionId, cwd)
+    const agent = agentCtxHarness({ tools: true })
+    const watcher = watcherHarness({ dshHomePath: homeCtx(home).get('dshHomePath') })
+    watchSessionGuards(watcher.ctx as never)
+    await watcher.created[0]!({ agent: { id: sessionId, session: { header: { cwd } }, ctx: agent.ctx } })
+    assert.equal(agent.guards.length, 1, 'L1 installs exactly one tool guard')
+    const guard = agent.guards[0]!
+    assert.match(guard({ name: 'create_goal', arguments: { objective: '另一个目标' } }) ?? '', /L1 规则会话不允许自改目标/)
+    for (const action of ['complete', 'edit', 'pause', 'blocked']) {
+      assert.match(
+        guard({ name: 'update_goal', arguments: { action } }) ?? '',
+        /L1 规则会话不允许自改目标/,
+        'update_goal(' + action + ') must be refused',
+      )
+    }
+    // L1 is NOT a business-write guard: scope, shell and ledger writes stay allowed.
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'src/a.ts' } }), undefined)
+    assert.equal(guard({ name: 'edit', arguments: { file_path: 'docs/x.md' } }), undefined)
+    assert.equal(guard({ name: 'bash', arguments: { command: 'rm -rf build' } }), undefined)
+    assert.equal(guard({ name: 'update_goal', arguments: { action: 'resume' } }), undefined)
+    // Only this session is guarded; another agent's call passes untouched.
+    assert.equal(guard({ name: 'create_goal', arguments: {}, agent: { id: 'someone-else' } }), undefined)
+    assert.equal(guard({ name: 'create_goal', arguments: JSON.stringify({ objective: 'x' }) }) === undefined, false)
+    forgetSessionAttachments(sessionId)
+  })
+
+  test('detach removes the guard and it stops intercepting', async () => {
+    const home = await homeDir()
+    const cwd = await workspaceDir()
+    const sessionId = 'session-anchor-u15-guard-off'
+    await writeL1Card(home, sessionId, cwd)
+    const agent = agentCtxHarness({ tools: true })
+    const watcher = watcherHarness({ dshHomePath: homeCtx(home).get('dshHomePath') })
+    watchSessionGuards(watcher.ctx as never)
+    await watcher.created[0]!({ agent: { id: sessionId, session: { header: { cwd } }, ctx: agent.ctx } })
+    const guard = agent.guards[0]!
+    assert.match(guard({ name: 'create_goal', arguments: {} }) ?? '', /L1 规则会话不允许自改目标/)
+    forgetSessionAttachments(sessionId)
+    assert.equal(guard({ name: 'create_goal', arguments: {} }), undefined, 'a released guard never denies again')
+    assert.equal(agent.offs.includes('tools'), true, 'the host disposer is released')
+  })
+
+  test('first-creation mount installs the same goal-only guard', async () => {
+    const ops = await boot()
+    const preview = value(await ops.call({ op: 'anchor.plan', sessionId: ops.sessionId, ...ANCHOR }))
+    const started = value(await ops.call({
+      op: 'anchor.start', sessionId: ops.sessionId, operationId: 'u15-anchor-op-guard-live', ...ANCHOR,
+      snapshotFingerprint: preview.snapshotFingerprint, requestFingerprint: preview.requestFingerprint,
+    }))
+    const sessionId = String(started.sessionId)
+    const live = ops.liveCtxOf(sessionId)!
+    assert.equal(live.guards.length, 1)
+    const guard = live.guards[0]!
+    assert.match(guard({ name: 'create_goal', arguments: { objective: 'x' } }) ?? '', /L1 规则会话不允许自改目标/)
+    assert.match(guard({ name: 'update_goal', arguments: { action: 'complete' } }) ?? '', /L1 规则会话不允许自改目标/)
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'src/a.ts' } }), undefined)
+    forgetSessionAttachments(sessionId)
+  })
+
+  test('an ordinary session has no guard and L2 keeps its own guard', async () => {
+    const cwd = await workspaceDir()
+    const ordinary = agentCtxHarness({ tools: true })
+    const watcher = watcherHarness({})
+    watchSessionGuards(watcher.ctx as never)
+    await watcher.created[0]!({
+      agent: { id: 'session-ordinary-u15-guard', session: { header: { cwd } }, ctx: ordinary.ctx },
+    })
+    assert.equal(ordinary.guards.length, 0, 'an ordinary session pays for no tool guard')
+
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 落盘 | 文件存在 | src/a.ts',
+      enforcement: 'enforce', scopes: { T1: ['src/**'] },
+    })).runId
+    const sessionId = 'u15-l2-guard'
+    const metaPath = join(cwd, 'docs', 'guard', runId, 'run.json')
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>
+    writeFileSync(metaPath, JSON.stringify({ ...meta, sessionId }, null, 2))
+    const l2 = agentCtxHarness({ tools: true })
+    const l2Watcher = watcherHarness({})
+    watchSessionGuards(l2Watcher.ctx as never)
+    await l2Watcher.created[0]!({ agent: { id: sessionId, session: { header: { cwd } }, ctx: l2.ctx } })
+    assert.equal(l2.guards.length, 1, 'L2 still installs its own guard')
+    const guard = l2.guards[0]!
+    assert.match(guard({ name: 'create_goal', arguments: {} }) ?? '', /不要另建 goal/)
+    assert.match(guard({ name: 'bash', arguments: { command: 'ls' } }) ?? '', /子会话/)
+    assert.match(guard({ name: 'write', arguments: { file_path: 'tmp/x.md' } }) ?? '', /scope/)
+    forgetSessionAttachments(sessionId)
   })
 })
 
@@ -683,7 +799,7 @@ async function boot(): Promise<ChannelOps> {
       // The real host hands the agent its own ctx, where `on(...)` dispatches the
       // turn hooks and `get('systemPrompt')` registers contributions. The harness
       // mirrors that surface so the L1 runtime mount is measurable.
-      const liveCtx = agentCtxHarness()
+      const liveCtx = agentCtxHarness({ tools: true })
       const agent: LiveAgent = {
         id,
         session: { id, header: { cwd } },

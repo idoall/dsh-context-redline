@@ -1,6 +1,6 @@
 # 问题档案：跨版本缺陷、根因与防回归
 
-状态：**历史档案（非产品合同）**。整理日期：2026-11-28；合并到 `dev` 时按 0.10.0 的树做了适配。最初覆盖 0.1.0 诊断线（`a4b4442`）与 `release/*` 的 0.1.1–0.3.0；本次新增 dev 0.2–0.10 的补记，并把 0.1.0 诊断线的条目明确标成历史。当前行为以 dev 的代码与 `docs/12`–`docs/15`、`docs/17-goal-supervisor-design.md` 为准。
+状态：**历史档案（非产品合同）**。整理日期：2026-11-28；合并到 `dev` 时按 0.10.0 的树做了适配。最初覆盖 0.1.0 诊断线（`a4b4442`）与 `release/*` 的 0.1.1–0.3.0；本次新增 dev 0.2–0.10 的补记，并把 0.1.0 诊断线的条目明确标成历史。当前行为以 dev 的代码与 `docs/12`–`docs/15` 为准；v4.0 起运行时行为以 [docs/21](<21-autonomous-guard-upgrade-spec.md>) 为唯一合同（`docs/17` 转为历史设计），实施证据见 [docs/22](<22-autonomous-guard-upgrade-execution.md>)。
 
 > 本文回答三个问题：**出过什么问题、为什么会出、现在靠什么防止再出**。它不是产品合同，也不能扩大权限或作为验收通过的依据。
 
@@ -41,7 +41,7 @@
 - 归档文档：`docs/00`–`docs/11` 已在 `445f2f1` 删除，**不要恢复**；需要历史证据时用
   `git show bc9f918:docs/01-platform-facts.md`、`git show bc9f918:docs/10-execution-checklist.md`、
   `git show bc9f918:docs/11-session-handoff.md`。
-- 现行文档：dev 的 `docs/12`–`docs/15`、`docs/17-goal-supervisor-design.md` 与 `docs/18`；0.1.0 诊断线在 2026-11-28 以 cherry-pick（`a4b4442`）进入 dev，合同与执行清单随之重编号为 `docs/19-context-diagnostics-v1.md`、`docs/20-context-diagnostics-execution.md`。
+- 现行文档：dev 的 `docs/12`–`docs/15`、`docs/17-goal-supervisor-design.md` 与 `docs/18`；0.1.0 诊断线在 2026-11-28 以 cherry-pick（`a4b4442`）进入 dev，合同与执行清单随之重编号为 `docs/19-context-diagnostics-v1.md`、`docs/20-context-diagnostics-execution.md`。v4.0 的运行时合同是 `docs/21-autonomous-guard-upgrade-spec.md`，实施与门禁证据在 `docs/22-autonomous-guard-upgrade-execution.md`；`docs/17` 自此只作历史设计。
 - 发布分支：`release/0.1.1`–`release/0.3.0` 上有 0.1.1–0.3.0 的提交；**dev 0.10 已包含它们，0.1.0 worktree HEAD 不含**。用
   `git show release/0.1.1:docs/releases/v0.1.1.md` 等方式复核，本文把它们单列为“发布分支补记”，避免和 0.1.0 诊断线混在一起。
 - 链接范围：本文的本地链接已按 dev 树校验；0.1.0 诊断线的历史条目保留当时的路径口径，其合同与测试现已随合并进入 dev（`docs/19`、`docs/20`）。
@@ -49,7 +49,7 @@
 
 ### 0.5 规模
 
-本档案收录 **64** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
+本档案收录 **71** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记 + 7 条 v4.0 补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
 
 ### 0.6 在 dev 上的读法
 
@@ -62,6 +62,7 @@
 | §2.5 DIA、CAR-03/CAR-04 | 属于 0.1.0 体检 V1 线，**没有进入 dev 0.10**；保留为历史证据，相关链接已改成代码路径。 |
 | §2.6 界面、§2.7 发布门禁、§3 过程教训 | 多数是通用教训；dev 的界面/发布流程已演进，不能逐条当作现状。 |
 | §2.8 dev 工作线补记 | 本次为 dev 0.2–0.10 新增，直接对应 dev 的提交与测试。 |
+| §2.9 v4.0 补记（DEV-20–DEV-26） | 直接对应本次 v4.0 的修复与回归测试；运行时合同是 `docs/21`，不是本文。 |
 
 ## 1. 总览
 
@@ -222,6 +223,20 @@
 | DEV-18 · P1 | 同一 run：判官三次索要 `visual_witness`（截图本体 + DOM 读数），而该 run 未启用视觉取证，payload 里没有这个字段。 | `SYSTEM` 无条件写入「`CANDIDATE.visual_witness` 是另一个模型对截图的观察记录…」，与 `visual.enabled` 开关脱节；判官只能反复要一个插件不会产出的字段。 | `c8782a6`：`systemPromptOf()` 按 `state.visual.enabled` 注入视觉规则；未启用时写明「payload 不含截图观察记录，不要索要缺失字段，视觉类验收只能按 deterministic 证据与文字判断」。 | `goal-supervisor-evaluator.spec.ts`「a run without visual evidence is told not to demand a visual witness」「an enabled visual run keeps the witness rule」。 | 已修复·现行（自动门禁） |
 | DEV-19 · P2 | 同一 run：三次连续超时阻塞时，实际每次评估都跑了两遍 60s（`latencyMs≈120s`），卡片却只写「调用超时（60s）」；配了评估回退也会先在同路由上白等第二遍；显式 Max 等级不会像 `MAX_TOKENS` 那样降档。 | `TIMEOUT` 走同一套「重试一次」循环，没有区分有无回退路由、也没有复用 `MAX_TOKENS` 的降档路径；失败文案不记尝试次数，阻塞文案对所有不可用原因给同一句「检查模型配置」。 | `c8782a6`：`timeoutNextStep()`（有回退→切；显式等级→降档；否则重试）、`timeoutFailure()`（「60s×2」）、`evaluatorBlockHint()`（超时点名降等级/配置回退/换更快模型）。 | `goal-supervisor-evaluator.spec.ts` 三条（切回退不重试、超时降档、计数文案）与 `goal-supervisor-loop.spec.ts` 三条阻塞文案用例。 | 已修复·现行（自动门禁） |
 
+### 2.9 v4.0 自主长线护航升级补记（DEV-20–DEV-26）
+
+以下 7 条是 v4.0 升级要根治的结构性缺陷，逐条对应 `docs/21` 的模块与 `docs/22` 的实施卡号。它们不是“旧版本残留”，而是这次升级的立项理由；每条都先有一个会变红的负例，再由修复卡转绿。
+
+| ID | 症状（真实现场） | 根因 | 修复与证据（卡号） | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| DEV-20 · P1 | 判官看到的是被裁掉尾部的证据：12 KB 测试日志结尾的 `test result: … 145 passed` 不在候选里；10 KB README diff 把验收点名的 `config.rs` 挤出预算（真实 run 连续 6 次判 `insufficient`）；空 stdout 的重型探针让 `task.evidence` 为空。 | 多处读取只截前缀：`probes.outputOf()` 留前 8192 B、`evidence.planEvidence` 一律留文件头、`loop.candidateOf` 反向截掉最新回复、`milestone.materialOf` 超预算直接 `break`；探针原文从不进候选。 | U04 + U05（M4）：探针输出改「头 2048 B + 尾 6144 B」并标注省略字节、补齐工具链 PATH；日志/文档类证据改首 30% + 尾 40% + 验收关键字命中 ±3 行；最新回复优先；里程碑按任务均分预算并附 `diff_stat`；探针摘要进 `deterministic_evidence.probes`。 | `goal-supervisor-probes.spec.ts`「a 10 KB probe log keeps its 2048-byte head and the trailing test summary」「a probe whose stdout is empty still records exit code and digest」；`goal-supervisor-evidence.spec.ts`「a 12 KB test log keeps the trailing test-result summary」。 | 已修复·现行（自动门禁） |
+| DEV-21 · P1 | 里程碑三审只看到前两个任务，第 3 个任务整个消失；每个任务也没有 `diff_stat`，审阅者无法判断改动形状。 | `milestone.ts` 的 `materialOf` 用单块 24,000 字预算，累计超限就 `break`，后面的任务连标题都不进材料。 | U05：预算按任务数均分，每个任务都有独立配额；每任务补 `diff_stat` 与确定性探针摘要。 | `goal-supervisor-evidence.spec.ts`「three completed tasks all keep an independent, non-empty notes quota」「each task carries the shape of its change, untracked sizes included」。 | 已修复·现行（自动门禁） |
+| DEV-22 · P1 | 子会话直接 `write` 台账代写「## 完成声明」、自行 `git commit` 绕过检查点、`enforce` 下越界写业务文件，全都要等整任务跑完才被事后判 `BLOCKED`。 | 工具守卫只挂在主督导会话的 `agent` 上，`agent/created` 不沿 `parentSession` 追溯，子会话天然不受约束。 | U14：`subagent-guard.ts` 在 `agent/created` 沿 `parentSession` 最多 5 跳识别受督导子会话，挂 `tools.guard`（所有模式禁写 `docs/guard/**`、`.guard/**`、插件运行目录与破坏性 git 写命令；`enforce` 额外禁 scope 外写并给出允许列表与 `requests/` 指引），注入 ≤400 B 边界说明，`agent/disposed` 解除。 | `goal-supervisor-subagent.spec.ts`「a subagent of a supervised main session inherits the boundary guard」；`goal-supervisor-adversarial.spec.ts` A3「台账写入、.guard、插件运行目录、scope 外写入与 git commit/push 全部拒绝」。 | 已修复·现行（自动门禁） |
+| DEV-23 · P1 | 对话框里配了「执行回退模型」，但执行模型 429/503/断流时整条运行直接停下；台账只有配置，没有一次真实切换。 | 只有配置字段与人工「换执行回退模型并继续」按钮，没有任何 `agent/request-error` 监听；所谓自动回退只是一句承诺。 | U08：`attach.ts` 注册 `agent/request-error` waterfall，可切换失败时 `agent.model.select(fallback)`、写 `executor.switched`、直接返回 `{ kind: 'retry' }`；每 (turn, step) 最多切一次防乒乓；已在回退路由、`AUTH`/`INVALID_REQUEST`、同 provider `QUOTA` 交还宿主并留审计行。 | `goal-supervisor-executor-fallback.spec.ts`；`goal-supervisor-adversarial.spec.ts` A4「RATE_LIMIT：installExecutorFallback 切到 fallback、返回 retry、不调用 next」「反向：AUTH 不可切换，必须交还宿主并留审计行」。 | 已修复·现行（自动门禁） |
+| DEV-24 · P1 | 普通带规则会话所在进程重启后，冻结目标/验收/纪律与旁路护航全部消失，会话退化成普通对话，模型继续按旧上下文乱跑。 | 规则只存在于创建时的一次性运行时上下文与内存控制器；`watchGoalSupervisors` 只认 L2 的 `run.json`，没有 L1 持久卡，也没有冷启恢复路径。 | U02 + U15：`redline-anchor-store.ts` 把规则卡原子写到 `<dshHome>/dsh-context-redline/anchors/<safeSessionId>.json`；`watchSessionGuards` 在 `agent/created` 先查 L2 再查 L1，恢复冻结卡 + Side-Eval + 收尾拉回 + 执行回退 + 自改目标守门；`redline-carrier-recovery.ts` 透传 `runtimeAnchor` 与 `guardTier`。 | `anchor-persistence.spec.ts`；`session-guard-lifecycle.spec.ts`「re-mounts the frozen card, Side-Eval, request-error and turn-stopping from the anchor card」；`goal-supervisor-adversarial.spec.ts` A5「L1：agent/created 重放后冻结卡 + Side-Eval/request-error/turn-stopping 全部重建」。 | 已修复·现行（自动门禁） |
+| DEV-25 · P1 | 一次督导运行在用户仓库里建 24–61 个文件、`notes.md` 涨到 31 KB；每次超时阻塞再抓一份约 430 KB 的二进制补丁，单 run 记录体积到 1.2 MB。 | 台账固定写 `docs/guard/<runId>/`；`loop.blockTask()` 无条件调用 `captureBlockedPatch()`；完成声明无限追加，候选只能整份读取。 | U03：新增 `storageMode` 三布局，新 run 默认 `plugin-data`；`blockTask()` 彻底移除补丁抓取；回退前防丢备份写插件数据目录；每任务生成 ≤4 KB 的 `claim.json`（最新声明 + 路径 + 证据指针，hash 覆盖完整声明）。 | `goal-supervisor-storage.spec.ts`「three blocked audits leave no blocked patch in the workspace」「the latest declaration is stored as a short, hashed claim under 4KB」「an old ledger whose run.json has no storageMode is still found and readable」。 | 已修复·现行（自动门禁） |
+| DEV-26 · P1 | 模型在督导会话里反复调 `update_goal(complete)`（真实 run 里烧过 200+ 轮）；宿主续轮提示说「完成后自行 complete 即可结束」，插件 `checkTool` 又拒绝，模型在两条指令之间死循环。 | 宿主 `goal-round-driver` 的模板与插件守卫是两套互相矛盾的指令；而 `goal-round-driver` 在 `next()` 后用 `isDeepStrictEqual` 逐字节校验续轮消息，任何原地改写 `content` 都会被 `reject`，不能靠改消息压制。 | U10：`agent/pre-step` 对 `BLOCKED` 任务直接 `{ kind: 'reject' }`；对宿主续轮消息**原样保留**，只在 `decision.messages` 末尾追加一条 `<supervisor_round_override>`，写明「不要调 `update_goal(complete)`，写完成声明后结束回合」。 | `goal-supervisor-anchor.spec.ts`「the host goal round is preserved byte-for-byte and ONE override is appended」「several goal rounds all survive and only one override is appended」「a BLOCKED run rejects the step instead of burning a model round」。 | 已修复·现行（自动门禁） |
+
 ## 3. 过程性教训
 
 这些不是产品代码缺陷，但都真实发生过，且比单个 bug 更容易复发。
@@ -272,7 +287,7 @@
 2. **不要删除“已修复·已移除”的条目。** 模块删了，教训还在；状态改成“已修复·已移除”，并写清是哪次重写/减法删的。
 3. **没有自动门禁就写“人工验证”或“约束”**，不要把人工测量写成自动门禁。
 4. **修复提交优先用短哈希 + 一句话**；不要只写“已修复”。如果修复在归档文档里，写 `git show bc9f918:docs/...` 的路径，不要恢复旧文档。
-5. **当前行为以 dev 的代码与 `docs/12`–`docs/15`、`docs/17-goal-supervisor-design.md` 为准**；本档案与代码冲突时，先修代码/合同，再回来改档案。
+5. **当前行为以 dev 的代码与 `docs/12`–`docs/15` 为准；v4.0 起运行时行为以 `docs/21` 为唯一合同**（`docs/17` 只作历史设计）。本档案与代码冲突时，先修代码/合同，再回来改档案。
 6. **每次用户可见的 bug 修复后**，检查是否需要新增条目；如果同一个根因再次出现，优先加门禁，而不是只加一条记录。
 7. **文档门禁**：新增/修改本档案后运行 `node scripts/check-docs.mjs`；所有本地链接必须存在，不能用未跟踪文件做链接目标。
 

@@ -18,6 +18,8 @@ const required = [
   'docs/18-problem-register.md',
   // Context diagnostics V1: frozen contract + execution checklist.
   'docs/19-context-diagnostics-v1.md', 'docs/20-context-diagnostics-execution.md',
+  // v4.0 autonomous long-run guard: frozen spec + TDD execution handoff.
+  'docs/21-autonomous-guard-upgrade-spec.md', 'docs/22-autonomous-guard-upgrade-execution.md',
 ]
 const removedHistory = [
   'docs/00-scope.md', 'docs/01-platform-facts.md', 'docs/02-architecture.md', 'docs/03-ui-spec.md',

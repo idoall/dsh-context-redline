@@ -60,6 +60,16 @@ export const SUPERVISOR_ROUND_OVERRIDE_CLOSE = '</supervisor_round_override>'
 /** Byte budget for that appended message; it rides every driven round. */
 export const ROUND_OVERRIDE_BUDGET_BYTES = 1200
 
+/**
+ * The only hard tool rule an L1 rule conversation keeps (docs/21 §4.1).
+ *
+ * L1 has no task ledger, no scope and no probe audit, so the model's one
+ * forbidden move is rewriting the card it was created with. Business writes and
+ * shell calls stay the session's own business — that is exactly what separates
+ * L1 from L2's enforce mode.
+ */
+export const L1_GOAL_DENIAL = 'guard: L1 规则会话不允许自改目标；变更目标请由用户重新发起对话。'
+
 /** Writes the main session may make inside its own run directory. */
 const GUARD_WRITABLE = [
   /^tasks\/[A-Za-z0-9_-]+\/notes\.md$/,
@@ -1361,7 +1371,40 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
     }
   }
 
+  let detached = false
+  /**
+   * L1's ONLY hard tool rule: no self-rewriting the goal card.
+   *
+   * Deliberately narrower than the L2 `checkTool`: no scope check, no shell ban,
+   * no ledger write ban. A follow-up conversation in an L1 session must stay an
+   * ordinary conversation; only `create_goal` and the four self-serving
+   * `update_goal` actions are refused. A call attributed to another agent is not
+   * ours to judge — same convention as the L2 guard.
+   */
+  const checkGoalOnly = (exec: Record<string, unknown>): string | undefined => {
+    if (detached) return undefined
+    const caller = (exec as { agent?: { readonly id?: unknown } }).agent
+    if (caller !== undefined && typeof caller.id === 'string' && caller.id !== deps.agent.id) return undefined
+    const name = typeof exec.name === 'string' ? exec.name : ''
+    if (name === 'create_goal') return L1_GOAL_DENIAL
+    if (name !== 'update_goal') return undefined
+    const action = argsOf(exec.arguments).action
+    if (action === 'complete' || action === 'edit' || action === 'pause' || action === 'blocked') return L1_GOAL_DENIAL
+    return undefined
+  }
+
   const offs: (() => void)[] = []
+  // Register the goal-only guard on the session's own ctx. The host's `tools`
+  // face is optional; a composition without it simply has no tool interposition.
+  const toolsFace = (deps.agentCtx as unknown as { get?(name: string): unknown; tools?: unknown }).get?.('tools')
+    ?? (deps.agentCtx as unknown as { tools?: unknown }).tools
+  const guardFace = (toolsFace as { guard?: unknown } | undefined)?.guard
+  if (typeof guardFace === 'function') {
+    const dispose = disposerOf(
+      (guardFace as (fn: (exec: Record<string, unknown>) => string | undefined) => unknown).call(toolsFace, checkGoalOnly),
+    )
+    if (dispose !== undefined) offs.push(dispose)
+  }
   // A card whose owner turned Side-Eval off still restores its frozen rules and its
   // executor fallback, but it observes nothing: no window, no nudge, no pull-back.
   if (config.enabled && typeof deps.agentCtx.on === 'function') {
@@ -1402,6 +1445,9 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
   }))
 
   const detach = (): void => {
+    // Flip this FIRST: even a host whose `tools.guard` returned no disposer must
+    // stop denying the moment the session is released.
+    detached = true
     controller.dispose()
     for (const off of offs.splice(0)) {
       try { off() } catch { /* a host disposer that throws must not break disposal */ }

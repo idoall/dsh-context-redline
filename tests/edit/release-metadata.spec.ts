@@ -39,7 +39,23 @@ describe('release metadata stays synchronized', () => {
     const notes = read(`docs/releases/v${pkg.version}.md`)
     for (const locale of ['cn', 'en']) assert.ok(notes.includes(`<h3 id="${locale}-v${pkg.version}">`))
     assert.ok(read('CHANGELOG.md').includes(`## [${pkg.version}] — 2026-11-25`))
-    assert.ok(!read('CHANGELOG.md').includes('Unreleased'))
+    // A pending release may be recorded, but only as an EXPLICIT unreleased
+    // section with one frozen heading shape, and that section may never claim
+    // anything was published, pushed or tagged.
+    const changelog = read('CHANGELOG.md')
+    const unreleasedHeadings = [...changelog.matchAll(/^##[^\n]*Unreleased[^\n]*$/gm)].map(match => match[0])
+    for (const heading of unreleasedHeadings) {
+      assert.match(heading, /^## \[未发布 \/ Unreleased\](?: — [^\n]+)?$/)
+      const section = changelog.slice(changelog.indexOf(heading)).split(/\n(?=## )/, 1)[0] ?? ''
+      // Drop the heading line: the shape is asserted above, and its own
+      // "Unreleased" token must not satisfy the status check by itself.
+      const body = section.slice(heading.length)
+      assert.match(body, /未发布|未推送|未\s*push|not published|not pushed|not released/i)
+      assert.doesNotMatch(body, /已发布|已推送|已发版|已上架|已\s*push|已打\s*tag|has been published|has been pushed|has been tagged/i)
+    }
+    // The word may not leak outside the frozen heading: a prose line saying
+    // "unreleased" is exactly the shape this assertion replaces with a heading.
+    assert.equal(changelog.split('Unreleased').length - 1, unreleasedHeadings.length)
   })
 
   test('GitHub Release waits for successful npm publication', () => {
