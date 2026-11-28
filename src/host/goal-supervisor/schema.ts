@@ -14,7 +14,7 @@ export const GUARD_SCHEMA_VERSION = 1 as const
 export type TaskStatus = 'TODO' | 'IN_PROGRESS' | 'DONE' | 'BLOCKED'
 export type ProbeResult = 'pass' | 'fail' | 'unknown'
 export type Verdict = 'pass' | 'fail' | 'insufficient'
-export type ProgressVerdict = 'advancing' | 'spinning' | 'scope_blocked'
+export type ProgressVerdict = 'advancing' | 'spinning' | 'scope_blocked' | 'unverifiable'
 /** What the progress evaluator asked for; `unknown` means it could not answer. */
 export type ProgressEvalVerdict = ProgressVerdict | 'unknown'
 export type EnforcementMode = 'warn-only' | 'enforce'
@@ -31,6 +31,13 @@ export interface Attempt {
   /** Coarse label assigned by the evaluator; never free text. */
   readonly method?: MethodCategory
   readonly probeVector: Readonly<Record<string, ProbeResult>>
+  /**
+   * What the task judge said was missing, bounded. The progress judge reads
+   * this instead of the fingerprint alone: "the same hash twice" is not the
+   * same claim as "the same thing was asked for twice".
+   */
+  readonly reason?: string
+  readonly missing?: readonly string[]
   readonly evalVerdict?: Verdict
   /** Lightweight progress evaluation triggered by three identical signatures. */
   readonly progressEval?: {

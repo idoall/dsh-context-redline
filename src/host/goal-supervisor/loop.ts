@@ -44,6 +44,12 @@ export const ATTEMPT_LIMIT = 50
 export const EXEMPTION_LIMIT = 2
 /** Consecutive identical failures that trigger the light progress evaluation. */
 export const STREAK_LIMIT = 3
+/**
+ * How many times the progress judge may answer `unverifiable` (it cannot tell
+ * spinning from "the evidence never arrived"). Each answer buys one more cycle;
+ * after this many the task blocks with a reason that names the blindness.
+ */
+export const UNVERIFIABLE_LIMIT = 1
 /** Consecutive evaluator outages (`unavailable`) tolerated before blocking the task. */
 export const EVAL_UNAVAILABLE_LIMIT = 3
 /**
@@ -1163,7 +1169,10 @@ async function progressDecision(
   let streak = 1
   for (const item of [...task.attempts].reverse()) {
     if (item.signature !== signature) break
-    if (item.progressEval?.verdict === 'advancing') break
+    // `advancing` and `unverifiable` both end the current run: one because the
+    // approach changed, the other because the judge could not read the evidence
+    // and gets one more cycle to look.
+    if (item.progressEval?.verdict === 'advancing' || item.progressEval?.verdict === 'unverifiable') break
     streak += 1
   }
   const exemptions = task.attempts.filter(item => item.signature === signature && item.progressEval?.verdict === 'advancing').length
@@ -1204,6 +1213,17 @@ async function progressDecision(
   } else if (progress.verdict === 'spinning') {
     events.push({ type: 'progress.eval', at: Date.now(), taskId: task.id, verdict: 'spinning', signature, exemptionCount: exemptions })
     blockedReason = `进展评估确认同一思路打转：${progress.reason}`
+  } else if (progress.verdict === 'unverifiable') {
+    // "I cannot tell" is not "you are spinning". Buy one more cycle, then stop
+    // with a reason that names the blindness instead of blaming the session.
+    const previous = task.attempts.filter(item => item.progressEval?.verdict === 'unverifiable').length
+    events.push({ type: 'progress.eval', at: Date.now(), taskId: task.id, verdict: 'unverifiable', signature, exemptionCount: exemptions })
+    if (previous >= UNVERIFIABLE_LIMIT) {
+      blockedReason = `进展评估已连续 ${previous + 1} 次无法判断（${progress.reason}），已给过一次补证据的机会`
+      blockedNext = '把缺失的证据补进 notes.md 或探针，或换一个评估模型/降低推理等级'
+    } else {
+      attempt = { ...baseAttempt, progressEval: { verdict: 'unverifiable', reason: progress.reason, at: Date.now() } }
+    }
   } else {
     // `scope_blocked` is the only verdict left, but spelling it out keeps the
     // compiler from assuming the branch after `unknown` cannot exist.
@@ -1770,6 +1790,8 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
       const baseAttempt: Attempt = {
         index: nextAttemptIndex(task), at: Date.now(), signature,
         ...(failureDetail === '' ? {} : { failureFingerprint: digest(failureDetail) }),
+        reason: failureDetail.slice(0, 300),
+        missing: evaluated.missing.slice(0, 5).map(item => item.slice(0, 120)),
         probeVector: vector, evalVerdict: evaluated.verdict, evidenceIds: [],
       }
       const decision = await progressDecision(deps, state, liveTask, signature, baseAttempt, events)

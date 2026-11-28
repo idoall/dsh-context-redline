@@ -619,3 +619,10 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
   - **评估反馈闭环（`GuardTask.lastEval`）**：判官返回的 `verdict/reason/missing/correction` 之前只落 `state.jsonl`，下一轮锚点从不显示，主会话只能盲猜着改文字；现在非 pass 判定写入台账，锚点以「上次评估（<ID>）：<verdict>（原因）；缺：…；建议：…」排在当前任务行之后、纠正行之前。
   - **截断自动降级（`configureFor` / `downgradedLabel`）**：reasoning token 与 JSON 共用 `maxTokens`，显式选 Max 的判官可以把输出预算烧光再报告「不可用」。任务判官与进展判官在遇到 `MAX_TOKENS`、且该路由带显式 effort 时，自动用适配器的最低 effort 重试同一路由一次，并记 `eval.fallback`（`<model> (auto-lower-effort)`）；仍然失败才按原语义记一次不可用——那是预算/配置问题，不再是整轮停机。
   - 门禁：`tsc --noEmit`、`oxlint`、channel 25 文件 545 测试；新增 `goal-supervisor-evidence.spec.ts` 9 条纯函数用例、loop 的「10 KB README 不能藏住验收点名的文件」与「insufficient 进锚点」、evaluator 的两条降级用例。
+
+- 第三十五轮：进展判官的真实输入与「无法判断」分支（2026-11-28，R5 复盘的第二半）。
+  - **背景**：R5 第三次停机时，进展判官只收到三个哈希（`signature`、`failure_fingerprint`、`eval_verdict`）和一份 `failed_probes`——探针全过时它恒为空，于是模型只能顺着「签名相同」判定 `spinning`。这是一条循环：签名由工作区状态派生，而打转结论又拿它当唯一证据。
+  - **输入**：每条尝试现在带 `reason` 与 `missing`（任务判官当轮说的话，有界），探针结果同时给出通过与失败（`probe_results`），不再只给失败项。
+  - **提示词**：明确写出「`signature` 由插件按工作区状态派生，状态不变时必然相同，不能单独证明做法没变」，并要求 `spinning` 必须在 `reason` 里点名重复的那同一个要求或同一处改动；新增 `unverifiable`：记录不足以区分「打转」与「证据没送到」时如实说明缺什么。
+  - **语义**：`unverifiable` 不是放行。第一次给一个额外周期（断开当前连续计数，但不消耗 `advancing` 的两次豁免）；再出现就 BLOCKED，理由是「进展评估已连续 N 次无法判断」并指向补证据/换评估器——不再把「看不见」写成「同一思路打转」。`advancing`/`spinning`/`scope_blocked` 的原有语义不变。
+  - **回归**：`tests/channel/goal-supervisor-evaluator.spec.ts` 覆盖 payload（reason/missing/双向探针）与 `unverifiable` 解析；`goal-supervisor-loop.spec.ts` 覆盖「第一次无法判断不阻塞、第二次以无法判断为由阻塞」以及「真实的 spinning 仍然阻塞」。

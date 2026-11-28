@@ -1188,4 +1188,83 @@ describe('goal-supervisor evaluator', () => {
     assert.deepEqual(progress.fallbacks, [{ from: 'p/m (max)', to: 'p/m (auto-lower-effort)', code: 'MAX_TOKENS' }])
   })
 
+  test('the progress judge sees attempt reasons, missing items and every probe result', async () => {
+    // R5: the judge got three hashes plus an empty failed_probes list, so it
+    // could only read "identical signature" as "identical approach".
+    let captured = ''
+    let system = ''
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => ({
+            config: { provider: 'p', model: 'm', temperature: 0 },
+            stream: (options: { system?: string; messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
+              system = options.system ?? ''
+              captured = options.messages?.[0]?.content?.[0]?.text ?? ''
+              const payload = JSON.stringify({ verdict: 'advancing', reason: '补了 config.rs 的真实输出' })
+              return (async function* () {
+                yield { type: 'text-delta', index: 0, text: payload }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+              })()
+            },
+          }),
+        }
+      },
+    }
+    const ledger = state({ evaluator: { provider: 'p', model: 'm' } })
+    const taskWith = task({
+      probeResults: { P1: { result: 'pass', at: 1 }, P2: { result: 'fail', at: 2 } },
+    })
+    const attempts = [
+      {
+        index: 1, at: 1, signature: 'sig-1', probeVector: { P1: 'pass' as const, P2: 'fail' as const },
+        evalVerdict: 'insufficient' as const, reason: '需要 config.rs 的 diff', missing: ['config.rs 的 diff'],
+        evidenceIds: [],
+      },
+      {
+        index: 2, at: 2, signature: 'sig-1', probeVector: { P1: 'pass' as const, P2: 'fail' as const },
+        evalVerdict: 'insufficient' as const, reason: '需要 parse("v90") 的输出', missing: ['parse("v90") 输出'],
+        evidenceIds: [],
+      },
+    ]
+    const result = await evaluateProgress(ctx as never, agent, ledger, taskWith, attempts)
+    assert.equal(result.verdict, 'advancing')
+    assert.match(system, /签名/, 'prompt 必须解释签名是什么')
+    assert.match(system, /状态/, 'prompt 必须说明签名来自工作区状态')
+    const body = JSON.parse(captured) as {
+      attempts: { reason?: string; missing?: readonly string[] }[]
+      probe_results?: { id: string; result: string }[]
+    }
+    assert.equal(body.attempts[0]?.reason, '需要 config.rs 的 diff')
+    assert.deepEqual(body.attempts[1]?.missing, ['parse("v90") 输出'])
+    assert.deepEqual(body.probe_results, [
+      { id: 'P1', result: 'pass' },
+      { id: 'P2', result: 'fail' },
+    ], '通过和失败的探针都要给，不能只给失败项')
+  })
+
+  test('an unverifiable progress verdict is parsed instead of collapsing into unknown', async () => {
+    const payload = JSON.stringify({ verdict: 'unverifiable', reason: '看不到改动，缺 config.rs 的 diff' })
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => ({
+            config: { provider: 'p', model: 'm', temperature: 0 },
+            stream: () => (async function* () {
+              yield { type: 'text-delta', index: 0, text: payload }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+            })(),
+          }),
+        }
+      },
+    }
+    const result = await evaluateProgress(ctx as never, agent, state(), task(), [{
+      index: 1, at: 1, signature: 'sig', probeVector: { P1: 'pass' }, evalVerdict: 'insufficient', evidenceIds: [],
+    }])
+    assert.equal(result.verdict, 'unverifiable')
+    assert.match(result.reason, /看不到改动/)
+  })
+
 })

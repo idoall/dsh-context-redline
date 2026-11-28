@@ -631,18 +631,20 @@ export async function evaluateTask(
 }
 
 export interface ProgressEval {
-  readonly verdict: 'advancing' | 'spinning' | 'scope_blocked' | 'unknown'
+  readonly verdict: 'advancing' | 'spinning' | 'scope_blocked' | 'unverifiable' | 'unknown'
   readonly reason: string
   readonly model: string
   /** Routes tried before the one that answered (empty when the primary worked). */
   readonly fallbacks?: readonly EvalFallback[]
 }
 
-const PROGRESS_SYSTEM = '你是进度审计员。你看不到完整历史，只看到同一任务的连续尝试记录（做法签名、失败指纹、评估结论）。'
+const PROGRESS_SYSTEM = '你是进度审计员。你看不到完整历史，只看到同一任务的连续尝试记录（每次的评估结论、缺什么、探针结果）。'
+  + 'signature（签名）由插件按**工作区状态**派生：文件集合与探针结果不变时它必然相同，只说明状态没变，**不能单独证明“做法没变”**；判断必须以每次的 eval_verdict、reason、missing 与探针结果为依据。'
   + '判断模型是在真正推进，还是在同一思路上打转。'
-  + '输出 JSON：{verdict: advancing|spinning|scope_blocked, reason}。'
-  + 'advancing = 失败面实质缩小或确实换了实现思路；spinning = 同一思路原地打转或改动 A→B→A 往复；'
-  + 'scope_blocked = 卡点来自上游文件不在当前 scope 内，应发起范围变更而不是继续重试。'
+  + '输出 JSON：{verdict: advancing|spinning|scope_blocked|unverifiable, reason}。'
+  + 'advancing = 失败面实质缩小或确实换了实现思路；spinning = 同一思路原地打转或改动 A→B→A 往复（必须在 reason 里点名重复的那同一个要求或同一处改动）；'
+  + 'scope_blocked = 卡点来自上游文件不在当前 scope 内，应发起范围变更而不是继续重试；'
+  + 'unverifiable = 这些记录不足以区分“打转”和“证据没送到”（例如 missing 每次不同、或只有哈希没有内容），说明缺什么。'
 
 /** Lightweight progress evaluation triggered by three identical attempts. */
 export async function evaluateProgress(
@@ -663,11 +665,14 @@ export async function evaluateProgress(
     attempts: attempts.slice(-6).map(item => ({
       index: item.index,
       signature: item.signature,
-      failure_fingerprint: item.failureFingerprint ?? '',
       eval_verdict: item.evalVerdict ?? '',
+      reason: item.reason ?? '',
+      missing: item.missing ?? [],
       progress_eval: item.progressEval?.verdict ?? '',
     })),
-    failed_probes: Object.entries(task.probeResults).filter(([, value]) => value.result !== 'pass').map(([id]) => id),
+    // Both outcomes: an empty `failed_probes` used to read as "no signal" even
+    // when every probe passed.
+    probe_results: Object.entries(task.probeResults).map(([id, value]) => ({ id, result: value.result })),
   })
   let failure = PROGRESS_UNPARSEABLE
   let failureCode: string | undefined
@@ -738,7 +743,7 @@ export async function evaluateProgress(
           continue
         }
         const verdict = parsed.verdict
-        if (verdict !== 'advancing' && verdict !== 'spinning' && verdict !== 'scope_blocked') {
+        if (verdict !== 'advancing' && verdict !== 'spinning' && verdict !== 'scope_blocked' && verdict !== 'unverifiable') {
           failure = PROGRESS_UNPARSEABLE
           failureCode = 'UNPARSEABLE'
           continue

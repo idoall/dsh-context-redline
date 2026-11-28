@@ -13,6 +13,8 @@
 - **可见进度**：Context 页新增督导卡（进度 / 当前任务 / 阻塞原因 / 挂载失败 / 镜像 issue），回退为两段确认，切换会话复位。
 - **可选**：独立 worktree、`gh`/`glab` 镜像、每 N 个任务一次的里程碑三审。
 
+- **进展判官的输入与结论语义**：每条尝试带上任务判官当轮的 `reason`/`missing`，探针结果同时给出通过与失败项；提示词写明 `signature` 由工作区状态派生、不能单独作为「同一思路」的证据。新增 `unverifiable`：无法判断时不阻塞（给一个额外周期），再出现才阻塞，并明确写出「无法判断」而不是「同一思路打转」。
+
 ### 合并 / Merged
 
 - **上下文体检 V1 进入 dev**（cherry-pick `a4b4442`，跳过已在 dev 落地的 `0a6065f`）：只读体检卡、逐条本地决定（trim/keep/dismiss/undo）、`diagnostic.*` RPC、决定与 manifest/carrier 的绑定（`diagnosticRevision`）。与 dev 的运行时锚点、督导运行按并集合并：`redline-channel` 的 plan 同锁内同时携带 `runtimeAnchor*` 与 `diagnosticRevision`，`carrier` 的确认 token 同时绑定锚点指纹与决定版本。

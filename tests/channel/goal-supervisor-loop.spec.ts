@@ -69,7 +69,9 @@ interface LoopHooks {
   /** Verdict the per-task evaluation returns; defaults to `pass`. */
   readonly evaluate?: 'pass' | 'fail' | 'insufficient'
   /** Verdict the lightweight progress evaluation returns. */
-  readonly progress?: 'advancing' | 'spinning' | 'scope_blocked'
+  readonly progress?: 'advancing' | 'spinning' | 'scope_blocked' | 'unverifiable'
+  /** Sequence of progress verdicts, one per call; the last one repeats. */
+  readonly progressSequence?: readonly ('advancing' | 'spinning' | 'scope_blocked' | 'unverifiable')[]
   /** Host goal view reported by the `goals` service. */
   readonly goal?: {
     readonly phase?: 'active' | 'paused' | 'blocked' | 'complete'
@@ -120,7 +122,14 @@ function deps(cwd: string, runId: string, hooks: LoopHooks | (() => void) = {}) 
                     ?? JSON.stringify({ verdict: verdicts[(reviewerCalls - 1) % verdicts.length], reasons: ['审阅理由'], defects: [] })
                 } else if (system.includes('进度审计员')) {
                   progressCalls += 1
-                  payload = JSON.stringify({ verdict: resolved.progress ?? 'spinning', reason: 'same failure' })
+                  const sequence = resolved.progressSequence
+                  const verdict = sequence === undefined
+                    ? (resolved.progress ?? 'spinning')
+                    : sequence[Math.min(progressCalls - 1, sequence.length - 1)]
+                  payload = JSON.stringify({
+                    verdict,
+                    reason: verdict === 'unverifiable' ? '看不到改动，缺 diff 与行号' : 'same failure',
+                  })
                 } else {
                   resolved.onEvalPrompt?.(options.messages?.[0]?.content?.[0]?.text ?? '')
                   payload = JSON.stringify({
@@ -2879,5 +2888,45 @@ describe('goal-supervisor evidence visibility', () => {
     const anchor = renderAnchor(ledger)
     assert.match(anchor, /上次评估（T1）：insufficient/)
     assert.match(anchor, /config\.rs 的 diff 与行号/, '下一次醒来必须知道缺什么')
+  })
+})
+
+describe('goal-supervisor progress judge semantics', () => {
+  test('an unverifiable verdict grants one more cycle instead of blocking', async () => {
+    // The R5 shape: the judge cannot tell spinning from "the evidence never
+    // arrived". Blocking on that guess is what turned a finished task into a
+    // 4-hour stall; the first unverifiable verdict must keep the task alive.
+    const cwd = await repo()
+    const runId = await prepared(cwd, 'missing.ts')
+    const fake = deps(cwd, runId, { evaluate: 'insufficient', progressSequence: ['unverifiable', 'spinning'] })
+    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+
+    for (let index = 0; index < 3; index += 1) await attached.handler()
+    assert.equal(fake.views.progressCalls, 1)
+    let state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', '第一次无法判断不得阻塞')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; verdict?: string })
+    assert.ok(events.some(event => event.type === 'progress.eval' && event.verdict === 'unverifiable'))
+
+    // One more cycle: a real spinning verdict still blocks.
+    for (let index = 0; index < 3; index += 1) await attached.handler()
+    assert.equal(fake.views.progressCalls, 2)
+    state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'BLOCKED')
+    assert.match(state.tasks[0]?.blocked?.reason ?? '', /打转/)
+  })
+
+  test('a second unverifiable verdict blocks with a reason that names the blindness', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd, 'missing.ts')
+    const fake = deps(cwd, runId, { evaluate: 'insufficient', progressSequence: ['unverifiable'] })
+    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    for (let index = 0; index < 6; index += 1) await attached.handler()
+    assert.equal(fake.views.progressCalls, 2)
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'BLOCKED')
+    assert.match(state.tasks[0]?.blocked?.reason ?? '', /无法判断/)
+    assert.doesNotMatch(state.tasks[0]?.blocked?.reason ?? '', /同一思路打转/)
   })
 })
