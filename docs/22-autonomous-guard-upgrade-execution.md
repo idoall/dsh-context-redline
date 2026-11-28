@@ -204,3 +204,16 @@ pnpm pack --dry-run
 12. **版本与可见性**：生产 DSH 与 worktree devDeps 重叠包均为 `0.2.3-alpha.2`，无语义漂移；但 `dsh-agent`、`dsh-agent-loop`、`dsh-tools`、`dsh-system-prompt`、`dsh-goal-round-driver` 在 **worktree node_modules 中 MISSING**。因此实现一律沿用仓库既有做法：**本地结构化 interface（duck typing）+ 运行时能力探测**，禁止 import 这些包的类型，否则 `tsc --noEmit` 必红。
 
 > 对后续卡的直接影响：U10 的 pre-step 必须返回 `{ kind:'enter', messages }` 且原消息零改动；U08 必须自建切换计数并只在能 `model.select` 时返回 `{ kind:'retry' }`；U13 的 `steer` 类型改为 `UserMessage`，且 L2 只有 `steer` 才能续轮。
+
+### 7.2 合并与合并后复验（2026-11-29，主会话）
+
+| 项目 | 结果 |
+|---|---|
+| 功能分支 | `feat/autonomous-guard-v4`（基线 `bb62c7e`，工作树 `.agents/worktrees/autonomous-guard-v4`，已清理；分支保留） |
+| 功能提交 | `a6c23c7`（U00–U20 集成）+ `31a1c8a`（U21 文档 + U22 门禁证据） |
+| 合并方式 | 在 dev 工作树 `.agents/worktrees/dsh-abdb65d0-d68b` 执行 `git merge --ff-only feat/autonomous-guard-v4`（fast-forward，无冲突） |
+| 合并后 dev | `31a1c8a`（合并记录提交前）；`lib/` 已用 `./node_modules/.bin/tsdown` 重建 |
+| 合并后复验 | `pnpm install`=0、`tsdown`=0、`tsc`=0、`oxlint`=0（299 文件 0/0）、四 lane=0（80 文件 / 1485 测试）、全量 vitest=0（153 文件 / 2796 测试）、`replay-guard`=0（6/6）、`check-docs`=0（17 份）、`release-check`=0（15/15）、`check-package`=0（16 files）、`pnpm pack --dry-run`=0 |
+| 未执行 | 未 push、未 tag、未 publish、未改 `~/.dsh/profiles/**`、未运行 `scripts/clean-lib.mjs`、未重启生产 `dsh web` |
+
+生产 `dsh web` 重启与人工视觉/真机验收仍待用户执行；本次交付只声明自动化部分。
