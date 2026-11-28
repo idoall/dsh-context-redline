@@ -55,8 +55,8 @@
 
 | 勾选 / ID | 依赖 | 对应模块 | 任务内容与主要文件 | 必须具备的红灯、负例与验收标准 |
 |---|---|---|---|---|
-| [ ] U00 | 无 | 基线 | 核查 `git status`、`dev` 基线提交、现有四 lane 测试与 `check-docs` | 记录基线退出码与测试总数；保留任何既有未提交改动 |
-| [ ] U01 | U00 | 契约探针 | 核实本机安装树 DSH 真实 `.d.ts`：`Agent.inject/steer`、`agent/pre-step`、`agent/request-error`、`agent/turn-stopping`、`systemPrompt.section/context`、`session.header.origin/parentSession`、`goal-round-driver` `validReservation` | 把核实到的精确签名和文件路径记入第 7 节；缺失任何 API 立即报 blocker，禁止猜签名 |
+| [x] U00 | 无 | 基线 | 核查 `git status`、`dev` 基线提交、现有四 lane 测试与 `check-docs` | 记录基线退出码与测试总数；保留任何既有未提交改动 |
+| [x] U01 | U00 | 契约探针 | 核实本机安装树 DSH 真实 `.d.ts`：`Agent.inject/steer`、`agent/pre-step`、`agent/request-error`、`agent/turn-stopping`、`systemPrompt.section/context`、`session.header.origin/parentSession`、`goal-round-driver` `validReservation` | 把核实到的精确签名和文件路径记入第 7 节；缺失任何 API 立即报 blocker，禁止猜签名 |
 | [x] U02 | U01 | M1 存储 | 新增 `src/shared/redline-guard-tier.ts`（`GuardTier` 类型与校验）与 `src/host/redline-anchor-store.ts`（L1 规则卡原子持久化）；修复 `src/host/redline-carrier-recovery.ts` 透传 `runtimeAnchor`；`tests/channel/anchor-persistence.spec.ts` | 红灯：L1 会话冷启后 `runtimeAnchor` 丢失；负例：损坏 JSON 拒绝而不当空表、不安全 sessionId 拒绝、并发写入串行不丢数据、L1 全程 0 次写入用户仓库目录 |
 | [x] U03 | U01 | M1 瘦身 | L2 存储模式 `storageMode: 'plugin-data' \| 'workspace-ignored' \| 'legacy-docs'`（新 run 默认 `'plugin-data'`）；从 `loop.ts` `blockTask()` **彻底移除** `captureBlockedPatch()`；`rollback.ts` 回退前防丢备份写入插件数据目录；结构化短声明（≤4KB）；`tests/channel/goal-supervisor-storage.spec.ts` | 红灯：阻塞仍生成 `blocked-*.patch` 或新 run 往 `docs/guard/` 建文件；负例：历史 `docs/guard/<runId>` 老台账仍可完整读取/恢复/回退；回退前备份失败时拒绝删除未备份文件；3 次超时阻塞后用户仓库新增文件数为 0 |
 | [x] U04 | U01 | M4 零丢内容 | 升级 `probes.ts`：`outputOf()` 改为头 2048 + 尾 6144 双端截取并标注省略字节；`toolchainDirs()` 补齐 `~/.cargo/bin`、`~/go/bin`、`~/.volta/bin`、`process.execPath` 目录；重型探针空 stdout 仍落确定性记录；`loop.ts` 把探针输出摘要喂给 `deterministic_evidence.probes`；`tests/channel/goal-supervisor-probes.spec.ts` | 红灯：10KB 探针日志末尾 `test result: ok. 145 passed` 被裁掉，或 `grep -q` 通过后 `task.evidence` 为空；负例：含密钥环境变量仍被剔除、禁网命令仍拒绝、超出 workspace 路径仍拒绝 |
