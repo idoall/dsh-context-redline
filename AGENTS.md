@@ -74,6 +74,13 @@ For optional composition verification:
 dsh --profile web --dump-config
 ```
 
+## Context Diagnostics V1 implementation handoff
+
+- Implemented (V1): the deterministic, side-effect-free context diagnostic, evidence location, per-item local trim/keep/dismiss/undo, wiring into the existing manifest/confirmation path, the UI card, and the bilingual docs. The frozen scope and non-goals live in [the diagnostics contract](docs/19-context-diagnostics-v1.md); the C00–C20 checklist and its TDD evidence log live in [the execution handoff](docs/20-context-diagnostics-execution.md).
+- Boundaries that must not drift: diagnostics reads are side-effect free and only an explicit human choice persists a plugin-local decision; an unaccepted suggestion never changes delivery; a repeated row is not proof of deletability; `unknown` is never 0; the final confirmed text remains the only delivery authority; `dismiss` only hides a finding. No source-surface writes, model tools, LLM/embedding calls, automatic trimming, seed, rollover, or profile changes are involved.
+- A one-time development authorization does not authorize production restarts, real-session confirmation, installation, or release. Local automation is finished; production visual/manual acceptance is still outstanding and must not be reported as passing.
+- Preserve pre-existing uncommitted changes, including the carrier-seed spike. Do not revive removed historical docs or use stale comments as current product contracts.
+
 ## Current documentation
 
 - `README.md` / `README.zh.md`: product overview, install, usage, limitations.
@@ -84,4 +91,6 @@ dsh --profile web --dump-config
 - `docs/16-goal-guard.md`: the observe-only goal guard — scope, frozen goal card, task ledger, evaluator contract, storage, limits, and the boundaries that keep 0.9.0 observational.
 - `docs/17-goal-supervisor-design.md`: the opt-in supervised run (0.10.0) — frozen card, run ledger, probes, evaluator, per-task commit and checkpoint tags, strict mode, scope change requests, rollback, milestones, mirror, the platform constraints, and the known deviations with their reasons.
 - `docs/18-problem-register.md`: cross-version defect register (symptom, root cause, fix commit, regression guard). It is reference material, not a current product contract.
+- `docs/19-context-diagnostics-v1.md`: the context-diagnostics V1 contract — scope, non-goals, deterministic signals, decision semantics, storage, and the UI/limits boundaries.
+- `docs/20-context-diagnostics-execution.md`: the C00–C20 execution checklist and its TDD evidence log for that contract.
 - `UPSTREAM.md`: provenance and Apache-2.0 modification record.

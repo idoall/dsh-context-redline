@@ -727,3 +727,56 @@ body.explain [data-explain].explain-num::after {
 .delta.up, .tdelta.up { color: var(--ds-color-green); background: color-mix(in srgb, var(--ds-color-green) 12%, transparent); }
 .delta.down, .tdelta.down { color: var(--ds-color-orange); background: color-mix(in srgb, var(--ds-color-orange) 12%, transparent); }
 .tokensgrp { display: inline-flex; align-items: baseline; gap: 6px; }
+
+/* ===== 上下文体检 V1（`docs/19` §7）：只读报告 + 用户逐项本地决定 =====
+ * 与整页同一套语言（细边框 + 圆角、卡片标题下细虚线在 .card-title 里）；
+ * 颜色一律走主题令牌，深浅两套自动跟随；无 emoji；所有行可折行（窄屏可用）。
+ * 语义提醒一起写进样式注释里，防止后来人把它做成"评分卡"：
+ *   · .dsev 是**级别**（阻断 / 值得看一眼 / 事实说明），不是分数；
+ *   · .dwarn 是"只读 / 已过期"的边界提示，不是警告轰炸；
+ *   · .dunknown 一律表示"读不到"，它**不是 0**。 */
+.diagtop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 6px; }
+.diagstate { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--dsw-alias-label-secondary); margin: 4px 0 6px; }
+.diagstate > span { border-radius: 999px; padding: 0 7px; border: 1px solid var(--dsw-alias-border-l2); }
+.dunknown { color: var(--dsw-alias-label-caption); border-style: dashed; }
+.dwarn {
+  font-size: 12px; color: var(--dsw-alias-label-primary); margin: 6px 0; padding: 6px 8px;
+  border: 1px solid var(--ds-color-amber); border-radius: 8px;
+  background: color-mix(in srgb, var(--ds-color-amber) 12%, transparent);
+}
+.derror {
+  font-size: 12px; margin: 6px 0; padding: 6px 8px; border: 1px solid var(--ds-color-red); border-radius: 8px;
+  background: color-mix(in srgb, var(--ds-color-red) 10%, transparent);
+}
+.diagmeas { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 2px; }
+.diagm { display: inline-flex; align-items: baseline; gap: 4px; font-size: 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 2px 7px; }
+.diagm b { font-weight: 600; color: var(--dsw-alias-label-caption); }
+.diagm i { font-style: normal; font-size: 11px; color: var(--dsw-alias-label-caption); }
+.diaglist { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.diagfind { border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; padding: 6px 8px; }
+.diaghead { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.drule { font-size: 11px; font-weight: 700; color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 4px; padding: 0 4px; }
+.dsev { font-size: 11px; border-radius: 999px; padding: 0 7px; border: 1px solid var(--dsw-alias-border-l2); }
+.dsev[data-sev="high"] { color: var(--ds-color-red); border-color: var(--ds-color-red); }
+.dsev[data-sev="notice"] { color: var(--ds-color-amber); border-color: var(--ds-color-amber); }
+.dsev[data-sev="info"] { color: var(--dsw-alias-label-caption); }
+.dkind { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.ddec { font-size: 11px; border-radius: 999px; padding: 0 7px; border: 1px dashed var(--dsw-alias-border-l2); color: var(--dsw-alias-label-caption); }
+.ddec[data-dec="trim"] { color: var(--ds-color-amber); border-color: var(--ds-color-amber); }
+.ddec[data-dec="keep"] { color: var(--ds-color-green); border-color: var(--ds-color-green); }
+.ddec[data-dec="overridden"] { color: var(--ds-color-orange); border-color: var(--ds-color-orange); border-style: solid; }
+.devid { list-style: none; margin: 4px 0; padding: 0; display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--dsw-alias-label-caption); }
+.devid code, .dsrc code { font-size: 11px; overflow-wrap: anywhere; }
+.dsrc { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; margin: 2px 0; }
+.dlocmiss { font-size: 11px; color: var(--ds-color-orange); }
+.dbody {
+  margin: 4px 0; padding: 6px 8px; max-height: 220px; overflow: auto; font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere; background: var(--dsw-alias-bg-layer-3); border-radius: 8px;
+}
+.dacts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.dopt[aria-pressed="true"] {
+  border-color: var(--ds-color-amber); color: var(--ds-color-amber);
+  background: color-mix(in srgb, var(--ds-color-amber) 12%, transparent);
+}
+.diagmore { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0; }
+.dcounts { font-size: 12px; color: var(--dsw-alias-label-secondary); border-top: 1px dashed var(--dsw-alias-border-l2); margin-top: 8px; padding-top: 6px; }

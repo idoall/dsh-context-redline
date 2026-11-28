@@ -82,6 +82,12 @@ import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-su
 import { attachedSupervisorFor, resumeSupervisorGoal, type SupervisorAgent } from './goal-supervisor/attach'
 import type { ProbeDef } from './goal-supervisor/schema'
 import {
+  diagnosticDecisionEffect,
+  type DiagnosticDecisionEffect,
+  type DiagnosticDecisionFile,
+  type DiagnosticDecisionScope,
+} from '../shared/redline-diagnostics'
+import {
   authorizeCarrier,
   createCarrierPreview,
   setTitleStatus,
@@ -91,6 +97,9 @@ import {
   type CarrierOperation,
 } from '../shared/redline-carrier'
 import { createRedlineCarrierStore } from './redline-carrier-store'
+import { DIAGNOSTIC_OPS } from './redline-diagnostic-ops'
+import { runDiagnostic } from './redline-diagnostics'
+import { DiagnosticStoreError, createRedlineDiagnosticStore } from './redline-diagnostic-store'
 import { redlineSessionControlFor, type CarrierSessionRequest } from './redline-session-control'
 import { runCarrierToReturn } from './redline-carrier-runner'
 
@@ -514,6 +523,98 @@ interface CarrierPlanValue {
   readonly prompt: string | null
   readonly metrics: { readonly bytes: number; readonly lines: number; readonly edits: number } | null
   readonly refusal: { readonly code: string; readonly message: string } | null
+  /**
+   * Host-computed manifest counts（`docs/19` §6.4）。客户端**不再自己算一份合并**：
+   * `trimmed` 已经是"有效裁剪"（被人工编辑/明确保留/删除覆盖掉的不计在内）。
+   */
+  readonly counts: {
+    readonly total: number
+    readonly carried: number
+    readonly edited: number
+    readonly deleted: number
+    readonly trimmed: number
+    readonly kept: number
+  }
+  /** 有有效决定时是不透明 `"<decisionRevision>:<reportRevision>"`，否则 `''`。 */
+  readonly diagnosticRevision: string
+  /** 存在决定文件、但已与当前来源/草稿/规则不匹配时为 true（决定不生效）。 */
+  readonly diagnosticStale: boolean
+}
+
+/**
+ * 只在**有效**（非 stale）时才进入 manifest 的决定。
+ *
+ * `docs/19` §6.1：没有接受的建议不得传给 manifest；`dismiss` 永远不改变 delivery。
+ */
+interface AppliedDiagnosticDecisions {
+  readonly effect: DiagnosticDecisionEffect
+  readonly revision: string
+  readonly stale: boolean
+}
+
+/**
+ * 读我们自己的体检决定文件（**只读**，不建目录、不落盘）。
+ *
+ * 复用**唯一**那个决定文件所有者（`redline-diagnostic-store.ts`）的读取器，不另写平行实现。
+ * 坏 JSON / 未知 schema / 未知 rules / 串会话一律**拒绝**，绝不当空表（`docs/19` §6.2）；
+ * 只有"文件不存在"才是空决定集。
+ */
+async function readDiagnosticDecisions(ctx: Context, sessionId: string): Promise<RedlineEnvelope<DiagnosticDecisionFile>> {
+  let store: ReturnType<typeof createRedlineDiagnosticStore>
+  try {
+    store = createRedlineDiagnosticStore(ctx)
+  } catch (error) {
+    return fail(REDLINE_ERROR.internal, messageOf(error))
+  }
+  try {
+    return redlineOk(await store.read(sessionId))
+  } catch (error) {
+    if (error instanceof DiagnosticStoreError) {
+      // `io` 是环境问题；其余（corrupt/schema/rules/identity/updater）都是"这份文件不能信"。
+      return fail(error.code === 'io' ? REDLINE_ERROR.internal : REDLINE_ERROR.diagnosticCorrupt, error.message)
+    }
+    return fail(REDLINE_ERROR.internal, messageOf(error))
+  }
+}
+
+/**
+ * 把决定折算成"这一份 manifest 能不能用"的效果。
+ *
+ * ⚠️ 关键一致性：stale 判定必须用**写决定时同一份观察**的版本 —— 也就是体检捕获
+ * （`runDiagnostic`）产生的 `rulesVersion / surfaceFingerprint / reportRevision / draftRevision`。
+ * 不能用 carrier 自己那条严格捕获的指纹：两条捕获的指纹算法与输入事件集合不同，
+ * 拿它们互比会让**每一条已接受的决定永远被判 stale**（裁剪永远不生效）。
+ *
+ * 没有任何决定时**绝不**为它多跑一次体检：旧 carrier/旧草稿的行为逐字保持。
+ * 存在决定却无法重算报告（例如运行时没有观察服务）时**拒绝**，不"猜着应用"。
+ */
+async function appliedDecisionsOf(
+  ctx: Context,
+  sessionId: string,
+  file: DiagnosticDecisionFile,
+): Promise<RedlineEnvelope<AppliedDiagnosticDecisions>> {
+  if (file.entries.length === 0) {
+    return redlineOk({ effect: { stale: false, trimmed: [], kept: [], dismissed: [] }, revision: '', stale: false })
+  }
+  const report = await runDiagnostic(ctx, sessionId)
+  if (!report.ok) return report
+  const current = report.value
+  const scope: DiagnosticDecisionScope = {
+    rulesVersion: current.rulesVersion,
+    reportRevision: current.reportRevision,
+    surfaceFingerprint: current.surfaceFingerprint,
+    draftRevision: current.draftRevision,
+  }
+  const effect = diagnosticDecisionEffect(file, scope)
+  // 覆盖不完整 ⟹ 无法重验被决定的那一条 ⟹ 决定一律不生效（`docs/19` §4.3「incomplete 只读」）。
+  if (effect.stale || current.incomplete) {
+    return redlineOk({
+      effect: { stale: true, trimmed: [], kept: [], dismissed: [] },
+      revision: '',
+      stale: true,
+    })
+  }
+  return redlineOk({ effect, revision: `${String(file.revision)}:${file.reportRevision}`, stale: false })
 }
 
 function manifestCategory(candidate: CapturedEventSource): RowClass {
@@ -526,6 +627,12 @@ interface CarrierConfirmationToken {
   readonly surfaceFingerprint: string
   readonly manifestFingerprint: string
   readonly taskFingerprint: string
+  /**
+   * 预览时所审的体检决定版本（`docs/19` §6.4）。
+   * **可选**：没有体检决定时旧客户端/旧 token 保持一致；一旦存在有效决定就必须相等，
+   * 否则要求重新预览（旧 token 不允许在"有决定"的世界上继续用）。
+   */
+  readonly diagnosticRevision?: string
 }
 
 function encodeCarrierConfirmation(value: CarrierConfirmationToken): string {
@@ -536,10 +643,11 @@ function decodeCarrierConfirmation(raw: unknown): CarrierConfirmationToken | nul
   if (typeof raw !== 'string' || raw === '') return null
   try {
     const value = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<CarrierConfirmationToken>
-    return typeof value.operationId === 'string' && typeof value.draftRevision === 'string'
-      && typeof value.surfaceFingerprint === 'string' && typeof value.manifestFingerprint === 'string'
-      && typeof value.taskFingerprint === 'string'
-      ? value as CarrierConfirmationToken : null
+    if (typeof value.operationId !== 'string' || typeof value.draftRevision !== 'string'
+      || typeof value.surfaceFingerprint !== 'string' || typeof value.manifestFingerprint !== 'string'
+      || typeof value.taskFingerprint !== 'string') return null
+    if (value.diagnosticRevision !== undefined && typeof value.diagnosticRevision !== 'string') return null
+    return value as CarrierConfirmationToken
   } catch { return null }
 }
 
@@ -982,6 +1090,13 @@ async function prepareCarrierPlan(
     const type = typeBySeq.get(seq)
     return type === undefined ? [] : [eventSourceKeyOf({ kind: 'event', sourceSessionId: sessionId, seq, type })]
   })
+  const draftRevision = draftRevisionOf(sessionId, drafts.value)
+  // 体检决定：只读我们自己的文件。坏文件在这里**拒绝**（不是当空表继续裁剪）。
+  const decisionFile = await readDiagnosticDecisions(ctx, sessionId)
+  if (!decisionFile.ok) return decisionFile
+  const appliedEnvelope = await appliedDecisionsOf(ctx, sessionId, decisionFile.value)
+  if (!appliedEnvelope.ok) return appliedEnvelope
+  const applied = appliedEnvelope.value
   const manifest = buildManifest({
     sourceSessionId: sessionId,
     surfaceAsOfSeq: capture.capturedThroughSeq,
@@ -989,13 +1104,17 @@ async function prepareCarrierPlan(
     candidates,
     edits: drafts.value,
     deletions,
+    // 只有有效（非 stale）的 trim/keep 才进入唯一那套合并算法（`docs/19` §6.1/§6.4）。
+    trimmed: applied.effect.trimmed,
+    kept: applied.effect.kept,
   })
   let prompt: string
   try { prompt = serializeManifestDelivery(humanTask, manifest.delivery, anchorMode === 'runtime' ? '' : anchor) } catch {
     return redlineOk({
-      operationId, draftRevision: draftRevisionOf(sessionId, drafts.value),
-      surfaceFingerprint: capture.surfaceFingerprint, manifestFingerprint: manifest.manifestFingerprint,
+      operationId, draftRevision, surfaceFingerprint: capture.surfaceFingerprint,
+      manifestFingerprint: manifest.manifestFingerprint,
       items: [], carriedSeqs: [], excludedSeqs: deletedSeqsOf(drafts.value), prompt: null, metrics: null,
+      counts: manifest.counts, diagnosticRevision: applied.revision, diagnosticStale: applied.stale,
       refusal: { code: REDLINE_ERROR.emptyTask, message: REDLINE_ERROR_MESSAGE[REDLINE_ERROR.emptyTask] },
     })
   }
@@ -1019,6 +1138,8 @@ async function prepareCarrierPlan(
     returnConfig: config,
     returnConfigFingerprint: stableFingerprint(JSON.stringify(config)),
     ...(anchorMode === 'runtime' ? { runtimeAnchor: anchor, runtimeAnchorFingerprint: stableFingerprint(anchor) } : {}),
+    // 冻结"这份正文是按哪个体检决定版本预览的"；确认后改决定不能让旧确认生效（§6.4）。
+    diagnosticRevision: applied.revision,
     attachments: [],
   }
   const task = humanTask.trim()
@@ -1034,12 +1155,30 @@ async function prepareCarrierPlan(
     promptRequestId: ids.promptRequestId,
     returnRequestId: ids.returnRequestId,
     previewExecutionInput: executionInput,
-    previewDraftRevision: draftRevisionOf(sessionId, drafts.value),
+    previewDraftRevision: draftRevision,
+    previewDiagnosticRevision: applied.revision,
   })
   const deleted = deletedSeqsOf(drafts.value)
+  // `manifest.counts.kept` 是"默认保留"，**不是**"用户明确保留"（`docs/19` §6.4 要的是后者）。
+  // 明确保留 = 有 keep 决定、且这条的最终动作确实仍是 keep（被删除覆盖掉的不算）。
+  const actionByKey = new Map(manifest.decision.map(entry => [entry.key, entry.action]))
+  const explicitKept = applied.effect.kept.filter(key => actionByKey.get(key) === 'keep').length
+  const counts = {
+    total: manifest.counts.total,
+    carried: manifest.counts.carried,
+    edited: manifest.counts.edited,
+    deleted: manifest.counts.deleted,
+    // `counts.trimmed` 只含**有效**裁剪：被人工编辑/明确保留/删除覆盖的裁剪不在其中。
+    trimmed: manifest.counts.trimmed,
+    kept: explicitKept,
+  }
   const items = [
     { label: '来源', text: `当前会话 ${sessionId}，捕获到 seq ${String(capture.capturedThroughSeq)}；确认前来源或草稿变化会要求重看。` },
-    { label: '会带上的内容', text: `带 ${String(manifest.counts.carried)} 条；删除 ${String(manifest.counts.deleted)} 条；图片 ${String(capture.omittedImages)} 个未迁移。删除项和图片不会写进零历史新会话。` },
+    {
+      label: '会带上的内容',
+      text: `带 ${String(counts.carried)} 条；删除 ${String(counts.deleted)} 条；有效裁剪 ${String(counts.trimmed)} 条；明确保留 ${String(counts.kept)} 条；图片 ${String(capture.omittedImages)} 个未迁移。删除项、有效裁剪项和图片不会写进零历史新会话。`
+        + (applied.stale ? ' 体检决定已过期，本次不生效。' : ''),
+    },
     { label: '第一句话（你来写）', text: task },
     ...(anchor === ''
       ? []
@@ -1065,6 +1204,9 @@ async function prepareCarrierPlan(
       ...(config.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: config.reasoningEffort }),
     },
     metrics: firstTaskMetricsOf(prompt, manifest.counts.carried),
+    counts,
+    diagnosticRevision: applied.revision,
+    diagnosticStale: applied.stale,
     refusal: null,
     preview,
   })
@@ -1111,7 +1253,13 @@ function carrierControl(ctx: Context) {
   return redlineSessionControlFor(ctx)
 }
 
-/** Read-only ordinary-carrier preview. No session or ledger write occurs here. */
+/**
+ * Read-only ordinary-carrier preview. No session or ledger write occurs here.
+ *
+ * ⚠️ 整个预览（捕获 → 读决定 → 组 manifest → 算指纹）都在**同一把会话锁**里完成
+ * （`docs/19` §6.4）：这样"重验到冻结之间"没有 await 窗口能让本地决定偷换。
+ * `startCarrier` 在自己的锁内再走一遍同一条路径，并用确认 token 里的决定版本比对。
+ */
 const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
   if (sessionId === null) return fail(REDLINE_ERROR.badRequest)
@@ -1124,18 +1272,22 @@ const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   if (anchor === null || anchorMode === null) return fail(REDLINE_ERROR.badRequest, 'anchor is too long')
   if (anchorMode === 'runtime' && anchor === '') return fail(REDLINE_ERROR.badRequest, 'runtime anchor is empty')
   const operationId = `redline-op-${randomUUID()}`
-  const prepared = await prepareCarrierPlan(ctx, sessionId, humanTask, operationId, anchor, anchorMode)
-  if (!prepared.ok) return prepared
-  const { preview: _preview, ...wire } = prepared.value
-  return redlineOk({
-    ...wire,
-    draftRevision: encodeCarrierConfirmation({
-      operationId: wire.operationId,
-      draftRevision: wire.draftRevision,
-      surfaceFingerprint: wire.surfaceFingerprint,
-      manifestFingerprint: wire.manifestFingerprint,
-      taskFingerprint: carrierTaskFingerprint(typeof call.humanTask === 'string' ? call.humanTask.trim() : '', anchor, anchorMode),
-    }),
+  // §6.4：捕获 → 读决定 → 组 manifest → 算指纹必须同锁，重验到冻结之间不能有 await 窗口。
+  return await withSessionLock(sessionId, async () => {
+    const prepared = await prepareCarrierPlan(ctx, sessionId, humanTask, operationId, anchor, anchorMode)
+    if (!prepared.ok) return prepared
+    const { preview: _preview, ...wire } = prepared.value
+    return redlineOk({
+      ...wire,
+      draftRevision: encodeCarrierConfirmation({
+        operationId: wire.operationId,
+        draftRevision: wire.draftRevision,
+        surfaceFingerprint: wire.surfaceFingerprint,
+        manifestFingerprint: wire.manifestFingerprint,
+        taskFingerprint: carrierTaskFingerprint(typeof call.humanTask === 'string' ? call.humanTask.trim() : '', anchor, anchorMode),
+        diagnosticRevision: wire.diagnosticRevision,
+      }),
+    })
   })
 }
 
@@ -1162,6 +1314,7 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
     surfaceFingerprint: expectedSurface,
     manifestFingerprint: expectedManifest,
     taskFingerprint: expectedTask,
+    diagnosticRevision: expectedDiagnostic,
   } = confirmation
   if (humanTask.trim() === '') return fail(REDLINE_ERROR.emptyTask)
   if (carrierTaskFingerprint(humanTask.trim(), anchor, anchorMode) !== expectedTask) return fail(REDLINE_ERROR.draftsChanged)
@@ -1189,6 +1342,17 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
       }
       if (prepared.value.draftRevision !== expectedDraft || prepared.value.surfaceFingerprint !== expectedSurface
         || prepared.value.manifestFingerprint !== expectedManifest) return fail(REDLINE_ERROR.draftsChanged)
+      // `docs/19` §6.4：确认前诊断决定变化必须拒绝旧确认。
+      //   · 现在**存在**有效决定 ⟹ 旧 token（没有这个字段）必须重新预览；
+      //   · 决定被清空/变 stale ⟹ 旧 token 带着非空版本，也必须重新预览（保守，不偷偷放宽）。
+      const currentDiagnostic = prepared.value.diagnosticRevision
+      if (currentDiagnostic !== '') {
+        if (expectedDiagnostic === undefined || expectedDiagnostic !== currentDiagnostic) {
+          return fail(REDLINE_ERROR.draftsChanged)
+        }
+      } else if (expectedDiagnostic !== undefined && expectedDiagnostic !== '') {
+        return fail(REDLINE_ERROR.draftsChanged)
+      }
       carriedSeqs = prepared.value.carriedSeqs
       const preview = existing.ok ? existing.operation : freshPreview
       if (!existing.ok) {
@@ -2086,6 +2250,13 @@ const OPS = new Map<string, RedlineOpHandler>([
   ['guard.switch', switchSupervisorModel],
   ['guard.rollback', guardRollback],
 ])
+
+/**
+ * 体检的三个 op（`docs/20` C07/C10）：只读 `diagnostic.read` + 本地写
+ * `diagnostic.decide` / `diagnostic.clear`。表由 `redline-diagnostic-ops.ts` 拥有，
+ * 这里只接线 —— **不新增 route、不新增模型工具**（`docs/19` §2）。
+ */
+for (const [op, handler] of DIAGNOSTIC_OPS) OPS.set(op, handler)
 
 /** One JSON reply on the channel. `no-store` matches every other plugin route. */
 function reply(envelope: RedlineEnvelope<unknown>): Response {

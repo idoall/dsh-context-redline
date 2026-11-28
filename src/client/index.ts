@@ -56,6 +56,8 @@ import './styles/events.css'
 import './styles/modal.css'
 import './styles/browser.css'
 import './styles/childCard.css'
+// 「上下文体检」卡（docs/19 §7）：自有 redline- 命名空间与自有 --redline-diag-* 令牌。
+import './styles/diagnostics.css'
 import './styles/detailSections.css'
 import './styles/attachments.css'
 // agentGraph.css 已随孤岛 A（Agent 网络卡 + 费用/子 agent 模块）删除（docs/10 M6-17）

@@ -13,7 +13,13 @@
 
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import type { DraftTable } from '../../src/shared/redline-drafts'
+import type { DraftTable, LocalEdit } from '../../src/shared/redline-drafts'
+import {
+  REDLINE_DIAGNOSTIC_RULES_VERSION,
+  applyDiagnosticDecision,
+  diagnosticDecisionEffect,
+  emptyDiagnosticDecisions,
+} from '../../src/shared/redline-diagnostics'
 import {
   type ManifestCandidate,
   type ManifestInput,
@@ -304,5 +310,194 @@ describe('首尾锚点（0.2.0）', () => {
     const result = buildManifest(input({ candidates: [candidate({ seq: 10, text: '原文' })] }))
     const prompt = serializeManifestDelivery('继续处理', result.delivery, ANCHOR)
     assert.equal(prompt.split('原文').length - 1, 1)
+  })
+})
+
+// ── C11：删除墓碑不是编辑正文（`docs/19` §6.1）与全优先级矩阵 ──────────────────
+//
+// 草稿表里的「删除墓碑」= 只有删除标记、**没有编辑正文**的记录；有正文的删除稿是
+// 「已删除编辑稿」，两者语义不同（`docs/03` R4.8 / `src/shared/redline-drafts.ts`
+// 的 `hasEditBody`）。当前合同要求：只有真正存在编辑正文时才能覆盖 candidate 的
+// 正文/reasoning/isError —— 墓碑的空正文绝不能把原文抹成空串。
+
+function tombstone(seq: number, over: Partial<LocalEdit> = {}): DraftTable {
+  return {
+    [String(seq)]: {
+      seq,
+      text: '',
+      reasoning: '',
+      isError: false,
+      updatedAt: '2026-10-17T00:00:00.000Z',
+      deleted: true,
+      ...over,
+    },
+  }
+}
+
+function editOf(seq: number, text: string): DraftTable {
+  return {
+    [String(seq)]: {
+      seq,
+      text,
+      reasoning: '',
+      isError: false,
+      updatedAt: '2026-10-17T00:00:00.000Z',
+    },
+  }
+}
+
+describe('清单：删除墓碑不是编辑正文（`docs/19` §6.1）', () => {
+  test('只有删除墓碑 + 明确保留：墓碑空正文不得覆盖原文', () => {
+    const result = buildManifest(input({
+      candidates: [candidate({ seq: 7, text: 'original body', reasoning: 'original think' })],
+      edits: tombstone(7),
+      kept: [eventKey(7)],
+    }))
+
+    const entry = result.decision[0]
+    assert.equal(entry?.action, 'keep')
+    assert.equal(entry?.text, 'original body', '明确保留不能使墓碑空正文覆盖原文')
+    assert.equal(entry?.reasoning, 'original think')
+    assert.equal(result.delivery.length, 1)
+  })
+
+  test('删除墓碑 + 删除：决策清单里仍要能看见原文（不是空串）', () => {
+    const result = buildManifest(input({
+      candidates: [candidate({ seq: 7, text: 'original body' })],
+      edits: tombstone(7),
+      deletions: [eventKey(7)],
+    }))
+
+    assert.equal(result.decision[0]?.action, 'deleted')
+    assert.equal(result.decision[0]?.text, 'original body', '墓碑不是编辑正文，不许把原文顶掉')
+    assert.equal(result.delivery.length, 0)
+  })
+
+  test('墓碑本身不算编辑：没有决定时是默认保留，不是 edited', () => {
+    const result = buildManifest(input({
+      candidates: [candidate({ seq: 7, text: 'original body' })],
+      edits: tombstone(7),
+    }))
+
+    assert.equal(result.decision[0]?.action, 'keep')
+    assert.equal(result.counts.edited, 0)
+    assert.equal(result.decision[0]?.text, 'original body')
+  })
+
+  test('墓碑 + 已接受裁剪：裁剪仍然生效（墓碑不是人工编辑）', () => {
+    const result = buildManifest(input({
+      candidates: [candidate({ seq: 7, text: 'original body' })],
+      edits: tombstone(7),
+      trimmed: [{ key: eventKey(7), reason: '已确认本次不迁移' }],
+    }))
+
+    assert.equal(result.decision[0]?.action, 'trimmed')
+    assert.equal(result.decision[0]?.reason, '已确认本次不迁移')
+    assert.equal(result.decision[0]?.text, 'original body')
+  })
+
+  test('带正文的删除编辑稿仍然是编辑：明确保留不取消本地编辑', () => {
+    const result = buildManifest(input({
+      candidates: [candidate({ seq: 7, text: 'original body' })],
+      edits: tombstone(7, { text: 'edited body', reasoning: 'edited think' }),
+      kept: [eventKey(7)],
+    }))
+
+    assert.equal(result.decision[0]?.action, 'keep')
+    assert.equal(result.decision[0]?.text, 'edited body', 'keep 只拒绝裁剪，不取消人工编辑')
+    assert.equal(result.decision[0]?.sourceText, 'original body')
+  })
+})
+
+describe('清单：优先级全矩阵与零变化', () => {
+  test('删除 > 明确保留 > 人工编辑 > 已接受裁剪 > 默认保留', () => {
+    const edits: DraftTable = {
+      ...editOf(3, 'edited-3'),
+      ...editOf(4, 'edited-4'),
+      ...editOf(6, 'edited-6'),
+    }
+    const result = buildManifest(input({
+      candidates: [1, 2, 3, 4, 5, 6, 7].map(seq => candidate({ seq })),
+      edits,
+      deletions: [eventKey(6)],
+      kept: [eventKey(5), eventKey(6), eventKey(7)],
+      trimmed: [
+        { key: eventKey(2), reason: 'trim-2' },
+        { key: eventKey(4), reason: 'trim-4' },
+        { key: eventKey(5), reason: 'trim-5' },
+        { key: eventKey(7), reason: 'trim-7' },
+      ],
+    }))
+
+    assert.deepEqual(result.decision.map(entry => [entry.key, entry.action]), [
+      [eventKey(1), 'keep'],
+      [eventKey(2), 'trimmed'],
+      [eventKey(3), 'edited'],
+      [eventKey(4), 'edited'],
+      [eventKey(5), 'keep'],
+      [eventKey(6), 'deleted'],
+      [eventKey(7), 'keep'],
+    ])
+    assert.deepEqual(
+      result.delivery.map(entry => entry.key),
+      [eventKey(1), eventKey(3), eventKey(4), eventKey(5), eventKey(7)],
+    )
+  })
+
+  test('计数：被人工编辑覆盖的裁剪不计入 trimmed', () => {
+    const result = buildManifest(input({
+      candidates: [candidate({ seq: 7 }), candidate({ seq: 9 })],
+      edits: editOf(7, 'edited-7'),
+      trimmed: [{ key: eventKey(7), reason: 'trim-7' }, { key: eventKey(9), reason: 'trim-9' }],
+    }))
+
+    assert.deepEqual(result.counts, { total: 2, carried: 1, kept: 0, edited: 1, deleted: 0, trimmed: 1 })
+    assert.equal(result.decision.find(entry => entry.key === eventKey(7))?.action, 'edited')
+  })
+
+  // ⚠️ 2026-10-17 对抗式审查 #6：这条以前是**恒真**的 —— 它往 `buildManifest` 传了一个
+  //    `dismissed` 字段（不在 `ManifestInput` 里，函数也从不读它），所以三个断言无论
+  //    体检功能存在与否都会通过。现在改成真的跨过那条边界：`dismiss` 住在
+  //    `diagnosticDecisionEffect` 里，而它唯一可能进入 manifest 的两份数据是 trimmed/kept。
+  test('未处理与 dismiss 零变化：dismiss 只落在展示集，trim/keep 之外什么都进不了合并', () => {
+    const scope = {
+      rulesVersion: REDLINE_DIAGNOSTIC_RULES_VERSION,
+      reportRevision: 'dr1-test',
+      surfaceFingerprint: 'fp-test',
+      draftRevision: 'd1-test',
+    }
+    const dismissOnly = applyDiagnosticDecision(emptyDiagnosticDecisions(SESSION, scope), {
+      key: eventKey(7),
+      action: 'dismiss',
+      findingId: 'finding:D05:images',
+      ruleId: 'D05',
+      reason: '只是隐藏这条发现',
+      decidedAt: '2026-10-17T00:00:00.000Z',
+    })
+    const effect = diagnosticDecisionEffect(dismissOnly, scope)
+    assert.deepEqual(effect.trimmed, [], 'dismiss 不是裁剪')
+    assert.deepEqual(effect.kept, [], 'dismiss 也不是明确保留')
+    assert.deepEqual(effect.dismissed, ['finding:D05:images'], '它只落在展示集里')
+
+    const baseline = buildManifest(input({ candidates: [candidate({ seq: 7 }), candidate({ seq: 8 })] }))
+    // 把决定能传给 manifest 的**全部**两份数据传进去（就是上面那两个空数组）。
+    const afterDismiss = buildManifest(input({
+      candidates: [candidate({ seq: 7 }), candidate({ seq: 8 })],
+      trimmed: effect.trimmed,
+      kept: effect.kept,
+    }))
+
+    assert.equal(afterDismiss.manifestFingerprint, baseline.manifestFingerprint)
+    assert.deepEqual(afterDismiss.decision, baseline.decision)
+    assert.deepEqual(afterDismiss.delivery.map(entry => entry.key), [eventKey(7), eventKey(8)])
+  })
+
+  test('删除 + 保留仍然删除（顺序不因输入顺序改变）', () => {
+    const result = buildManifest(input({
+      candidates: [candidate({ seq: 7 })],
+      kept: [eventKey(7)],
+      deletions: [eventKey(7)],
+    }))
+    assert.equal(result.decision[0]?.action, 'deleted')
   })
 })

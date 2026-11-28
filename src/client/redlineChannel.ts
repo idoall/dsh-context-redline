@@ -26,6 +26,14 @@ import type { OriginRecord } from '../shared/redline-origins'
 import type { DraftTable } from '../shared/redline-drafts'
 import type { TurnState } from '../shared/redline-turn'
 import type { SupervisorSummary } from '../shared/redline-supervisor'
+import {
+  parseDiagnosticMutationValue,
+  parseDiagnosticReadValue,
+  type DiagnosticDecideAction,
+  type DiagnosticMutationValue,
+  type DiagnosticReadValue,
+  type DiagnosticSourceKey,
+} from '../shared/redline-diagnostics'
 
 /** One row's complete content, as `node.read` answers it. */
 export interface RedlineRow {
@@ -156,6 +164,53 @@ export interface ChildPlan {
   metrics: { bytes: number; lines: number; edits: number } | null
   /** 被拒绝时给一句人话（例如"第一句话必须你自己写"）。 */
   refusal: { code: string; message: string } | null
+  /**
+   * 默认方案的条目统计（`docs/19` §6.4，宿主 `buildManifest().counts` 的直传）。
+   *
+   * ⚠️ **只有宿主算这一份**：`trimmed` 已经排除"被人工编辑/明确保留/删除覆盖掉"的裁剪
+   * （优先级合并算法只有 `src/redline/manifest.ts` 一份）。客户端不许自己再算一遍。
+   * 老宿主没有这个字段 ⟹ 界面只显示它自己已经有的草稿读数，并如实标注。
+   */
+  counts?: ChildPlanCounts
+  /**
+   * 有效（非 stale）诊断决定的不透明 token：`"<decisionRevision>:<reportRevision>"`；
+   * 没有有效决定时是 `''`。**只当不透明串用**，界面不解析它。
+   */
+  diagnosticRevision?: string
+  /**
+   * 这个会话有决定文件、但已不再匹配当前来源/草稿/规则 ⟹ 决定**不生效**。
+   * 界面必须这么说，并且不许提供"沿用旧报告"的按钮（`docs/19` §7）。
+   */
+  diagnosticStale?: boolean
+}
+
+/** 默认方案的条目统计（宿主直传；缺字段/形状不对时 `planCountsOf` 回 `null`）。 */
+export interface ChildPlanCounts {
+  readonly total: number
+  readonly carried: number
+  readonly edited: number
+  readonly deleted: number
+  readonly trimmed: number
+  readonly kept: number
+}
+
+/** 形状不可信 ⟹ re-prove 一遍再进渲染；`null` = 老宿主没有这份读数。 */
+export function planCountsOf(raw: unknown): ChildPlanCounts | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const bag = raw as Record<string, unknown>
+  const fields = ['total', 'carried', 'edited', 'deleted', 'trimmed', 'kept'] as const
+  for (const field of fields) {
+    const value = bag[field]
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return null
+  }
+  return {
+    total: bag.total as number,
+    carried: bag.carried as number,
+    edited: bag.edited as number,
+    deleted: bag.deleted as number,
+    trimmed: bag.trimmed as number,
+    kept: bag.kept as number,
+  }
 }
 
 /** Anchor delivery mode: inside the first message, or as a per-request runtime rule. */
@@ -404,6 +459,71 @@ export interface CarrierListRow {
 
 export async function readCarriers(sessionId: string): Promise<RedlineResult<{ rows: readonly CarrierListRow[] }>> {
   return await call<{ rows: readonly CarrierListRow[] }>({ op: 'carrier.list', sessionId })
+}
+
+// ── 上下文体检（`docs/19` §6.3）：三个 op 走**同一条**现有 channel ────────────
+//
+// 为什么放在这里而不是新开一个传输模块：路由只有一条（`REDLINE_CHANNEL_ROUTE`），
+// `call()` 的信封归一化（HTTP/非 JSON/拒绝码）也只该有一份。新模块只会让"手写第二条
+// 路径"重新变成可能（`docs/05` A12）。
+//
+// ⚠️ 共享层的类型与解析器**只作为类型/纯函数**引入（`src/shared/**` 本来就允许）：
+// 回答的形状一律 `parseDiagnostic*` 重新证明，绝不 `as DiagnosticReadValue` 硬转。
+
+/** `diagnostic.decide` 的请求。字段名与宿主 `host-capture` 冻结的一致。 */
+export interface DiagnosticDecideRequest {
+  /** 人所审的那份报告的 revision（宿主据此拒绝"沿用旧报告"）。 */
+  readonly reportRevision: string
+  /** 读到的决定文件 CAS revision；不匹配即 conflict（客户端要重读，不许盲目重发）。 */
+  readonly expectedDecisionRevision: number
+  readonly action: DiagnosticDecideAction
+  /** 目标 finding 的稳定 ID（`dismiss` 只给这个）。 */
+  readonly findingId: string
+  /** 完整来源身份对象（trim/keep 必给；clear 撤销一条给）。 */
+  readonly sourceKey?: DiagnosticSourceKey
+}
+
+/** `diagnostic.read`：只读报告 + 决定状态，客户端用共享解析器重新证明。 */
+export async function readDiagnostics(sessionId: string): Promise<RedlineResult<DiagnosticReadValue>> {
+  const answer = await call<unknown>({ op: 'diagnostic.read', sessionId })
+  if (!answer.ok) return answer
+  // 形状不可信 ⟹ 重新证明。串会话（报告里的 sessionId 与请求的不一致）也在这里被拒。
+  const parsed = parseDiagnosticReadValue(answer.value, sessionId)
+  if (!parsed.ok) return { ok: false, code: REDLINE_ERROR.diagnosticCorrupt, message: `${parsed.code}: ${parsed.message}` }
+  return { ok: true, value: parsed.value }
+}
+
+/** `diagnostic.decide`：用户明确操作后的插件本地写。 */
+export async function decideDiagnostic(
+  sessionId: string,
+  request: DiagnosticDecideRequest,
+): Promise<RedlineResult<DiagnosticMutationValue>> {
+  const answer = await call<unknown>({
+    op: 'diagnostic.decide',
+    sessionId,
+    reportRevision: request.reportRevision,
+    expectedDecisionRevision: request.expectedDecisionRevision,
+    action: request.action,
+    findingId: request.findingId,
+    // `dismiss` 没有来源身份（它隐藏的是一条 finding），所以键干脆不出现。
+    ...(request.sourceKey === undefined ? {} : { sourceKey: request.sourceKey }),
+  })
+  if (!answer.ok) return answer
+  const parsed = parseDiagnosticMutationValue(answer.value)
+  if (!parsed.ok) return { ok: false, code: REDLINE_ERROR.diagnosticCorrupt, message: `${parsed.code}: ${parsed.message}` }
+  return { ok: true, value: parsed.value }
+}
+
+/** `diagnostic.clear`：用户明确清除该会话的**所有**体检决定（不动普通草稿）。 */
+export async function clearDiagnostics(
+  sessionId: string,
+  expectedDecisionRevision: number,
+): Promise<RedlineResult<DiagnosticMutationValue>> {
+  const answer = await call<unknown>({ op: 'diagnostic.clear', sessionId, expectedDecisionRevision })
+  if (!answer.ok) return answer
+  const parsed = parseDiagnosticMutationValue(answer.value)
+  if (!parsed.ok) return { ok: false, code: REDLINE_ERROR.diagnosticCorrupt, message: `${parsed.code}: ${parsed.message}` }
+  return { ok: true, value: parsed.value }
 }
 
 /** `child.origins` 的回答：`records: null` = 我们那本台账**读不出来**（界面必须说"来源未知"）。 */

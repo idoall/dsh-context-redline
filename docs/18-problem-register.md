@@ -41,10 +41,10 @@
 - 归档文档：`docs/00`–`docs/11` 已在 `445f2f1` 删除，**不要恢复**；需要历史证据时用
   `git show bc9f918:docs/01-platform-facts.md`、`git show bc9f918:docs/10-execution-checklist.md`、
   `git show bc9f918:docs/11-session-handoff.md`。
-- 现行文档：dev 的 `docs/12`–`docs/15` 与 `docs/17-goal-supervisor-design.md`。0.1.0 诊断线的 `docs/16-context-diagnostics-v1.md` 与 `docs/17-context-diagnostics-execution.md` **不在 dev**；本文只把它们当历史证据，不冒充 dev 合同。
+- 现行文档：dev 的 `docs/12`–`docs/15`、`docs/17-goal-supervisor-design.md` 与 `docs/18`；0.1.0 诊断线在 2026-11-28 以 cherry-pick（`a4b4442`）进入 dev，合同与执行清单随之重编号为 `docs/19-context-diagnostics-v1.md`、`docs/20-context-diagnostics-execution.md`。
 - 发布分支：`release/0.1.1`–`release/0.3.0` 上有 0.1.1–0.3.0 的提交；**dev 0.10 已包含它们，0.1.0 worktree HEAD 不含**。用
   `git show release/0.1.1:docs/releases/v0.1.1.md` 等方式复核，本文把它们单列为“发布分支补记”，避免和 0.1.0 诊断线混在一起。
-- 链接范围：本文的本地链接已按 dev 树校验；0.1.0 诊断线的 `docs/16`/`docs/17` 与体检测试在 dev 不存在，相关条目的链接已改成代码路径。
+- 链接范围：本文的本地链接已按 dev 树校验；0.1.0 诊断线的历史条目保留当时的路径口径，其合同与测试现已随合并进入 dev（`docs/19`、`docs/20`）。
 - 门禁：`node scripts/check-docs.mjs`、`node scripts/release-check.mjs` 以及 `AGENTS.md` 的完整命令表。
 
 ### 0.5 规模
@@ -153,18 +153,18 @@
 | CAR-03 · P1 | 每条已接受的体检裁剪在 `carrier.plan` 里都被判 stale，裁剪永远不生效。 | 写决定时用体检捕获的 `surfaceFingerprint`/`draftRevision`，plan 却用严格捕获的指纹去比；两份算法不同。 | plan 在有决定时用 `runDiagnostic` 重算 scope，与写决定时同一份观察；无决定时保持旧行为；算不出报告则拒绝。 | `tests/channel/diagnostic-carrier.spec.ts`（0.1.0 诊断线）的“closed loop: read → decide → plan → confirm → recovery”。 | 已修复·诊断线（0.1.0） |
 | CAR-04 · P1 | 宿主读不出轮次边界（`turnKnown=false`）时被当成“已闭合”，`diagnostic.decide` 在连普通草稿都不许写的会话上接受裁剪。 | 把 `live`（进程是否托管）与 `turnKnown`（边界是否读得出）混成一个状态。 | 拆分两态；`readOnly` 包含 `turnKnown === false`；三个 op 按 `notLive` 拒绝。 | `diagnostic-carrier.spec.ts` 的“D1: an unreadable turn boundary is read-only and refuses every local write”。 | 已修复·诊断线（0.1.0） |
 
-> CAR-03/CAR-04 属于 0.1.0 体检 V1 线；该功能没有进入 dev 0.10，相关测试与 `docs/16` 也不在 dev，保留为历史证据。
+> CAR-03/CAR-04 属于 0.1.0 体检 V1 线；该功能已随 2026-11-28 的合并进入 dev（合同 `docs/19`、执行清单 `docs/20`），以下保留为历史证据。
 
 > **深读 D：确认绑定的是一个“时点”，不是一段文本。**
 > CAR-01 和 CAR-03 是同一个错误的两个方向：一个把“最新草稿”当成“审阅时的草稿”，一个把“另一份捕获的指纹”当成“写决定时的指纹”。只比较文本还不够——文本可能相同而来源版本、草稿版本、规则版本已经变了。正确的对象是“审阅那一刻的完整 scope”：来源指纹、草稿 revision、最终全文、体检决定 revision、模型配置，全部冻结进确认 token；确认后只重放这份冻结输入，不再读当前草稿。
 
 ### 2.5 上下文体检（DIA，0.1.0 诊断线）
 
-> 本节属于 0.1.0 体检 V1；dev 0.10 没有 `docs/16`/`docs/17` 诊断合同与 `diagnostic.*` 实现。以下条目只作历史证据，相关链接已改成代码路径。
+> 本节属于 0.1.0 体检 V1；该线现已随合并进入 dev（合同 `docs/19`、执行清单 `docs/20`，实现见 `src/host/redline-diagnostic-*.ts`）。以下条目保留为历史证据。
 
 | ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
 |---|---|---|---|---|---|
-| DIA-01 · P1 | `rulesVersion` 变化被 store 当 corrupt 拒绝，导致 `docs/16-context-diagnostics-v1.md`（0.1.0 诊断线） §6.2 的“规则变化 = 整体 stale，可查看/清除”永不可达。 | store 把“格式版本”与“规则版本”混成一个 expected 校验。 | store 不再传 `expectedRulesVersion`；staleness 交给 `isDiagnosticDecisionStale`；缺/非法 `rulesVersion` 仍拒绝。 | `tests/channel/diagnostic-store.spec.ts`（0.1.0 诊断线）的“a changed rulesVersion is readable and stale”与“a MISSING rulesVersion is still refused”；carrier 的 D2。 | 已修复·诊断线（0.1.0） |
+| DIA-01 · P1 | `rulesVersion` 变化被 store 当 corrupt 拒绝，导致 `docs/19-context-diagnostics-v1.md`（0.1.0 诊断线） §6.2 的“规则变化 = 整体 stale，可查看/清除”永不可达。 | store 把“格式版本”与“规则版本”混成一个 expected 校验。 | store 不再传 `expectedRulesVersion`；staleness 交给 `isDiagnosticDecisionStale`；缺/非法 `rulesVersion` 仍拒绝。 | `tests/channel/diagnostic-store.spec.ts`（0.1.0 诊断线）的“a changed rulesVersion is readable and stale”与“a MISSING rulesVersion is still refused”；carrier 的 D2。 | 已修复·诊断线（0.1.0） |
 | DIA-02 · P1 | D01 用 A 来源的占用除以 B 来源的窗口；一边有快照、另一边没有，也被当成同一切面。 | 只比较单位/数值，没有 `sameBasis`（同单位 + 同 source + 快照一致）。 | D01 改用与 D04 同一条 `sameBasis` 判据；一边缺快照也算不一致。 | `tests/edit/diagnose.spec.ts`（0.1.0 诊断线）的“不同来源的占用与窗口不相除”“一边有快照、另一边没有也不相除”。 | 已修复·诊断线（0.1.0） |
 | DIA-03 · P1 | `dismiss` 决定落在 `finding:<id>` 级 key，但撤销时客户端仍带 `sourceKey`，点“撤销”像坏掉。 | finding 级与 sourceKey 级决定的 key 形状不同；UI 没有按决定层级发请求。 | 撤销 finding 级决定时不带 `sourceKey`；`diagnostic.decide` 对 `dismiss`/`clear` 走 finding 分支。 | `tests/client-ui/diagnostics.spec.tsx`（0.1.0 诊断线）的“dismiss 是 finding 级决定：撤销时不带 sourceKey”。 | 已修复·诊断线（0.1.0） |
 | DIA-04 · P2 | 同一附件同时产生 `unsupported-media`（宿主）与 `rejected-media`（诊断器）两个同义阻断码。 | 两半各写一套码，没有共享词表/去重。 | 统一为 `unsupported-media`，按身份去重；测试与 demo fixture 同步。 | `tests/edit/diagnose.spec.ts`（0.1.0 诊断线）的 D06 用例；`tests/channel/diagnostic-capture.spec.ts`（0.1.0 诊断线）。 | 已修复·诊断线（0.1.0） |
@@ -193,7 +193,7 @@
 | REL-05 · P2 | 版本探针的 fixture 目录含 `node_modules`，被 `node_modules/` 忽略规则吞掉；干净 clone 没有 fixture manifest，测试靠仓库真实依赖“碰巧”通过。 | 忽略规则与 fixture 需求冲突；本地有文件所以没暴露。 | `143857d` 加 `!tests/host/fixtures/**/node_modules/` 例外并提交 fixture。 | `.gitignore` 例外 + [version.spec.ts](<../tests/host/version.spec.ts>)。 | 已修复·现行（自动门禁） |
 | REL-06 · P2 | GitHub Actions 用浮动 tag、无 concurrency，发布产物的不可变、SBOM 与字节校验都不足；同一版本可能先 npm 后 GitHub Release 附不同字节。 | 发布链路只验证“能发”，没验证“发的是同一份字节”。 | `27864bc` 固定 Action SHA、加 concurrency、校验 16 文件 tarball、已有版本复用 registry tarball、SHA-256 校验、CycloneDX SBOM、workflow/package 契约进 CI。 | `check-workflows.mjs`、`check-package.mjs`、`release-check.mjs`。 | 已修复·现行（自动门禁） |
 | REL-07 · P2 | M2 提交声称 `oxlint 0 error`，实际 23 个 error；原因是用 `tail -1` 取到“Finished in…”，不是判定行 `Found N warnings and M errors`；lint 当时不在 CI/门禁里。 | 读数只看最后一行；检查没进门禁。 | `b246335` 修 23 处，lint 进 CI 与 `verify`；[release-check.spec.ts](<../tests/edit/release-check.spec.ts>) 钉住“每步必须命名判定行，退出码与判定都要查”。 | `release-check.mjs` + `release-check.spec.ts`。 | 已修复·现行（自动门禁） |
-| REL-08 · P2 | 文档计数/表格反复漂移：表格行被裸竖线冲歪、`AGENTS.md` 进度停在 184/269、§11 计数写错、改状态漏更新总数，`check-docs` 多次因此红；另有 0.1.0 诊断线的 `docs/16` 链接指向未跟踪的 `tests/spike/carrier-seed.spec.ts`，干净检出必红。 | 文档状态靠手写；链接目标未纳入版本库。 | 多次修正（`ad9ae4d`、`2e07548`、`f720f4a`、`92ee935`、`24b65da` 等）；`check-docs` 纳入全部当前文档并检查本地链接；0.1.0 诊断线已把该链接改为代码路径（见 §5）；dev 没有这个文件。 | [check-docs.mjs](<../scripts/check-docs.mjs>) + `release-check.mjs`。 | 已修复·现行（自动门禁） |
+| REL-08 · P2 | 文档计数/表格反复漂移：表格行被裸竖线冲歪、`AGENTS.md` 进度停在 184/269、§11 计数写错、改状态漏更新总数，`check-docs` 多次因此红；另有 0.1.0 诊断线的 `docs/19` 链接指向未跟踪的 `tests/spike/carrier-seed.spec.ts`，干净检出必红。 | 文档状态靠手写；链接目标未纳入版本库。 | 多次修正（`ad9ae4d`、`2e07548`、`f720f4a`、`92ee935`、`24b65da` 等）；`check-docs` 纳入全部当前文档并检查本地链接；0.1.0 诊断线已把该链接改为代码路径（见 §5）；dev 没有这个文件。 | [check-docs.mjs](<../scripts/check-docs.mjs>) + `release-check.mjs`。 | 已修复·现行（自动门禁） |
 
 ### 2.8 dev 工作线补记（0.2–0.10）
 
@@ -224,8 +224,8 @@
 | PR-02 · P2 | 反向验证时用 `git checkout -- src/client/styles/browser.css` 还原探针，把这一轮未提交的正式修改一起冲掉；门禁报 2 条红才发现。 | 对含未提交修改的文件用 git 恢复。 | 重做；教训写进 `docs/11` D41。 | 约束（流程） |
 | PR-03 · P2 | 三次提交时 `release-check` 是红的：新错误码缺人话 + 3 条 lint、JSX 缩进 8 条 + 多余可选链、caller 修复后一批；都是“跑了、看到了、还是提交了”。 | 只看输出尾部/只跑部分 lane；“先提交再补 fix”让坏版本进历史。 | `docs/11` D58 规矩：判定行看全 13 步，除设计性红项外必须“12 ✅ + 1 故意红”才提交；修完重跑。 | 约束（流程） |
 | PR-04 · P2 | 用户截图显示统计卡是顶部整宽三行；助手断定“新 bundle 没被 GUI 载入”，让用户硬刷新/重启；实际 bundle 早已是新版，真正的问题是统计卡位置和 Tailwind 任意值未生成两个 bug。 | 没先 fetch 组合 bundle URL 验证服务端下发内容，就把自己的 bug 归因到用户环境。 | `0a0b9ee` 修两个真 bug；`docs/11` D60 记录验证方法。 | 已修复·现行（bug）；过程教训保留 |
-| PR-05 · P0 | 错形状夹具保护 P0 系统提示词空串；“read writes nothing”只做目录树/字节比对；“keep/dismiss/clear on incomplete”只测了 dismiss；manifest 的“dismiss 零变化”传入 `buildManifest` 从不读的字段，恒真；只读证明只覆盖插件数据目录。 | 红灯不是行为红灯；夹具不是真实形状；断言挑最容易绿的那条路径。 | `9ed47a5` 换真实形状夹具并加表驱动守卫；0.1.0 诊断线的 `docs/17` 对抗审查逐条改名/补断言/改真跨边界。 | 已修复·现行（范围受限） |
-| PR-06 · P1 | 自动化/fixture 全绿被写成“生产验证通过”；实际大内容 carrier 未验；0.1.0 诊断线的 `docs/17` 顶部仍写“生产验收待用户执行”，第 7 节却记录 2026-10-20 生产验证；0.1.0 诊断线的 `AGENTS.md` 仍写 production visual/manual acceptance outstanding。 | 状态行与证据段没有同一轮同步；fixture 与生产边界没有统一口径。 | 不擅自裁决；本文 §5 标为未决，建议由验收所有者确认后统一。 | 未决 |
+| PR-05 · P0 | 错形状夹具保护 P0 系统提示词空串；“read writes nothing”只做目录树/字节比对；“keep/dismiss/clear on incomplete”只测了 dismiss；manifest 的“dismiss 零变化”传入 `buildManifest` 从不读的字段，恒真；只读证明只覆盖插件数据目录。 | 红灯不是行为红灯；夹具不是真实形状；断言挑最容易绿的那条路径。 | `9ed47a5` 换真实形状夹具并加表驱动守卫；0.1.0 诊断线的 `docs/20` 对抗审查逐条改名/补断言/改真跨边界。 | 已修复·现行（范围受限） |
+| PR-06 · P1 | 自动化/fixture 全绿被写成“生产验证通过”；实际大内容 carrier 未验；0.1.0 诊断线的 `docs/20` 顶部仍写“生产验收待用户执行”，第 7 节却记录 2026-10-20 生产验证；0.1.0 诊断线的 `AGENTS.md` 仍写 production visual/manual acceptance outstanding。 | 状态行与证据段没有同一轮同步；fixture 与生产边界没有统一口径。 | 不擅自裁决；本文 §5 标为未决，建议由验收所有者确认后统一。 | 未决 |
 
 ## 4. 仍然有效的红线
 
@@ -237,8 +237,8 @@
 | 同一 request ID 必须匹配精确正文；`unknown` 不重发；只有 `absent` 才受控重试。 | CAR-02、PLT-07 | `docs/15` 三态语义；`carrier-control.spec.ts`。 |
 | 用户确认的最终全文/来源/草稿/配置必须一起冻结；恢复只重放 `executionInput`。 | CAR-01、CAR-03 | `carrier.spec.ts`；0.1.0 诊断线的 `tests/channel/diagnostic-carrier.spec.ts`；`docs/15`。 |
 | 未接受的体检建议不得改变 delivery；`dismiss` 只隐藏；`unknown` 不是 0。 | DIA-01、DIA-02、DIA-03 | 0.1.0 诊断线的 `tests/edit/diagnose.spec.ts`、`tests/channel/diagnostic-carrier.spec.ts`、`tests/client-ui/diagnostics.spec.tsx`。 |
-| 体检读取零副作用；只有人的明确操作才写插件本地决定。 | CAR-04、DIA-01 | 0.1.0 诊断线的 `tests/client-ui/diagnostics.spec.tsx`、`tests/channel/diagnostic-store.spec.ts`；`docs/16-context-diagnostics-v1.md`。 |
-| 宿主半边改动必须等用户重启；客户端刷新不能证明宿主已更新。 | PLT-05 | `AGENTS.md` 的“不重启生产”；`docs/15` 与 0.1.0 诊断线 `docs/17` 的验收前提。 |
+| 体检读取零副作用；只有人的明确操作才写插件本地决定。 | CAR-04、DIA-01 | 0.1.0 诊断线的 `tests/client-ui/diagnostics.spec.tsx`、`tests/channel/diagnostic-store.spec.ts`；`docs/19-context-diagnostics-v1.md`。 |
+| 宿主半边改动必须等用户重启；客户端刷新不能证明宿主已更新。 | PLT-05 | `AGENTS.md` 的“不重启生产”；`docs/15` 与 0.1.0 诊断线 `docs/20` 的验收前提。 |
 | 支持范围与依赖契约必须随 DSH 升级逐项复核；发布线修复不等于当前分支已有。 | PLT-14 | `release/*` 的 release notes 与 `tests/edit/release-metadata.spec.ts`；`engines.dsh` 与 peer 契约。 |
 | 不提交、不推送、不打 tag、不发布、不安装 bundle、不改 profile。 | PR-03、REL-01–REL-06 | `AGENTS.md` 硬约束；所有发布动作是单独授权。 |
 | 用户表述 > 仓库实测 > 文档；旧计划行必须在同一轮标作废。 | PR-01、PR-04 | `AGENTS.md` 优先级；`docs/10` 的作废行；`child-card.spec.ts` 的“只有两块”。 |
@@ -251,12 +251,12 @@
 
 1. **CAR-02 的冷读修复是否已在生产进程生效，仓库无法证明。** 代码已有 `coldMatchWithRetry`，测试已锁住；但 `dsh web` 是用户重启的，运行中的进程是否加载了 `0a6065f`，需要下一次重启后的台账/日志才能确认。影响：创建侧仍可能偶发 `prompt-not-persisted`，回程侧仍可能落 `uncertain`（安全但少报）。
 2. **承载“大量真实用户内容”的会话尚未做确认创建。** 2026-10-20 的生产验证用的是零条目会话，证明接线与回程路径，但没有搬运大量真实内容。影响：大上下文的文本/指纹/性能边界仍属待验，不等于已知失败。
-3. **只读证明的范围有限。** 现有测试能证明插件数据目录与草稿/会话写入路径零变化，但不能拦截数据目录之外的任意 `fs` 写入；0.1.0 诊断线的 `docs/17` 已把测试名改为它真正证明的范围。影响：不能把“read writes nothing”外推成“进程级零写”。
+3. **只读证明的范围有限。** 现有测试能证明插件数据目录与草稿/会话写入路径零变化，但不能拦截数据目录之外的任意 `fs` 写入；0.1.0 诊断线的 `docs/20` 已把测试名改为它真正证明的范围。影响：不能把“read writes nothing”外推成“进程级零写”。
 4. **触控目标只有人工测量。** `browser.css` 的 coarse 规则覆盖了主要控件，但 44px 没有自动门禁；新增按钮/下拉时可能再次漏掉。影响：需要真机粗指针复核。
-5. **0.1.0 诊断线的 `docs/16` §8 仍写“当前 plan 尚未接诊断决定；本任务负责接线”。** 这与 §1 状态行、0.1.0 诊断线 `docs/17` 的 C12/C13 和该线代码不一致；该文件是用户新增的合同，本文不擅自改合同正文。建议合同所有者确认后改成“已接线（C12/C13）”。
-6. **0.1.0 诊断线的 `docs/17` 顶部状态与第 7 节生产验证记录口径不一致。** 顶部仍写“生产视觉/真实会话验收待用户执行”，第 7 节记录了 2026-10-20 的生产验证；0.1.0 诊断线的 `AGENTS.md` 又写 production visual/manual acceptance outstanding。影响：读者无法判断当前验收状态。建议由验收所有者统一口径；本文不擅自宣布通过。
-7. **0.1.0 诊断线的 `docs/16` 指向未跟踪 spike 的链接已改为代码路径。** 原链接在干净检出上必然 404（`tests/spike/carrier-seed.spec.ts` 从未纳入版本库）；改为 `tests/spike/carrier-seed.spec.ts` 后仍保留证据指向，但不恢复该文件，也不把它纳入发布包。dev 没有这个文件。
-8. **dev 的 `AGENTS.md` 仍引用 `docs/16-goal-guard.md`，但该文件不在 dev 树中。** `check-docs` 只校验 `required` 列表，不校验 AGENTS 内链接，所以门禁一直绿。影响：读者按 AGENTS 找不到该文档。建议补文件或删条目；本文只记录，不改 dev 合同。
+5. **`docs/19` §8 仍写“当前 plan 尚未接诊断决定；本任务负责接线”。** 这与 §1 状态行、`docs/20` 的 C12/C13 和当前代码不一致；该文件是用户合同，本文不擅自改合同正文。建议合同所有者确认后改成“已接线（C12/C13）”。
+6. **`docs/20` 顶部状态与第 7 节生产验证记录口径不一致。** 顶部仍写“生产视觉/真实会话验收待用户执行”，第 7 节记录了 2026-10-20 的生产验证；`AGENTS.md` 又写 production visual/manual acceptance outstanding。影响：读者无法判断当前验收状态。建议由验收所有者统一口径；本文不擅自宣布通过。
+7. **`docs/19` 指向未跟踪 spike 的链接已改为纯文本说明。** 原链接在干净检出上必然 404（`tests/spike/carrier-seed.spec.ts` 从未纳入版本库）；合并后该行只保留文件名说明，不恢复文件、不纳入发布包。dev 没有这个文件。
+8. **（已解决）`AGENTS.md` 引用的 `docs/16-goal-guard.md` 不在 dev 树中。** 本轮合并已从 `release/0.9.0` 恢复该文件并纳入 `check-docs` 的 `required` 列表；met/history 条目保留。
 
 ## 6. 维护约定
 

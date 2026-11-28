@@ -46,6 +46,7 @@ Edits stay local until confirmation. The plugin then opens a zero-history ordina
 - **Ordinary zero-history session.** The carrier is a root session in the current workspace, not inherited fork history.
 - **Automatic verbatim return.** Only the result bound to the fixed prompt request is returned.
 - **Crash recovery.** Fixed IDs, strict ledgers, exact-content matching, flush, cold reads, and three-state recovery prevent guessing and duplicate sends.
+- **Read-only context checkup.** A deterministic diagnostics card flags capacity pressure, large plain-text blocks, exactly-duplicated injected material, current tool-result share, omitted images, and migration blockers — each with evidence and full source identity. It never trims anything by itself.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/idoall/dsh-context-redline/main/assets/carrier-confirm.png" width="100%" alt="Open ordinary session confirmation: task, model and reasoning effort, and exact final message">
@@ -95,14 +96,15 @@ Uninstalling does not automatically delete local drafts and operation ledgers un
 
 1. Open a session with messages and select **Context Redline**.
 2. Optionally edit/delete individual items; saves remain local.
-3. Choose **Open ordinary new session**.
-4. If you are not sure what to fill, run the `context-redline-handoff` skill first; it recommends migration or a fresh anchored conversation and outputs the matching fields. The snapshot is frozen before creation and re-declared after compaction.
-5. In the migration flow, enter the task; optionally add a short anchor (keywords or hard constraints) and choose **first message** or **runtime rule**, then finish the exact final message.
-6. Choose a model; keep effort at **Use model default** unless needed. In an anchored conversation, optionally enable **Supervised run**: paste the four-column task table and probe commands; checking it moves the session execution model into the options panel, right before its executor fallback (unchecked, it stays in the runtime section below), where you can optionally pick an independent evaluator model, executor/evaluator fallback models, enable visual evidence with a multimodal witness, and decide whether to enable strict mode or an isolated worktree (`<workspace>/.guard/worktrees/<runId>` on branch `guard/<runId>`, locally git-ignored so it never enters a commit, and deliberately **not** registered as a DSH workspace — the session stays grouped under the current workspace while only its working directory moves to the checkout). When the workspace is a git repository the dialog pre-selects that isolated worktree (you can turn it off; turning it off on `main`/`master` warns that supervised commits will land there).
-7. Confirm creation and open the new session from the left sidebar.
-8. In the migration flow, the bound result returns automatically after completion.
+3. Optionally choose **Run checkup**. The read-only card lists what is structurally notable; you decide per item: **do not migrate this time**, **keep** (reject the suggestion), **dismiss** (hide the finding), or undo later.
+4. Choose **Open ordinary new session**.
+5. If you are not sure what to fill, run the `context-redline-handoff` skill first; it recommends migration or a fresh anchored conversation and outputs the matching fields. The snapshot is frozen before creation and re-declared after compaction.
+6. In the migration flow, enter the task; optionally add a short anchor (keywords or hard constraints) and choose **first message** or **runtime rule**, then finish the exact final message.
+7. Choose a model; keep effort at **Use model default** unless needed. In an anchored conversation, optionally enable **Supervised run**: paste the four-column task table and probe commands; checking it moves the session execution model into the options panel, right before its executor fallback (unchecked, it stays in the runtime section below), where you can optionally pick an independent evaluator model, executor/evaluator fallback models, enable visual evidence with a multimodal witness, and decide whether to enable strict mode or an isolated worktree (`<workspace>/.guard/worktrees/<runId>` on branch `guard/<runId>`, locally git-ignored so it never enters a commit, and deliberately **not** registered as a DSH workspace — the session stays grouped under the current workspace while only its working directory moves to the checkout). When the workspace is a git repository the dialog pre-selects that isolated worktree (you can turn it off; turning it off on `main`/`master` warns that supervised commits will land there).
+8. Confirm creation and open the new session from the left sidebar.
+9. In the migration flow, the bound result returns automatically after completion.
 
-See the [user guide](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md).
+See the [user guide](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md) for the checkup rules, states, and per-item decisions.
 
 ## Images and attachments
 
@@ -120,6 +122,14 @@ See the [user guide](https://github.com/idoall/dsh-context-redline/blob/main/doc
 - A supervised run's strict mode is **opt-in and off by default**: only a confirmed strict run denies out-of-scope writes and shell tools; otherwise the run records verdicts and commits passing tasks without denying anything.
 - The plugin provides lock-scoped idempotence and recovery; it does not claim platform-native exactly-once delivery.
 
+Context checkup boundaries:
+
+- Diagnostics reads are side-effect free: they never write the session log, change ordinary drafts, create a session, call a model or external judge, or register a model tool. There is no automatic trimming.
+- Only an explicit human choice persists a plugin-local trim / keep / dismiss decision. An unaccepted suggestion never changes delivery; *dismiss* only hides a finding.
+- The confirmed final message remains the only delivery authority.
+- 8192 codepoints is a plain-text hint (not tokens, not a usefulness verdict); D01 80% / 95% is a capacity reminder only; unknown is not 0.
+- No health score and no billing-savings claim; entries are reported as facts, never as a quality verdict.
+
 ## Development
 
 ```sh
@@ -136,12 +146,18 @@ Pushing a `v*` tag runs the version and bilingual-release-note gate, tests, pack
 
 ## Documentation
 
+**Implemented** (unreleased `0.1.0`): the read-only **Context Diagnostics V1** card, placed between the context browser and the carrier card. Its per-item decisions stay plugin-local, and an unaccepted suggestion never changes delivery.
+
+**Not implemented** (out of scope): AI reconstruction, semantic deduplication, history search, automatic trimming, and any model-facing tool for diagnostics.
+
 - [User guide](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)
 - [Context migration contract](https://github.com/idoall/dsh-context-redline/blob/main/docs/13-context-migration.md)
 - [System prompt and injection boundaries](https://github.com/idoall/dsh-context-redline/blob/main/docs/14-system-prompt-and-injection.md)
 - [Carrier lifecycle](https://github.com/idoall/dsh-context-redline/blob/main/docs/15-carrier-lifecycle.md)
 - [Goal supervisor design](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
 - [Problem register: cross-version defects and regression guards](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
+- [Context Diagnostics V1 contract](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
+- [Context Diagnostics V1 execution and handoff](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)
 - [Upstream provenance and modifications](https://github.com/idoall/dsh-context-redline/blob/main/UPSTREAM.md)
 
 ## License

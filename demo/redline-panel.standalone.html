@@ -736,13 +736,66 @@ body.explain [data-explain].explain-num::after {
 .delta.down, .tdelta.down { color: var(--ds-color-orange); background: color-mix(in srgb, var(--ds-color-orange) 12%, transparent); }
 .tokensgrp { display: inline-flex; align-items: baseline; gap: 6px; }
 
+/* ===== 上下文体检 V1（`docs/19` §7）：只读报告 + 用户逐项本地决定 =====
+ * 与整页同一套语言（细边框 + 圆角、卡片标题下细虚线在 .card-title 里）；
+ * 颜色一律走主题令牌，深浅两套自动跟随；无 emoji；所有行可折行（窄屏可用）。
+ * 语义提醒一起写进样式注释里，防止后来人把它做成"评分卡"：
+ *   · .dsev 是**级别**（阻断 / 值得看一眼 / 事实说明），不是分数；
+ *   · .dwarn 是"只读 / 已过期"的边界提示，不是警告轰炸；
+ *   · .dunknown 一律表示"读不到"，它**不是 0**。 */
+.diagtop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 6px; }
+.diagstate { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--dsw-alias-label-secondary); margin: 4px 0 6px; }
+.diagstate > span { border-radius: 999px; padding: 0 7px; border: 1px solid var(--dsw-alias-border-l2); }
+.dunknown { color: var(--dsw-alias-label-caption); border-style: dashed; }
+.dwarn {
+  font-size: 12px; color: var(--dsw-alias-label-primary); margin: 6px 0; padding: 6px 8px;
+  border: 1px solid var(--ds-color-amber); border-radius: 8px;
+  background: color-mix(in srgb, var(--ds-color-amber) 12%, transparent);
+}
+.derror {
+  font-size: 12px; margin: 6px 0; padding: 6px 8px; border: 1px solid var(--ds-color-red); border-radius: 8px;
+  background: color-mix(in srgb, var(--ds-color-red) 10%, transparent);
+}
+.diagmeas { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 2px; }
+.diagm { display: inline-flex; align-items: baseline; gap: 4px; font-size: 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 2px 7px; }
+.diagm b { font-weight: 600; color: var(--dsw-alias-label-caption); }
+.diagm i { font-style: normal; font-size: 11px; color: var(--dsw-alias-label-caption); }
+.diaglist { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.diagfind { border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; padding: 6px 8px; }
+.diaghead { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.drule { font-size: 11px; font-weight: 700; color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 4px; padding: 0 4px; }
+.dsev { font-size: 11px; border-radius: 999px; padding: 0 7px; border: 1px solid var(--dsw-alias-border-l2); }
+.dsev[data-sev="high"] { color: var(--ds-color-red); border-color: var(--ds-color-red); }
+.dsev[data-sev="notice"] { color: var(--ds-color-amber); border-color: var(--ds-color-amber); }
+.dsev[data-sev="info"] { color: var(--dsw-alias-label-caption); }
+.dkind { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.ddec { font-size: 11px; border-radius: 999px; padding: 0 7px; border: 1px dashed var(--dsw-alias-border-l2); color: var(--dsw-alias-label-caption); }
+.ddec[data-dec="trim"] { color: var(--ds-color-amber); border-color: var(--ds-color-amber); }
+.ddec[data-dec="keep"] { color: var(--ds-color-green); border-color: var(--ds-color-green); }
+.ddec[data-dec="overridden"] { color: var(--ds-color-orange); border-color: var(--ds-color-orange); border-style: solid; }
+.devid { list-style: none; margin: 4px 0; padding: 0; display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--dsw-alias-label-caption); }
+.devid code, .dsrc code { font-size: 11px; overflow-wrap: anywhere; }
+.dsrc { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; margin: 2px 0; }
+.dlocmiss { font-size: 11px; color: var(--ds-color-orange); }
+.dbody {
+  margin: 4px 0; padding: 6px 8px; max-height: 220px; overflow: auto; font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere; background: var(--dsw-alias-bg-layer-3); border-radius: 8px;
+}
+.dacts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.dopt[aria-pressed="true"] {
+  border-color: var(--ds-color-amber); color: var(--ds-color-amber);
+  background: color-mix(in srgb, var(--ds-color-amber) 12%, transparent);
+}
+.diagmore { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0; }
+.dcounts { font-size: 12px; color: var(--dsw-alias-label-secondary); border-top: 1px dashed var(--dsw-alias-border-l2); margin-top: 8px; padding-top: 6px; }
+
 </style>
 </head>
 <body>
 
 <header class="topbar">
   <div class="brand">
-    <b>上下文批改</b><span class="tag" title="单文件版打包指纹（demo.css + demo.js 的 sha256 前 7 位）：拿它跟我核对是不是最新版">交互原型 v1 · 单文件版 c92ab20</span>
+    <b>上下文批改</b><span class="tag" title="单文件版打包指纹（demo.css + demo.js 的 sha256 前 7 位）：拿它跟我核对是不是最新版">交互原型 v1 · 单文件版 e6b2d7a</span>
     <a class="link" href="./README.md">说明</a>
   </div>
   <div class="switches" id="switches" aria-label="状态开关"></div>
@@ -767,6 +820,8 @@ body.explain [data-explain].explain-num::after {
   <section class="masonry-col">
     <div class="sticky-drafts" id="stickyDrafts" hidden></div>
     <div class="card" id="cardBrowser"></div>
+    <!-- 上下文体检 V1（docs/19 §7）：放在上下文浏览器之下、承载会话卡之上；默认只读，人为逐项决定 -->
+    <div class="card" id="cardDiagnostics"></div>
     <div class="card" id="cardOrch"></div>
   </section>
 </main>
@@ -897,6 +952,19 @@ const EXPLAIN = {
     rev: '子会话可以归档，但"开头切到哪儿"不能再重来（历史只取一次）',
     confirm: '要（确认框列五项：从哪儿开始 / 首条任务 / 它会带上什么 / 走哪条路 / 取消会怎样）',
     refs: ['docs/06 §3.1 / §4.1', 'docs/03 R5.1.3'] },
+
+  /* —— 上下文体检 V1（docs/19 §7）：只读报告 + 用户逐项本地决定 ——
+   * ⚠️ 说明里写的是**规则边界**，不是营销话术：没有健康分、不承诺账单节省、unknown 不是 0。 */
+  'diag.run': { t: '运行体检（重新检查）', what: '让宿主重新读一次当前会话的稳定 surface，算出报告。**只读**：不写会话日志、不改普通草稿、也不创建任何会话。', effect: '重复点击会重新读取；它不会重复保存决定，也不会创建或改写任何会话内容。', rev: '随时重跑（报告变了旧决定会整体失效）', confirm: '不需要', refs: ['docs/19 §4.3 / §6.3', 'docs/19 §7'] },
+  'diag.fixture': { t: '合成夹具（原型自检用）', what: '这张体检卡的数据全部是**合成的会话夹具**，不是你的真实会话：用来在没有浏览器/语料时把七种状态各走一遍。', effect: '只切换演示数据，不读会话、不写文件。', rev: '随时切回', confirm: '不需要', refs: ['docs/20 C18'] },
+  'diag.more': { t: '显示更多', what: '首屏最多显示 20 组发现（按 high→notice→info、规则 ID、surface 顺序稳定排序）。', effect: '展开的是**已有结果**，不会重新检查、也不丢条目。', rev: '可收起回前 20 组', confirm: '不需要', refs: ['docs/19 §7'] },
+  'diag.less': { t: '收起到前 20 组', what: '把列表收回首屏的 20 组。', effect: '只影响显示范围。', rev: '可再展开', confirm: '不需要', refs: ['docs/19 §7'] },
+  'diag.trim': { t: '本次不迁移（接受裁剪建议）', what: '对**这一条明确的来源身份**接受体检建议：本次不迁移它。点击后先展示具体 sourceKey 与完整正文，再由你确认保存。⚠️ 这只影响迁移副本，不等于创建会话。', effect: '只写插件本地的决定 JSON；未确认前不改变投递。人工编辑的优先级高于裁剪。', rev: '可以「撤销」回到未处理', confirm: '要（逐条二次确认）', refs: ['docs/19 §5 D02/D03', 'docs/19 §6.1'] },
+  'diag.keep': { t: '保留，不采纳建议', what: '拒绝这一条裁剪建议：这次照旧迁移它。', effect: '只写插件本地；不会取消你主动做过的删除，也不会清空本地编辑。', rev: '可以「撤销」', confirm: '不需要', refs: ['docs/19 §6.1'] },
+  'diag.dismiss': { t: '忽略（只隐藏这条发现）', what: '把这一条发现从报告里隐藏。', effect: '**只影响报告展示**：既不进 delivery，也不会被当成"保留"。', rev: '可以「撤销」', confirm: '不需要', refs: ['docs/19 §6.1'] },
+  'diag.undo': { t: '撤销决定', what: '把这一条退回未处理。', effect: '只写插件本地决定文件，普通草稿与最终全文都不受影响。', rev: '可再决定', confirm: '不需要', refs: ['docs/19 §6.1'] },
+  'diag.locate': { t: '定位这条来源', what: '在右侧上下文浏览器里定位这一条（按完整身份：会话 + seq + 类型）。', effect: '只做视图定位；定位不到（已被遮蔽/超出保留范围）会**明说失败**，并让你按身份读全文。', rev: '随时可再定位', confirm: '不需要', refs: ['docs/19 §7'] },
+  'diag.expand': { t: '查看全文', what: '就地展开这一条的完整正文（不是列表里的 80 字预览）。', effect: '只读展开。', rev: '再点一次收起', confirm: '不需要', refs: ['docs/19 §7', 'docs/13 §2'] },
 };
 
 /* ------------------------------------------------------------------ 2. 演示数据 */
@@ -1031,7 +1099,10 @@ const initial = () => ({
   selTurn: RICH_TURN, selSeq: REQUESTS[REQUESTS.length - 1].seq,
   openCat: 'user', openElem: null,
   editor: null, editorError: null, editorOk: null, focusTurn: null, trendEnter: true, deltaBase: 'turn',
-  drafts: {}, excluded: {}, applied: [], extraNodes: [], children: [], pendingSeen: false
+  drafts: {}, excluded: {}, applied: [], extraNodes: [], children: [], pendingSeen: false,
+  /* 上下文体检（`docs/19` §7）：夹具状态 + 本地决定。决定只在内存里演示；真实现落插件本地 JSON。
+   * `seededFor` 让 renderDiagnostics 在夹具切换后重新播种；`writeCount` 用来验证重复提交的幂等。 */
+  diag: { fixture: 'ready', more: false, expanded: {}, decisions: {}, seededFor: null, located: null, runs: 0, writeCount: 0 }
 });
 
 let S = initial();
@@ -2134,6 +2205,348 @@ function renderOrch() {
   wireHelpButtons();
 }
 
+/* ================================================================== 7.5 上下文体检（V1，`docs/19` §5/§6/§7） ============================
+ * 这张卡是**隔离的自动验证夹具**（`docs/20` C18）：数据全部是合成的，不读真实会话、不写任何文件、
+ * 不启动任何服务；用来在没有浏览器/没有真实语料时，把七种状态各走一遍。
+ *
+ * 口径一律照 `docs/19`，demo 不发明新数字：
+ *   · **只读**：体检不写会话日志、不改普通草稿；只有人明确点「本次不迁移 / 保留 / 忽略」才落到插件本地决定；
+ *   · **未接受的建议不改变投递**；最终确认的全文仍是唯一投递权威；
+ *   · **dismiss 只隐藏发现**，既不是保留也不进 delivery；
+ *   · **unknown ≠ 0**：读不到就显示「未知」，绝不折成 0；
+ *   · **8192 只是纯文本码点提示**，不是 token，也不是"没用"的判决；D01 的 80% / 95% 只是容量提醒；
+ *   · **没有健康分，也不承诺账单节省**。
+ * ========================================================================== */
+const DIAG_SESSION = '0e5c1a90-77bd-4e0a-9a1c-2f0b6d3e8a41';
+const DIAG_RULES = 'd1';
+const DIAG_MAX_EVENTS = 2000;
+const DIAG_MAX_TEXT_BYTES = 4 * 1024 * 1024;
+const DIAG_LARGE_TEXT = 8192;
+const DIAG_CAPACITY_NOTICE = 0.8;
+const DIAG_CAPACITY_HIGH = 0.95;
+const DIAG_TOOL_SHARE = 0.5;
+const diagKey = (seq, type) => `event:${DIAG_SESSION}:${seq}:${type}`;
+const diagM = (id, value, unit, source, estimated, asOfSeq = null) => ({ id, value, unit, source, estimated, asOfSeq });
+const diagF = (o) => ({ actions: ['keep', 'dismiss'], locatable: true, evidence: [], sourceKeys: [], editedKeys: [], ...o });
+const diagCoverage = (o = {}) => ({
+  checkedEvents: 9, uncheckedEvents: 0, complete: true, textBytesChecked: 0,
+  limits: { maxEvents: DIAG_MAX_EVENTS, maxTextBytes: DIAG_MAX_TEXT_BYTES }, unknownReasons: [], ...o
+});
+/** 报告的装配器：counts 由 findings 现算，少一处手写就少一处漂移。 */
+function diagReport(o) {
+  const findings = o.findings || [];
+  const sev = (s) => findings.filter((x) => x.severity === s).length;
+  const blockers = o.blockers || [];
+  return {
+    state: 'ready', error: null, capturedThroughSeq: 1188,
+    surfaceFingerprint: '8f3c19d2', draftRevision: 'draft-4', reportRevision: 'dr1-9a2c40e1',
+    coverage: diagCoverage(), measurements: [], decisions: { revision: 0, stale: false, entries: [] },
+    editedKeys: [], readOnly: false, live: true, turnOpen: false, ...o,
+    findings, blockers,
+    counts: { entries: o.entries || 0, findings: findings.length, high: sev('high'), notice: sev('notice'), info: sev('info'), blockers: blockers.length }
+  };
+}
+const DIAG_MEASURE_LABEL = {
+  'context-occupancy': '当前占用', 'context-window': '上下文窗口', 'surface-total-tokens': '本步可见',
+  'tool-result-tokens': '工具结果', 'source-text-bytes': '待检查文本'
+};
+const DIAG_SEV_LABEL = { high: '阻断', notice: '值得看一眼', info: '事实说明' };
+const DIAG_KIND_LABEL = {
+  blocker: '迁移阻断', capacity: '容量提醒', 'large-text': '大块纯文本', duplicate: '完全重复',
+  'tool-share': '工具结果占比', images: '图片未迁移', unknown: '未知 / 未覆盖'
+};
+const DIAG_UNKNOWN_LABEL = {
+  'not-live': '会话不在本进程', 'no-token-meter': '没有同口径的占用计量', 'no-context-window': '没有同口径的窗口值',
+  'event-limit-exceeded': '事件数超过上限 2000', 'text-limit-exceeded': '待检查文本超过 4 MiB',
+  'identity-unverified': '身份无法核验', 'producer-unknown': 'producer 无法可靠识别',
+  'migration-feasibility-unknown': '迁移可行性无法判断'
+};
+const DIAG_DECISION_LABEL = { trim: '已接受裁剪', keep: '已保留', dismiss: '已忽略' };
+const DIAG_STATE_LABEL = {
+  ready: '就绪：D01–D06 各一条', empty: '空结果：范围内无信号', error: '读取失败', stale: '决定已过期',
+  incomplete: '覆盖不完整（超上限）', duplicate: '完全重复（D03）', trim: '已接受裁剪 + 人工编辑覆盖', many: '超过 20 组（显示更多）'
+};
+/** 决定挂在哪条身份上：条目级用完整 sourceKey；全局发现（D01/D04/D07）用 finding id。 */
+const diagDecisionKeyOf = (f) => (f.sourceKeys.length ? f.sourceKeys[0] : f.id);
+/** 稳定排序：high→notice→info、规则 ID、surface 顺序（`docs/19` §7）。 */
+const DIAG_SEV_RANK = { high: 0, notice: 1, info: 2 };
+function diagSortedFindings(findings) {
+  return findings.map((f, i) => ({ f, i }))
+    .sort((a, b) => (DIAG_SEV_RANK[a.f.severity] - DIAG_SEV_RANK[b.f.severity])
+      || String(a.f.ruleId).localeCompare(String(b.f.ruleId)) || (a.i - b.i))
+    .map((x) => x.f);
+}
+const DIAG_READY_MEASUREMENTS = () => [
+  diagM('context-occupancy', 0.82, 'ratio', 'contextPressure', false, 1188),
+  diagM('context-window', 200000, 'tokens', 'contextPressure', false, 1188),
+  diagM('surface-total-tokens', 164000, 'tokens', 'tokenMeter', true, 1188),
+  diagM('tool-result-tokens', 101680, 'tokens', 'tokenMeter', true, 1188),
+  diagM('source-text-bytes', 18422, 'bytes', 'capture', false, 1188)
+];
+const DIAG_READY_FINDINGS = () => [
+  diagF({ id: 'd06-file-1188', ruleId: 'D06', severity: 'high', kind: 'blocker', sourceKeys: [diagKey(1188, 'user/message')],
+    evidence: [{ code: 'unsupported-media', value: 'file' }, { code: 'migration-blocker', value: true }], actions: ['dismiss'],
+    i18nKey: 'redline.diag.d06.rejectedMedia', text: '（合成夹具）这一条带 file 附件，属于既有迁移拒绝条件；体检只报告阻断，不绕过、不静默丢弃。' }),
+  diagF({ id: 'd01-capacity', ruleId: 'D01', severity: 'notice', kind: 'capacity', sourceKeys: [],
+    evidence: [{ code: 'occupancy-ratio', value: 0.82 }, { code: 'window-tokens', value: 200000 }], actions: ['dismiss'],
+    i18nKey: 'redline.diag.d01.capacity', text: '' }),
+  diagF({ id: 'd02-large-1174', ruleId: 'D02', severity: 'notice', kind: 'large-text', sourceKeys: [diagKey(1174, 'user/message')],
+    evidence: [{ code: 'codepoints', value: 8193 }, { code: 'threshold-codepoints', value: DIAG_LARGE_TEXT }], actions: ['trim', 'keep', 'dismiss'],
+    i18nKey: 'redline.diag.d02.largeText',
+    text: '（合成夹具）一条 8193 个 Unicode 码点的纯文本用户消息。超过 8192 只是"值得看一眼"的提示：它不是 token 数，也不代表这条没用。是否本次不迁移由你逐条决定。' }),
+  diagF({ id: 'd03-dup-inject', ruleId: 'D03', severity: 'notice', kind: 'duplicate',
+    sourceKeys: [diagKey(1102, 'request/injection'), diagKey(1140, 'request/injection')],
+    evidence: [{ code: 'identical-text', value: 2 }, { code: 'producer', value: 'skill:review' }], actions: ['trim', 'keep', 'dismiss'],
+    note: '重复只列身份：不预选保留项，也不提供"一键保留最新 / 全部接受"。',
+    i18nKey: 'redline.diag.d03.duplicate', text: '（合成夹具）两条 inject 的完整正文、角色与 producer 完全相同；报告只列身份，不预选保留项。' }),
+  diagF({ id: 'd04-tool-share', ruleId: 'D04', severity: 'info', kind: 'tool-share', sourceKeys: [],
+    evidence: [{ code: 'tool-share-ratio', value: 0.62 }, { code: 'tool-result-tokens', value: 101680 }], actions: ['dismiss'],
+    i18nKey: 'redline.diag.d04.toolShare', text: '' }),
+  diagF({ id: 'd05-images-1160', ruleId: 'D05', severity: 'notice', kind: 'images', sourceKeys: [diagKey(1160, 'user/message')],
+    evidence: [{ code: 'omitted-image-blocks', value: 2 }], actions: ['keep', 'dismiss'], locatable: false,
+    i18nKey: 'redline.diag.d05.images', text: '（合成夹具）这条消息里有 2 个图片块：当前文字迁移会遗漏它们，且不提供"裁剪图片"这个动作。' })
+];
+const DIAG_FIXTURES = {
+  ready: diagReport({ entries: 12, measurements: DIAG_READY_MEASUREMENTS(), findings: DIAG_READY_FINDINGS(),
+    blockers: [{ code: 'unsupported-media', sourceKeys: [diagKey(1188, 'user/message')] }] }),
+  empty: diagReport({ entries: 0, measurements: [
+    diagM('context-occupancy', null, 'ratio', 'contextPressure', false, 1188),
+    diagM('context-window', null, 'tokens', 'contextPressure', false, 1188)
+  ], findings: [], coverage: diagCoverage({ checkedEvents: 9, uncheckedEvents: 0, textBytesChecked: 0, unknownReasons: [] }) }),
+  error: diagReport({ state: 'error', entries: 0, capturedThroughSeq: null, surfaceFingerprint: '', draftRevision: '', reportRevision: '',
+    coverage: null, measurements: [], findings: [], live: false,
+    error: { code: 'unavailable', message: '这个会话不在当前进程里，读不到稳定的 surface；这次读取没有写入任何东西。' } }),
+  stale: diagReport({ entries: 12, measurements: DIAG_READY_MEASUREMENTS(), findings: DIAG_READY_FINDINGS(),
+    decisions: { revision: 3, stale: true, entries: [
+      { key: diagKey(1174, 'user/message'), action: 'trim', findingId: 'd02-large-1174', ruleId: 'D02', reason: '单条超过 8192 码点，用户接受本次不迁移', decidedAt: '2026-10-17T15:02:11+08:00' },
+      { key: diagKey(1102, 'request/injection'), action: 'keep', findingId: 'd03-dup-inject', ruleId: 'D03', reason: '重复材料仍需迁移', decidedAt: '2026-10-17T15:03:40+08:00' }
+    ] } }),
+  incomplete: diagReport({ entries: 2000, capturedThroughSeq: 2037, coverage: diagCoverage({ checkedEvents: 2000, uncheckedEvents: 37, complete: false, textBytesChecked: DIAG_MAX_TEXT_BYTES, unknownReasons: ['event-limit-exceeded', 'migration-feasibility-unknown'] }),
+    readOnly: true, measurements: DIAG_READY_MEASUREMENTS(), findings: [
+      diagF({ id: 'd02-large-1996', ruleId: 'D02', severity: 'notice', kind: 'large-text', sourceKeys: [diagKey(1996, 'user/message')],
+        evidence: [{ code: 'codepoints', value: 9120 }], actions: ['keep', 'dismiss'], i18nKey: 'redline.diag.d02.largeText',
+        text: '（合成夹具）覆盖不完整时报告只读：这条大块文本**能看不能说"本次不迁移"**，因为还有 37 条根本没检查。' }),
+      diagF({ id: 'd07-incomplete', ruleId: 'D07', severity: 'info', kind: 'unknown', sourceKeys: [],
+        evidence: [{ code: 'unknown-reason', value: 'event-limit-exceeded' }, { code: 'unchecked-events', value: 37 }], actions: ['dismiss'],
+        i18nKey: 'redline.diag.d07.unknown', text: '' })
+    ] }),
+  duplicate: diagReport({ entries: 10, measurements: DIAG_READY_MEASUREMENTS(), findings: [
+    diagF({ id: 'd03-dup-three', ruleId: 'D03', severity: 'notice', kind: 'duplicate',
+      sourceKeys: [diagKey(1102, 'request/injection'), diagKey(1140, 'request/injection'), diagKey(1171, 'request/injection')],
+      evidence: [{ code: 'identical-text', value: 3 }, { code: 'producer', value: 'skill:review' }, { code: 'no-preselect', value: true }],
+      actions: ['trim', 'keep', 'dismiss'], i18nKey: 'redline.diag.d03.duplicate',
+      note: '三条身份全部列出，逐条决定；不预选保留项，也不提供"一键保留最新 / 全部接受"，也不按 hash 自动去重。',
+      text: '（合成夹具）三条 inject 的完整正文逐字相同、producer 可靠识别。报告列全部身份、不预选保留项，也不提供"一键保留最新 / 全部接受"。' })
+  ] }),
+  trim: diagReport({ entries: 14, measurements: DIAG_READY_MEASUREMENTS(), findings: [
+    diagF({ id: 'd02-large-1174', ruleId: 'D02', severity: 'notice', kind: 'large-text', sourceKeys: [diagKey(1174, 'user/message')],
+      evidence: [{ code: 'codepoints', value: 8193 }], actions: ['trim', 'keep', 'dismiss'], i18nKey: 'redline.diag.d02.largeText',
+      text: '（合成夹具）这一条已被接受"本次不迁移"，当前指纹未变，所以决定仍然生效。' }),
+    diagF({ id: 'd02-large-1150', ruleId: 'D02', severity: 'notice', kind: 'large-text', sourceKeys: [diagKey(1150, 'user/message')],
+      evidence: [{ code: 'codepoints', value: 8801 }], actions: ['trim', 'keep', 'dismiss'], i18nKey: 'redline.diag.d02.largeText',
+      text: '（合成夹具）这一条也接受了裁剪，但**它同时有人工编辑正文** —— 人工编辑优先，所以这条裁剪不生效、也不计入裁剪数。' })
+  ], decisions: { revision: 2, stale: false, entries: [
+    { key: diagKey(1174, 'user/message'), action: 'trim', findingId: 'd02-large-1174', ruleId: 'D02', reason: '单条超过 8192 码点，用户接受本次不迁移', decidedAt: '2026-10-17T15:02:11+08:00' },
+    { key: diagKey(1150, 'user/message'), action: 'trim', findingId: 'd02-large-1150', ruleId: 'D02', reason: '单条超过 8192 码点，用户接受本次不迁移', decidedAt: '2026-10-17T15:06:02+08:00' }
+  ] }, editedKeys: [diagKey(1150, 'user/message')] }),
+  many: diagReport({ entries: 40, measurements: DIAG_READY_MEASUREMENTS(),
+    findings: Array.from({ length: 24 }, (_, i) => diagF({
+      id: `d06-many-${i + 1}`, ruleId: 'D06', severity: i < 4 ? 'high' : (i < 14 ? 'notice' : 'info'), kind: 'blocker',
+      sourceKeys: [diagKey(1000 + i, 'user/message')], evidence: [{ code: 'unsupported-media', value: 'attachment' }], actions: ['dismiss'],
+      i18nKey: 'redline.diag.d06.rejectedMedia', text: `（合成夹具）第 ${i + 1} 组阻断，用来验证首屏最多 20 组 + 显示更多。`
+    })) })
+};
+function diagFixture() { return DIAG_FIXTURES[S.diag.fixture] || DIAG_FIXTURES.ready; }
+/** 从夹具的决定条目里取本地决定（demo 只在内存里演示；真实现写插件本地 JSON）。 */
+function seedDiagDecisions(rep) {
+  const out = {};
+  for (const entry of ((rep.decisions || {}).entries || [])) out[entry.key] = entry.action;
+  return out;
+}
+function setDiagFixture(name) {
+  if (!DIAG_FIXTURES[name]) name = 'ready';
+  S.diag.fixture = name; S.diag.more = false; S.diag.expanded = {}; S.diag.located = null;
+  S.diag.decisions = seedDiagDecisions(DIAG_FIXTURES[name]); S.diag.seededFor = name;
+  render();
+}
+/** 一条测量怎么显示：未知就是"未知"，估算要带 ≈，比例不做跨口径相除。 */
+function diagValueHtml(m) {
+  if (m.value === null || m.value === undefined) return '未知';
+  if (m.unit === 'ratio') return `${Math.round(m.value * 100)}%${m.estimated ? ' ≈' : ''}`;
+  if (m.unit === 'tokens') return `${fmt(m.value)} tokens${m.estimated ? ' ≈' : ''}`;
+  if (m.unit === 'bytes') return `${fmt(m.value)} B`;
+  return `${m.value} 码点`;
+}
+/** 默认方案计数：被人工编辑覆盖的 trim 不计入生效裁剪（`docs/19` §6.4）。 */
+function diagCountsOf(rep, decisions) {
+  let trimmed = 0, kept = 0, dismissed = 0, overridden = 0;
+  for (const [key, action] of Object.entries(decisions)) {
+    if (action === 'trim') { if ((rep.editedKeys || []).includes(key)) overridden += 1; else trimmed += 1; }
+    else if (action === 'keep') kept += 1;
+    else if (action === 'dismiss') dismissed += 1;
+  }
+  const deleted = Object.keys(S.excluded || {}).length;
+  return { trimmed, kept, dismissed, overridden, deleted, carried: Math.max(0, rep.counts.entries - deleted - trimmed) };
+}
+/**
+ * 逐项决定的三个按钮。
+ * ⚠️ 文案在**源码里逐字写死**，不拼串：check-static 的「界面动作白名单」是逐条扫
+ * `<button …>文案</button>` 的，动态拼出来的按钮会绕过人审（这正是那条门禁存在的意义）。
+ */
+function diagActionHtml(action, key, dec) {
+  if (action === 'trim') {
+    return `<button class="btn sm dopt" aria-pressed="${dec === 'trim'}" data-act="diagDecide" data-key="${esc(key)}" data-decision="trim" data-explain="diag.trim">本次不迁移</button>`;
+  }
+  if (action === 'keep') {
+    return `<button class="btn sm dopt" aria-pressed="${dec === 'keep'}" data-act="diagDecide" data-key="${esc(key)}" data-decision="keep" data-explain="diag.keep">保留，不采纳</button>`;
+  }
+  return `<button class="btn sm dopt" aria-pressed="${dec === 'dismiss'}" data-act="diagDecide" data-key="${esc(key)}" data-decision="dismiss" data-explain="diag.dismiss">忽略</button>`;
+}
+function diagFindingHtml(f, decisions, rep) {
+  const key = diagDecisionKeyOf(f);
+  const dec = decisions[key];
+  const open = !!S.diag.expanded[key];
+  const overridden = dec === 'trim' && (rep.editedKeys || []).includes(key);
+  const decidable = !rep.readOnly && !rep.decisions.stale && !rep.turnOpen && rep.live && rep.state !== 'error';
+  const blockedWhy = rep.decisions.stale ? '报告已过期：重新检查后再决定。'
+    : (rep.coverage && !rep.coverage.complete) ? '覆盖不完整：这个报告只读，不能接受新的裁剪决定。'
+      : rep.turnOpen ? '当前轮次还没结束：先等它闭合。'
+        : !rep.live ? '会话不在本进程：只能查看。' : '';
+  const acts = [];
+  if (decidable) {
+    for (const a of f.actions) acts.push(diagActionHtml(a, key, dec));
+    if (dec) acts.push(`<button class="btn sm" data-act="diagUndo" data-key="${esc(key)}" data-explain="diag.undo">撤销</button>`);
+  } else if (blockedWhy) acts.push(`<span class="cap">${esc(blockedWhy)}</span>`);
+  return `
+  <div class="diagfind">
+    <div class="diaghead">
+      <span class="drule">${f.ruleId}</span>
+      <span class="dsev" data-sev="${f.severity}">${DIAG_SEV_LABEL[f.severity]}</span>
+      <span class="dkind">${esc(DIAG_KIND_LABEL[f.kind] || f.kind)}</span>
+      ${dec ? `<span class="ddec" data-dec="${dec}">${DIAG_DECISION_LABEL[dec]}</span>` : ''}
+      ${overridden ? '<span class="ddec" data-dec="overridden">裁剪被人工编辑覆盖</span>' : ''}
+    </div>
+    <ul class="devid">${f.evidence.map((e) => `<li><code>${esc(e.code)}</code>${e.value === undefined ? '' : ` = ${esc(String(e.value))}`}</li>`).join('')}</ul>
+    ${f.note ? `<p class="cap">${esc(f.note)}</p>` : ''}
+    <div class="dsrc">${f.sourceKeys.length ? f.sourceKeys.map((k) => `<code>${esc(k)}</code>`).join('') : '<span class="cap">全局发现（没有条目身份）</span>'}</div>
+    ${f.text ? `<div class="dsrc">
+      ${f.locatable === false ? '<span class="dlocmiss">定位不可用（已被遮蔽或超出保留范围）：可按身份读全文</span>' : `<button class="btn sm" data-act="diagLocate" data-key="${esc(key)}" data-explain="diag.locate">定位</button>`}
+      ${open ? `<button class="btn sm" data-act="diagExpand" data-key="${esc(key)}" data-explain="diag.expand">收起全文</button>`
+    : `<button class="btn sm" data-act="diagExpand" data-key="${esc(key)}" data-explain="diag.expand">查看全文</button>`}
+    </div>` : ''}
+    ${open ? `<pre class="dbody">${esc(f.text || '')}</pre>` : ''}
+    <div class="dacts">${acts.join('')}</div>
+  </div>`;
+}
+function renderDiagnostics() {
+  const rep = diagFixture();
+  /* 夹具切换后重新播种本地决定（真实现里决定来自插件本地 JSON）。 */
+  if (S.diag.seededFor !== S.diag.fixture) { S.diag.decisions = seedDiagDecisions(rep); S.diag.seededFor = S.diag.fixture; S.diag.more = false; S.diag.expanded = {}; }
+  const decisions = S.diag.decisions;
+  const counts = diagCountsOf(rep, decisions);
+  const all = diagSortedFindings(rep.findings);
+  const shown = S.diag.more ? all : all.slice(0, 20);
+  const hidden = Math.max(0, all.length - shown.length);
+  const cov = rep.coverage;
+  const scope = [
+    `检查范围：seq ≤ ${rep.capturedThroughSeq === null ? '未知' : rep.capturedThroughSeq}`,
+    cov ? `已检查 ${cov.checkedEvents} 条${cov.uncheckedEvents ? ` · 未检查 ${cov.uncheckedEvents} 条` : ''}` : '覆盖：未知',
+    cov ? (cov.complete ? '覆盖完整' : '覆盖不完整（报告只读）') : ''
+  ].filter(Boolean);
+  const reasons = (cov ? cov.unknownReasons : []).map((r) => DIAG_UNKNOWN_LABEL[r] || r);
+  $('cardDiagnostics').innerHTML = `
+    <div class="card-title">上下文体检 <span class="hint">只读检查 · 规则 ${DIAG_RULES}${rep.reportRevision ? ` · 报告 ${esc(rep.reportRevision)}` : ' · 报告未知'}</span>
+      <span class="bmeta">发现 ${rep.findings.length} 组 · 阻断 ${rep.counts.blockers}</span></div>
+
+    <div class="diagtop">
+      <span class="pickwrap" data-explain="diag.fixture"><select id="diagFixture" aria-label="体检夹具（合成数据，不是真实会话）">
+        ${Object.keys(DIAG_FIXTURES).map((k) => `<option value="${k}"${k === S.diag.fixture ? ' selected' : ''}>${DIAG_STATE_LABEL[k] || k}</option>`).join('')}
+      </select></span>
+      <span class="cap">合成会话夹具：不读真实会话、不写任何文件、不创建会话</span>
+      <button class="btn sm" data-act="diagRun" data-explain="diag.run">运行体检</button>
+    </div>
+
+    <div class="diagstate">${scope.map((s) => `<span>${esc(s)}</span>`).join('')}${reasons.map((r) => `<span class="dunknown">未知：${esc(r)}</span>`).join('')}</div>
+
+    ${rep.state === 'error' ? `<div class="derror"><b>读取失败</b> <code>${esc(rep.error.code)}</code> · ${esc(rep.error.message)}</div>
+      <div class="dacts"><button class="btn sm" data-act="diagRun" data-explain="diag.run">重试</button></div>` : ''}
+    ${cov && !cov.complete ? `<div class="dwarn">覆盖不完整：报告只读，不能接受新的裁剪决定（现有编辑 / 删除不受影响）。未检查 ${cov.uncheckedEvents} 条。</div>` : ''}
+    ${rep.decisions.stale ? '<div class="dwarn">这些决定已过期：来源 / 草稿 / 规则版本变了，它们不生效。要再用请重新检查（这里没有"沿用旧报告"这个按钮）。</div>' : ''}
+    ${rep.state === 'ready' && rep.findings.length === 0 ? '<div class="diagstate"><span>在已检查范围内未发现这些结构性信号。</span><span class="dunknown">未知：读不到的值显示未知，不是 0，也不等于健康。</span></div>' : ''}
+
+    ${rep.measurements.length ? `<div class="diagmeas">${rep.measurements.map((m) => `<span class="diagm"><b>${esc(DIAG_MEASURE_LABEL[m.id] || m.id)}</b>${esc(diagValueHtml(m))}${m.estimated ? '<i>≈ 估算</i>' : ''}</span>`).join('')}</div>
+      <p class="cap">口径不同的测量不互相相除；≈ 是估算，不是承诺。当前占用只是容量提醒，不是健康分。</p>` : ''}
+
+    <div class="diaglist">${shown.map((f) => diagFindingHtml(f, decisions, rep)).join('')}</div>
+    ${hidden > 0 ? `<div class="diagmore"><span class="cap">首屏最多 20 组，还有 ${hidden} 组未显示</span><button class="btn sm" data-act="diagMore" data-explain="diag.more">显示更多</button></div>` : ''}
+    ${S.diag.more && rep.findings.length > 20 ? '<div class="diagmore"><span class="cap">已显示全部 ' + rep.findings.length + ' 组</span><button class="btn sm" data-act="diagLess" data-explain="diag.less">收起到前 20 组</button></div>' : ''}
+
+    <div class="dcounts">默认方案：携带 ${counts.carried} · 已删除 ${counts.deleted} · 生效裁剪 ${counts.trimmed} · 明确保留 ${counts.kept}${counts.overridden ? ` · 被人工编辑覆盖的裁剪 ${counts.overridden}（不计入裁剪数）` : ''}</div>
+    <p class="cap">体检只读：不写会话日志、不改普通草稿；只有你明确点「本次不迁移 / 保留，不采纳 / 忽略」才会保存插件本地的决定。未接受的建议不改变投递，最终确认的全文仍是唯一投递权威。没有健康分，也不承诺账单节省：8192 是纯文本码点提示，不是 token，也不是"没用"的判决。</p>
+  `;
+  const host = $('cardDiagnostics');
+  const sel = host.querySelector('#diagFixture');
+  if (sel) sel.onchange = () => setDiagFixture(sel.value);
+  host.querySelectorAll('[data-act]').forEach((b) => { b.onclick = (e) => { e.preventDefault(); diagAct(b); }; });
+  wireHelpButtons();
+}
+/** 落一条本地决定（幂等：同 key 同状态不产生新版本，也不改变投递）。 */
+function applyDiagDecision(key, action) {
+  if (S.diag.decisions[key] === action) { toast('同一条决定重复提交不会产生新版本（幂等），投递也不变'); render(); return; }
+  S.diag.decisions[key] = action;
+  S.diag.writeCount += 1;
+  toast(action === 'trim' ? '已记下：本次不迁移（只写插件本地；人工编辑优先）'
+    : action === 'keep' ? '已记下：保留，不采纳这条建议（不改投递，撤销不碰普通草稿）'
+      : '已忽略这条发现（只影响展示，不会变成"保留"）');
+  render();
+}
+function diagAct(btn) {
+  const act = btn.dataset.act, rep = diagFixture();
+  if (act === 'diagRun') {
+    S.diag.runs += 1;
+    const target = rep.state === 'error' ? 'ready' : S.diag.fixture;
+    if (target !== S.diag.fixture) setDiagFixture(target);
+    else { S.diag.located = null; render(); }
+    toast(S.diag.runs > 1 ? '又重新检查了一次：同一会话 / 版本只合并读取，不重复保存决定' : '体检完成（只读）：没有写入任何会话内容');
+    return;
+  }
+  if (act === 'diagMore') { S.diag.more = true; render(); return; }
+  if (act === 'diagLess') { S.diag.more = false; render(); return; }
+  if (act === 'diagDecide') {
+    const key = btn.dataset.key, action = btn.dataset.decision;
+    const decidable = !rep.readOnly && !rep.decisions.stale && !rep.turnOpen && rep.live && rep.state !== 'error';
+    if (!decidable) { toast('这份报告只读：覆盖不完整 / 已过期 / 轮次未闭合，不能接受新的裁剪决定'); return; }
+    /* ⚠️「本次不迁移」必须**先展示具体 sourceKey + 完整正文 + 只影响迁移副本的说明**，再由人确认保存；
+     * 它不是"确认创建会话"（`docs/19` §7）。所以这里走一个小确认框，而不是直接落决定。 */
+    if (action === 'trim') {
+      const finding = rep.findings.find((x) => diagDecisionKeyOf(x) === key);
+      confirmModal({
+        title: '本次不迁移这一条？',
+        warn: '只影响这次迁移副本：不创建会话、不改来源会话日志。人工编辑的优先级高于裁剪。',
+        rows: [
+          ['① 只影响迁移副本', '这条的正文不会进入新会话；来源日志保持 append-only。'],
+          ['② 具体来源身份', key],
+          ['③ 完整正文（确认前先核对）', (finding && finding.text) || '（这条没有可展开的正文）']
+        ],
+        needReason: false, okText: '记下这个决定',
+        onOk: () => applyDiagDecision(key, 'trim')
+      });
+      return;
+    }
+    applyDiagDecision(key, action);
+    return;
+  }
+  if (act === 'diagUndo') {
+    const key = btn.dataset.key;
+    if (S.diag.decisions[key] === undefined) toast('这条本来就是未处理');
+    else { delete S.diag.decisions[key]; S.diag.writeCount += 1; }
+    render();
+    return;
+  }
+  if (act === 'diagLocate') { S.diag.located = btn.dataset.key; toast('已定位（只做视图定位，不写任何东西）'); render(); return; }
+  if (act === 'diagExpand') { const k = btn.dataset.key; S.diag.expanded[k] = !S.diag.expanded[k]; render(); return; }
+}
+
 /* ------------------------------------------------------------------ 8. 动作 */
 function rowAct(btn) {
   const act = btn.dataset.act;
@@ -2418,6 +2831,7 @@ function render() {
   renderSwitches(); renderNotice();
   renderStats(); renderTrend(); renderEvents();
   renderBrowser();
+  renderDiagnostics();   // 体检卡：浏览器与承载会话卡之间（`docs/19` §7）
   /* 草稿两步已删除（用户 2026-10-02）：不再有「还有 N 条未生效 / 逐条应用 / 放弃未应用的改动」横幅。 */
   renderOrch(); applyExplain(); renderSelfcheck();   // ⚠️ 必须最后跑：上面那些 render* 会把 HTML 重写一遍
 }

@@ -46,6 +46,7 @@
 - **普通新会话。** 在当前工作区创建零历史 root session，不继承 fork 历史。
 - **自动回程。** 只取与固定 prompt request ID 绑定的结果，原样送回来源会话。
 - **可恢复。** 固定 ID、持久台账、精确正文匹配、flush、冷读和三态恢复共同防止重复或猜测。
+- **只读上下文体检。** 一张确定性体检卡标出容量压力、大块纯文本、完全重复的注入材料、当前工具结果占比、遗漏的图片块和迁移阻断 —— 每条都给证据与完整来源身份，自己绝不裁剪任何内容。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/idoall/dsh-context-redline/main/assets/carrier-confirm.png" width="100%" alt="开启普通新会话确认框：任务、模型和推理等级、最终发送全文">
@@ -95,14 +96,15 @@ dsh plugin --profile web remove dsh-context-redline
 
 1. 打开已有消息的会话，进入「上下文批改」。
 2. 可选：逐条编辑或删除；保存只写本地。
-3. 点击「开启普通新会话」。
-4. 不确定填什么时，先执行 `context-redline-handoff` 技能；它会推荐迁移还是新建带规则对话，强制拆出任务清单并为每个任务派子会话，判断是否需要做有头 UAT，并给出对应字段。锚定会话的标题直接用目标，不再加“新对话”前缀。
-5. 迁移流程里填写任务；可选填写一小段锚点（关键词或硬约束）并选择「放在首条消息」或「每轮运行时规则」，再在「最终发送全文」中完成最后修改。
-6. 选择模型；推理等级可保持「使用模型默认值」。在锚定会话中可选开启 **督导运行**：粘贴四列任务表与探针命令；勾选后「对话执行模型」会移进选项区并排在「执行回退模型」之前（未勾选时仍在下方运行配置里），再按需另选独立评估模型、执行/评估回退模型，决定是否启用视觉取证（勾了要选多模态 witness）、严格模式或独立 worktree（在当前工作区的 `.guard/worktrees/<runId>` 建隔离检出、分支 `guard/<runId>`，该目录本地忽略不入提交，且**不注册新的 DSH 工作区**——新会话仍归当前工作区，只有运行目录切到隔离检出）。**检测到 git 仓库时会默认勾选独立 worktree**（可取消）；在默认分支上取消会给出「提交会落在 `main`」的警告。
-7. 确认创建；在左侧打开新会话。
-8. 迁移流程里，新会话结束后结果会自动回到来源会话。
+3. 可选：点「运行体检」。只读卡片列出当前上下文里值得注意的结构性事实；你逐条决定：**本次不迁移**、**保留，不采纳建议**、**忽略这条发现**，或之后撤销。
+4. 点击「开启普通新会话」。
+5. 不确定填什么时，先执行 `context-redline-handoff` 技能；它会推荐迁移还是新建带规则对话，强制拆出任务清单并为每个任务派子会话，判断是否需要做有头 UAT，并给出对应字段。锚定会话的标题直接用目标，不再加“新对话”前缀。
+6. 迁移流程里填写任务；可选填写一小段锚点（关键词或硬约束）并选择「放在首条消息」或「每轮运行时规则」，再在「最终发送全文」中完成最后修改。
+7. 选择模型；推理等级可保持「使用模型默认值」。在锚定会话中可选开启 **督导运行**：粘贴四列任务表与探针命令；勾选后「对话执行模型」会移进选项区并排在「执行回退模型」之前（未勾选时仍在下方运行配置里），再按需另选独立评估模型、执行/评估回退模型，决定是否启用视觉取证（勾了要选多模态 witness）、严格模式或独立 worktree（在当前工作区的 `.guard/worktrees/<runId>` 建隔离检出、分支 `guard/<runId>`，该目录本地忽略不入提交，且**不注册新的 DSH 工作区**——新会话仍归当前工作区，只有运行目录切到隔离检出）。**检测到 git 仓库时会默认勾选独立 worktree**（可取消）；在默认分支上取消会给出「提交会落在 `main`」的警告。
+8. 确认创建；在左侧打开新会话。
+9. 迁移流程里，新会话结束后结果会自动回到来源会话。
 
-详见[用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)。
+体检的规则、状态与逐条决定详见[用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)。
 
 ## 图片和附件
 
@@ -120,6 +122,14 @@ dsh plugin --profile web remove dsh-context-redline
 - 督导运行的「严格模式」是**默认关闭**的：只有勾选并确认后才会拒绝 scope 外写入与 shell 工具；不勾选时它只记录，行为等同观察模式。
 - 插件保证自身锁内幂等与可恢复，不宣称平台天然 exactly-once。
 
+上下文体检的边界：
+
+- 体检读取零副作用：不写会话日志、不改普通草稿、不创建会话、不调用模型或外部判官，也不注册任何模型工具；没有自动裁剪。
+- 只有人明确的 trim / keep / dismiss 选择才会落成插件本地决定；未接受的建议不改变投递，**忽略**只隐藏一条发现。
+- 最终确认的全文仍是唯一投递权威。
+- 8192 是纯文本码点提示（不是 token，也不是"没用"的判决）；D01 的 80% / 95% 只是容量提醒；未知不是 0。
+- 没有健康评分，也不对账单节省作任何承诺；条目按事实报告，不作品质判决。
+
 ## 开发
 
 ```sh
@@ -136,12 +146,18 @@ pnpm pack --dry-run
 
 ## 文档
 
+**已实现**（未发布的 `0.1.0`）：只读的「上下文体检 V1」卡，位于上下文浏览器与承载会话卡之间。逐条决定只保存在插件本地，未接受的建议不改变投递。
+
+**尚未实现**（范围外）：AI 重建、语义去重、历史检索、自动裁剪，以及任何面向模型的体检工具。
+
 - [用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)
 - [上下文迁移合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/13-context-migration.md)
 - [系统提示词与注入边界](https://github.com/idoall/dsh-context-redline/blob/main/docs/14-system-prompt-and-injection.md)
 - [承载会话生命周期](https://github.com/idoall/dsh-context-redline/blob/main/docs/15-carrier-lifecycle.md)
 - [督导运行设计](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
 - [问题档案：跨版本缺陷与防回归](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
+- [上下文体检 V1 合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
+- [上下文体检 V1 执行清单与交接](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)
 - [上游来源与修改记录](https://github.com/idoall/dsh-context-redline/blob/main/UPSTREAM.md)
 
 ## 许可

@@ -35,6 +35,12 @@ export interface CarrierExecutionInput {
   /** Opt-in runtime rule: provided to every model request instead of the first message. */
   readonly runtimeAnchor?: string
   readonly runtimeAnchorFingerprint?: string
+  /**
+   * 本次授权所审的**体检决定**版本（`docs/19` §6.4）。
+   * ⚠️ 可选：没有这项功能之前落盘的旧 ledger 不带这个字段，必须原样可读、原样恢复。
+   * 恢复只重放这份 `executionInput`，**绝不重跑诊断**。
+   */
+  readonly diagnosticRevision?: string
   readonly attachments: readonly { readonly id: string; readonly fingerprint: string }[]
 }
 
@@ -58,6 +64,8 @@ export interface CarrierPreviewInput {
   readonly returnRequestId: string
   readonly previewExecutionInput?: CarrierExecutionInput
   readonly previewDraftRevision?: string
+  /** 预览时所审的体检决定版本；无有效决定时为 `''`。 */
+  readonly previewDiagnosticRevision?: string
 }
 
 export interface CarrierOperation extends CarrierPreviewInput {
@@ -258,6 +266,9 @@ function validExecutionInput(value: unknown, configFingerprint?: unknown): value
   if (input === null || !validConfig(input.confirmedConfig) || !isString(input.deliveryContent) || !isString(input.contentFingerprint)
     || !isString(input.workspaceId) || !Array.isArray(input.attachments) || input.attachments.length !== 0) return false
   if (input.contentFingerprint !== carrierContentFingerprint(input.deliveryContent)) return false
+  // 体检决定版本是**可选**字段：旧 ledger 没有它，必须继续可读；有它时必须是字符串。
+  // ⚠️ 空串是合法值（"本次预览没有任何有效决定"），所以这里不能用 `isString`（它拒绝空串）。
+  if (input.diagnosticRevision !== undefined && typeof input.diagnosticRevision !== 'string') return false
   if (input.returnConfig !== undefined && (!validConfig(input.returnConfig)
     || input.returnConfigFingerprint !== carrierConfigFingerprint(input.returnConfig))) return false
   if (input.runtimeAnchor !== undefined

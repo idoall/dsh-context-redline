@@ -66,6 +66,22 @@ export const REDLINE_ERROR = {
   internal: 'redline/internal',
   /** CLIENT-SIDE: the call never produced a valid answer (offline, HTTP error, bad body). */
   transport: 'redline/transport',
+  /**
+   * 上下文体检（`docs/19` §6.3）的六个稳定码。它们必须彼此可分，因为界面要说清
+   * "没有这项能力" / "来源变了" / "有人先写了" / "这次检查不完整" / "文件坏了" / "目标不是有效的 finding"。
+   */
+  /** This build/runtime cannot produce a diagnostic report at all (no query service, no live session). */
+  diagnosticUnavailable: 'redline/diagnostic-unavailable',
+  /** The captured surface or the local drafts moved; the reviewed report no longer describes the present. */
+  diagnosticChanged: 'redline/diagnostic-changed',
+  /** A concurrent decision landed first: the caller's expected revision is not current. */
+  diagnosticConflict: 'redline/diagnostic-conflict',
+  /** Coverage hit the fixed production limit, or identity/coverage could not be verified. No new trim is accepted. */
+  diagnosticIncomplete: 'redline/diagnostic-incomplete',
+  /** The decision file is unreadable, has an unknown schema/rules version, or failed identity re-proof. */
+  diagnosticCorrupt: 'redline/diagnostic-corrupt',
+  /** The submitted target is not a decidable finding in this exact report (forged/foreign/stale target). */
+  invalidTarget: 'redline/invalid-target',
 } as const
 
 export type RedlineErrorCode = (typeof REDLINE_ERROR)[keyof typeof REDLINE_ERROR]
@@ -101,6 +117,12 @@ export const REDLINE_ERROR_MESSAGE: Readonly<Record<RedlineErrorCode, string>> =
   [REDLINE_ERROR.unsupportedType]: 'this event type has no rewrite path',
   [REDLINE_ERROR.internal]: 'the op handler failed',
   [REDLINE_ERROR.transport]: 'the request did not reach the host',
+  [REDLINE_ERROR.diagnosticUnavailable]: 'this runtime cannot run a context diagnostic',
+  [REDLINE_ERROR.diagnosticChanged]: 'the source surface or the local drafts changed since this report',
+  [REDLINE_ERROR.diagnosticConflict]: 'another diagnostic decision landed first',
+  [REDLINE_ERROR.diagnosticIncomplete]: 'this diagnostic report is incomplete, so no new trim can be accepted',
+  [REDLINE_ERROR.diagnosticCorrupt]: 'the diagnostic decision file is not readable',
+  [REDLINE_ERROR.invalidTarget]: 'that target is not a decidable finding in this report',
 }
 
 /** Whether `code` is one of ours (used by the client to pick the R4.7 wording). */

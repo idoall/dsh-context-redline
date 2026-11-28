@@ -10,8 +10,14 @@ const required = [
   'AGENTS.md', 'README.md', 'README.zh.md', 'CHANGELOG.md', 'NOTICE', 'UPSTREAM.md',
   'docs/12-user-guide.md', 'docs/13-context-migration.md',
   'docs/14-system-prompt-and-injection.md', 'docs/15-carrier-lifecycle.md',
+  // Observe-only goal guard (0.9.0): restored when the diagnostics line merged.
+  'docs/16-goal-guard.md',
+  // Goal supervisor design (0.10).
+  'docs/17-goal-supervisor-design.md',
   // Cross-version defect register: reference material, not a product contract.
   'docs/18-problem-register.md',
+  // Context diagnostics V1: frozen contract + execution checklist.
+  'docs/19-context-diagnostics-v1.md', 'docs/20-context-diagnostics-execution.md',
 ]
 const removedHistory = [
   'docs/00-scope.md', 'docs/01-platform-facts.md', 'docs/02-architecture.md', 'docs/03-ui-spec.md',

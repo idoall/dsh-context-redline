@@ -7,6 +7,7 @@
 
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactElement } from 'react'
 import type { ContextEventRecord, RequestRecord, SurfaceNode } from '../../shared/types'
+import type { DiagnosticSourceKey } from '../../shared/redline-diagnostics'
 import { briefNodes, briefOf } from '../brief'
 import type { ContextViewProps } from '../services'
 import { conversationNodesOf, headersOf, imageLoaderOf, openSessionVia, projectionOf, unsupportedOf } from '../services'
@@ -17,6 +18,7 @@ import { makeDetailNote } from './detailNote'
 import type { ContextSettings } from '../settings'
 import type { ViewKit } from '../viewkit'
 import { makeContextBrowser } from './browser'
+import { makeDiagnosticsCard } from './diagnostics'
 import { useRedlineDrafts } from '../redlineDrafts'
 import { readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor, switchSupervisor } from '../redlineChannel'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
@@ -58,6 +60,8 @@ export function makeContextView(
   const UpgradeGate = makeUpgradeGate(kit)
   const DetailNote = makeDetailNote(kit)
   const ContextBrowser = makeContextBrowser(kit, StackedBar, settings)
+  // 「上下文体检」卡（docs/19 §7）：只读报告 + 逐项本地决定，夹在浏览器与承载会话卡之间。
+  const DiagnosticsCard = makeDiagnosticsCard(kit)
   const ErrorBoundary = makeErrorBoundary(t)
 
   // The body renders under the error boundary: a corrupt projection value (past the timelineOf shape guard) degrades to a styled error
@@ -766,6 +770,26 @@ export function makeContextView(
       setNodeFocus({ step, seq: node.seq, cat: node.cat })
     }, [activeReq, activeIdx, displayRequests])
 
+    // 体检卡的「定位」：把一条来源身份在上下文浏览器里展开（复用上面的 nodeFocus 桥）。
+    // 只有这一条**真的**落在某个已服务表面里才返回 true；否则返回 false，让卡片如实解释
+    // （保留范围外/已被替换）并回退到"按身份读全文"，绝不把失败写成已定位。
+    const locateDiagnosticSource = useCallback((sourceKey: DiagnosticSourceKey): boolean => {
+      if (data === null || sourceKey.kind !== 'event') return false
+      const node = briefList.find(candidate => candidate.seq === sourceKey.seq)
+      if (node === undefined) return false
+      for (const request of [...displayRequests].reverse()) {
+        if (assemble(data, headers, request.seq).nodes.some(candidate => candidate.seq === sourceKey.seq)) {
+          setNodeFocus({ step: request.seq, seq: sourceKey.seq, cat: node.cat })
+          return true
+        }
+      }
+      if (assemble(data, headers, null).nodes.some(candidate => candidate.seq === sourceKey.seq)) {
+        setNodeFocus({ step: 'live', seq: sourceKey.seq, cat: node.cat })
+        return true
+      }
+      return false
+    }, [briefList, data, displayRequests, headers])
+
     // Hooks must remain above the loading return: one mounted view may move from undefined projection to ready data.
     const redline = useRedlineDrafts(typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined)
     const children = useChildSessions(
@@ -977,6 +1001,13 @@ export function makeContextView(
 
           <div className="redline-masonry-col">
             {browserCard}
+            {/* 「上下文体检」卡（`docs/19` §7）：在当前上下文浏览器**下**、承载会话卡**上**。
+                只读报告 + 逐项本地决定；定位复用上面的 nodeFocus 桥，写走现有 channel。 */}
+            <DiagnosticsCard
+              sessionId={sessionId}
+              drafts={redline.table}
+              onLocate={locateDiagnosticSource}
+            />
             {/* 第 5 张卡（`docs/10` M3-16/17，随 M5 落地）：子会话索引 + 开子会话。
                 它是**本面板唯一会写会话的入口**，所以按钮的门禁与 `保存` 完全一致（`live` / `turnOpen`）。 */}
             <ChildCard

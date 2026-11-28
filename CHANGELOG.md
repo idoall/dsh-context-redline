@@ -13,6 +13,12 @@
 - **可见进度**：Context 页新增督导卡（进度 / 当前任务 / 阻塞原因 / 挂载失败 / 镜像 issue），回退为两段确认，切换会话复位。
 - **可选**：独立 worktree、`gh`/`glab` 镜像、每 N 个任务一次的里程碑三审。
 
+### 合并 / Merged
+
+- **上下文体检 V1 进入 dev**（cherry-pick `a4b4442`，跳过已在 dev 落地的 `0a6065f`）：只读体检卡、逐条本地决定（trim/keep/dismiss/undo）、`diagnostic.*` RPC、决定与 manifest/carrier 的绑定（`diagnosticRevision`）。与 dev 的运行时锚点、督导运行按并集合并：`redline-channel` 的 plan 同锁内同时携带 `runtimeAnchor*` 与 `diagnosticRevision`，`carrier` 的确认 token 同时绑定锚点指纹与决定版本。
+- **文档重编号**：体检合同 `docs/16-context-diagnostics-v1.md` → `docs/19`，执行清单 `docs/17-context-diagnostics-execution.md` → `docs/20`；`docs/16` 留给 observe-only 守卫，并从 `release/0.9.0` 恢复 `docs/16-goal-guard.md`（`AGENTS.md` 一直在引用它，但 0.10 重构时误删）。
+- 体检卡补上缺失的 `.redline-diag-empty` 空状态样式，CSS 闭包门禁恢复全绿。
+
 ### 修复 / Fixed
 
 - **判官证据可见性**：在 scope 内的 diff 改为按文件切分、分池（tracked 70%／untracked 30%，空池回收）、按「验收点名的文件」优先排序，每文件 floor 800 B／cap 6000 B、总预算 12,000 B；候选新增 `diff_stat`（完整改动形状）与 `diff_omitted`／`diff_truncated`，让判官能区分「没改」与「没展示」。此前一份 10,488 B 的 README diff 吃光了 4000 B 预算，`config.rs` 的 diff 六次都没送到判官眼前。
@@ -394,6 +400,8 @@ This compatibility-only patch excludes unaccepted context diagnostics, carrier-s
 - 可直接编辑最终发送全文，并选择新会话模型与推理等级。
 - 固定 ID 持久台账、精确字节校验、崩溃恢复和自动原样回程。
 - 混合文字 / 图片消息迁移文字并明确报告遗漏图片。
+- **上下文体检 V1（本次已实现，随本版本发布）**：在上下文浏览器与承载会话卡之间新增一张「上下文体检」卡，按固定规则 D01–D07 做确定性只读检查（容量提醒、大块纯文本、完全重复的注入材料、当前工具结果占比、图片遗漏、迁移阻断、未知 / 未覆盖），每条发现给出证据、完整来源身份与定位 / 按身份读全文入口。
+- 体检决定是**用户逐条明确操作**的插件本地决定：`本次不迁移`（trim，先二次确认精确 sourceKey 与完整正文）、`保留，不采纳建议`（keep）、`忽略这条发现`（dismiss）、撤销单条、清除该会话全部体检决定。
 
 ### 安全与恢复 / Safety and recovery
 
@@ -402,12 +410,18 @@ This compatibility-only patch excludes unaccepted context diagnostics, carrier-s
 - 同一 request ID 必须匹配精确正文，并在 flush 后由冷日志证明持久化。
 - unknown 状态不重发；损坏台账、配置或回程指纹会停止执行。
 - 新会话配置与来源会话回程恢复配置分开冻结。
+- 体检读取**零副作用**：不写会话日志、不改普通草稿、不创建会话、不调用模型 / embedding / 外部判官，也不注册任何模型工具；只有人明确的 trim / keep / dismiss 才落成插件本地决定。
+- 未接受的建议**不改变投递**；`忽略` 只隐藏发现，既不是保留也不进 delivery；最终确认的全文仍是唯一投递权威。
+- 覆盖不完整或决定过期时报告只读：不能接受新的「本次不迁移」，界面写明理由，且没有「沿用旧报告」按钮。
+- 体检报告不含健康评分，也不对账单 / token 节省作任何承诺；8192 是纯文本码点提示（不是 token，也不是"无用"判决），D01 的 80% / 95% 只是容量提醒，读不到的测量显示"未知"而不是 0。
+- 确认前体检决定变化会使旧确认失效；已授权恢复只重放冻结输入，绝不重跑体检。
 
 ### 界面 / UI
 
 - 上下文统计、趋势、事件、七类浏览器与普通承载会话索引。
 - 行下全文编辑、可逆删除、最终全文编辑器。
 - 与 DSH 输入框一致的一行模型 / 推理等级浮动选择器。
+- 体检卡：运行 / 重新体检、覆盖与未知说明、high→notice→info 稳定排序、首屏最多 20 组 + 显示更多、定位失败解释与按身份读全文、裁剪被人工编辑覆盖的提示。
 - 深浅主题、窄屏布局和 CSS 命名空间隔离。
 
 ### 许可 / License

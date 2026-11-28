@@ -332,6 +332,19 @@ if (/closest\('\[data-explain\]'\)/.test(js) && !/badge\.addEventListener/.test(
     '取消（Esc）',              // 编辑器取消
     '开启子会话',               // 唯一的写入点
     '（全部）',                 // 分类筛选：清除聚焦
+    /* —— 上下文体检 V1（`docs/19` §7，`docs/20` C18）——
+     * 体检卡自己**不创建会话**：它只有"看"和"人明确逐项决定"两种动作。 */
+    '运行体检',                 // 用户主动触发/重跑；只读，不写会话
+    '重试',                     // 读取失败后的唯一动作（error 态）
+    '本次不迁移',               // 接受裁剪建议（逐条二次确认；只写插件本地决定）
+    '保留，不采纳',             // 拒绝裁剪建议（不改投递）
+    '忽略',                     // 只隐藏这条发现（dismiss 不影响 delivery）
+    '撤销',                     // 决定退回未处理
+    '定位',                     // 在上下文浏览器里按身份定位（只做视图定位）
+    '查看全文',                 // 就地展开完整正文（不是 80 字预览）
+    '收起全文',                 // 收起展开的正文
+    '显示更多',                 // 首屏最多 20 组，展开已有结果
+    '收起到前 20 组',            // 收回首屏
   ]);
   const found = [...js.matchAll(/<button[^>]*data-act="([\w]+)"[^>]*>([^<]{0,40})<\/button>/g)]
     .map((m) => ({ act: m[1], label: m[2].trim() }))
@@ -340,6 +353,40 @@ if (/closest\('\[data-explain\]'\)/.test(js) && !/badge\.addEventListener/.test(
   if (bad.length) {
     problems.push(`界面出现白名单之外的按钮：${bad.map((b) => `${b.label}（data-act=${b.act}）`).join('、')}`
       + ' —— 要留就加进 check-static 的 ALLOWED_LABELS 并写清理由；不要就删掉。');
+  }
+}
+
+/* 21) 上下文体检 V1 卡的静态契约（`docs/19` §7，`docs/20` C18）
+ * 这张卡最容易"看着做了、其实越界"，所以把边界钉成静态断言（都是可机械判定的）：
+ *   · 卡存在，且排在上下文浏览器之下、承载会话卡之上；
+ *   · 「只读 / 只有人明确决定才保存 / 未接受不改投递 / 最终全文唯一权威 / 无健康分 / 无账单节省 /
+ *      8192 只是码点提示」逐字在源码里；
+ *   · 不许出现自动裁剪、批量接受、健康分数字、预计节省；
+ *   · 未知必须是 null（"未知"），不许折成 0；首屏 20 组上限与"定位失败要明说"要有落点；
+ *   · 六个合成夹具状态齐全（empty / error / stale / incomplete / duplicate / trim）。 */
+{
+  const flat = css.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\s+/g, ' ');
+  if (!/id="cardDiagnostics"/.test(html)) problems.push('体检卡必须在 redline-panel.html 里有落点（#cardDiagnostics）');
+  const placed = html.indexOf('id="cardBrowser"') < html.indexOf('id="cardDiagnostics"')
+    && html.indexOf('id="cardDiagnostics"') < html.indexOf('id="cardOrch"');
+  if (!placed) problems.push('体检卡必须放在上下文浏览器之下、承载会话卡之上（docs/19 §7）');
+  for (const c of ['diagfind', 'dsev', 'dwarn', 'derror', 'dunknown', 'dcounts', 'diagmore']) {
+    if (!new RegExp('\\.' + c + '\\s*[\\[{.,: ]').test(flat)) problems.push(`体检卡缺少样式：.${c}`);
+  }
+  const VERBATIM_DIAG = [
+    '体检只读', '未接受的建议不改变投递', '最终确认的全文仍是唯一投递权威',
+    '没有健康分', '不承诺账单节省', '8192 是纯文本码点提示',
+  ];
+  for (const t of VERBATIM_DIAG) if (!js.includes(t)) problems.push(`体检卡的边界逐字缺失：${t}`);
+  if (/健康分\s*[:：]\s*\d/.test(js)) problems.push('体检卡不许给健康分（docs/19 §5 D07）');
+  if (/预计节省|预计可省|省下\s*\d/.test(js)) problems.push('体检卡不许承诺账单节省（未决定去留不能算节省）');
+  if (/data-act="diagAuto|data-act="diagBatch|会帮你自动裁剪/.test(js)) problems.push('体检卡不许提供自动裁剪 / 批量接受（docs/19 §1）');
+  if (!/不提供"一键保留最新/.test(js)) problems.push('重复发现必须明说"不提供一键保留最新 / 全部接受"');
+  if (!/diagM\('context-occupancy', null/.test(js)) problems.push('空结果夹具必须用 null 表示"未知占用"，不许写成 0');
+  if (!/slice\(0, 20\)/.test(js)) problems.push('体检列表必须首屏最多 20 组（docs/19 §7）');
+  if (!/定位不可用/.test(js)) problems.push('定位失败必须明说（不许伪造定位成功）');
+  for (const k of ['empty', 'error', 'stale', 'incomplete', 'duplicate', 'trim']) {
+    if (!new RegExp('\\n  ' + k + ': diagReport\\(').test(js)) problems.push(`体检夹具缺少状态：${k}`);
   }
 }
 

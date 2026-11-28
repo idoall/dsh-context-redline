@@ -27,6 +27,7 @@ import { randomUuid } from '../ids'
 import type { ChildIndexRow, ChildRow } from '../childSessions'
 import type { ChildCapacity } from '../../shared/redline-capacity'
 import { splitTaskRow } from '../../shared/redline-supervisor'
+import { planCountsOf } from '../redlineChannel'
 import type { AnchorInput, AnchorPlan, AnchorStarted, CarrierAnchorMode, CarrierModelOption, ChildPlan, ChildStarted, GuardPrepareInput, GuardPrepared, RedlineResult, RepoFacts } from '../redlineChannel'
 
 export interface ChildCardProps {
@@ -1105,6 +1106,11 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const selectedModel = availableModels.find(model => JSON.stringify([model.provider, model.model]) === selectedRoute)
     const legacyPlan = plan !== null && plan.config === undefined
     const finalBytes = new TextEncoder().encode(finalText).byteLength
+    // 默认方案的条目统计（`docs/19` §6.4）：**宿主**算的那一份（`buildManifest().counts`）。
+    // `trimmed` 已经排除被人工编辑/明确保留/删除覆盖的裁剪 —— 客户端不重算，只显示。
+    const counts = plan !== null && plan.counts !== undefined ? planCountsOf(plan.counts) : null
+    // 最终全文被人手改过之后：条目统计降级为"仅默认方案参考"（§4.1 第三层）。
+    const finalEdited = plan !== null && plan.prompt !== null && finalText !== plan.prompt
     const refused = plan !== null && (plan.refusal !== null || finalText.trim() === '' || (!legacyPlan && selectedModel === undefined))
     const confirm = useCallback(() => {
       if (busy || plan === null || refused) return
@@ -1264,7 +1270,27 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                 plan.metrics === null || typeof plan.metrics.bytes !== 'number'
                   ? null
                   : h('div', { 'data-redline-first-task': String(finalBytes) },
-                    t('child.confirm.metrics', { bytes: finalBytes, edits: plan.metrics.edits }))),
+                    t('child.confirm.metrics', { bytes: finalBytes, edits: plan.metrics.edits })),
+                // 默认方案统计（C16）。缺 counts = 老宿主：只报草稿读数并**明说**这不是体检统计。
+                counts === null
+                  ? h('div', {
+                    className: 'redline-plan-counts redline-plan-counts-legacy',
+                    'data-redline-plan-counts-legacy': String(props.carriedCount),
+                  }, h('span', { className: 'redline-cap' }, t('child.counts.legacy', { carried: props.carriedCount })))
+                  : h('div', {
+                    className: 'redline-plan-counts',
+                    'data-redline-plan-counts': `${String(counts.carried)}/${String(counts.deleted)}/${String(counts.trimmed)}/${String(counts.kept)}`,
+                  },
+                  h('span', null, t('child.counts.line', {
+                    carried: counts.carried, deleted: counts.deleted, trimmed: counts.trimmed, kept: counts.kept,
+                  })),
+                  h('span', { className: 'redline-cap' }, t('child.counts.noSavings')),
+                  plan.diagnosticStale === true
+                    ? h('span', { className: 'redline-cap', 'data-redline-plan-stale': '1' }, t('child.counts.stale'))
+                    : null,
+                  finalEdited
+                    ? h('span', { className: 'redline-cap', 'data-redline-plan-counts-degraded': '1' }, t('child.counts.defaultOnly'))
+                    : null)),
             // 空任务时宿主会拒绝（`redline/empty-task`）：按钮禁用即可，**不再把那句拒绝话术打在弹窗里**
             // （用户 2026-10-08：「子会话的第一句话必须由你自己写……可以去掉」）。
             // 拒绝这件事仍然可观测（`data-redline-refusal` 挂在任务块上），只是不再占版面。
