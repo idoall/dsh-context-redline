@@ -26,6 +26,7 @@ import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { auditTurn, runningTasks } from './loop'
 import { detectMirror, type MirrorConfig } from './mirror'
 import { GuardStore, SerialLock } from './store'
+import { notesSnapshot } from './evidence'
 import { rememberSupervisorRun } from './status'
 import { effectiveCwdOf } from '../effective-cwd'
 
@@ -377,8 +378,16 @@ function pendingCompletionTaskSync(store: GuardStore, state: GuardState): GuardT
   if (task === undefined || task.status === 'DONE' || task.status === 'BLOCKED') return undefined
   try {
     const text = readFileSync(store.notesPath(task.id), 'utf8')
-    const tail = text.slice(task.lastEvalOffset ?? 0)
-    return /##\s*完成声明/.test(tail) ? task : undefined
+    if (task.lastEvalDeclarationHash === undefined) {
+      // Ledger from the previous build: keep the offset rule rather than
+      // pretending a hash exists.
+      const tail = text.slice(task.lastEvalOffset ?? 0)
+      return /##\s*完成声明/.test(tail) ? task : undefined
+    }
+    const snapshot = notesSnapshot(text)
+    return snapshot.declarationHash !== '' && snapshot.declarationHash !== task.lastEvalDeclarationHash
+      ? task
+      : undefined
   } catch {
     return undefined
   }

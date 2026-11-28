@@ -123,6 +123,23 @@ export interface GuardTask {
   readonly lastEvalScopeHash?: string
   /** JS string offset of notes.md at the last evaluation, for new-completion detection. */
   readonly lastEvalOffset?: number
+  /** Hash of the whole notes.md at the last evaluation; position-independent retry detection. */
+  readonly lastEvalNotesHash?: string
+  /** Hash of the `## 完成声明` section at the last evaluation; '' when there was none. */
+  readonly lastEvalDeclarationHash?: string
+  /**
+   * The last real (not `unavailable`) verdict that did not pass, bounded for the
+   * ledger. The next turn's anchor shows it, so the running session learns what
+   * the judge was missing instead of re-writing prose for six turns.
+   */
+  readonly lastEval?: {
+    readonly verdict: Verdict
+    readonly reason?: string
+    readonly missing: readonly string[]
+    readonly correction: string
+    readonly at: number
+    readonly model: string
+  }
   /** Consecutive evaluator outages (`unavailable`); cleared on any real verdict or rollback. */
   readonly evalUnavailableStreak?: number
   /**

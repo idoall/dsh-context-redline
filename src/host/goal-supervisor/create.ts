@@ -32,6 +32,7 @@ import { buildRunId, SAFE_RUN_ID, sanitizeRefSegment } from './run-id'
 import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, hasGit, headCommit, normalizeScopePath } from './git'
 import { isBroadScopePath, isSafeScopePath } from './scope'
 import { shellishProbeArg } from './probes'
+import { notesSnapshot } from './evidence'
 import { GuardStore } from './store'
 
 export interface PrepareRunInput {
@@ -435,7 +436,13 @@ export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Prom
     // to use. Starting the evaluation offset past it keeps turn one from looking
     // like a fresh completion declaration (which would force heavy probes and an
     // evaluation before anything changed).
-    return { ...shaped, lastEvalOffset: skeleton.length }
+    const snapshot = notesSnapshot(skeleton)
+    return {
+      ...shaped,
+      lastEvalOffset: skeleton.length,
+      lastEvalNotesHash: snapshot.notesHash,
+      lastEvalDeclarationHash: snapshot.declarationHash,
+    }
   })
 
   const state = {

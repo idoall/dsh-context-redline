@@ -18,6 +18,7 @@ import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GuardState, GuardTask, Verdict } from './schema'
 import { configureEvaluatorReasoning, EVALUATOR_TIMEOUT_MS, resolveEvaluatorRoutes, routeLabel } from './evaluator'
 import { failureAction, isDefinitiveFailure } from './failure-policy'
+import { notesExcerptOf } from './evidence'
 import type { GuardStore } from './store'
 
 /** Per-attempt timeout for each milestone reviewer / adjudicator call. */
@@ -64,7 +65,8 @@ const ADJUDICATOR_SYSTEM = '你是里程碑裁决者。三个独立审阅者给�
   + '按目标卡与确定性探针结果裁决：探针优先于文字；证据不足判 insufficient。'
   + '只输出 JSON：{verdict: pass|fail|insufficient, why}'
 
-const NOTES_EXCERPT = 2000
+/** Head + latest `## 完成声明` of each task's notes; the same extractor the task judge uses. */
+const NOTES_EXCERPT = { head: 600, declaration: 1600, tail: 1400 } as const
 const MAX_REVIEW_INPUT = 24_000
 
 /** One reader-friendly block per completed task, bounded overall. */
@@ -80,7 +82,7 @@ async function materialOf(store: GuardStore, tasks: readonly GuardTask[]): Promi
     ].join('\n')
     let notes = ''
     try {
-      notes = (await readFile(store.notesPath(task.id), 'utf8')).slice(-NOTES_EXCERPT)
+      notes = notesExcerptOf(await readFile(store.notesPath(task.id), 'utf8'), NOTES_EXCERPT).text
     } catch {
       notes = '（notes.md 不可读）'
     }

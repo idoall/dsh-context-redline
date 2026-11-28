@@ -27,8 +27,9 @@ import { checkpointRefOf } from './create'
 import {
   changedPaths, changedPathsSince, commitPaths, committedPathsSince, hasGit, hasRef, headBlob, headCommit,
   ignoredScopeExcerpt, ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
-  scopeDiffExcerpt, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint,
+  scopeDiffPieces, scopeDiffStat, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint,
 } from './git'
+import { notesExcerptOf, notesSnapshot, planEvidence } from './evidence'
 import { isNetworkUse, probeEnv, runProbe, runProbes, type ProbeOutcome } from './probes'
 import { processScopeRequests } from './scope'
 import { captureBlockedPatch } from './patch'
@@ -223,6 +224,17 @@ function describeProbeSpec(spec: ProbeSpec): string {
   }
 }
 
+/** Total bytes of in-scope diff evidence the evaluator receives. */
+const DIFF_EXCERPT_BUDGET = 12_000
+/** Share of that budget reserved for tracked diffs; untracked files take the rest. */
+const EVIDENCE_TRACKED_SHARE = 0.7
+/** Every included file gets at least this much; otherwise one large file can still vanish. */
+const EVIDENCE_FLOOR = 800
+/** No single file may take more than this, or one large file becomes the whole excerpt. */
+const EVIDENCE_CAP = 6000
+/** Gitignored in-scope artifacts (screenshots, logs) get their own, smaller budget. */
+const IGNORED_EXCERPT_BUDGET = 2_400
+
 /**
  * Assemble the bounded candidate + deterministic evidence the evaluator reads.
  *
@@ -258,13 +270,27 @@ async function buildEvalCandidate(
   const ignored = await ignoredScopeSnapshot(deps.cwd, task.scope, guardDir)
   const ignoredRecent = sortIgnoredScopeByRecency(ignored)
   const mergedChanged = [...new Set([...changed, ...ignored.map(file => file.path)])].sort()
-  const gitExcerpt = await scopeDiffExcerpt(deps.cwd, task.baseCommit, changed, 4000)
-  const ignoredBudget = gitExcerpt === '' ? 4000 : Math.max(0, 4000 - Buffer.byteLength(gitExcerpt, 'utf8') - 2)
-  const ignoredExcerpt = ignoredBudget > 120 ? await ignoredScopeExcerpt(deps.cwd, ignored, ignoredBudget) : ''
-  const diffExcerpt = [gitExcerpt, ignoredExcerpt].filter(part => part !== '').join('\n\n')
+  // Per-file pieces first: the budget is decided per file (floor + rank + cap),
+  // not by clipping one concatenated blob from the front. The old shape let a
+  // 10 KB README diff hide `config.rs` for six consecutive evaluations.
+  const priorityText = [task.title, ...task.acceptance, ...task.scope].join('\n')
+  const pieces = await scopeDiffPieces(deps.cwd, task.baseCommit, changed)
+  const plan = planEvidence(pieces, {
+    total: DIFF_EXCERPT_BUDGET,
+    trackedShare: EVIDENCE_TRACKED_SHARE,
+    floor: EVIDENCE_FLOOR,
+    cap: EVIDENCE_CAP,
+    priorityText,
+  })
+  const diffStat = await scopeDiffStat(
+    deps.cwd, task.baseCommit, changed,
+    pieces.filter(piece => piece.kind === 'untracked').map(piece => piece.path),
+  )
+  const ignoredExcerpt = await ignoredScopeExcerpt(deps.cwd, ignored, IGNORED_EXCERPT_BUDGET)
+  const diffExcerpt = [plan.text, ignoredExcerpt].filter(part => part !== '').join('\n\n')
   let notesExcerpt = ''
   try {
-    notesExcerpt = (await readFile(deps.store.notesPath(task.id), 'utf8')).slice(-1500)
+    notesExcerpt = notesExcerptOf(await readFile(deps.store.notesPath(task.id), 'utf8')).text
   } catch { /* notes may be absent */ }
   return {
     candidate: {
@@ -275,6 +301,9 @@ async function buildEvalCandidate(
         ? {}
         : { ignoredScopePaths: ignoredRecent.slice(0, 30).map(file => `${file.path} (${file.size} B)`) }),
       ...(diffExcerpt === '' ? {} : { diffExcerpt }),
+      ...(diffStat === '' ? {} : { diffStat }),
+      ...(plan.omitted.length === 0 ? {} : { diffOmitted: plan.omitted }),
+      ...(plan.truncated.length === 0 ? {} : { diffTruncated: plan.truncated }),
       ...(notesExcerpt === '' ? {} : { notesExcerpt }),
     },
     // The witness needs real paths (no size suffix, no 30-entry cap). Git-visible
@@ -534,17 +563,35 @@ async function scopeFingerprint(deps: LoopDeps, state: GuardState, guardDir: str
 async function completionOffset(
   store: GuardStore,
   task: GuardTask,
-): Promise<{ declared: boolean; notesExtended: boolean; offset: number }> {
+): Promise<{
+  readonly declared: boolean
+  readonly notesExtended: boolean
+  readonly offset: number
+  readonly notesHash: string
+  readonly declarationHash: string
+}> {
   try {
     const text = await readFile(store.notesPath(task.id), 'utf8')
-    const tail = text.slice(task.lastEvalOffset ?? 0)
+    const snapshot = notesSnapshot(text)
+    // Content-addressed when the ledger carries hashes: a session that inserts
+    // evidence at the top of notes.md moves every offset, which used to re-read
+    // audited text or miss the new declaration. The offset fallback keeps
+    // ledgers written by the previous build readable.
+    const declared = task.lastEvalDeclarationHash === undefined
+      ? /##\s*完成声明/.test(text.slice(task.lastEvalOffset ?? 0))
+      : snapshot.declarationHash !== '' && snapshot.declarationHash !== task.lastEvalDeclarationHash
+    const notesExtended = task.lastEvalNotesHash === undefined
+      ? text.slice(task.lastEvalOffset ?? 0).trim().length > 0
+      : snapshot.notesHash !== task.lastEvalNotesHash
     return {
-      declared: /##\s*完成声明/.test(tail),
-      notesExtended: tail.trim().length > 0,
-      offset: text.length,
+      declared, notesExtended, offset: text.length,
+      notesHash: snapshot.notesHash, declarationHash: snapshot.declarationHash,
     }
   } catch {
-    return { declared: false, notesExtended: false, offset: task.lastEvalOffset ?? 0 }
+    return {
+      declared: false, notesExtended: false, offset: task.lastEvalOffset ?? 0,
+      notesHash: '', declarationHash: '',
+    }
   }
 }
 
@@ -1683,8 +1730,10 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
             rollbackResidue: undefined,
             evalUnavailableStreak: undefined,
             idleStreak: undefined,
+            lastEval: undefined,
             lastEvalScopeHash: scopeHash, lastEvalAt: Date.now(),
             lastEvalOffset: completion.offset,
+            lastEvalNotesHash: completion.notesHash, lastEvalDeclarationHash: completion.declarationHash,
           }),
           activeTaskIds: state.activeTaskIds.filter(id => id !== task.id),
           // Completion order, not table order: a parallel batch finishes out of
@@ -1731,6 +1780,18 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
           attempts, evalUnavailableStreak: undefined, idleStreak: undefined,
           lastEvalAt: Date.now(), lastEvalScopeHash: scopeHash,
           lastEvalOffset: completion.offset,
+          lastEvalNotesHash: completion.notesHash, lastEvalDeclarationHash: completion.declarationHash,
+          // The next turn's anchor shows this verbatim. Without it the session
+          // that must fix the gap never learns what the judge was missing, and
+          // it can only guess by rewriting prose the judge does not read.
+          lastEval: {
+            verdict: evaluated.verdict,
+            ...(evaluated.reason === undefined || evaluated.reason === '' ? {} : { reason: evaluated.reason }),
+            missing: evaluated.missing.slice(0, 10),
+            correction: evaluated.correction.slice(0, 300),
+            at: Date.now(),
+            model: evaluated.model,
+          },
         }),
         updatedAt: Date.now(),
       }

@@ -13,6 +13,13 @@
 - **可见进度**：Context 页新增督导卡（进度 / 当前任务 / 阻塞原因 / 挂载失败 / 镜像 issue），回退为两段确认，切换会话复位。
 - **可选**：独立 worktree、`gh`/`glab` 镜像、每 N 个任务一次的里程碑三审。
 
+### 修复 / Fixed
+
+- **判官证据可见性**：在 scope 内的 diff 改为按文件切分、分池（tracked 70%／untracked 30%，空池回收）、按「验收点名的文件」优先排序，每文件 floor 800 B／cap 6000 B、总预算 12,000 B；候选新增 `diff_stat`（完整改动形状）与 `diff_omitted`／`diff_truncated`，让判官能区分「没改」与「没展示」。此前一份 10,488 B 的 README diff 吃光了 4000 B 预算，`config.rs` 的 diff 六次都没送到判官眼前。
+- **notes 摘要**：改为「头部 800 字符 + 最新 `## 完成声明` 2400 字符」，并用 `notesHash`／`declarationHash` 判断新声明（顶部插入证据不再让偏移错位）；里程碑审阅复用同一抽取。
+- **评估反馈闭环**：判官的 `verdict/reason/missing/correction` 写入 `GuardTask.lastEval`，下一轮锚点显示「上次评估」缺口，主会话不再盲猜。
+- **截断自动降级**：任务判官与进展判官在同模型显式高/Max effort 下遇到 `MAX_TOKENS` 时，自动降最低 effort 重试一次并记 `eval.fallback`；仍失败才按原语义记不可用，不引入自动放行。
+
 ### 边界 / Boundaries
 
 - 并行任务共享同一个 run worktree（per-task worktree 需要平台为子会话提供单独 cwd，目前没有）；工作区内软链在严格模式下一律拒绝；没有 `doneOrder` 的旧台账在其回退会跨过兄弟检查点时选择拒绝并提示人工。详见 `docs/17-goal-supervisor-design.md`。

@@ -182,6 +182,21 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   const corrections = state.tasks
     .filter(task => task.status === 'BLOCKED' && task.blocked !== undefined)
     .map(task => `纠正（${task.id}）：${task.blocked?.reason} → ${task.blocked?.next}`)
+  // The task judge's last rejection is the only place the running session can
+  // learn what the evidence was missing. Before this, an `insufficient` verdict
+  // lived only in `state.jsonl`, so the session re-wrote prose and the judge
+  // re-read the same starved payload until the streak blocked the task.
+  const evalLines = tasks
+    .filter(task => task.status === 'IN_PROGRESS' && task.lastEval !== undefined)
+    .map((task) => {
+      const last = task.lastEval
+      if (last === undefined) return ''
+      const reason = last.reason === undefined || last.reason === '' ? '' : `（${last.reason.slice(0, 160)}）`
+      const missing = last.missing.length === 0 ? '' : `；缺：${last.missing.slice(0, 4).join('、')}`
+      const correction = last.correction === '' ? '' : `；建议：${last.correction.slice(0, 120)}`
+      return `上次评估（${task.id}）：${last.verdict}${reason}${missing}${correction}`
+    })
+    .filter(text => text !== '')
   // A task whose probes pass but which produced neither a scope change nor a new
   // completion declaration is idle. Say so in the highest-priority section: the
   // loop blocks it at `IDLE_STALL_LIMIT`, and this line is the way out.
@@ -200,11 +215,13 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     ...(otherScopes === '' ? [] : [{ key: 'other-scopes', text: otherScopes }]),
     { key: 'goal', text: `目标：${goalLine}` },
     { key: 'progress', text: progressLine },
+    ...evalLines.map((text, index) => ({ key: `eval-${index}`, text })),
     ...corrections.map((text, index) => ({ key: `correction-${index}`, text })),
     ...idleLines.map((text, index) => ({ key: `idle-${index}`, text })),
   ]
   const priority = [
     ...taskLines.map((_, index) => `task-${index}`),
+    ...evalLines.map((_, index) => `eval-${index}`),
     ...corrections.map((_, index) => `correction-${index}`),
     ...idleLines.map((_, index) => `idle-${index}`),
     'progress',

@@ -10,6 +10,7 @@ import { markFirstMessageDelivered, prepareGuardRun } from '../../src/host/goal-
 import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
 import { IDLE_STALL_LIMIT, auditTask, auditTurn, canResume, imageCandidates, mergeRuntimeConfig, needsVisualEvidence, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
 import { rollbackRun } from '../../src/host/goal-supervisor/rollback'
+import { renderAnchor } from '../../src/host/goal-supervisor/anchor'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
@@ -82,6 +83,10 @@ interface LoopHooks {
   readonly adjudicate?: 'pass' | 'fail' | 'insufficient'
   /** Verbatim reviewer output, used to exercise the unparseable path. */
   readonly reviewerPayload?: string
+  /** Captures the evidence prompt the task judge receives. */
+  readonly onEvalPrompt?: (prompt: string) => void
+  /** `missing` list returned by an `insufficient` verdict. */
+  readonly evalMissing?: readonly string[]
 }
 
 function deps(cwd: string, runId: string, hooks: LoopHooks | (() => void) = {}) {
@@ -102,7 +107,7 @@ function deps(cwd: string, runId: string, hooks: LoopHooks | (() => void) = {}) 
           return {
             prepareCall: async (config: Record<string, unknown>) => ({
               config: { provider: 'p', model: 'm', temperature: 0, maxTokens: config.maxTokens },
-              stream: (options: { system?: string }) => (async function* () {
+              stream: (options: { system?: string; messages?: readonly { content?: readonly { text?: string }[] }[] }) => (async function* () {
                 const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
                 const system = options?.system ?? ''
                 let payload: string
@@ -117,8 +122,9 @@ function deps(cwd: string, runId: string, hooks: LoopHooks | (() => void) = {}) 
                   progressCalls += 1
                   payload = JSON.stringify({ verdict: resolved.progress ?? 'spinning', reason: 'same failure' })
                 } else {
+                  resolved.onEvalPrompt?.(options.messages?.[0]?.content?.[0]?.text ?? '')
                   payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, verdict: resolved.evaluate ?? 'pass', criteria: [], violations: [], missing: [], correction: resolved.evaluate === undefined || resolved.evaluate === 'pass' ? '' : '未通过', next_action: 'continue',
+                    goal_hash: tasks.goalHash, verdict: resolved.evaluate ?? 'pass', criteria: [], violations: [], missing: resolved.evalMissing ?? [], correction: resolved.evaluate === undefined || resolved.evaluate === 'pass' ? '' : '未通过', next_action: 'continue',
                   })
                 }
                 yield { type: 'text-delta', index: 0, text: payload }
@@ -2823,5 +2829,55 @@ describe('goal-supervisor long-run budget and idle convergence', () => {
     const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(after.tasks[0]?.idleStreak, 1, 'the second turn is the idle one')
     assert.equal(api.views.goalEdits.length, 0, 'spinning must not buy more rounds')
+  })
+})
+
+describe('goal-supervisor evidence visibility', () => {
+  test('a 10 KB README in the same scope cannot hide the acceptance-named file', async () => {
+    // The R5 regression: README sorts first, its diff alone exceeds the old
+    // 4000-byte budget, and six honest evaluations never saw config.rs.
+    const cwd = await repo()
+    await mkdir(join(cwd, 'sim/src'), { recursive: true })
+    await writeFile(join(cwd, 'sim/README.md'), 'base\n')
+    await writeFile(join(cwd, 'sim/src/config.rs'), 'base\n')
+    await run('git', ['add', '.'], { cwd })
+    await run('git', ['commit', '-qm', 'sim base'], { cwd })
+    const { runId } = await prepareGuardRun(cwd, {
+      goal: '同步 v90', acceptance: 'config.rs 支持 v90', discipline: '只改 scope 内文件',
+      tasks: 'T1 | 同步 | config.rs 支持 v90 | sim',
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'sim/src/config.rs' }, enabled: true }],
+    })
+    await writeFile(join(cwd, 'sim/README.md'), `${'R'.repeat(10_488)}\n`)
+    await writeFile(join(cwd, 'sim/src/config.rs'), 'pub enum SizingProfile { V86, V89, V90 }\n// V90_SIZING_PROFILE\n')
+
+    let prompt = ''
+    const attached = await attachSupervisor({
+      ...deps(cwd, runId, { onEvalPrompt: (text) => { prompt = text } }), cwd, runId,
+    } as never)
+    await attached.handler()
+
+    assert.ok(prompt.includes('V90_SIZING_PROFILE'), '验收点名的文件必须真的送到判官眼前')
+    assert.ok(prompt.includes('sim/src/config.rs'))
+    assert.ok(prompt.includes('"diff_stat"'), '完整改动形状必须可见')
+    assert.ok(prompt.includes('"diff_truncated"'), '被截断要在 payload 里显式说明')
+  })
+
+  test('an insufficient verdict is recorded on the ledger and shown in the next anchor', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    await writeFile(join(cwd, 'a.ts'), 'ok')
+    const attached = await attachSupervisor({
+      ...deps(cwd, runId, { evaluate: 'insufficient', evalMissing: ['config.rs 的 diff 与行号'] }), cwd, runId,
+    } as never)
+    await attached.handler()
+
+    const ledger = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    const last = ledger.tasks[0]?.lastEval
+    assert.equal(last?.verdict, 'insufficient')
+    assert.deepEqual(last?.missing, ['config.rs 的 diff 与行号'])
+    assert.ok(last?.correction !== '')
+    const anchor = renderAnchor(ledger)
+    assert.match(anchor, /上次评估（T1）：insufficient/)
+    assert.match(anchor, /config\.rs 的 diff 与行号/, '下一次醒来必须知道缺什么')
   })
 })

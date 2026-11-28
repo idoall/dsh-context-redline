@@ -609,3 +609,13 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
   - **守卫文案**：`update_goal(complete)` / `update_goal(blocked)` 的拒绝改为给出未通过数量、当前任务与 `notes.md` 精确路径，避免模型把拒绝误读成「本会话没挂 guard 工具」后空转 200+ 轮。
   - **卡片**：`SupervisorSummary` 新增只读 `hostGoal`（phase/activation/roundsStarted/maxGoalRounds/blockedReason，来自宿主 `GoalService`）；台账 `active` 但宿主 `blocked/paused/disarmed` 时，胶囊显示「已阻塞/已暂停」并给出原因与轮次，不再渲染成「进行中」。「继续运行」按钮在宿主停摆时同样可用：台账仍是 active 时也允许 `guard.continue` 清空 `idleStreak` 并扩容恢复目标（`milestone-pending` / `completed` 仍严格拒绝）。
   - 门禁：channel 528+、client 75、loop 80；`tsc --noEmit`、`oxlint`、`tsdown`、文档/i18n 脚本全过。
+
+- 第三十四轮：判官的证据可见性（2026-11-28，`session-anchor-2fee21b49211e6893fa373c7` 复盘）。
+  - **背景**：x9Copy 1.6.90 run 的 R5 已经产出 v90 支持、`SIM_VERSION=1.6.90`、144 个测试全过与有头 UAT，C5 探针每轮 pass；判官却连续 6 次判 `insufficient`，第 6 次直接点名要 `config.rs` 的「源码 diff、行号或原始 `parse` 输出」。复算发现：R5 在 scope 内的 diff 共 35,891 B，`README.md` 一个文件的 diff 就是 10,488 B，而 `config.rs` 的 diff 从第 13,171 B 才开始——旧的 4000 B 前缀截断让六次评估全部只看到 README。`notes.md` 只取尾部 1500 字符，主会话把逐字证据写在顶部，同样不可见。判官不是判错，是看不见。
+  - **证据分池与逐文件配额（`evidence.ts`）**：diff 先按文件切成 piece，再分池（tracked 70%／untracked 30%，空池把份额交回另一池），池内按「验收/任务标题点名的文件 → 源码与配置 → 其它产物 → README/锁文件」排序，每文件 floor 800 B、cap 6000 B、总预算 12,000 B。预算够给每个文件一个 floor 时不再有人被整份丢掉；不够时 `diff_omitted` 显式列出被省略的文件与字节数，`diff_truncated` 列出只展示了前缀的文件。
+  - **完整形状先行**：候选新增 `diff_stat`（`git diff --stat` + 未跟踪文件尺寸，单独 2400 B 预算、不被正文挤掉）。即使正文被裁，判官也能看到「谁改了、改了多少行」，而不是从一段被截断的 hunk 猜全貌。
+  - **判定词不变，但「看不见」不再被当成「重做」**：不新增 `unverifiable` 第四态，也不引入自动放行；判官仍只有 `pass/fail/insufficient`，fail-closed 契约不变。改变的是它拿到的材料：`diff_stat`、`diff_omitted`、`diff_truncated` 与「验收点名的文件优先」让 `insufficient` 重新只代表真的缺证据。
+  - **notes 声明段（`notesSnapshot` / `notesExcerptOf`）**：摘要改为「头部 800 字符 + 最新 `## 完成声明` 段 2400 字符」；`completionOffset` 改用整份 `notesHash` 与声明段 `declarationHash` 判断新声明，顶部插入证据不再让偏移错位（旧台账没有哈希时仍走 offset 回退）。里程碑审阅复用同一抽取，不再各自维护尾部截断。
+  - **评估反馈闭环（`GuardTask.lastEval`）**：判官返回的 `verdict/reason/missing/correction` 之前只落 `state.jsonl`，下一轮锚点从不显示，主会话只能盲猜着改文字；现在非 pass 判定写入台账，锚点以「上次评估（<ID>）：<verdict>（原因）；缺：…；建议：…」排在当前任务行之后、纠正行之前。
+  - **截断自动降级（`configureFor` / `downgradedLabel`）**：reasoning token 与 JSON 共用 `maxTokens`，显式选 Max 的判官可以把输出预算烧光再报告「不可用」。任务判官与进展判官在遇到 `MAX_TOKENS`、且该路由带显式 effort 时，自动用适配器的最低 effort 重试同一路由一次，并记 `eval.fallback`（`<model> (auto-lower-effort)`）；仍然失败才按原语义记一次不可用——那是预算/配置问题，不再是整轮停机。
+  - 门禁：`tsc --noEmit`、`oxlint`、channel 25 文件 545 测试；新增 `goal-supervisor-evidence.spec.ts` 9 条纯函数用例、loop 的「10 KB README 不能藏住验收点名的文件」与「insufficient 进锚点」、evaluator 的两条降级用例。

@@ -1116,4 +1116,76 @@ describe('goal-supervisor evaluator', () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+  test('a MAX_TOKENS verdict at an explicit high effort retries the same route at the lowest effort', async () => {
+    // R3's outage: the judge ran at Max, reasoning consumed the shared output
+    // budget, and three truncated calls blocked the whole run. One automatic
+    // downgrade turns that into a successful verdict.
+    const payload = JSON.stringify({
+      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+    })
+    const efforts: unknown[] = []
+    let calls = 0
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async (_config: Record<string, unknown>, _signal?: AbortSignal, configure?: (controls: Record<string, unknown>, info: Record<string, unknown>) => Record<string, unknown>) => {
+            efforts.push(configure?.({}, { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }).reasoningEffort)
+            calls += 1
+            const call = calls
+            return {
+              config: { provider: 'p', model: 'm', temperature: 0 },
+              stream: () => (async function* () {
+                if (call === 1) {
+                  yield { type: 'finish', reason: { kind: 'max-tokens' } }
+                  return
+                }
+                yield { type: 'text-delta', index: 0, text: payload }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+              })(),
+            }
+          },
+        }
+      },
+    }
+    const ledger = state({ evaluator: { provider: 'p', model: 'm', reasoningEffort: 'max' } })
+    const result = await evaluateTask(ctx as never, agent, ledger, task(), candidate)
+    assert.equal(result.verdict, 'pass')
+    assert.deepEqual(efforts, ['max', 'low'], '第二次必须用最低 effort 重试同一路由')
+    assert.deepEqual(result.fallbacks, [{ from: 'p/m (max)', to: 'p/m (auto-lower-effort)', code: 'MAX_TOKENS' }])
+  })
+
+  test('the progress judge gets the same truncation retry', async () => {
+    let calls = 0
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => {
+            calls += 1
+            const call = calls
+            return {
+              config: { provider: 'p', model: 'm', temperature: 0 },
+              stream: () => (async function* () {
+                if (call === 1) {
+                  yield { type: 'finish', reason: { kind: 'max-tokens' } }
+                  return
+                }
+                const payload = JSON.stringify({ verdict: 'advancing', reason: '补了真实输出' })
+                yield { type: 'text-delta', index: 0, text: payload }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+              })(),
+            }
+          },
+        }
+      },
+    }
+    const ledger = state({ evaluator: { provider: 'p', model: 'm', reasoningEffort: 'max' } })
+    const progress = await evaluateProgress(ctx as never, agent, ledger, task(), [{
+      index: 1, at: 1, signature: 'sig', probeVector: { P1: 'pass' }, evalVerdict: 'insufficient', evidenceIds: [],
+    }])
+    assert.equal(progress.verdict, 'advancing')
+    assert.deepEqual(progress.fallbacks, [{ from: 'p/m (max)', to: 'p/m (auto-lower-effort)', code: 'MAX_TOKENS' }])
+  })
+
 })

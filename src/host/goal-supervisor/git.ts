@@ -8,7 +8,7 @@
 
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { sanitizeRefSegment } from './run-id'
@@ -313,6 +313,105 @@ export async function scopeDiffExcerpt(
     } catch { /* deleted or unreadable */ }
   }
   return sections.length === 0 ? '' : clipUtf8(sections.join('\n\n'), maxBytes)
+}
+
+/** One section of a `git diff` run, keyed by its post-image path. */
+function splitDiffSections(stdout: string): { readonly path: string; readonly text: string }[] {
+  const sections: { path: string; text: string }[] = []
+  let current: { path: string; lines: string[] } | null = null
+  for (const line of stdout.split('\n')) {
+    const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line)
+    if (match !== null) {
+      if (current !== null) sections.push({ path: current.path, text: current.lines.join('\n') })
+      current = { path: match[2], lines: [line] }
+      continue
+    }
+    if (current !== null) current.lines.push(line)
+  }
+  if (current !== null) sections.push({ path: current.path, text: current.lines.join('\n') })
+  return sections.filter(section => section.path !== '')
+}
+
+/**
+ * Per-file evidence pieces for the evaluator: one tracked diff section or one
+ * untracked file body each.
+ *
+ * Splitting by file is the whole point: the old single clipped blob let one
+ * large `README.md` diff consume the budget and hide `config.rs`, and no caller
+ * could tell a dropped file from an unchanged one. The allocator in
+ * `evidence.ts` decides how many bytes each piece gets.
+ */
+export async function scopeDiffPieces(
+  cwd: string,
+  baseCommit: string | undefined,
+  paths: readonly string[],
+): Promise<readonly { readonly path: string; readonly text: string; readonly kind: 'tracked' | 'untracked'; readonly totalBytes: number }[]> {
+  const target = paths.slice(0, 40)
+  if (target.length === 0) return []
+  const pieces: { path: string; text: string; kind: 'tracked' | 'untracked'; totalBytes: number }[] = []
+  const covered = new Set<string>()
+  if (await hasGit(cwd)) {
+    const base = baseCommit ?? (await headCommit(cwd))
+    if (base !== null) {
+      const diff = await run(cwd, ['diff', '--no-color', '--no-ext-diff', base, '--', ...target])
+      if (diff.code === 0 && diff.stdout.trim() !== '') {
+        const targetSet = new Set(target)
+        for (const section of splitDiffSections(diff.stdout)) {
+          if (!targetSet.has(section.path)) continue
+          pieces.push({
+            path: section.path, text: section.text, kind: 'tracked',
+            totalBytes: Buffer.byteLength(section.text, 'utf8'),
+          })
+          covered.add(section.path)
+        }
+      }
+    }
+  }
+  for (const path of target) {
+    if (covered.has(path)) continue
+    try {
+      const raw = await readFile(join(cwd, path))
+      if (raw.includes(0)) continue
+      const text = raw.toString('utf8').trimEnd()
+      if (text === '') continue
+      pieces.push({ path, text, kind: 'untracked', totalBytes: Buffer.byteLength(text, 'utf8') })
+    } catch { /* deleted or unreadable */ }
+  }
+  return pieces
+}
+
+/**
+ * Shape-of-the-change summary: `git diff --stat` plus untracked sizes.
+ *
+ * The excerpt is a budgeted sample. This is the cheap, complete answer to "what
+ * changed at all", so a judge is never reduced to guessing from a clipped hunk.
+ */
+export async function scopeDiffStat(
+  cwd: string,
+  baseCommit: string | undefined,
+  paths: readonly string[],
+  untracked: readonly string[],
+): Promise<string> {
+  if (paths.length === 0 && untracked.length === 0) return ''
+  const parts: string[] = []
+  if (paths.length > 0 && await hasGit(cwd)) {
+    const base = baseCommit ?? (await headCommit(cwd))
+    if (base !== null) {
+      const stat = await run(cwd, ['diff', '--stat', '--no-color', '--no-ext-diff', base, '--', ...paths.slice(0, 40)])
+      if (stat.code === 0 && stat.stdout.trim() !== '') parts.push(stat.stdout.trim())
+    }
+  }
+  if (untracked.length > 0) {
+    const listed = await Promise.all(untracked.slice(0, 12).map(async (path) => {
+      try {
+        return `${path} (${(await stat(join(cwd, path))).size} B, untracked)`
+      } catch {
+        return `${path} (untracked)`
+      }
+    }))
+    parts.push(`untracked in-scope files (not in the diff):\n${listed.join('\n')}`)
+  }
+  return parts.length === 0 ? '' : clipUtf8(parts.join('\n\n'), 2400)
 }
 
 export interface IgnoredScopeFile {
