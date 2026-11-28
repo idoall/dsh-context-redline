@@ -135,7 +135,7 @@
 - 满足其一：`scope` 内文件指纹（内容哈希集合）较上次评估变化；或 **上次评估之后新增**了完成声明（用 `last_eval_offset` 判断 `notes.md` 尾部新增段，旧声明不再触发）；
 - 避免：只过部分探针就评估、旧声明反复触发、探针集合不变导致永不评估。
 
-**评估调用预算**：单次调用 60s，**每次重试各自计时**（旧实现两次重试共用一个 30s 信号，第一次超时后第二次必然立刻失败）；超时在卡片上如实写成「调用超时（60s）」，不再把宿主的 `Request was aborted` 原样透出；传输错与超时同样重试一次，仍失败才记 `eval.unavailable`（不消耗 attempts、不推进游标）。
+**评估调用预算**：单次调用 60s，**每次重试各自计时**（旧实现两次重试共用一个 30s 信号，第一次超时后第二次必然立刻失败）；超时在卡片上如实写成「调用超时（60s）」或「调用超时（60s×2）」，不再把宿主的 `Request was aborted` 原样透出，也不再把两次尝试说成一次。超时之后走哪一步由 `timeoutNextStep` 决定：**配置了评估回退 → 直接切回退**（不再在同路由上白等一个完整预算）；**无回退但显式指定了推理等级 → 降最低 effort 重试一次**（与 `MAX_TOKENS` 同一处理）；**无回退且未指定等级 → 仍重试一次**（瞬时挂起可能恢复，这也是既有测试钉住的行为）。连续 3 次不可用才 BLOCKED，阻塞文案按原因点名「降低评估等级／配置评估回退／换更快的评估模型」，不再一律写「检查模型配置、网络或输出格式」。
 
 **重试期评估**：同一做法签名连续 3 次命中时，触发一次轻量「进展评估」（只读尝试记录、diff 摘要与失败指纹，1 次调用）；它确认「同一思路死循环或 diff 往复」才转 BLOCKED。
 
@@ -626,3 +626,12 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
   - **提示词**：明确写出「`signature` 由插件按工作区状态派生，状态不变时必然相同，不能单独证明做法没变」，并要求 `spinning` 必须在 `reason` 里点名重复的那同一个要求或同一处改动；新增 `unverifiable`：记录不足以区分「打转」与「证据没送到」时如实说明缺什么。
   - **语义**：`unverifiable` 不是放行。第一次给一个额外周期（断开当前连续计数，但不消耗 `advancing` 的两次豁免）；再出现就 BLOCKED，理由是「进展评估已连续 N 次无法判断」并指向补证据/换评估器——不再把「看不见」写成「同一思路打转」。`advancing`/`spinning`/`scope_blocked` 的原有语义不变。
   - **回归**：`tests/channel/goal-supervisor-evaluator.spec.ts` 覆盖 payload（reason/missing/双向探针）与 `unverifiable` 解析；`goal-supervisor-loop.spec.ts` 覆盖「第一次无法判断不阻塞、第二次以无法判断为由阻塞」以及「真实的 spinning 仍然阻塞」。
+
+- 第三十六轮：判官能看到的那三份清单（2026-11-28，R5 第四次停机的根因）。
+  - **背景**：把评估器切到默认等级的 `dimagent-oauth/glm-5.3-flash` 后 R5 仍被驳回，理由点名「`x9-sim/docs/uat-v90.png` 不在 `changed_paths` / `diff_stat` / untracked 清单中」。这不是模型挑剔：插件在三条路径上同时把这张图抹掉了。同一时刻 `notes.md` 已有 5 段「## 完成声明」，而摘要永远只取第 1 段。
+  - **未跟踪二进制**：`scopeDiffPieces` 遇到含 NUL 的二进制只跳过（无文本摘录是正确行为），但 `diff_stat` 的未跟踪清单是从 pieces 反推的，`git diff --stat` 又只覆盖 tracked——截图三处同时消失。改为 `untrackedPaths()`（`git ls-files --others --exclude-standard`）直接给出真实未跟踪集合（含二进制与尺寸）。
+  - **两份清单的顺序与名额**：`changed_paths` 原先把 scope 内的 git 改动与 gitignored 产物合并后按字典序截 30 项——`tmp/**` 排在 `x9-sim/**` 前，30 个名额被 ignored 条目吃光，所有 tracked 改动（含验收点名的截图）都被截掉。改为 `mergeCandidatePaths()`：git 可见改动在前、ignored 产物（按新旧）在后、去重后再截。`ignoredScopeSnapshot()` 的遍历也从按路径深度优先改成**广度优先 + 有界扫描**：此前 `…/chrome-profile/Default/**` 这类深目录会先吃满 100 个名额，同层的交付物根本进不了快照。
+  - **notes 取最后一段声明**：`DECLARATION_HEADER` 的 `exec()` 没有 `g`，永远命中第一处；而 `declarationHash` 覆盖「第一段到文件末尾」，于是主会话每追加一段新声明，哈希变、送出去的内容却不变——判官反复评估同一段旧文本。改为取**最后一处**「## 完成声明」。
+  - **视觉规则按开关注入**：`SYSTEM` 无条件要求判官读 `CANDIDATE.visual_witness`，但该 run 未启用视觉取证，payload 里没有这个字段——判官三次索要一个不可能存在的证据。改为 `systemPromptOf()`：`state.visual.enabled === true` 才注入视觉规则；未启用时明确写「payload 不含截图观察记录，不要索要缺失字段，视觉类验收只能按 deterministic 证据与文字判断」。
+  - **回归**：`goal-supervisor-evidence.spec.ts`（多段声明取最后一段、`mergeCandidatePaths` 顺序与去重）、`goal-supervisor-git.spec.ts`（未跟踪二进制进入 `diff_stat`、深目录不能挤掉浅层产物）、`goal-supervisor-evaluator.spec.ts`（视觉关闭/开启两套 SYSTEM、有回退时超时不重试同路由、显式等级超时降档、两次超时如实计数）、`goal-supervisor-loop.spec.ts`（超时/MAX_TOKENS/空回复三种阻塞文案）。
+  - **耗时分布**：同 run 15 次判官结论的耗时 p50 44.4s、p90 60.1s、最长 91.6s（该次是 60s 超时 + 31.5s 成功），12/15 在 60s 内——60s 单次预算贴近 p90，判官偶发超时属于提供方时延，不是代码缺陷；能减少的是白等（有回退仍重试、显式 Max 不降档）与文案不准确。

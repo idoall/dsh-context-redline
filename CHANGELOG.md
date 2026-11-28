@@ -26,6 +26,10 @@
 - **判官证据可见性**：在 scope 内的 diff 改为按文件切分、分池（tracked 70%／untracked 30%，空池回收）、按「验收点名的文件」优先排序，每文件 floor 800 B／cap 6000 B、总预算 12,000 B；候选新增 `diff_stat`（完整改动形状）与 `diff_omitted`／`diff_truncated`，让判官能区分「没改」与「没展示」。此前一份 10,488 B 的 README diff 吃光了 4000 B 预算，`config.rs` 的 diff 六次都没送到判官眼前。
 - **notes 摘要**：改为「头部 800 字符 + 最新 `## 完成声明` 2400 字符」，并用 `notesHash`／`declarationHash` 判断新声明（顶部插入证据不再让偏移错位）；里程碑审阅复用同一抽取。
 - **评估反馈闭环**：判官的 `verdict/reason/missing/correction` 写入 `GuardTask.lastEval`，下一轮锚点显示「上次评估」缺口，主会话不再盲猜。
+- **判官可见的三份清单**：未跟踪二进制（截图）改由 `git ls-files --others` 提供，不再因为「没有文本摘录」而同时从 `changed_paths`、`diff_stat` 与未跟踪清单消失；`changed_paths` 让 git 可见改动排在 gitignored 产物之前（30 项名额不再被 `tmp/**` 吃光）；`ignoredScopeSnapshot` 改为广度优先 + 有界扫描（`chrome-profile/Default/**` 这类深目录不再挤掉同层交付物）。
+- **notes 取最新声明**：`notesSnapshot` 之前永远命中第一段「## 完成声明」，多段声明时判官反复读到旧文本；现在取最后一段。
+- **视觉规则跟随开关**：未启用视觉取证时，`SYSTEM` 不再要求判官读 `CANDIDATE.visual_witness`，改为明确「payload 不含截图观察记录、不要索要缺失字段」。
+- **超时重试不再白等**：配置了评估回退时，超时直接切回退而不再同路由重试；显式推理等级超时与 `MAX_TOKENS` 一样降最低 effort；不可用原因如实写「调用超时（60s×2）」，阻塞文案按原因点名「降等级／配回退／换更快模型」。
 - **截断自动降级**：任务判官与进展判官在同模型显式高/Max effort 下遇到 `MAX_TOKENS` 时，自动降最低 effort 重试一次并记 `eval.fallback`；仍失败才按原语义记不可用，不引入自动放行。
 
 ### 边界 / Boundaries

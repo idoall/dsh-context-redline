@@ -49,7 +49,7 @@
 
 ### 0.5 规模
 
-本档案收录 **58** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 11 条 dev 0.2–0.10 补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
+本档案收录 **64** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
 
 ### 0.6 在 dev 上的读法
 
@@ -197,7 +197,7 @@
 
 ### 2.8 dev 工作线补记（0.2–0.10）
 
-以下 11 条直接来自 dev 的提交，对应 dev 的代码与测试；它们补齐了 0.1.0 诊断线没有覆盖的锚定会话、督导运行和客户端兼容问题。
+以下 17 条直接来自 dev 的提交，对应 dev 的代码与测试；它们补齐了 0.1.0 诊断线没有覆盖的锚定会话、督导运行和客户端兼容问题。
 
 | ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
 |---|---|---|---|---|---|
@@ -214,6 +214,13 @@
 | DEV-11 · P1 | 督导 run 被宿主 256 轮默认上限截断；没有 supervisor 块的 run 可能永远显示 “running”；没有轻量 probe 的任务每轮重跑重型 probe；空转轮次烧预算。 | goal 没有按任务数 arm 轮次预算；空 probe 列表 `.every()` 恒真；`idleStreak` 不收敛；`hostGoal` 没传给卡片。 | `a4d6676`（0.10.0）arm `max(2000, tasks*200)` 轮并随进度前滚；空轻量 probe 不再重跑重型；idle 达 `IDLE_STALL_LIMIT` 用 `notes.md` 路径收敛；`SupervisorSummary.hostGoal` 透传；`update_goal` 拒绝时点名任务/计数/notes。 | 同分支 guard specs（含 14 条 supervisor specs）。 | 已修复·dev 历史 |
 | DEV-12 · P1 | 真实 run `session-anchor-2fee21b49211e6893fa373c7`（x9Copy 1.6.90 线）：R5 的产物与 144 个测试已完成、探针全过，判官却连续 6 次判 `insufficient`，最后一次点名要 `config.rs` 的 diff，而它从未收到过该文件；三次停机共 4 小时 21 分钟在等人点「继续运行」。 | `scopeDiffExcerpt` 把全部在 scope 内改动拼成一份、从开头截 4000 B：R5 的 `README.md` 一个文件 diff 就有 10,488 B，`config.rs` 的 diff 从第 13,171 B 才开始，六次评估都只看得到 README；`notes.md` 只取尾部 1500 字符，主会话把逐字证据写在顶部；评估器的 `missing`/`correction` 只落 `state.jsonl`，下一轮锚点从不显示；评估器与执行器同模型同 Max，reasoning 与 JSON 共享 `maxTokens`，三次 `MAX_TOKENS` 直接停掉整轮。 | 本轮（0.10.0 dev 工作线，worktree `guard-evidence-pipeline`）新增 `evidence.ts`：diff 按文件切分、分池（tracked 70%／untracked 30%，空池回收）、验收点名的文件优先、每文件 floor 800 B／cap 6000 B、总预算 12,000 B；候选新增 `diff_stat`（完整改动形状）与 `diff_omitted`／`diff_truncated`；notes 改为头部 800 + 最新 `## 完成声明` 2400，`completionOffset` 改用 `notesHash`／`declarationHash`（旧台账仍走 offset）；`GuardTask.lastEval` 记判定与缺口并进下一轮锚点；`MAX_TOKENS` 在显式 effort 下自动降最低 effort 重试一次并记 `eval.fallback`。 | `tests/channel/goal-supervisor-evidence.spec.ts`（9 条纯函数用例）、loop 的「10 KB README 不能藏住验收点名的文件」、evaluator 的 MAX_TOKENS 降级用例、锚点「上次评估」用例。 | 已修复·现行（自动门禁） |
 | DEV-13 · P1 | 真实 run `session-anchor-2fee21b4…`（x9Copy 1.6.90）：R5 第三次停机时进展判官判 `spinning`，理由写的是「3 次尝试的签名完全相同，说明实现思路一直没变」；实际判官只收到哈希，探针全过时 `failed_probes` 为空，被读成「没有进展」。 | `evaluateProgress` 只传 `signature`/`failure_fingerprint`/`eval_verdict` 与失败探针；`signature` 由 `digest(scopeHash, probeVector)` 派生，只表状态，却被当作「做法没变」的唯一证据，形成循环。 | 本轮：尝试记录增加有界 `reason`/`missing`；payload 改为 `probe_results`（通过与失败都给）；提示词写明签名只表状态、`spinning` 必须点名重复的要求；新增 `unverifiable`——第一次不阻塞并给一个额外周期，再出现才 BLOCKED，理由写「无法判断」。`advancing`/`spinning`/`scope_blocked` 语义不变。 | `goal-supervisor-evaluator.spec.ts`（payload 与解析）、`goal-supervisor-loop.spec.ts`（第一次不阻塞、第二次以无法判断阻塞、真实 spinning 仍阻塞）。 | 已修复·现行（自动门禁） |
+
+| DEV-14 · P1 | 真实 run `session-anchor-2fee21b4…`（x9Copy 1.6.90）：判官连续要求 `x9-sim/docs/uat-v90.png` 的「本体」，并正确指出它不在 `changed_paths` / `diff_stat` / untracked 清单中；插件在三条路径上同时把这张验收截图抹掉了。 | 未跟踪二进制含 NUL，`scopeDiffPieces` 只能跳过，`diff_stat` 的未跟踪清单却从 pieces 反推，`git diff --stat` 又只覆盖 tracked；一张截图同时失去正文、行数统计与清单身份。 | `c8782a6`：新增 `untrackedPaths()`（`git ls-files --others --exclude-standard`）给出真实未跟踪集合（含二进制与尺寸），`buildEvalCandidate` 直接用它喂 `scopeDiffStat`。 | `goal-supervisor-git.spec.ts`「an untracked binary is listed as untracked even though it has no text excerpt」：pieces 不含 png、untracked 清单含 png、`diff_stat` 有尺寸行。 | 已修复·现行（自动门禁） |
+| DEV-15 · P1 | 同一 run：`changed_paths` 里没有任何 `x9-sim/**`，全部是 `tmp/x9-re-190/**`，判官据此认为验收文件「不在 scope 内」。 | 在 scope 内的 git 改动与 gitignored 产物合并后按字典序排序再截 30 项；`tmp/` 排在 `x9-sim/` 前，16 个 tracked 改动被 100 个 ignored 条目整体挤出。 | `c8782a6`：`mergeCandidatePaths()` 让 git 可见改动在前、ignored 产物（按新旧）在后，去重后再截。 | `goal-supervisor-evidence.spec.ts`「git-visible changes come first…」「dedupes a path that is both…」。 | 已修复·现行（自动门禁） |
+| DEV-16 · P1 | 同一 run：`ignoredScopeSnapshot` 采集不到 `tmp/x9-re-190/evidence/realdata/uat-v90.png`，`ignored_scope_files` 里全是 `chrome-profile/Default/**` 的浏览器缓存。 | 遍历按路径深度优先且上限 100 个文件；`chrome-profile` 字典序在 `uat-v90.png` 之前，深目录先吃满名额，同层交付物永远轮不到。 | `c8782a6`：改为广度优先 + 有界扫描（`maxFiles × 20` 次 lstat），浅层产物先入快照。 | `goal-supervisor-git.spec.ts`「a deep cache tree cannot push shallow artifacts out of the ignored snapshot」。 | 已修复·现行（自动门禁） |
+| DEV-17 · P1 | 同一 run：`notes.md` 已有 5 段「## 完成声明」，判官却始终只看到第 1 段的 2400 字符；主会话每轮追加的新声明与证据从未被读到。 | `DECLARATION_HEADER.exec()` 没有 `g`，永远命中第一处；`declarationHash` 覆盖「第一段到 EOF」，于是每追加一段哈希就变、送出去的内容却不变——重新评估成了空转。 | `c8782a6`：取**最后一处**「## 完成声明」（`matchAll` 取末次）。 | `goal-supervisor-evidence.spec.ts`「the snapshot takes the LAST declaration, not the first」「the excerpt carries the latest claim…」。 | 已修复·现行（自动门禁） |
+| DEV-18 · P1 | 同一 run：判官三次索要 `visual_witness`（截图本体 + DOM 读数），而该 run 未启用视觉取证，payload 里没有这个字段。 | `SYSTEM` 无条件写入「`CANDIDATE.visual_witness` 是另一个模型对截图的观察记录…」，与 `visual.enabled` 开关脱节；判官只能反复要一个插件不会产出的字段。 | `c8782a6`：`systemPromptOf()` 按 `state.visual.enabled` 注入视觉规则；未启用时写明「payload 不含截图观察记录，不要索要缺失字段，视觉类验收只能按 deterministic 证据与文字判断」。 | `goal-supervisor-evaluator.spec.ts`「a run without visual evidence is told not to demand a visual witness」「an enabled visual run keeps the witness rule」。 | 已修复·现行（自动门禁） |
+| DEV-19 · P2 | 同一 run：三次连续超时阻塞时，实际每次评估都跑了两遍 60s（`latencyMs≈120s`），卡片却只写「调用超时（60s）」；配了评估回退也会先在同路由上白等第二遍；显式 Max 等级不会像 `MAX_TOKENS` 那样降档。 | `TIMEOUT` 走同一套「重试一次」循环，没有区分有无回退路由、也没有复用 `MAX_TOKENS` 的降档路径；失败文案不记尝试次数，阻塞文案对所有不可用原因给同一句「检查模型配置」。 | `c8782a6`：`timeoutNextStep()`（有回退→切；显式等级→降档；否则重试）、`timeoutFailure()`（「60s×2」）、`evaluatorBlockHint()`（超时点名降等级/配置回退/换更快模型）。 | `goal-supervisor-evaluator.spec.ts` 三条（切回退不重试、超时降档、计数文案）与 `goal-supervisor-loop.spec.ts` 三条阻塞文案用例。 | 已修复·现行（自动门禁） |
 
 ## 3. 过程性教训
 
