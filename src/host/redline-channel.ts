@@ -29,7 +29,8 @@
 
 import { access, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { constants } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { currentModelSelection, type RedlineModelAgent } from './redline-model-selection'
 import { REDLINE_ERROR, REDLINE_ERROR_MESSAGE, isRedlineErrorCode } from '../shared/redline-errors'
@@ -69,17 +70,28 @@ import { originsFileName, parseOrigins } from '../shared/redline-origins'
 import { captureEventSourceSnapshot, eventSourceKeyOf, type CapturedEventSource, type SurfaceSnapshotEvent } from '../shared/redline-source'
 import { buildManifest, serializeManifestDelivery, stableFingerprint, type ManifestCandidate } from '../redline/manifest'
 import { anchorRequestFingerprint, anchorTitle, composeAnchor, type AnchorDraft } from '../shared/redline-anchor'
-import { markFirstMessageDelivered, prepareGuardRun, recordActiveExecutor } from './goal-supervisor/create'
+import {
+  markFirstMessageDelivered,
+  prepareGuardRun,
+  recordActiveExecutor,
+  type PrepareRunInput,
+} from './goal-supervisor/create'
 import { effectiveCwdOf } from './effective-cwd'
 import { repoFacts } from './goal-supervisor/git'
 import { SAFE_RUN_ID as SAFE_RUN_ID_OF_RUN } from './goal-supervisor/run-id'
 import { routeLabel } from './goal-supervisor/evaluator'
 import { findSupervisorRun, recallSupervisorRun } from './goal-supervisor/status'
+import { locateRunRoot } from './goal-supervisor/run-location'
+import { probeEnv } from './goal-supervisor/probes'
+import { parseGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { rollbackRun } from './goal-supervisor/rollback'
 import { canResume, resumeBlockedRun } from './goal-supervisor/loop'
 import { GuardStore } from './goal-supervisor/store'
 import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-supervisor/scope'
-import { attachedSupervisorFor, resumeSupervisorGoal, type SupervisorAgent } from './goal-supervisor/attach'
+import {
+  attachedSupervisorFor, mountL1AnchorRuntime, resumeSupervisorGoal, type SupervisorAgent,
+} from './goal-supervisor/attach'
+import { buildAnchorRecord, createRedlineAnchorStore, reportAnchorFailure } from './redline-anchor-store'
 import type { ProbeDef } from './goal-supervisor/schema'
 import {
   diagnosticDecisionEffect,
@@ -175,6 +187,25 @@ function dataDirOf(ctx: Context): string | null {
   if (typeof home !== 'function') return null
   try {
     return join(home(REDLINE_DATA_DIR_NAME))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The harness home as a plain path, or null when the composition exposes none.
+ *
+ * `dshHomePath(...)` is the host's own joiner; calling it with no segments asks
+ * for the home itself. Every run-locating call in this file passes this value
+ * explicitly, or a plugin-data run would be looked for under `docs/guard` and
+ * answered "run is missing" while its ledger sat on disk.
+ */
+function dshHomeOf(ctx: Context): string | null {
+  const home = ctx.get('dshHomePath') as HomePathFace | undefined
+  if (typeof home !== 'function') return null
+  try {
+    const value = home()
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
   } catch {
     return null
   }
@@ -670,7 +701,87 @@ function isSafeRunId(value: string): boolean {
   return value !== '' && value.length <= 50 && SAFE_RUN_ID.test(value)
 }
 
-/** Read the optional anchor; `null` means an unusable value (bad request). */
+/**
+ * True when this `anchor.start` owns an L1 rule card (docs/21 §4.2.1).
+ *
+ * A plain anchored conversation (no supervisor run) is L1 by default. An EXPLICIT
+ * tier still decides: `none` stays a clean L0 conversation, `side-eval` always
+ * gets the card, and `supervised` gets one only when no run was named (there is no
+ * L2 ledger to own it then).
+ */
+function wantsL1Card(tier: GuardTier | undefined, hasRun: boolean, runtimeAnchor: string): boolean {
+  if (runtimeAnchor.trim() === '') return false
+  if (tier === undefined) return !hasRun
+  if (tier === 'none') return false
+  if (tier === 'side-eval') return true
+  return !hasRun
+}
+
+/**
+ * Persist one L1 rule card AFTER its session exists.
+ *
+ * The session creation has already succeeded by the time this runs, so NO failure
+ * here may turn into a failed start: a rejected card is reported through
+ * `reportAnchorFailure` (logger + durable JSONL under plugin data) and the start
+ * still returns its session. The card is keyed by the exact session id, so the
+ * cold-start watcher finds the same conversation and nobody else.
+ */
+async function persistL1AnchorCard(
+  ctx: Context,
+  input: { readonly sessionId: string; readonly draft: AnchorDraft; readonly cwd: string },
+): Promise<boolean> {
+  let record
+  try {
+    record = buildAnchorRecord({
+      sessionId: input.sessionId,
+      goal: input.draft.goal,
+      acceptance: input.draft.acceptance,
+      discipline: input.draft.discipline,
+      cwd: input.cwd,
+    })
+  } catch (error) {
+    // The human confirmed these bytes, so a rejection here is a plugin bug (not a
+    // bad request): keep the session, make the missing card explainable.
+    await reportAnchorFailure(ctx, input.sessionId, error)
+    return false
+  }
+  try {
+    await createRedlineAnchorStore(ctx).write(record)
+    return true
+  } catch (error) {
+    await reportAnchorFailure(ctx, input.sessionId, error)
+    return false
+  }
+}
+
+/**
+ * Mount the L1 live runtime right after the card exists (docs/21 §4.1).
+ *
+ * `anchor.start` waits for the session because the card must never strand a
+ * creation, so `agent/created` has already fired by now. This is the only point
+ * where a brand-new L1 conversation can get its Side-Eval, turn-stopping and
+ * executor fallback without waiting for a restart.
+ *
+ * Every failure is reported, never thrown: the session exists and the human
+ * asked for a conversation, not for a failure.
+ */
+async function mountL1RuntimeForFreshSession(ctx: Context, sessionId: string): Promise<void> {
+  const registry = ctx.get('agents') as { get?(id: string): unknown } | undefined
+  const live = registry?.get?.(sessionId)
+  if (live === undefined || live === null) {
+    await reportAnchorFailure(ctx, sessionId, new Error('L1 runtime mount skipped: the live agent is unavailable after anchor.start'))
+    return
+  }
+  try {
+    const mounted = await mountL1AnchorRuntime(ctx as never, live as never)
+    if (mounted === null) {
+      await reportAnchorFailure(ctx, sessionId, new Error('L1 runtime mount skipped: the live agent has no usable session context'))
+    }
+  } catch (error) {
+    await reportAnchorFailure(ctx, sessionId, error)
+  }
+}
+
 /** Deterministic identities for one anchored conversation request. */
 function anchoredIds(operationId: string) {
   const suffix = stableFingerprint(operationId)
@@ -745,6 +856,24 @@ async function anchorGate(ctx: Context, sessionId: string): Promise<RedlineEnvel
 }
 
 /**
+ * The store of one EXISTING run, whichever layout holds it.
+ *
+ * A new run is plugin-owned (`<home>/dsh-context-redline/runs/<id>`), so hard-coding
+ * `docs/guard` here made every channel write answer "run is missing" for a run
+ * whose ledger sat on disk (U03 leftover). The historical path stays the fallback,
+ * which keeps a missing ledger answering exactly what it answered before.
+ */
+async function guardStoreFor(
+  ctx: Context,
+  cwd: string,
+  runId: string,
+): Promise<{ readonly store: GuardStore; readonly root: string }> {
+  const located = await locateRunRoot({ cwd, runId, home: dshHomeOf(ctx), workspace: cwd })
+  const root = located?.root ?? join(cwd, 'docs', 'guard', runId)
+  return { store: new GuardStore(root), root }
+}
+
+/**
  * Refuse a guard write whose run record belongs to another session.
  *
  * `guard.rollback` already checked this; `continue` / `switch` did not, so a
@@ -808,6 +937,11 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
   const operationId = typeof call.operationId === 'string' ? call.operationId.trim() : ''
   if (sessionId === null || operationId === '' || operationId.length > 200) return fail(REDLINE_ERROR.badRequest)
+  // The tier is part of what the human confirmed: an explicit but illegal value
+  // is a structured refusal, never a silent historical start with rules the
+  // human did not choose. A missing value keeps the legacy shape.
+  const tierArg = guardTierArgOf(call)
+  if (!tierArg.ok) return fail(REDLINE_ERROR.badRequest, tierArg.message)
   const gate = await anchorGate(ctx, sessionId)
   if (gate !== null) return gate
   const draft = anchorDraftOf(call)
@@ -823,6 +957,10 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   if (guardRunId !== '' && !isSafeRunId(guardRunId)) {
     return fail(REDLINE_ERROR.badRequest, 'run id is invalid')
   }
+  // The harness home is needed BEFORE any run-existence check: a plugin-data run
+  // is not under the checkout at all, so the old `docs/guard` access test would
+  // answer "supervisor run is missing" for a ledger that exists.
+  const home = dshHomeOf(ctx)
   const requestedWorktree = typeof call.guardWorktreePath === 'string' ? call.guardWorktreePath.trim() : ''
   let runCwd = ''
   if (requestedWorktree !== '') {
@@ -837,7 +975,14 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
         return fail(REDLINE_ERROR.badRequest, 'worktree does not belong to this run')
       }
       await access(join(resolvedWorktree, '.git'))
-      await access(join(resolvedWorktree, 'docs', 'guard', guardRunId))
+      // A plugin-data run records the checkout it works in, and macOS resolves
+      // `/var` to `/private/var`: both spellings of the same directory are tried.
+      let located = null as Awaited<ReturnType<typeof locateRunRoot>>
+      for (const owner of [resolvedWorktree, expected]) {
+        located = await locateRunRoot({ cwd: owner, runId: guardRunId, home, workspace: owner })
+        if (located !== null) break
+      }
+      if (located === null) throw new Error('run is missing in that worktree')
     } catch {
       return fail(REDLINE_ERROR.badRequest, 'worktree is unavailable')
     }
@@ -856,8 +1001,15 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     // Check both checkout roots when `guardWorktreePath` is omitted: a stale
     // worktree must never silently hijack a main-workspace run, and a fallback
     // candidate must pass the same `.git` + realpath boundary check.
+    // A readable run in ANY layout counts, and a stale directory still counts:
+    // two copies of one id must refuse instead of silently hijacking (the old
+    // rule keyed on the path, and a hand-made empty directory is exactly the
+    // stale copy that rule exists for).
     let hasSourceLedger = true
     try { await access(join(sourceCwd, 'docs', 'guard', guardRunId)) } catch { hasSourceLedger = false }
+    if (!hasSourceLedger) {
+      hasSourceLedger = await locateRunRoot({ cwd: sourceCwd, runId: guardRunId, home, workspace: sourceCwd }) !== null
+    }
     const worktreesRoot = join(sourceCwd, '.guard', 'worktrees')
     const candidate = join(worktreesRoot, guardRunId)
     let hasWorktreeLedger = false
@@ -866,8 +1018,21 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
       const resolvedCandidate = await realpath(candidate)
       if (resolvedCandidate === join(resolvedRoot, guardRunId)) {
         await access(join(resolvedCandidate, '.git'))
-        await access(join(resolvedCandidate, 'docs', 'guard', guardRunId))
-        hasWorktreeLedger = true
+        // The recorded owner of a plugin-data run is the checkout it works in;
+        // macOS resolves `/var` to `/private/var`, so both spellings are tried.
+        for (const owner of [resolvedCandidate, candidate]) {
+          const located = await locateRunRoot({ cwd: owner, runId: guardRunId, home, workspace: owner })
+          if (located !== null) {
+            hasWorktreeLedger = true
+            break
+          }
+        }
+        if (!hasWorktreeLedger) {
+          try {
+            await access(join(resolvedCandidate, 'docs', 'guard', guardRunId))
+            hasWorktreeLedger = true
+          } catch { /* no legacy copy in this checkout either */ }
+        }
       }
     } catch { /* not a valid worktree run */ }
     if (hasSourceLedger && hasWorktreeLedger) {
@@ -918,7 +1083,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     // `activeExecutor` rewritten by a start that will then fail (or by a second
     // start reusing the id). A retry of THIS operation is allowed: its
     // deterministic carrier id is exactly what the run was bound to.
-    const store = new GuardStore(join(cwd, 'docs', 'guard', guardRunId))
+    const { store } = await guardStoreFor(ctx, cwd, guardRunId)
     let meta: Awaited<ReturnType<GuardStore['readMeta']>>
     try {
       meta = await store.readMeta()
@@ -939,7 +1104,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
       provider: config.provider,
       model: config.model,
       ...(config.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: config.reasoningEffort }),
-    }).catch(() => undefined)
+    }, home).catch(() => undefined)
   }
   const result = await control.start({
     carrierId: ids.sessionId,
@@ -960,10 +1125,21 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     ...(permissionPreset === undefined ? {} : { permissionPreset }),
   })
   if (!result.ok) return fail(REDLINE_ERROR.internal, `anchor start held: ${result.cause}`)
+  // The session exists NOW, which is the only point where both facts hold: a card
+  // would be truthful, and a card write failure can no longer strand a start.
+  // The watcher skips sessions whose id this plugin did not mint, so an ordinary
+  // conversation never reads this file.
+  if (wantsL1Card(tierArg.tier, guardRunId !== '', composed.text)) {
+    if (await persistL1AnchorCard(ctx, { sessionId: ids.sessionId, draft, cwd })) {
+      // The card exists NOW, so the runtime can attach to the live session. A
+      // failed write must not mount a runtime whose durable rules are missing.
+      await mountL1RuntimeForFreshSession(ctx, ids.sessionId)
+    }
+  }
   if (guardRunId !== '') {
     // The supervisor ledger says whether the first task ever arrived; a fire-and-
     // forget write keeps the response fast while still recording it.
-    await markFirstMessageDelivered(cwd, guardRunId).catch(() => undefined)
+    await markFirstMessageDelivered(cwd, guardRunId, home).catch(() => undefined)
   }
   return redlineOk({
     sessionId: ids.sessionId,
@@ -992,10 +1168,109 @@ function carrierAnchorModeOf(call: RedlineCall): CarrierAnchorMode | null {
   return raw === 'message' || raw === 'runtime' ? raw : null
 }
 
-/** Confirmation fingerprint over the task, anchor and delivery mode. */
-function carrierTaskFingerprint(task: string, anchor: string, mode: CarrierAnchorMode = 'message'): string {
-  if (mode === 'runtime') return stableFingerprint(`${task}\u0000runtime\u0000${anchor}`)
-  return stableFingerprint(anchor === '' ? task : `${task}\u0000${anchor}`)
+/**
+ * The optional guard tier of one carrier call.
+ *
+ * Absent means "the historical call shape": a migration that predates the tier
+ * selector keeps exactly its old behaviour (a runtime anchor is registered when
+ * the caller supplied one). An EXPLICIT value is validated strictly — `L1`, `L2`,
+ * a near miss or a non-string is a structured refusal, never an implicit L0.
+ */
+function guardTierArgOf(
+  call: RedlineCall,
+): { readonly ok: true; readonly tier?: GuardTier } | { readonly ok: false; readonly message: string } {
+  const raw = call.guardTier
+  // Only a MISSING field keeps the legacy shape; `null` is a value the caller sent
+  // and gets the same strict treatment as any other wrong spelling.
+  if (raw === undefined) return { ok: true }
+  const parsed = parseGuardTier(raw)
+  if (!parsed.ok) return { ok: false, message: parsed.message }
+  return { ok: true, tier: parsed.tier }
+}
+
+/** The guard selection one carrier call asked for (tier + prepared run). */
+interface CarrierGuardSelection {
+  readonly tier?: GuardTier
+  readonly runId?: string
+}
+
+/**
+ * Resolve and validate the optional L2 selection of one migration call.
+ *
+ * A tier and a run id are ONE decision: `supervised` without a prepared run
+ * would promise a shape the session cannot have, and a run id under any other
+ * label would hide the supervision it actually enables. Both are refused instead
+ * of being silently normalised.
+ */
+async function carrierGuardOf(
+  ctx: Context,
+  call: RedlineCall,
+  sessionId: string,
+  operationId: string,
+): Promise<{ readonly ok: true; readonly guard: CarrierGuardSelection } | { readonly ok: false; readonly message: string }> {
+  const tier = guardTierArgOf(call)
+  if (!tier.ok) return { ok: false, message: tier.message }
+  const raw = call.guardRunId
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+    return { ok: false, message: 'guardRunId must be a string' }
+  }
+  const runId = typeof raw === 'string' ? raw.trim() : ''
+  if (runId === '') {
+    if (tier.tier === 'supervised') {
+      return { ok: false, message: 'guardTier supervised needs the prepared run id (guardRunId)' }
+    }
+    return { ok: true, guard: tier.tier === undefined ? {} : { tier: tier.tier } }
+  }
+  if (!isSafeRunId(runId)) return { ok: false, message: 'guardRunId is not a valid run id' }
+  if (tier.tier !== 'supervised') {
+    return { ok: false, message: 'guardRunId requires guardTier supervised' }
+  }
+  const agents = ctx.get('agents') as {
+    get?(id: string): { readonly session?: { readonly header?: { readonly cwd?: string } } } | undefined
+  } | undefined
+  const sourceCwd = agents?.get?.(sessionId)?.session?.header?.cwd
+  if (sourceCwd === undefined || sourceCwd === '') {
+    return { ok: false, message: 'the source session has no workspace to mount a guard run on' }
+  }
+  const located = await locateRunRoot({ cwd: sourceCwd, runId, home: dshHomeOf(ctx), workspace: sourceCwd })
+  if (located === null) {
+    return { ok: false, message: 'supervisor run ' + runId + ' is missing for this workspace' }
+  }
+  let meta: Awaited<ReturnType<GuardStore['readMeta']>>
+  try {
+    meta = await new GuardStore(located.root).readMeta()
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : 'run meta is unreadable' }
+  }
+  if (meta === null) return { ok: false, message: 'supervisor run ' + runId + ' is missing' }
+  // The carrier id is deterministic from the operation id, so a retry of THIS
+  // operation is the only session allowed to find the run already bound.
+  const planned = fixedCarrierIds(operationId).carrierId
+  if (meta.sessionId !== undefined && meta.sessionId !== planned) {
+    return { ok: false, message: 'supervisor run is already mounted by another session; refusing to reuse it' }
+  }
+  if (meta.sessionId === undefined && meta.phase !== 'ready' && meta.phase !== 'setup-failed') {
+    return { ok: false, message: 'supervisor run is not startable (phase: ' + meta.phase + ')' }
+  }
+  return { ok: true, guard: { tier: 'supervised', runId } }
+}
+/** Confirmation fingerprint over the task, anchor, delivery mode, tier and run. */
+function carrierTaskFingerprint(
+  task: string,
+  anchor: string,
+  mode: CarrierAnchorMode = 'message',
+  guardTier?: GuardTier,
+  guardRunId?: string,
+): string {
+  // The tier and the prepared run are part of what the human confirmed: flipping
+  // either between the preview and the confirmation must require a fresh look,
+  // exactly like a changed anchor — otherwise a confirmed L2 token could mount a
+  // different run than the one the preview described.
+  const tierSuffix = guardTier === undefined ? '' : `\u0000guard-tier\u0000${guardTier}`
+  const runSuffix = guardRunId === undefined ? '' : `\u0000guard-run\u0000${guardRunId}`
+  const suffix = tierSuffix + runSuffix
+  if (mode === 'runtime') return stableFingerprint(`${task}\u0000runtime\u0000${anchor}${suffix}`)
+  return stableFingerprint((anchor === '' ? task : `${task}\u0000${anchor}`) + suffix)
 }
 
 function fixedCarrierIds(operationId: string) {
@@ -1037,6 +1312,8 @@ async function prepareCarrierPlan(
   operationId = `redline-op-${randomUUID()}`,
   anchor = '',
   anchorMode: CarrierAnchorMode = 'message',
+  guardTier?: GuardTier,
+  guardRunId?: string,
 ): Promise<RedlineEnvelope<CarrierPlanValue & { readonly preview?: CarrierOperation }>> {
   const drafts = await readTable(ctx, sessionId)
   if (!drafts.ok) return drafts
@@ -1153,6 +1430,12 @@ async function prepareCarrierPlan(
     returnConfig: config,
     returnConfigFingerprint: stableFingerprint(JSON.stringify(config)),
     ...(anchorMode === 'runtime' ? { runtimeAnchor: anchor, runtimeAnchorFingerprint: stableFingerprint(anchor) } : {}),
+    // Frozen with the rest of the execution input: a recovery replays the ledger
+    // alone, and dropping the tier would restore an L1/L2 session without its rules.
+    ...(guardTier === undefined ? {} : { guardTier }),
+    // Same freeze as the tier: a recovery replays the ledger alone, so dropping
+    // the run id would restore an L2 session with no supervisor attached.
+    ...(guardRunId === undefined ? {} : { guardRunId }),
     // 冻结"这份正文是按哪个体检决定版本预览的"；确认后改决定不能让旧确认生效（§6.4）。
     diagnosticRevision: applied.revision,
     // 冻结"逐条为什么进/没进"，事后只凭台账就能复原现场（条目级审计）。
@@ -1291,9 +1574,13 @@ const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   if (anchor === null || anchorMode === null) return fail(REDLINE_ERROR.badRequest, 'anchor is too long')
   if (anchorMode === 'runtime' && anchor === '') return fail(REDLINE_ERROR.badRequest, 'runtime anchor is empty')
   const operationId = `redline-op-${randomUUID()}`
+  const guard = await carrierGuardOf(ctx, call, sessionId, operationId)
+  if (!guard.ok) return fail(REDLINE_ERROR.badRequest, guard.message)
   // §6.4：捕获 → 读决定 → 组 manifest → 算指纹必须同锁，重验到冻结之间不能有 await 窗口。
   return await withSessionLock(sessionId, async () => {
-    const prepared = await prepareCarrierPlan(ctx, sessionId, humanTask, operationId, anchor, anchorMode)
+    const prepared = await prepareCarrierPlan(
+      ctx, sessionId, humanTask, operationId, anchor, anchorMode, guard.guard.tier, guard.guard.runId,
+    )
     if (!prepared.ok) return prepared
     const { preview: _preview, ...wire } = prepared.value
     return redlineOk({
@@ -1303,7 +1590,9 @@ const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
         draftRevision: wire.draftRevision,
         surfaceFingerprint: wire.surfaceFingerprint,
         manifestFingerprint: wire.manifestFingerprint,
-        taskFingerprint: carrierTaskFingerprint(typeof call.humanTask === 'string' ? call.humanTask.trim() : '', anchor, anchorMode),
+        taskFingerprint: carrierTaskFingerprint(
+          typeof call.humanTask === 'string' ? call.humanTask.trim() : '', anchor, anchorMode, guard.guard.tier, guard.guard.runId,
+        ),
         diagnosticRevision: wire.diagnosticRevision,
       }),
     })
@@ -1336,7 +1625,11 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
     diagnosticRevision: expectedDiagnostic,
   } = confirmation
   if (humanTask.trim() === '') return fail(REDLINE_ERROR.emptyTask)
-  if (carrierTaskFingerprint(humanTask.trim(), anchor, anchorMode) !== expectedTask) return fail(REDLINE_ERROR.draftsChanged)
+  const guard = await carrierGuardOf(ctx, call, sessionId, operationId)
+  if (!guard.ok) return fail(REDLINE_ERROR.badRequest, guard.message)
+  if (carrierTaskFingerprint(humanTask.trim(), anchor, anchorMode, guard.guard.tier, guard.guard.runId) !== expectedTask) {
+    return fail(REDLINE_ERROR.draftsChanged)
+  }
   const turn = await turnStateOfSession(ctx, sessionId)
   if (!turn.known) return fail(REDLINE_ERROR.notLive)
   if (turn.open) return fail(REDLINE_ERROR.turnOpen)
@@ -1353,7 +1646,9 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
         return fail(REDLINE_ERROR.internal, 'carrier operation identity mismatch')
       }
     } else {
-      const prepared = await prepareCarrierPlan(ctx, sessionId, humanTask, operationId, anchor, anchorMode)
+      const prepared = await prepareCarrierPlan(
+        ctx, sessionId, humanTask, operationId, anchor, anchorMode, guard.guard.tier, guard.guard.runId,
+      )
       if (!prepared.ok) return prepared
       const freshPreview = prepared.value.preview
       if (freshPreview === undefined || freshPreview.previewExecutionInput === undefined) {
@@ -1439,6 +1734,8 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
       promptRequestId: operation.promptRequestId,
       promptText: input.deliveryContent,
       ...(input.runtimeAnchor === undefined ? {} : { runtimeAnchor: input.runtimeAnchor }),
+      ...(input.guardTier === undefined ? {} : { guardTier: input.guardTier }),
+      ...(input.guardRunId === undefined ? {} : { guardRunId: input.guardRunId }),
     }
     if (request.cwd === '') return fail(REDLINE_ERROR.internal, 'carrier cwd is missing')
     const control = carrierControl(ctx)
@@ -1821,6 +2118,10 @@ const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
   if (draft === null) return fail(REDLINE_ERROR.badRequest)
   const input = prepareInputOf(call, draft)
   if (input === null) return fail(REDLINE_ERROR.badRequest, 'prepare fields are invalid')
+  // A new run belongs to the plugin, not to the user repository: the explicit
+  // harness home is what selects the plugin-data layout (U03 leftover).
+  const home = dshHomeOf(ctx)
+  const prepareInput: PrepareRunInput = { ...input, ...(home === null ? {} : { dshHome: home }) }
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
   // The source session's own model is the witness's last fallback, so it must
@@ -1836,7 +2137,7 @@ const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
   const invalid = await validatePrepareRoutes(ctx, input, sessionRoute)
   if (invalid !== null) return fail(REDLINE_ERROR.badRequest, invalid)
   try {
-    const prepared = await withSessionLock(sessionId, async () => await prepareGuardRun(resolved.source.cwd, input))
+    const prepared = await withSessionLock(sessionId, async () => await prepareGuardRun(resolved.source.cwd, prepareInput))
     return redlineOk({
       runId: prepared.runId,
       root: prepared.root,
@@ -1865,6 +2166,7 @@ const guardRollback: RedlineOpHandler = async ({ ctx, call }) => {
   // The ledger lives in the directory the run actually works in; for a worktree
   // run the header still names the source project, which holds no ledger at all.
   const cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
+  const home = dshHomeOf(ctx)
   // The whole read → git → write-back transaction is serialized: two tabs (or a
   // fast double retry) would otherwise run `git revert` and `store.update`
   // concurrently and fight over `.git/index.lock` and the ledger.
@@ -1874,9 +2176,10 @@ const guardRollback: RedlineOpHandler = async ({ ctx, call }) => {
     // already did), or the rollback would race a live turn's tool writes.
     const gateInside = await anchorGate(ctx, sessionId)
     if (gateInside !== null) return gateInside
-    const owner = await ownershipGate(new GuardStore(join(cwd, 'docs', 'guard', runId)), sessionId)
+    const { store } = await guardStoreFor(ctx, cwd, runId)
+    const owner = await ownershipGate(store, sessionId)
     if (owner !== null) return owner
-    const outcome = await rollbackRun({ cwd, runId, sessionId })
+    const outcome = await rollbackRun({ cwd, runId, sessionId, home })
     if (!outcome.ok) return fail(REDLINE_ERROR.badRequest, outcome.reason)
     // The live attachment holds its own copy of the ledger; refresh it so the
     // anchors and the tool guard see the reopened task immediately.
@@ -1886,7 +2189,7 @@ const guardRollback: RedlineOpHandler = async ({ ctx, call }) => {
     // `goalBlocked`), and resuming there would drive turns that `auditTurn`
     // refuses to supervise. That case also gets NO `goalResumed` field: the gate
     // is deliberate, so a `false` here would paint a fake "not resumed" warning.
-    const rolledBack = await new GuardStore(join(cwd, 'docs', 'guard', runId)).readState()
+    const rolledBack = await store.readState()
     const resumable = rolledBack !== null && rolledBack.status === 'active' && rolledBack.goalBlocked === undefined
     //
     // The registry's EXACT live object is required: the goal service compares by
@@ -1895,7 +2198,7 @@ const guardRollback: RedlineOpHandler = async ({ ctx, call }) => {
     const goalResumed = resumable
       ? await resumeSupervisorGoal({ ctx, agent, cwd, runId }).catch(() => false)
       : undefined
-    const summary = await findSupervisorRun(cwd, sessionId)
+    const summary = await findSupervisorRun(cwd, sessionId, home)
     // The same answer `guard.continue` gives: a reopened ledger whose host goal
     // could not be re-armed must say so, or the card shows "in progress" while
     // nothing drives the next turn.
@@ -1952,10 +2255,11 @@ const resumeSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   const headerCwd = agent?.session?.header?.cwd
   if (agent === undefined || headerCwd === undefined) return fail(REDLINE_ERROR.notLive)
   const cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
+  const home = dshHomeOf(ctx)
   const answer = await withSessionLock(sessionId, async () => {
     const gateInside = await anchorGate(ctx, sessionId)
     if (gateInside !== null) return gateInside
-    const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+    const { store } = await guardStoreFor(ctx, cwd, runId)
     const owner = await ownershipGate(store, sessionId)
     if (owner !== null) return owner
     const outcome = await resumeBlockedRun(store)
@@ -1991,7 +2295,7 @@ const resumeSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
     // Re-arming is what actually lets the next turn run; a completed goal is
     // not recreated here because completion is a different (and final) state.
     const goalResumed = await resumeSupervisorGoal({ ctx, agent, cwd, runId }).catch(() => false)
-    const summary = await findSupervisorRun(cwd, sessionId)
+    const summary = await findSupervisorRun(cwd, sessionId, home)
     const refreshedHostGoal = hostGoalOf(ctx, agent)
     // A cleared ledger whose host goal could not be re-armed must say so: the
     // card would otherwise look resumed while nothing drives the next turn.
@@ -2048,7 +2352,8 @@ const switchSupervisorModel: RedlineOpHandler = async ({ ctx, call }) => {
   const headerCwd = agent?.session?.header?.cwd
   if (agent === undefined || headerCwd === undefined) return fail(REDLINE_ERROR.notLive)
   const cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
-  const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+  const home = dshHomeOf(ctx)
+  const { store } = await guardStoreFor(ctx, cwd, runId)
   const llm = ctx.get('llm') as CarrierLlmDirectoryFace | undefined
   // Every read, validation and write happens under the session lock: reading the
   // ledger (or the agent's model) outside it and writing a stale snapshot back
@@ -2159,7 +2464,7 @@ const switchSupervisorModel: RedlineOpHandler = async ({ ctx, call }) => {
     // old snapshot.
     await attachedSupervisorFor(sessionId, runId)?.refresh().catch(() => undefined)
     if (failure !== undefined) return fail(REDLINE_ERROR.badRequest, failure)
-    const summary = await findSupervisorRun(cwd, sessionId)
+    const summary = await findSupervisorRun(cwd, sessionId, home)
     const hostGoal = hostGoalOf(ctx, agent)
     return redlineOk(summary === null
       ? null
@@ -2214,6 +2519,508 @@ function hostGoalOf(
   }
 }
 
+// ── M5 · guard.preflight ────────────────────────────────────────────────────
+//
+// 发车前 3 秒的只读体检（docs/21 §4.11）：判官路由最小 JSON 探活、探针命令可执行性、
+// 任务 scope 顶层路径存在性、规则一致性。**零副作用**：不写文件、不建会话、不改台账，
+// 也不真的起网络命令或探针 —— 命令只按 probeEnv() 的 PATH 解析。并发的多次调用因此
+// 天然安全（只有读与幂等计算）。
+//
+// 红灯 ≠ RPC 失败：这是**诊断结果**，所以 ok 恒为 true，判据在 checks[].level。
+// gray 表示“未配置、已跳过”，不是“通过”。
+
+/** 判官路由慢于这个值时只是黄灯（docs/21 §4.11），不是失败。 */
+export const PREFLIGHT_SLOW_ROUTE_MS = 25_000
+/** 探活总上限：慢但活着的路由要被标黄，而不是被一刀切断。 */
+export const PREFLIGHT_PING_TOTAL_MS = 45_000
+
+export type PreflightLevel = 'green' | 'yellow' | 'red' | 'gray'
+
+export interface PreflightCheck {
+  readonly id: string
+  readonly level: PreflightLevel
+  readonly title: string
+  readonly detail: string
+  /** A one-click repair suggestion; present whenever the level is not green/gray. */
+  readonly fix?: string
+  /** Measured round trip for the two model checks. */
+  readonly elapsedMs?: number
+}
+
+export interface PreflightReport {
+  readonly ok: true
+  readonly checks: readonly PreflightCheck[]
+  readonly elapsedMs: number
+}
+
+interface PreflightRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+interface PreflightProbe { readonly id: string; readonly cmd: string; readonly args: readonly string[] }
+
+interface PreflightTask { readonly id?: string; readonly scope: readonly string[] }
+
+interface PreflightRequest {
+  readonly cwd?: string
+  readonly tasks: readonly PreflightTask[]
+  readonly probes: readonly PreflightProbe[]
+  readonly evaluator?: PreflightRoute
+  readonly evaluatorFallback?: PreflightRoute
+  readonly visualEnabled?: boolean
+  readonly acceptance: string
+}
+
+const PREFLIGHT_PING_SYSTEM = '你是部署自检探针。只输出 JSON，不要解释。'
+const PREFLIGHT_PING_PROMPT = '只输出 {"ok":true} 这一个 JSON 对象，不要任何其他文字。'
+
+type PreflightParse<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly message: string }
+
+function preflightRouteOf(raw: unknown, label: string): PreflightParse<PreflightRoute | undefined> {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, message: label + ' must be an object' }
+  const bag = raw as Record<string, unknown>
+  const provider = typeof bag.provider === 'string' ? bag.provider.trim() : ''
+  const model = typeof bag.model === 'string' ? bag.model.trim() : ''
+  if (provider === '' || model === '') return { ok: false, message: label + ' needs a non-empty provider and model' }
+  const effort = bag.reasoningEffort
+  if (effort !== undefined && typeof effort !== 'string') {
+    return { ok: false, message: label + ' reasoningEffort must be a string' }
+  }
+  return {
+    ok: true,
+    value: {
+      provider,
+      model,
+      ...(typeof effort === 'string' && effort.trim() !== '' ? { reasoningEffort: effort.trim() } : {}),
+    },
+  }
+}
+
+/** Validate every preflight parameter; one bad field is a structured refusal, never a guess. */
+function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest> {
+  const rawCwd = call.cwd
+  if (rawCwd !== undefined && rawCwd !== null && (typeof rawCwd !== 'string' || rawCwd.trim() === '')) {
+    return { ok: false, message: 'cwd must be a non-empty path' }
+  }
+  const cwd = typeof rawCwd === 'string' ? rawCwd.trim() : undefined
+  if (cwd !== undefined && !isAbsolute(cwd)) return { ok: false, message: 'cwd must be an absolute path' }
+
+  const rawTasks = call.tasks
+  if (rawTasks !== undefined && rawTasks !== null && !Array.isArray(rawTasks)) {
+    return { ok: false, message: 'tasks must be an array of task objects' }
+  }
+  const tasks: PreflightTask[] = []
+  for (const entry of Array.isArray(rawTasks) ? rawTasks : []) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, message: 'each task must be an object' }
+    }
+    const bag = entry as Record<string, unknown>
+    if (bag.id !== undefined && typeof bag.id !== 'string') return { ok: false, message: 'task id must be a string' }
+    if (bag.title !== undefined && typeof bag.title !== 'string') return { ok: false, message: 'task title must be a string' }
+    const scope: string[] = []
+    if (bag.scope !== undefined) {
+      if (!Array.isArray(bag.scope)) {
+        return { ok: false, message: 'task ' + (typeof bag.id === 'string' ? bag.id : '?') + ' scope must be an array of paths' }
+      }
+      for (const raw of bag.scope) {
+        if (!isSafeScopePath(raw)) {
+          return {
+            ok: false,
+            message: 'task ' + (typeof bag.id === 'string' ? bag.id : '?') + ' scope ' + JSON.stringify(raw)
+              + ' must be a workspace-relative path without ..',
+          }
+        }
+        scope.push(normalizeScopePath(raw))
+      }
+    }
+    tasks.push({ ...(typeof bag.id === 'string' ? { id: bag.id } : {}), scope })
+  }
+
+  const rawProbes = call.probes
+  if (rawProbes !== undefined && rawProbes !== null && !Array.isArray(rawProbes)) {
+    return { ok: false, message: 'probes must be an array of probe objects' }
+  }
+  const probes: PreflightProbe[] = []
+  for (const entry of Array.isArray(rawProbes) ? rawProbes : []) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, message: 'each probe must be an object' }
+    }
+    const bag = entry as Record<string, unknown>
+    const cmd = typeof bag.cmd === 'string' ? bag.cmd.trim() : ''
+    if (cmd === '') return { ok: false, message: 'each probe needs a non-empty cmd' }
+    if (bag.args !== undefined
+      && (!Array.isArray(bag.args) || !bag.args.every(arg => typeof arg === 'string'))) {
+      return { ok: false, message: 'probe ' + cmd + ' args must be an array of strings' }
+    }
+    probes.push({
+      id: typeof bag.id === 'string' && bag.id.trim() !== '' ? bag.id.trim() : cmd,
+      cmd,
+      args: Array.isArray(bag.args) ? bag.args : [],
+    })
+  }
+
+  const evaluator = preflightRouteOf(call.evaluator, 'evaluator')
+  if (!evaluator.ok) return evaluator
+  const evaluatorFallback = preflightRouteOf(call.evaluatorFallback, 'evaluatorFallback')
+  if (!evaluatorFallback.ok) return evaluatorFallback
+
+  let visualEnabled: boolean | undefined
+  if (call.visual !== undefined && call.visual !== null) {
+    if (typeof call.visual !== 'object' || Array.isArray(call.visual)) {
+      return { ok: false, message: 'visual must be an object' }
+    }
+    const enabled = (call.visual as { enabled?: unknown }).enabled
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      return { ok: false, message: 'visual.enabled must be a boolean' }
+    }
+    visualEnabled = enabled
+  }
+
+  if (call.acceptance !== undefined && call.acceptance !== null && typeof call.acceptance !== 'string') {
+    return { ok: false, message: 'acceptance must be a string' }
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...(cwd === undefined ? {} : { cwd }),
+      tasks,
+      probes,
+      ...(evaluator.value === undefined ? {} : { evaluator: evaluator.value }),
+      ...(evaluatorFallback.value === undefined ? {} : { evaluatorFallback: evaluatorFallback.value }),
+      ...(visualEnabled === undefined ? {} : { visualEnabled }),
+      acceptance: typeof call.acceptance === 'string' ? call.acceptance : '',
+    },
+  }
+}
+
+/** The first JSON object in a reply, or null. Tolerant of a fenced or prefixed answer. */
+function firstJsonObject(text: string): Record<string, unknown> | null {
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start < 0 || end <= start) return null
+  try {
+    const parsed: unknown = JSON.parse(text.slice(start, end + 1))
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null
+  } catch {
+    return null
+  }
+}
+
+interface PreflightPingResult {
+  readonly ok: boolean
+  readonly failure?: string
+}
+
+interface PreflightLlmFace {
+  prepareCall?(
+    config: Record<string, unknown>,
+    signal?: AbortSignal,
+    configure?: (controls: Record<string, unknown>, model: Record<string, unknown>) => Record<string, unknown>,
+  ): Promise<{
+    readonly config: Record<string, unknown>
+    stream(options: Record<string, unknown>): AsyncIterable<unknown>
+  }>
+}
+
+/** One minimal JSON round trip. Never spawns a process and never writes anything. */
+async function pingJudgeRoute(ctx: Context, route: PreflightRoute): Promise<PreflightPingResult> {
+  const llm = ctx.get('llm') as PreflightLlmFace | undefined
+  if (typeof llm?.prepareCall !== 'function') return { ok: false, failure: 'this runtime exposes no model directory' }
+  const prepareCall = llm.prepareCall.bind(llm)
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new Error('探活超过 ' + String(PREFLIGHT_PING_TOTAL_MS) + ' ms'))
+    }, PREFLIGHT_PING_TOTAL_MS)
+  })
+  const attempt = async (): Promise<PreflightPingResult> => {
+    const prepared = await prepareCall(
+      {
+        provider: route.provider,
+        model: route.model,
+        temperature: 0,
+        ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+      },
+      controller.signal,
+    )
+    const stream = prepared.stream({
+      ...prepared.config,
+      signal: controller.signal,
+      system: PREFLIGHT_PING_SYSTEM,
+      messages: [{ role: 'user', content: [{ type: 'text', text: PREFLIGHT_PING_PROMPT }] }],
+      tools: [],
+    })
+    let text = ''
+    const iterator = stream[Symbol.asyncIterator]()
+    try {
+      for (;;) {
+        const step = await iterator.next()
+        if (step.done === true) break
+        const chunk = step.value as { text?: unknown; block?: { type?: unknown; text?: unknown } } | null
+        if (chunk === null || typeof chunk !== 'object') continue
+        // A text delta and a finished text block both count; a reasoning-only
+        // answer carries no JSON and must be reported as such, not as success.
+        if (typeof chunk.text === 'string') text += chunk.text
+        else if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string') text += chunk.block.text
+      }
+    } finally {
+      try { void iterator.return?.() } catch { /* the classification below stands */ }
+    }
+    const trimmed = text.trim()
+    if (trimmed === '') return { ok: false, failure: '模型返回空响应（EMPTY_RESPONSE）' }
+    if (firstJsonObject(trimmed) === null) {
+      return { ok: false, failure: '模型没有返回可解析的 JSON：' + trimmed.slice(0, 120) }
+    }
+    return { ok: true }
+  }
+  try {
+    return await Promise.race([attempt(), deadline])
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    const message = error instanceof Error ? error.message.trim() : String(error)
+    return {
+      ok: false,
+      failure: message !== ''
+        ? message.slice(0, 200)
+        : typeof code === 'string' && code !== '' ? code : '探活失败',
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function executableAt(path: string): Promise<{ readonly executable: boolean } | null> {
+  try {
+    await access(path, constants.X_OK)
+    return { executable: true }
+  } catch { /* fall through: it may exist without the execute bit */ }
+  try {
+    await access(path, constants.F_OK)
+    return { executable: false }
+  } catch {
+    return null
+  }
+}
+
+/** Resolve one probe command under probeEnv() PATH. Never executes it. */
+async function resolveProbeCommand(
+  cwd: string,
+  cmd: string,
+  dirs: readonly string[],
+): Promise<{ readonly executable: boolean } | null> {
+  // A command with a separator is a path; everything else is a PATH lookup.
+  if (cmd.includes('/')) return await executableAt(isAbsolute(cmd) ? cmd : resolve(cwd, cmd))
+  for (const dir of dirs) {
+    const found = await executableAt(join(dir, cmd))
+    if (found !== null) return found
+  }
+  return null
+}
+
+async function preflightModelCheck(
+  ctx: Context,
+  id: string,
+  label: string,
+  route: PreflightRoute | undefined,
+): Promise<PreflightCheck> {
+  const title = label + '探活'
+  if (route === undefined) {
+    return { id, level: 'gray', title, detail: label + '未配置，已跳过（沿用会话模型）' }
+  }
+  const startedAt = Date.now()
+  const pinged = await pingJudgeRoute(ctx, route)
+  const elapsedMs = Math.max(0, Math.round(Date.now() - startedAt))
+  const label2 = route.reasoningEffort === undefined
+    ? route.provider + '/' + route.model
+    : route.provider + '/' + route.model + ' (' + route.reasoningEffort + ')'
+  if (!pinged.ok) {
+    return {
+      id,
+      level: 'red',
+      title,
+      detail: label2 + ' 最小 JSON 探活失败（' + String(elapsedMs) + ' ms）：' + (pinged.failure ?? '未知失败'),
+      fix: '换一个可用的评估模型，或配置评估回退模型后再发车',
+      elapsedMs,
+    }
+  }
+  if (elapsedMs > PREFLIGHT_SLOW_ROUTE_MS) {
+    return {
+      id,
+      level: 'yellow',
+      title,
+      detail: label2 + ' 最小 JSON 探活耗时 ' + String(elapsedMs) + ' ms（> '
+        + String(PREFLIGHT_SLOW_ROUTE_MS) + ' ms），首轮判官很可能超时',
+      fix: '换更快的模型，或下调评估 reasoning effort 以减少思考耗时',
+      elapsedMs,
+    }
+  }
+  return { id, level: 'green', title, detail: label2 + ' 最小 JSON 探活成功（' + String(elapsedMs) + ' ms）', elapsedMs }
+}
+
+async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[]): Promise<PreflightCheck> {
+  const id = 'probes.commands'
+  const title = '探针命令'
+  if (probes.length === 0) return { id, level: 'gray', title, detail: '未配置探针命令，已跳过' }
+  const env = probeEnv()
+  const dirs = (env.PATH ?? '').split(':').filter(part => part !== '')
+  const missing: string[] = []
+  const notExecutable: string[] = []
+  for (const probe of probes) {
+    const found = await resolveProbeCommand(cwd, probe.cmd, dirs)
+    if (found === null) missing.push(probe.cmd)
+    else if (!found.executable) notExecutable.push(probe.cmd)
+  }
+  if (missing.length > 0) {
+    return {
+      id,
+      level: 'red',
+      title,
+      detail: '在 probeEnv() 的 PATH 里找不到命令：' + missing.join('、') + '；该任务永远无法通过自己的探针',
+      fix: '把命令改成 PATH 里真实存在的可执行文件，或删掉这个探针',
+    }
+  }
+  if (notExecutable.length > 0) {
+    return {
+      id,
+      level: 'yellow',
+      title,
+      detail: '命令存在但没有执行权限：' + notExecutable.join('、'),
+      fix: '给文件加执行权限（chmod +x），或改用可执行的命令',
+    }
+  }
+  return { id, level: 'green', title, detail: String(probes.length) + ' 个探针命令都能在 probeEnv() 下解析' }
+}
+
+/** The top-level anchor of a scope entry, or null when it is a wildcard. */
+function scopeTopPath(entry: string): string | null {
+  const head = normalizeScopePath(entry).split('/')[0] ?? ''
+  if (head === '' || head === '.' || head === '..' || /[*?]/.test(head)) return null
+  return head
+}
+
+async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[]): Promise<PreflightCheck> {
+  const id = 'tasks.scope'
+  const title = '任务 scope 路径'
+  const entries = tasks.flatMap(task => task.scope)
+  if (entries.length === 0) return { id, level: 'gray', title, detail: '任务表没有声明 scope 路径，已跳过' }
+  const missing: string[] = []
+  for (const entry of entries) {
+    const top = scopeTopPath(entry)
+    if (top === null) continue
+    try {
+      await access(join(cwd, top))
+    } catch {
+      missing.push(entry + '（顶层 ' + top + '）')
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      id,
+      level: 'yellow',
+      title,
+      detail: '这些 scope 的顶层路径在工作区里不存在：' + missing.join('、'),
+      fix: '检查是否拼错：把 scope 改成工作区里真实存在的顶层目录或文件',
+    }
+  }
+  return { id, level: 'green', title, detail: String(entries.length) + ' 条 scope 的顶层路径都存在' }
+}
+
+/** 验收点名截图/视觉证据的口径，中英文都认。 */
+const VISUAL_ACCEPTANCE = /截图|截屏|screenshot|视觉|visual|UAT|浏览器验收/i
+
+function preflightVisualRule(request: PreflightRequest): PreflightCheck {
+  const id = 'rules.visual'
+  const title = '视觉验收一致性'
+  if (!VISUAL_ACCEPTANCE.test(request.acceptance)) {
+    return { id, level: 'green', title, detail: '验收没有点名截图/视觉证据，无需视觉见证' }
+  }
+  if (request.visualEnabled === true) {
+    return { id, level: 'green', title, detail: '验收点名截图/UAT，且已开启视觉见证' }
+  }
+  return {
+    id,
+    level: 'yellow',
+    title,
+    detail: '验收点名截图/有头 UAT，但 visual.enabled 未开启：判官会一直索要一份不存在的视觉证据',
+    fix: '开启「视觉见证（visual.enabled）」并指定支持图片输入的见证模型，或从验收里删掉截图/UAT 要求',
+  }
+}
+
+function preflightEvaluatorFallbackRule(request: PreflightRequest): PreflightCheck {
+  const id = 'rules.evaluator-fallback'
+  const title = '评估模型回退'
+  const route = request.evaluator
+  if (route === undefined) {
+    return { id, level: 'gray', title, detail: '未单独配置评估模型（沿用会话模型），已跳过' }
+  }
+  if (request.evaluatorFallback !== undefined) {
+    return { id, level: 'green', title, detail: '评估模型与回退模型都已配置' }
+  }
+  if ((route.reasoningEffort ?? '').toLowerCase() !== 'max') {
+    return { id, level: 'green', title, detail: '评估模型未设 max effort，回退不是必需项' }
+  }
+  return {
+    id,
+    level: 'yellow',
+    title,
+    detail: '评估模型 effort=max 但没有配置回退模型：主判官一旦 MAX_TOKENS 或超时就没有第二条路',
+    fix: '给评估模型配一个回退模型（推荐另一个 provider 的推理模型）',
+  }
+}
+
+/**
+ * guard.preflight — the whole pre-flight list in ONE read-only call.
+ *
+ * The op is a DIAGNOSTIC: red lights are reported inside checks, never as an
+ * RPC failure (ok stays true). Illegal parameters are different — those are a
+ * structured redline/bad-request.
+ */
+const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
+  const startedAt = Date.now()
+  const parsed = preflightRequestOf(call)
+  if (!parsed.ok) return fail(REDLINE_ERROR.badRequest, parsed.message)
+  let cwd = parsed.value.cwd
+  if (cwd === undefined) {
+    const sessionId = sessionIdOf(call)
+    if (sessionId === null) {
+      return fail(REDLINE_ERROR.badRequest, 'preflight needs a workspace: pass cwd or a live sessionId')
+    }
+    const agents = ctx.get('agents') as {
+      get?(id: string): { readonly session?: { readonly header?: { readonly cwd?: string } } } | undefined
+    } | undefined
+    const agent = agents?.get?.(sessionId)
+    const headerCwd = agent?.session?.header?.cwd
+    if (agent === undefined || headerCwd === undefined) {
+      return fail(REDLINE_ERROR.notLive, 'the source session is not live; pass cwd explicitly')
+    }
+    cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
+  }
+  const request = parsed.value
+  const checks = await Promise.all([
+    preflightModelCheck(ctx, 'models.evaluator', '评估模型', request.evaluator),
+    preflightModelCheck(ctx, 'models.evaluator-fallback', '评估回退模型', request.evaluatorFallback),
+    preflightProbeCheck(cwd, request.probes),
+    preflightScopeCheck(cwd, request.tasks),
+  ])
+  checks.push(preflightVisualRule(request), preflightEvaluatorFallbackRule(request))
+  const report: PreflightReport = {
+    ok: true,
+    checks,
+    elapsedMs: Math.max(0, Date.now() - startedAt),
+  }
+  return redlineOk(report)
+}
+
 /** Read-only supervisor summary for one session (null when it has no run). */
 const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
@@ -2224,7 +3031,7 @@ const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   if (agent !== undefined && headerCwd !== undefined) {
     // Read the run where it actually works: a supervisor worktree run keeps its
     // header on the source project, so the header alone answers "no run".
-    const summary = await findSupervisorRun(effectiveCwdOf(ctx, agent.session, headerCwd), sessionId)
+    const summary = await findSupervisorRun(effectiveCwdOf(ctx, agent.session, headerCwd), sessionId, dshHomeOf(ctx))
     const hostGoal = hostGoalOf(ctx, agent)
     return redlineOk(summary === null
       ? null
@@ -2237,7 +3044,7 @@ const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   // remembered mount instead and mark the card read-only.
   const remembered = await recallSupervisorRun(supervisorIndexDirOf(ctx), sessionId)
   if (remembered === null) return fail(REDLINE_ERROR.notLive)
-  const summary = await findSupervisorRun(remembered.cwd, sessionId)
+  const summary = await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx))
   if (summary === null) return fail(REDLINE_ERROR.notLive)
   return redlineOk({ ...summary, agentLive: false })
 }
@@ -2264,6 +3071,7 @@ const OPS = new Map<string, RedlineOpHandler>([
   ['anchor.start', anchorStart],
   ['guard.repo', readGuardRepo],
   ['guard.prepare', guardPrepare],
+  ['guard.preflight', guardPreflight],
   ['guard.supervisor', readSupervisor],
   ['guard.continue', resumeSupervisor],
   ['guard.switch', switchSupervisorModel],

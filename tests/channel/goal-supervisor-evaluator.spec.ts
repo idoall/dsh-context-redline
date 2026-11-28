@@ -50,7 +50,7 @@ const agent = { model: { current: () => ({ provider: 'p', model: 'm' }) } }
 describe('goal-supervisor evaluator', () => {
   test('parses a pass verdict and records the model and usage', async () => {
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass',
       criteria: [{ id: 'e1', status: 'met', why: 'probe P1 passed' }],
       violations: [], missing: [], correction: '', next_action: 'continue',
     })
@@ -82,7 +82,7 @@ describe('goal-supervisor evaluator', () => {
   test('selects the lowest supported reasoning effort via prepareCall configure', async () => {
     const seen: { reasoningEffort?: string }[] = []
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const llmCtx = {
       get(name: string) {
@@ -186,7 +186,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('a primary judge that returns no text is replaced by the configured fallback route', async () => {
     const ok = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass',
       criteria: [{ id: 'e1', status: 'met', why: 'probe P1 passed' }],
       violations: [], missing: [], correction: '', next_action: 'continue',
     })
@@ -310,7 +310,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('the prompt carries the visual witness, including an unavailable one', async () => {
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'insufficient', criteria: [], violations: [], missing: ['no proof'],
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'insufficient', criteria: [], violations: [], missing: ['no proof'],
       correction: '', next_action: 'retry',
     })
     const prompts: string[] = []
@@ -356,7 +356,11 @@ describe('goal-supervisor evaluator', () => {
     assert.match(prompts[0] ?? '', /本任务没有截图/)
     // The SYSTEM text names CANDIDATE.visual_witness, so the field must live on
     // the candidate object — a top-level field is invisible to that instruction.
-    const parsed = JSON.parse(prompts[0] ?? '') as {
+    // v4.0 three-segment default: merge the payload segments so the assertions
+    // below keep their original meaning (they are about the payload, not about
+    // how many messages carry it).
+    const parsed = Object.assign({}, ...(prompts[0] ?? '').split('\n').filter(line => line !== '')
+      .map(line => JSON.parse(line) as Record<string, unknown>)) as {
       visual_witness?: unknown
       candidate?: { visual_witness?: { result?: string } }
     }
@@ -366,7 +370,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('the prompt omits the visual witness entirely when the run never enabled it', async () => {
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'insufficient', criteria: [], violations: [], missing: ['no proof'],
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'insufficient', criteria: [], violations: [], missing: ['no proof'],
       correction: '', next_action: 'retry',
     })
     const prompts: string[] = []
@@ -389,7 +393,11 @@ describe('goal-supervisor evaluator', () => {
     }
     await evaluateTask(ctx as never, agent, state(), task(), candidate)
     assert.ok(prompts.length > 0)
-    const parsed = JSON.parse(prompts[0] ?? '') as {
+    // v4.0 three-segment default: merge the payload segments so the assertions
+    // below keep their original meaning (they are about the payload, not about
+    // how many messages carry it).
+    const parsed = Object.assign({}, ...(prompts[0] ?? '').split('\n').filter(line => line !== '')
+      .map(line => JSON.parse(line) as Record<string, unknown>)) as {
       visual_witness?: unknown
       candidate?: Record<string, unknown>
     }
@@ -401,7 +409,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('an empty reply is EMPTY_RESPONSE and moves to the fallback route', async () => {
     const ok = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const calls: string[] = []
     const ctx = {
@@ -439,7 +447,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('a verdict truncated twice is MAX_TOKENS, not unparseable, and switches routes', async () => {
     const ok = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const ctx = {
       get(name: string) {
@@ -492,7 +500,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('derives observable fail reason from violations or unmet criteria when missing is empty', async () => {
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'fail',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'fail',
       criteria: [{ id: 'c1', status: 'unmet', why: 'missing multiply export' }],
       violations: [{ type: 'discipline', why: 'main session ran bash' }],
       missing: [], correction: '', next_action: 'fix',
@@ -504,9 +512,13 @@ describe('goal-supervisor evaluator', () => {
   })
 
   test('includes deterministic probes, diff excerpt, and notes in the evaluator prompt', async () => {
-    let capturedPrompt = ''
+    // Three-segment default (contract §4.7.3): every field still reaches the
+    // judge, but the static goal card / task definition / dynamic evidence are
+    // separate messages so the prefix cache can hit. The assertion below pins
+    // both facts: exactly three segments, and the concatenation unchanged.
+    let segments: string[] = []
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const captureCtx = {
       get(name: string) {
@@ -515,7 +527,7 @@ describe('goal-supervisor evaluator', () => {
           prepareCall: async () => ({
             config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
             stream: (options: { messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
-              capturedPrompt = options.messages?.[0]?.content?.[0]?.text ?? ''
+              segments = (options.messages ?? []).map(message => message.content?.[0]?.text ?? '')
               return (async function* () {
                 yield { type: 'text-delta', index: 0, text: payload }
                 yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
@@ -534,6 +546,8 @@ describe('goal-supervisor evaluator', () => {
     }
     const result = await evaluateTask(captureCtx as never, agent, state(), task(), richCandidate)
     assert.equal(result.verdict, 'pass')
+    assert.equal(segments.length, 3, '评估请求默认拆成 3 段前缀缓存友好的消息')
+    const capturedPrompt = segments.join('\n')
     assert.match(capturedPrompt, /grep -q multiply src\/math\.ts/)
     assert.match(capturedPrompt, /export function multiply/)
     assert.match(capturedPrompt, /已新增 multiply/)
@@ -542,7 +556,7 @@ describe('goal-supervisor evaluator', () => {
   test('uses state.evaluator route for evaluateTask, evaluateProgress, and reviewMilestone when configured', async () => {
     const called: { provider?: unknown; model?: unknown }[] = []
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const progressPayload = JSON.stringify({ verdict: 'advancing', reason: 'narrowed failure' })
     const reviewPayload = JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] })
@@ -595,7 +609,7 @@ describe('goal-supervisor evaluator', () => {
   test('honours an explicit evaluator reasoningEffort instead of forcing the lowest effort', async () => {
     const seenEfforts: (string | undefined)[] = []
     const payload = JSON.stringify({
-      goal_hash: state().goalHash, verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: state().goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const ctx = {
       get(name: string) {
@@ -631,7 +645,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('retries once after a transport failure instead of reporting an evaluator outage', async () => {
     const payload = JSON.stringify({
-      goal_hash: state().goalHash, verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: state().goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     let calls = 0
     const ctx = {
@@ -681,7 +695,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('a retry after a timeout gets its own budget instead of failing on the first signal', async () => {
     const payload = JSON.stringify({
-      goal_hash: state().goalHash, verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: state().goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     let calls = 0
     const ctx = {
@@ -843,7 +857,7 @@ describe('goal-supervisor evaluator', () => {
   // every deadline as "no code" and never tried the configured fallback.
   test('an AbortSignal timeout is TIMEOUT, so the evaluator fallback is tried', async () => {
     const ok = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const ctx = {
       get(name: string) {
@@ -939,7 +953,7 @@ describe('goal-supervisor evaluator', () => {
 
   test('fallback labels carry the reasoning level, so a same-model downgrade is visible', async () => {
     const ok = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     let calls = 0
     const ctx = {
@@ -1121,7 +1135,7 @@ describe('goal-supervisor evaluator', () => {
     // budget, and three truncated calls blocked the whole run. One automatic
     // downgrade turns that into a successful verdict.
     const payload = JSON.stringify({
-      goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
     })
     const efforts: unknown[] = []
     let calls = 0
@@ -1191,7 +1205,10 @@ describe('goal-supervisor evaluator', () => {
   test('the progress judge sees attempt reasons, missing items and every probe result', async () => {
     // R5: the judge got three hashes plus an empty failed_probes list, so it
     // could only read "identical signature" as "identical approach".
-    let captured = ''
+    // Three-segment default (contract §4.7.3): the task, the probe table and the
+    // attempt trail are separate messages. Merging them must still yield every
+    // field the single-message payload used to carry.
+    let segments: string[] = []
     let system = ''
     const ctx = {
       get(name: string) {
@@ -1201,7 +1218,7 @@ describe('goal-supervisor evaluator', () => {
             config: { provider: 'p', model: 'm', temperature: 0 },
             stream: (options: { system?: string; messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
               system = options.system ?? ''
-              captured = options.messages?.[0]?.content?.[0]?.text ?? ''
+              segments = (options.messages ?? []).map(message => message.content?.[0]?.text ?? '')
               const payload = JSON.stringify({ verdict: 'advancing', reason: '补了 config.rs 的真实输出' })
               return (async function* () {
                 yield { type: 'text-delta', index: 0, text: payload }
@@ -1232,7 +1249,8 @@ describe('goal-supervisor evaluator', () => {
     assert.equal(result.verdict, 'advancing')
     assert.match(system, /签名/, 'prompt 必须解释签名是什么')
     assert.match(system, /状态/, 'prompt 必须说明签名来自工作区状态')
-    const body = JSON.parse(captured) as {
+    assert.equal(segments.length, 3, '进展评估请求默认拆成 3 段')
+    const body = Object.assign({}, ...segments.map(segment => JSON.parse(segment) as Record<string, unknown>)) as {
       attempts: { reason?: string; missing?: readonly string[] }[]
       probe_results?: { id: string; result: string }[]
     }
@@ -1271,7 +1289,7 @@ describe('goal-supervisor evaluator', () => {
 
 describe('goal-supervisor evaluator system prompt', () => {
   const payload = JSON.stringify({
-    goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+    goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
   })
 
   function ctxWithSystem(systems: string[]) {
@@ -1313,7 +1331,7 @@ describe('goal-supervisor evaluator system prompt', () => {
 
 describe('goal-supervisor evaluator timeout handling', () => {
   const payload = JSON.stringify({
-    goal_hash: 'hash-1', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+    goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
   })
 
   test('a timeout goes to the configured fallback instead of repeating the same route', async () => {

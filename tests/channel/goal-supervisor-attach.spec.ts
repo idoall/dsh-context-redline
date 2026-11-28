@@ -10,7 +10,7 @@ import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   armSupervisorGoal, attachSupervisor, attachedSupervisorFor, forgetSupervisor, forgetSessionAttachments,
   resumeSupervisorGoal,
-  SUPERVISOR_ANCHOR_HEAD, SUPERVISOR_ANCHOR_TAIL, watchGoalSupervisors,
+  SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
 import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
@@ -43,7 +43,7 @@ async function prepared(cwd: string): Promise<string> {
 }
 
 describe('goal-supervisor attach', () => {
-  test('registers head and tail anchors, arms the goal after mount and audits light probes', async () => {
+  test('registers the single state anchor, arms the goal after mount and audits light probes', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
     await writeFile(join(cwd, 'a.ts'), 'ok')
@@ -78,8 +78,9 @@ describe('goal-supervisor attach', () => {
       cwd,
     })
 
-    assert.deepEqual(contexts.map(item => item.name), [SUPERVISOR_ANCHOR_HEAD, SUPERVISOR_ANCHOR_TAIL])
-    assert.deepEqual(contexts.map(item => item.order), [90, 900])
+    // U10 §4.6: one merged state block replaces the duplicate head + tail pair.
+    assert.deepEqual(contexts.map(item => item.name), [SUPERVISOR_ANCHOR_STATE])
+    assert.deepEqual(contexts.map(item => item.order), [900])
     assert.match(contexts[0]!.text(), /目标守卫 · 锚点/)
     // The injected anchor must name the directory the probes run in: the model
     // otherwise has to reverse-engineer it from the ledger and burns the turn.
@@ -244,6 +245,7 @@ describe('goal-supervisor attach', () => {
     forgetSupervisor('session-cold', cwd, runId)
 
     const contexts: string[] = []
+    const sections: string[] = []
     const texts: Record<string, string> = {}
     const handlers: Record<string, () => void | Promise<void>> = {}
     const listeners: ((payload: { agent: unknown }) => void | Promise<void>)[] = []
@@ -256,6 +258,10 @@ describe('goal-supervisor attach', () => {
           return {
             context: (input: { name: string; text: string | (() => string) }) => {
               contexts.push(input.name)
+              texts[input.name] = typeof input.text === 'function' ? input.text() : input.text
+            },
+            section: (input: { name: string; text: string | (() => string) }) => {
+              sections.push(input.name)
               texts[input.name] = typeof input.text === 'function' ? input.text() : input.text
             },
           }
@@ -272,9 +278,12 @@ describe('goal-supervisor attach', () => {
     watchGoalSupervisors(ctx as never)
     assert.equal(listeners.length, 1)
     await listeners[0]!({ agent })
-    assert.deepEqual(contexts, [SUPERVISOR_ANCHOR_HEAD, SUPERVISOR_ANCHOR_TAIL, RUNTIME_ANCHOR_NAME])
+    // U10 §4.6: the dynamic state is ONE context and the frozen card is a
+    // SECTION, so the card is written into the prompt instead of re-sent.
+    assert.deepEqual(contexts, [SUPERVISOR_ANCHOR_STATE])
+    assert.deepEqual(sections, [RUNTIME_ANCHOR_NAME])
     // A cold start must give the model the same frozen card, not only the
-    // supervisor's short head/tail rendering.
+    // supervisor's short state rendering.
     assert.match(texts[RUNTIME_ANCHOR_NAME] ?? '', /^目标：/)
     assert.match(texts[RUNTIME_ANCHOR_NAME] ?? '', /验收：/)
     assert.match(texts[RUNTIME_ANCHOR_NAME] ?? '', /纪律：/)
@@ -320,7 +329,7 @@ describe('goal-supervisor attach', () => {
     }
     watchGoalSupervisors(ctx as never)
     await listeners[0]!({ agent })
-    assert.deepEqual(contexts, [SUPERVISOR_ANCHOR_HEAD, SUPERVISOR_ANCHOR_TAIL, RUNTIME_ANCHOR_NAME], 'the ledger is found in the checkout')
+    assert.deepEqual(contexts, [SUPERVISOR_ANCHOR_STATE], 'the ledger is found in the checkout')
     assert.equal(typeof handlers['agent/turn-stopping'], 'function')
   })
 
@@ -411,7 +420,7 @@ describe('goal-supervisor attach', () => {
       },
     }
     await listeners['agent/created'][0]!({ agent: second })
-    assert.ok(remounted >= 2, 'head and tail anchors are registered again')
+    assert.ok(remounted >= 1, 'the state anchor is registered again')
   })
 
   test('re-attaching keeps the durable mirror issue identity', async () => {
@@ -857,7 +866,7 @@ describe('goal-supervisor single-turn boundary and pre-step audit', () => {
             stream: () => (async function* () {
               const current = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
               const payload = JSON.stringify({
-                goal_hash: current.goalHash, verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+                goal_hash: current.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
               })
               yield { type: 'text-delta', index: 0, text: payload }
               yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }

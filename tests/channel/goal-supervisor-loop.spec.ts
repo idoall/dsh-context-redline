@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -131,9 +131,11 @@ function deps(cwd: string, runId: string, hooks: LoopHooks | (() => void) = {}) 
                     reason: verdict === 'unverifiable' ? '看不到改动，缺 diff 与行号' : 'same failure',
                   })
                 } else {
-                  resolved.onEvalPrompt?.(options.messages?.[0]?.content?.[0]?.text ?? '')
+                  resolved.onEvalPrompt?.((options.messages ?? [])
+                    .map(message => message.content?.[0]?.text ?? '')
+                    .join('\n'))
                   payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, verdict: resolved.evaluate ?? 'pass', criteria: [], violations: [], missing: resolved.evalMissing ?? [], correction: resolved.evaluate === undefined || resolved.evaluate === 'pass' ? '' : '未通过', next_action: 'continue',
+                    goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict: resolved.evaluate ?? 'pass', criteria: [], violations: [], missing: resolved.evalMissing ?? [], correction: resolved.evaluate === undefined || resolved.evaluate === 'pass' ? '' : '未通过', next_action: 'continue',
                   })
                 }
                 yield { type: 'text-delta', index: 0, text: payload }
@@ -1632,7 +1634,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
               }
               const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
               const payload = JSON.stringify({
-                goal_hash: tasks.goalHash, verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+                goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
               })
               return {
                 config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
@@ -1862,7 +1864,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
     await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 完成声明\n已经实现 multiply\n`, 'utf8')
 
-    let capturedPrompt = ''
+    let segments: string[] = []
     const base = deps(cwd, runId, {})
     const capturing = {
       ...base,
@@ -1873,11 +1875,11 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
             prepareCall: async () => ({
               config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
               stream: (options: { messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
-                capturedPrompt = options.messages?.[0]?.content?.[0]?.text ?? ''
+                segments = (options.messages ?? []).map(message => message.content?.[0]?.text ?? '')
                 return (async function* () {
                   const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
                   const payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+                    goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
                   })
                   yield { type: 'text-delta', index: 0, text: payload }
                   yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
@@ -1890,6 +1892,8 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     }
     const attached = await attachSupervisor({ ...capturing, cwd, runId } as never)
     await attached.handler()
+    assert.equal(segments.length, 3, '评估请求默认拆成 3 段')
+    const capturedPrompt = segments.join('\n')
     assert.match(capturedPrompt, /file_exists: src\/math\.ts/)
     assert.match(capturedPrompt, /export function multiply/)
     assert.match(capturedPrompt, /已经实现 multiply/)
@@ -1921,18 +1925,21 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
       .map(line => JSON.parse(line) as { type: string })
     assert.ok(!events.some(event => event.type === 'scope.violation'))
 
-    // Negative case: when T2 really writes outside scope, the blocked patch only
-    // captures the new dirty file and never sweeps the 220 baseline cache files.
+    // Negative case: when T2 really writes outside scope, the task still blocks,
+    // but blocking captures NO patch any more (U03): the working tree is not
+    // touched by a block, so a patch only duplicated a dirty file that is still
+    // on disk — and 220 baseline cache files must certainly never be swept into
+    // one. The blocked row and its reason remain the observable record.
     await writeFile(join(cwd, 'src/b.ts'), 'export const b = 2\n')
     await writeFile(join(cwd, 'rogue.ts'), 'outside scope\n')
     await attached.handler()
     const afterT2 = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(afterT2.tasks[1]?.status, 'BLOCKED')
-    const patchRef = afterT2.tasks[1]?.evidence.find(item => item.kind === 'patch')
-    assert.ok(patchRef !== undefined, 'blocked patch was captured')
-    const patchText = await readFile(join(cwd, 'docs/guard', runId, patchRef?.path ?? ''), 'utf8')
-    assert.match(patchText, /rogue\.ts/)
-    assert.ok(!patchText.includes('.next-cache/chunk-000.js'), 'unchanged baseline cache must not bloat the blocked patch')
+    assert.equal(afterT2.tasks[1]?.blocked?.reason, 'scope 外改动')
+    assert.equal(afterT2.tasks[1]?.evidence.some(item => item.kind === 'patch'), false, 'blocking captures no patch')
+    const evidenceFiles = await readdir(join(cwd, 'docs/guard', runId, 'tasks', 'T2', 'evidence'))
+    assert.deepEqual(evidenceFiles.filter(name => name.endsWith('.patch')), [], 'no blocked patch file is written')
+    assert.equal(existsSync(join(cwd, 'rogue.ts')), true, 'a block never removes the work it reports')
   })
 
   test('gitignored scope directories still feed deterministic file snapshot, excerpt and fingerprint to the evaluator', async () => {
@@ -1952,6 +1959,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     await writeFile(join(cwd, '_archive/x9-work/bin/x9.bin'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02]))
 
     const prompts: string[] = []
+    const segmentCounts: number[] = []
     let evalCount = 0
     const base = deps(cwd, runId, {})
     const capturing = {
@@ -1963,13 +1971,15 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
             prepareCall: async () => ({
               config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
               stream: (options: { messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
-                prompts.push(options.messages?.[0]?.content?.[0]?.text ?? '')
+                const segments = (options.messages ?? []).map(message => message.content?.[0]?.text ?? '')
+                segmentCounts.push(segments.length)
+                prompts.push(segments.join('\n'))
                 evalCount += 1
                 const verdict = evalCount === 1 ? 'insufficient' : 'pass'
                 return (async function* () {
                   const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
                   const payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, verdict, criteria: [], violations: [],
+                    goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict, criteria: [], violations: [],
                     missing: verdict === 'pass' ? [] : ['need sha256'], correction: '', next_action: 'continue',
                   })
                   yield { type: 'text-delta', index: 0, text: payload }
@@ -1986,6 +1996,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     await attached.handler()
     assert.equal(evalCount, 1)
     const p1 = prompts[0] ?? ''
+    assert.equal(segmentCounts[0], 3, '评估请求默认拆成 3 段')
     assert.match(p1, /_archive\/x9-work\/00-baseline\.md/)
     assert.match(p1, /ignored_scope_files/)
     assert.match(p1, /xuan-daemon 1\.6\.85/)
@@ -2104,7 +2115,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
                 return (async function* () {
                   const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
                   const payload = JSON.stringify({
-                    goal_hash: state.goalHash,
+                    goal_hash: state.goalHash, goal_alignment: 'aligned',
                     verdict,
                     criteria: [],
                     violations: [],
@@ -2177,7 +2188,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
                 return (async function* () {
                   const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
                   const payload = JSON.stringify({
-                    goal_hash: state.goalHash, verdict: 'pass', criteria: [], violations: [],
+                    goal_hash: state.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [],
                     missing: [], correction: '', next_action: 'continue',
                   })
                   yield { type: 'text-delta', index: 0, text: payload }

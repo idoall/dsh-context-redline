@@ -40,6 +40,70 @@ describe('context handoff skill (0.9.4)', () => {
     assert.ok(skill.content.length < 7600)
   })
 
+  test('v4 documents the L0/L1/L2 guard tiers and where each one is written', () => {
+    const content = HANDOFF_SKILL_CONTENT
+    for (const label of ['L0 纯净新会话', 'L1 规则 + Side-Eval 护航', 'L2 全托管督导运行']) {
+      assert.ok(content.includes(label), `missing tier label ${label}`)
+    }
+    for (const wire of ["'none'", "'side-eval'", "'supervised'"]) {
+      assert.ok(content.includes(wire), `missing wire tier ${wire}`)
+    }
+    assert.match(content, /L1 是带规则长任务的默认推荐/)
+    assert.ok(content.includes('新建带规则的对话'), 'L1 must name where the rule fields are written')
+    assert.ok(content.includes('开启普通新会话'), 'the migration entry point must be named')
+    assert.match(content, /L2[\s\S]{0,240}运行参数/, 'L2 must demand run parameters')
+    assert.match(content, /\*\*必须给运行参数\*\*/)
+    assert.ok(content.includes('正交'), 'the tier choice is orthogonal to whether context is migrated')
+    assert.ok(content.includes('默认按 L1 写'), 'the card body defaults to L1')
+  })
+
+  test('v4 documents bounded structured claims, deterministic probe templates and guard.preflight', () => {
+    const content = HANDOFF_SKILL_CONTENT
+    assert.ok(content.includes('4 KB'), 'the declaration carries a 4 KB ceiling')
+    assert.ok(content.includes('claim.json'), 'the plugin derives claim.json from the declaration')
+    assert.ok(content.includes('attempts'), 'retired attempts live in the ledger, not notes.md')
+    assert.ok(content.includes('禁止把万字日志'), 'megabyte logs must not be pasted into notes.md')
+    assert.ok(content.includes('证据指针'), 'a claim points at evidence instead of quoting it')
+    for (const template of ['pnpm exec tsc --noEmit', 'pnpm exec oxlint', 'pnpm exec vitest run', 'node scripts/']) {
+      assert.ok(content.includes(template), `missing deterministic probe template ${template}`)
+    }
+    assert.ok(content.includes('逐 token'), 'probe arguments are passed token by token')
+    assert.ok(content.includes('guard.preflight'), 'guard.preflight must be named')
+    for (const check of ['探活', 'scope', '视觉']) {
+      assert.ok(content.includes(check), `preflight must cover ${check}`)
+    }
+    assert.ok(content.includes('红灯默认不发出'), 'a red light must not launch by default')
+  })
+
+  test('retired v3 failure-mode copy cannot come back and the runtime-rule boundary holds', () => {
+    const content = HANDOFF_SKILL_CONTENT
+    // The matchers must catch the exact legacy copy before their absence is claimed.
+    const retired: { rule: RegExp; sample: string }[] = [
+      { rule: /阻塞补丁/, sample: '阻塞补丁' },
+      { rule: /blocked\s*patch/i, sample: 'Blocked Patch' },
+      { rule: /blocked-[\w.-]*\.patch/i, sample: 'blocked-u07.patch' },
+      { rule: /前\s*800/, sample: '把证据搬到文件前 800 字节' },
+      { rule: /move\s+evidence/i, sample: 'move evidence into the repo' },
+      { rule: /复制小文档/, sample: '复制小文档让判官看见' },
+    ]
+    for (const { rule, sample } of retired) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `retired v3 copy is back: ${String(rule)}`)
+    }
+
+    // The skill is a runtime rule only; it never claims to edit platform layers.
+    assert.ok(content.includes('不修改宿主系统提示词'), 'the host-prompt boundary sentence must stay')
+    assert.ok(content.includes('也不修改工具定义'), 'the tool-definition boundary sentence must stay')
+    assert.ok(content.includes('systemPrompt.context'), 'the runtime-rule layer is named')
+    assert.ok(!/(会|可以|将)(修改|改写)(宿主的)?(系统提示词|工具定义)/.test(content), 'no promise to edit host prompt or tool definitions')
+
+    // The card still carries every mandatory section.
+    for (const section of ['首条任务', '目标', '验收标准', '执行纪律', '任务表', '探针', '选项建议', '独立评估模型', '评估回退模型', '对话执行模型', '执行回退模型', '启用视觉取证', '严格模式', '独立 worktree']) {
+      assert.ok(content.includes(section), `missing mandatory section ${section}`)
+    }
+    assert.ok(content.length < 7600, 'the skill stays bounded')
+  })
+
   test('registers on the skills service through an injected fiber and never throws when absent', () => {
     const registered: unknown[] = []
     let disposed = false

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, test } from 'vitest'
 import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, type EvidencePiece } from '../../src/host/goal-supervisor/evidence'
+import { materialOf } from '../../src/host/goal-supervisor/milestone'
+import { GuardStore } from '../../src/host/goal-supervisor/store'
 
 function piece(path: string, text: string, kind: 'tracked' | 'untracked' = 'tracked'): EvidencePiece {
   return { path, text, kind, totalBytes: Buffer.byteLength(text, 'utf8') }
@@ -154,3 +160,207 @@ describe('goal-supervisor candidate path list', () => {
     assert.deepEqual(mergeCandidatePaths(['a.ts'], ['a.ts', 'b/c.tmp'], 10), ['a.ts', 'b/c.tmp'])
   })
 })
+/**
+ * M4 zero-loss reads: the excerpt must keep the END of a log, the ±3-line window
+ * around an acceptance keyword, and every `@@` header and +/- line of a code
+ * diff. A head-only clip answered the evaluator `insufficient` while the proof
+ * sat in the last line of a 12 KB test log.
+ */
+const tailLimits = {
+  total: 12_000,
+  trackedShare: 1,
+  floor: 800,
+  cap: 6000,
+  priorityText: 'tmp/report/verify.log 记录全部用例',
+}
+
+const summaryLine = 'test result: ok. 145 passed'
+
+describe('goal-supervisor non-code excerpt: head + tail + acceptance windows', () => {
+  const log = `${Array.from({ length: 620 }, (_, index) => `[case ${String(index).padStart(3, '0')}] assertion held for tmp/report/verify.log`).join('\n')}\n${summaryLine}\n`
+
+  test('a 12 KB test log keeps the trailing test-result summary', () => {
+    assert.ok(Buffer.byteLength(log, 'utf8') > 12_000, 'fixture must exceed the old 12 KB single clip')
+    const plan = planEvidence([piece('tmp/report/verify.log', log, 'untracked')], tailLimits)
+    assert.ok(plan.text.includes(summaryLine), 'the trailing summary must survive verbatim')
+    assert.match(plan.text, /lines \d+-\d+(?:, \d+-\d+)* \/ \d+/, 'the header must state the shown ranges and the total line count')
+    assert.equal(plan.omitted.length, 0)
+  })
+
+  test('an acceptance-keyword hit in the middle keeps its ±3-line window', () => {
+    const hit = 'FAILED assertion: SIM_VERSION must equal 90'
+    const before = Array.from({ length: 260 }, (_, index) => `[ctx ${index}] setup step finished`)
+    const after = Array.from({ length: 260 }, (_, index) => `[ctx ${index}] cleanup step finished`)
+    const text = `${before.join('\n')}\n${hit}\n${after.join('\n')}\n${summaryLine}\n`
+    const hitOffset = Buffer.byteLength(text.slice(0, text.indexOf(hit)), 'utf8')
+    assert.ok(hitOffset > 6000, `the hit must sit past the old 6000-byte head clip (was ${hitOffset} B)`)
+    const plan = planEvidence([piece('tmp/report/verify.log', text, 'untracked')], tailLimits)
+    assert.ok(plan.text.includes(hit), 'an acceptance keyword hit must be kept')
+    assert.ok(plan.text.includes('[ctx 259] setup step finished'), 'the ±3-line window before the hit must be kept')
+    assert.ok(plan.text.includes('[ctx 0] cleanup step finished'), 'the ±3-line window after the hit must be kept')
+  })
+
+  test('the log the acceptance names still gets budget and content behind a bigger README', () => {
+    const readme = piece('docs/README.md', `R${'r'.repeat(19_000)}`)
+    const plan = planEvidence([readme, piece('tmp/report/verify.log', log, 'untracked')], { ...tailLimits, trackedShare: 0.5 })
+    assert.ok(plan.text.includes('--- tmp/report/verify.log'), 'the named file must be shown, not omitted')
+    assert.ok(plan.text.includes(summaryLine), 'its tail must survive even though README sorts first')
+    assert.equal(plan.omitted.length, 0)
+  })
+})
+
+describe('goal-supervisor code diff: every hunk header and change line', () => {
+  const hunkOf = (index: number): string[] => [
+    `@@ -${index * 100 + 1},40 +${index * 100 + 1},40 @@ fn section_${index}() {`,
+    `+ADDED_LINE_${index}`,
+    `-REMOVED_LINE_${index}`,
+    ...Array.from({ length: 40 }, (_, line) => ` CTX_H${index}_L${line} ${'z'.repeat(60)}`),
+  ]
+  const diff = [
+    'diff --git a/src/big.ts b/src/big.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/big.ts',
+    '+++ b/src/big.ts',
+    ...[0, 1, 2].flatMap(hunkOf),
+  ].join('\n')
+
+  test('shrinking context never drops a hunk header or a +/- line', () => {
+    const plan = planEvidence([piece('src/big.ts', diff)], limits)
+    for (const index of [0, 1, 2]) {
+      assert.ok(plan.text.includes(`@@ -${index * 100 + 1},40 +${index * 100 + 1},40 @@ fn section_${index}() {`), `hunk ${index} header must survive`)
+      assert.ok(plan.text.includes(`+ADDED_LINE_${index}`), `added line ${index} must survive`)
+      assert.ok(plan.text.includes(`-REMOVED_LINE_${index}`), `removed line ${index} must survive`)
+    }
+    assert.ok(!plan.text.includes('CTX_H0_L10'), 'only a few unrelated context lines per hunk stay')
+    assert.ok(plan.text.includes('CTX_H0_L0'), 'the first context line of a hunk still frames the change')
+  })
+})
+
+describe('goal-supervisor excerpt negatives', () => {
+  test('multi-byte text and emoji are never split into U+FFFD', () => {
+    const text = `${'中文🙂'.repeat(2000)}\nEND_MARKER 中文🙂\n`
+    const plan = planEvidence([piece('tmp/report/verify.log', text, 'untracked')], tailLimits)
+    assert.ok(!plan.text.includes('\uFFFD'), 'a split code point would surface as U+FFFD')
+    assert.equal(Buffer.from(plan.text, 'utf8').toString('utf8'), plan.text, 'a lone surrogate would not survive a UTF-8 round trip')
+    assert.ok(plan.text.includes('END_MARKER'), 'the tail must still be kept')
+  })
+
+  test('a single pathological line clips on code-point boundaries too', () => {
+    // One line, so the byte window (not the line window) does the cutting, and
+    // the acceptance hit sits in the middle where the window is spliced.
+    const filler = '🙂中'.repeat(3000)
+    const hit = 'FAILED assertion: SIM_VERSION must equal 90'
+    const text = `${filler}${hit}${filler}TAIL_${summaryLine}`
+    const plan = planEvidence([piece('tmp/report/verify.log', text, 'untracked')], tailLimits)
+    assert.equal(Buffer.from(plan.text, 'utf8').toString('utf8'), plan.text, 'no lone surrogate may be emitted')
+    assert.ok(plan.text.includes(hit), 'the middle acceptance hit keeps its window')
+    assert.ok(plan.text.includes(`TAIL_${summaryLine}`), 'the tail survives on a single-line file')
+  })
+
+  test('an empty file and a binary file are annotated instead of crashing', () => {
+    const plan = planEvidence([
+      piece('tmp/empty.log', ''),
+      piece('tmp/blob.bin', 'BIN\u0000ARY\u0000BYTES', 'untracked'),
+    ], tailLimits)
+    assert.ok(plan.text.includes('tmp/empty.log'), 'an empty file is still named')
+    assert.ok(plan.text.includes('tmp/blob.bin'), 'a binary file is still named')
+    assert.match(plan.text, /空文件/, 'the empty file carries an explicit marker')
+    assert.match(plan.text, /二进制/, 'the binary file carries an explicit marker')
+  })
+
+  test('shown and omitted byte counts stay accurate for a clipped body', () => {
+    const text = `${Array.from({ length: 200 }, (_, index) => `line ${index} ${'x'.repeat(40)}`).join('\n')}\nDONE\n`
+    const plan = planEvidence([piece('tmp/report/verify.log', text, 'untracked')], tailLimits)
+    const truncated = plan.truncated.find(item => item.path === 'tmp/report/verify.log')
+    assert.ok(truncated !== undefined, 'a clipped file is reported')
+    assert.equal(truncated.total, Buffer.byteLength(text, 'utf8'), 'the total is the whole file')
+    const body = plan.text.slice(plan.text.indexOf('\n') + 1)
+    assert.equal(truncated.shown, Buffer.byteLength(body, 'utf8'), 'the reported shown size is the body actually emitted')
+    assert.ok(truncated.shown > 0 && truncated.shown < truncated.total)
+  })
+})
+
+describe('goal-supervisor milestone material: per-task quota', () => {
+  test('three completed tasks all keep an independent, non-empty notes quota', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'guard-material-'))
+    try {
+      // Each task's facts row is ~11 KB, so the OLD `break` at 24 KB dropped the
+      // third task before its notes block was ever read.
+      const acceptance = Array.from({ length: 220 }, (_, index) => `验收条目 ${index}：${'细'.repeat(40)}`)
+      const tasks = ['T1', 'T2', 'T3'].map(id => ({
+        id,
+        title: `任务 ${id}`,
+        status: 'DONE' as const,
+        scope: [],
+        dependsOn: [],
+        acceptance,
+        probes: [],
+        requiredProbes: [],
+        probeResults: {},
+        evidence: [],
+        attempts: [],
+        scopeApprovedCount: 0,
+        baselineDirty: {},
+      }))
+      for (const task of tasks) {
+        await mkdir(join(root, 'tasks', task.id), { recursive: true })
+        const notes = [
+          `# ${task.id} · 记录`,
+          'M'.repeat(4200),
+          '## 关键证据',
+          'E'.repeat(4200),
+          '## 完成声明',
+          `NOTES_${task.id}_CLAIM`,
+        ].join('\n')
+        assert.ok(Buffer.byteLength(notes, 'utf8') >= 8192, 'fixture notes must be 8 KB')
+        await writeFile(join(root, 'tasks', task.id, 'notes.md'), notes, 'utf8')
+      }
+      const material = await materialOf(new GuardStore(root), tasks as never)
+      for (const id of ['T1', 'T2', 'T3']) assert.ok(material.facts.includes(`## ${id} `), `${id} must keep its facts row`)
+      for (const id of ['T1', 'T2', 'T3']) assert.ok(material.notes.includes(`## ${id}`), `${id} must keep a notes block`)
+      for (const id of ['T1', 'T2', 'T3']) assert.ok(material.notes.includes(`NOTES_${id}_CLAIM`), `${id} must keep its own claim`)
+      assert.match(material.facts, /- diff_stat：/, 'every task carries a diff_stat line')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('each task carries the shape of its change, untracked sizes included', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'guard-material-stat-'))
+    const cwd = await mkdtemp(join(tmpdir(), 'guard-material-repo-'))
+    try {
+      await run('git', ['init', '-q'], { cwd })
+      await writeFile(join(cwd, 'artifact.log'), 'x'.repeat(1234), 'utf8')
+      await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
+      const task = {
+        id: 'T1',
+        title: '统计',
+        status: 'DONE' as const,
+        // A gitignored artifact: `git diff --stat` cannot name it, so the size
+        // has to come from the untracked list or the reviewer sees nothing.
+        scope: ['artifact.log'],
+        dependsOn: [],
+        acceptance: ['产物存在'],
+        probes: [],
+        requiredProbes: [],
+        probeResults: {},
+        evidence: [],
+        attempts: [],
+        scopeApprovedCount: 0,
+        baselineDirty: {},
+      }
+      const material = await materialOf(new GuardStore(root), [task] as never, { cwd })
+      assert.match(material.facts, /- diff_stat：/)
+      assert.match(material.facts, /artifact\.log \(1234 B, untracked\)/)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+})
+
+function run(cmd: string, args: readonly string[], options: { cwd: string }): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, [...args], options, error => (error === null ? resolve() : reject(error)))
+  })
+}

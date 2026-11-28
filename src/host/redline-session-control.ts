@@ -7,6 +7,7 @@ import { markSetupFailed } from './goal-supervisor/create'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { currentModelSelection, type RedlineModelAgent } from './redline-model-selection'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../shared/redline-carrier'
+import type { GuardTier } from '../shared/redline-guard-tier'
 
 export interface CarrierAgentOptions {
   readonly provider?: string
@@ -69,6 +70,17 @@ export interface CarrierSessionControlContext {
       readonly interpolate: boolean
       readonly required: boolean
     }): unknown
+    /**
+     * The section face (U10): a supervised run's frozen card is a SECTION, and the
+     * carrier copy must use the same face so one name never stacks twice.
+     */
+    section?(contribution: {
+      readonly name: string
+      readonly order: number
+      readonly text: string
+      readonly interpolate: boolean
+      readonly required: boolean
+    }): unknown
   }
 }
 
@@ -97,6 +109,11 @@ export interface CarrierSessionRequest {
   readonly promptText: string
   /** Opt-in runtime rule re-asserted after compaction; never part of the first message. */
   readonly runtimeAnchor?: string
+  /**
+   * 护栏档位：`none`（L0）不注册运行时规则；`side-eval` / `supervised` 注册。
+   * 缺省 = 旧请求形状，保持历史行为（给了锚点就注册），否则老台账恢复后会掉规则。
+   */
+  readonly guardTier?: GuardTier
   /** Prepared supervisor run id; when present the run directory already exists. */
   readonly guardRunId?: string
   /** Optional explicit permission preset applied to the newly created session. */
@@ -280,7 +297,20 @@ export function createRedlineSessionControl(
     let mode: 'live' | 'created' | 'resumed' = 'live'
     let presenceSnapshot: unknown
     const hostSystemPrompt = systemPromptFace(ctx.get?.('systemPrompt') ?? ctx.systemPrompt)
-    if (request.runtimeAnchor !== undefined && typeof hostSystemPrompt?.context !== 'function') {
+    // L0 is a clean new session: an explicitly tier-none request never grows a
+    // rule card, even if a client echoed an anchor. An ABSENT tier keeps the
+    // historical shape (anchor present ⇒ registered) so an old ledger recovers
+    // with its rules intact.
+    const runtimeAnchor = request.runtimeAnchor
+    const wantsRuntimeAnchor = runtimeAnchor !== undefined && request.guardTier !== 'none'
+    // A supervised (L2) request freezes its card as a SECTION (U10). Registering
+    // the carrier copy as a CONTEXT of the same name would show the model two
+    // frozen cards after a cold start, so the supervised path prefers `section`
+    // and only falls back to `context` when the host has no section face.
+    const supervised = request.guardRunId !== undefined && request.guardRunId !== ''
+    if (wantsRuntimeAnchor
+      && !(supervised && typeof hostSystemPrompt?.section === 'function')
+      && typeof hostSystemPrompt?.context !== 'function') {
       return { ok: false, state: 'unknown', cause: 'runtime-context-unavailable' }
     }
     // A run worktree is entered through the Host directory move, never by making
@@ -311,17 +341,23 @@ export function createRedlineSessionControl(
       }
       const setup = async (agentCtx: unknown, agent: unknown): Promise<void> => {
         await ctx.agentPresets.mount(agentCtx, request.agentPreset)
-        if (request.runtimeAnchor !== undefined) {
+        if (wantsRuntimeAnchor) {
           const systemPrompt = systemPromptFace((agentCtx as { get?: (name: string) => unknown }).get?.('systemPrompt')
             ?? (agentCtx as { systemPrompt?: unknown }).systemPrompt)
-          if (typeof systemPrompt?.context !== 'function') throw new Error('runtime-context-unavailable')
-          systemPrompt.context({
+          const contribution = {
             name: RUNTIME_ANCHOR_NAME,
             order: RUNTIME_ANCHOR_ORDER,
-            text: request.runtimeAnchor,
+            text: runtimeAnchor,
             interpolate: false,
             required: true,
-          })
+          }
+          if (supervised && typeof systemPrompt?.section === 'function') {
+            systemPrompt.section(contribution)
+          } else if (typeof systemPrompt?.context === 'function') {
+            systemPrompt.context(contribution)
+          } else {
+            throw new Error('runtime-context-unavailable')
+          }
         }
         if (request.guardRunId !== undefined && request.guardRunId !== '') {
           try {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { realpathSync } from 'node:fs'
 import { access, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import type { ProbeDef } from '../../src/host/goal-supervisor/schema'
 import { insideWorkspace, isNetworkUse, probeEnv, runProbe } from '../../src/host/goal-supervisor/probes'
@@ -183,3 +183,158 @@ describe('goal-supervisor probe path hardening', () => {
     assert.equal((await runProbe(cwd, probe({ kind: 'file_exists', path: 'SRC/a.ts' }))).result, 'unknown')
   })
 })
+
+// M4 (docs/21 §4.8, §4.10.2): evidence must keep BOTH ends of a probe log, and a
+// probe process started by a non-interactive `dsh web` must still find the
+// cargo/go/volta/fnm and nvm-managed node toolchains. A 10 KB log whose summary
+// sits past the old 8192-byte head clip used to lose the only line a human reads.
+const REPLACEMENT_CHARACTER = String.fromCharCode(0xfffd)
+
+function byteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+describe('goal-supervisor probe evidence keeps both ends (M4)', () => {
+  test('a 10 KB probe log keeps its 2048-byte head and the trailing test summary', async () => {
+    const cwd = await workspace()
+    // 2048 'H' + 3000 'M' + 6100 'T' + newline + summary ≈ 11.2 KB, and the
+    // summary starts at byte 11149 — far past the old `slice(0, 8192)` clip.
+    const script = "process.stdout.write('H'.repeat(2048)+'M'.repeat(3000)+'T'.repeat(6100)+String.fromCharCode(10)+'test result: ok. 145 passed')"
+    const outcome = await runProbe(cwd, probe({ kind: 'command', cmd: process.execPath, args: ['-e', script] }))
+    assert.equal(outcome.result, 'pass')
+    const output = outcome.output ?? ''
+    assert.ok(output.startsWith('H'.repeat(2048)), 'the first 2048 bytes of the log must survive')
+    assert.ok(output.endsWith('test result: ok. 145 passed'), 'the trailing test summary must survive verbatim')
+    const marker = /\[\.\.\. omitted (\d+) chars \.\.\.\]/.exec(output)
+    assert.ok(marker !== null, 'an explicit omission marker must be present instead of a silent clip')
+    // 3000 'M' minus the 16 that the 6144-byte tail re-includes (6144 - 6128).
+    assert.equal(Number(marker[1]), 2984, 'the marker reports the omitted character count')
+    assert.ok(byteLength(output) <= 2048 + 6144 + 64, 'the whole payload stays near its 8 KB budget')
+    assert.equal(output.includes('M'.repeat(100)), false, 'the middle is the only part that may be dropped')
+  })
+
+  test('a failure printed on stderr survives the tail clamp too', async () => {
+    const cwd = await workspace()
+    const script = "process.stdout.write('S'.repeat(9000)+String.fromCharCode(10));process.stderr.write('BOOM: assertion failed at the very end');process.exit(1)"
+    const outcome = await runProbe(cwd, probe({ kind: 'command', cmd: process.execPath, args: ['-e', script] }))
+    assert.equal(outcome.result, 'fail')
+    assert.equal(outcome.exitCode, 1)
+    const output = outcome.output ?? ''
+    assert.ok(output.endsWith('BOOM: assertion failed at the very end'), 'the last stderr line is the actionable one')
+    assert.ok(output.includes('--- stderr ---'), 'the stream boundary stays visible')
+  })
+
+  test('short probe output is passed through untouched', async () => {
+    const cwd = await workspace()
+    const outcome = await runProbe(cwd, probe({ kind: 'command', cmd: process.execPath, args: ['-e', "process.stdout.write('short ok')"] }))
+    assert.equal(outcome.output, 'short ok')
+    assert.equal(outcome.output?.includes('omitted'), false)
+  })
+
+  test('a multi-byte character is never split at either clip boundary', async () => {
+    const cwd = await workspace()
+    // 2047 one-byte chars, then 4-byte emoji: a 2048-byte head cut lands inside
+    // the first emoji, and the 6144-byte tail cut starts one byte into another.
+    // Decoding such a slice naively yields U+FFFD in the evidence log.
+    const script = "process.stdout.write('a'.repeat(2047)+'🙂'.repeat(2000)+'Z'.repeat(5))"
+    const outcome = await runProbe(cwd, probe({ kind: 'command', cmd: process.execPath, args: ['-e', script] }))
+    const output = outcome.output ?? ''
+    assert.equal(output.includes(REPLACEMENT_CHARACTER), false, 'no half character may reach the evidence log')
+    assert.ok(output.startsWith('a'.repeat(2047)))
+    assert.equal(output.startsWith('a'.repeat(2048)), false, 'the emoji is not silently swallowed to fill the head')
+    assert.ok(output.endsWith('Z'.repeat(5)))
+    assert.ok(output.includes('🙂'))
+  })
+})
+
+describe('goal-supervisor toolchain PATH (M4)', () => {
+  const nodeDir = dirname(process.execPath)
+  const extraDirs = [
+    join(homedir(), '.cargo', 'bin'),
+    join(homedir(), 'go', 'bin'),
+    join(homedir(), '.volta', 'bin'),
+    join(homedir(), '.fnm', 'current', 'bin'),
+  ]
+
+  test('probeEnv appends the cargo/go/volta/fnm and node directories exactly once', () => {
+    const parts = (probeEnv({ PATH: '/bin' }).PATH ?? '').split(':')
+    for (const dir of [...extraDirs, nodeDir]) assert.ok(parts.includes(dir), `probe PATH is missing ${dir}`)
+    assert.equal(new Set(parts).size, parts.length, 'a directory may appear only once on the probe PATH')
+    assert.equal(parts[0], '/bin', 'the inherited PATH keeps its order and priority')
+  })
+
+  test('a directory already inherited from PATH is not appended again', () => {
+    const inherited = ['/bin', ...extraDirs, nodeDir].join(':')
+    const parts = (probeEnv({ PATH: inherited }).PATH ?? '').split(':')
+    assert.equal(new Set(parts).size, parts.length)
+    for (const dir of [...extraDirs, nodeDir]) {
+      assert.equal(parts.filter(part => part === dir).length, 1, `${dir} must not be duplicated`)
+    }
+  })
+
+  test('repeated probeEnv calls produce the same PATH', () => {
+    assert.equal(probeEnv({ PATH: '/bin' }).PATH, probeEnv({ PATH: '/bin' }).PATH)
+  })
+})
+
+describe('goal-supervisor probe environment negatives (M4)', () => {
+  test('every secret-looking spelling stays out of the child environment', () => {
+    const env = probeEnv({
+      PATH: '/bin',
+      GITHUB_TOKEN: 'leak',
+      MY_API_SECRET: 'leak',
+      SSH_PRIVATE_KEY: 'leak',
+      DB_PASSWORD: 'leak',
+      AWS_CREDENTIALS: 'leak',
+      SESSION_COOKIE: 'leak',
+      DATABASE_URL: 'postgres://leak',
+      GUARD_TEST_VISIBLE: 'keep',
+    })
+    const secrets = ['GITHUB_TOKEN', 'MY_API_SECRET', 'SSH_PRIVATE_KEY', 'DB_PASSWORD', 'AWS_CREDENTIALS', 'SESSION_COOKIE', 'DATABASE_URL']
+    for (const name of secrets) assert.equal(env[name], undefined, `${name} leaked into the probe environment`)
+    assert.equal(env.GUARD_TEST_VISIBLE, 'keep')
+  })
+
+  test('an inherited proxy is replaced by the black hole in every spelling', () => {
+    const env = probeEnv({
+      PATH: '/bin',
+      HTTP_PROXY: 'http://proxy.internal:8080',
+      HTTPS_PROXY: 'http://proxy.internal:8080',
+      ALL_PROXY: 'socks5://proxy.internal:1080',
+      http_proxy: 'http://proxy.internal:8080',
+      https_proxy: 'http://proxy.internal:8080',
+      all_proxy: 'socks5://proxy.internal:1080',
+      NO_PROXY: '*',
+      no_proxy: '*',
+    })
+    for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      assert.equal(env[name], 'http://127.0.0.1:1', `${name} must point at the dead port`)
+    }
+    assert.equal(env.NO_PROXY, '')
+    assert.equal(env.no_proxy, '')
+    assert.equal(env.GIT_TERMINAL_PROMPT, '0')
+    assert.equal(env.GIT_ASKPASS, 'true')
+  })
+
+  test('network reach stays refused for curl / git push / pnpm install', () => {
+    assert.equal(isNetworkUse('curl', ['https://example.com']), true)
+    assert.equal(isNetworkUse('/usr/bin/curl', ['https://example.com']), true)
+    assert.equal(isNetworkUse('git', ['push', 'origin', 'main']), true)
+    assert.equal(isNetworkUse('pnpm', ['install']), true)
+    assert.equal(isNetworkUse('pnpm', ['i']), true)
+    assert.equal(isNetworkUse('npm', ['ci']), true)
+    assert.equal(isNetworkUse('git', ['status', '--porcelain']), false)
+    assert.equal(isNetworkUse('node', ['-e', 'process.exit(0)']), false)
+  })
+
+  test('a probe whose stdout is empty still records exit code and digest', async () => {
+    const cwd = await workspace()
+    const outcome = await runProbe(cwd, probe({ kind: 'command', cmd: process.execPath, args: ['-e', 'process.exit(3)'], expectExit: 0 }))
+    assert.equal(outcome.result, 'fail')
+    assert.equal(outcome.exitCode, 3)
+    assert.equal(typeof outcome.output, 'string')
+    assert.equal((outcome.output ?? '').trim(), '')
+    assert.match(outcome.sha256 ?? '', /^[0-9a-f]{64}$/)
+  })
+})
+

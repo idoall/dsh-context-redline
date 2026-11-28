@@ -1,5 +1,7 @@
 /** Pure durable carrier-operation state and result attribution. No I/O, no node:* imports. */
 
+import { isGuardTier, type GuardTier } from './redline-guard-tier'
+
 export const CARRIER_LEDGER_SCHEMA_VERSION = 1
 
 /** Runtime-context identity used when the anchor is delivered as a per-request rule. */
@@ -51,6 +53,17 @@ export interface CarrierExecutionInput {
   /** Opt-in runtime rule: provided to every model request instead of the first message. */
   readonly runtimeAnchor?: string
   readonly runtimeAnchorFingerprint?: string
+  /**
+   * 护栏档位（docs/21 §4.1）：none = 纯净新会话，side-eval/supervised = 带规则护航。
+   * 可选：没有档位概念之前落盘的旧台账不带这个字段，必须原样可读。
+   * 一旦冻结就必须与 `runtimeAnchor` 的注册一致，恢复路径只重放这份台账。
+   */
+  readonly guardTier?: GuardTier
+  /**
+   * 迁移路径选到 L2 时要挂载的督导 run id（`docs/21` §4.11.1）。
+   * 与 guardTier 同源冻结：恢复只重放台账，丢了它就等于把 L2 降级成一次普通迁移。
+   */
+  readonly guardRunId?: string
   /**
    * 本次授权所审的**体检决定**版本（`docs/19` §6.4）。
    * ⚠️ 可选：没有这项功能之前落盘的旧 ledger 不带这个字段，必须原样可读、原样恢复。
@@ -326,6 +339,17 @@ function validExecutionInput(value: unknown, configFingerprint?: unknown): value
     || input.returnConfigFingerprint !== carrierConfigFingerprint(input.returnConfig))) return false
   if (input.runtimeAnchor !== undefined
     && (!isString(input.runtimeAnchor) || input.runtimeAnchorFingerprint !== carrierContentFingerprint(input.runtimeAnchor))) return false
+  // 可选且必须是我们唯一那套词表：非法档位是损坏，不是“当成 L0”。
+  if (input.guardTier !== undefined && !isGuardTier(input.guardTier)) return false
+  // A run id becomes a path segment on replay, so a ledger must not smuggle an
+  // empty value, a separator or a control character through the optional field.
+  // The authoritative spelling is `SAFE_RUN_ID` (host side); this is only the
+  // corruption guard that keeps a replayed request from escaping a directory.
+  if (input.guardRunId !== undefined
+    && (typeof input.guardRunId !== 'string'
+      || input.guardRunId.trim() === ''
+      || input.guardRunId.length > 50
+      || /[\\/\u0000-\u001f]/.test(input.guardRunId))) return false
   return configFingerprint === undefined || configFingerprint === carrierConfigFingerprint(input.confirmedConfig)
 }
 

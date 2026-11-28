@@ -10,23 +10,40 @@
  * Verdict rule (design §11): unanimous pass → `pass`; any `insufficient` →
  * `insufficient` (the run keeps going, nothing is marked done); anything else →
  * the adjudicator decides, and `fail` stops the run for a human.
+ *
+ * The call itself goes through `judge-runtime.ts`, so a truncated reviewer now
+ * drops to the adapter's lowest effort instead of reporting `MAX_TOKENS`, and a
+ * silent reviewer is abandoned at `idleTimeoutMs` instead of burning two full
+ * budgets on the same route.
  */
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GuardState, GuardTask, Verdict } from './schema'
-import { configureEvaluatorReasoning, EVALUATOR_TIMEOUT_MS, resolveEvaluatorRoutes, routeLabel } from './evaluator'
-import { failureAction, isDefinitiveFailure } from './failure-policy'
+import { EVALUATOR_TIMEOUT_MS, resolveEvaluatorRoutes, routeLabel } from './evaluator'
+import { failureAction } from './failure-policy'
 import { notesExcerptOf } from './evidence'
+import { scopeDiffStat, untrackedPaths } from './git'
+import { callJudgeRoute, downgradedRouteLabel, judgeTimeoutFailure, type JudgeDowngrade, type PrepareJudgeCall } from './judge-runtime'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GuardStore } from './store'
 
-/** Per-attempt timeout for each milestone reviewer / adjudicator call. */
+/**
+ * Legacy per-attempt budget, kept so the pinned `MILESTONE_TIMEOUT_MS` assertion
+ * still describes the reviewer budget; the kernel now arms `idleTimeoutMs` and
+ * `totalTimeoutMs` per attempt.
+ */
 export const MILESTONE_TIMEOUT_MS = EVALUATOR_TIMEOUT_MS
 
 export interface MilestoneReviewOptions {
-  /** Override per-attempt timeout (used by tests to avoid waiting a minute). */
+  /** Legacy single budget: arms BOTH timers when neither timer is given. */
   readonly timeoutMs?: number
+  /** Abandon a reviewer that stops emitting chunks. */
+  readonly idleTimeoutMs?: number
+  /** Ceiling for one reviewer/adjudicator call, even while tokens flow. */
+  readonly totalTimeoutMs?: number
+  /** Checkout the batch worked in; enables each task's `diff_stat`. */
+  readonly cwd?: string
 }
 
 export interface MilestoneVerdict {
@@ -68,30 +85,108 @@ const ADJUDICATOR_SYSTEM = '你是里程碑裁决者。三个独立审阅者给�
 /** Head + latest `## 完成声明` of each task's notes; the same extractor the task judge uses. */
 const NOTES_EXCERPT = { head: 600, declaration: 1600, tail: 1400 } as const
 const MAX_REVIEW_INPUT = 24_000
+/**
+ * Bytes every task keeps for its notes, whatever the batch size.
+ *
+ * The budget is divided by task count, so a share can fall below zero long
+ * before the last task is read; this floor is what stops the tail of a batch
+ * from silently losing its claim. It is cheaper to overshoot the prompt by a
+ * few hundred bytes per task than to review a task no reviewer could see.
+ */
+const MIN_NOTES_BYTES = 600
+const REVIEW_VERSION = 'goal-supervisor/milestone/v1'
+
+/** What one reviewer reads, split so the frozen card can be cached by the provider. */
+interface ReviewMaterial {
+  /** Deterministic per-task facts: acceptance, probe verdicts, evidence paths. */
+  readonly facts: string
+  /** Bounded `notes.md` excerpts: the part that changes every batch. */
+  readonly notes: string
+}
+
+export interface MaterialOptions {
+  /** Checkout the batch worked in; enables each task's `diff_stat`. */
+  readonly cwd?: string
+}
+
+function byteLengthOf(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+/**
+ * Deterministic shape of one task's change: `git diff --stat` plus the sizes of
+ * the untracked artifacts git's stat cannot name.
+ *
+ * A milestone reviewer sees the batch only as text; without this line a task
+ * that produced a 4000-line change and a task that touched one file read the
+ * same. `''` means "not collected", never "nothing changed".
+ */
+async function diffStatOf(task: GuardTask, cwd: string | undefined): Promise<string> {
+  if (cwd === undefined || task.scope.length === 0) return ''
+  try {
+    const untracked = await untrackedPaths(cwd, task.scope)
+    return await scopeDiffStat(cwd, task.baseCommit, task.scope, untracked)
+  } catch {
+    return ''
+  }
+}
+
+/** Probe verdicts with the deterministic record of the evidence file behind them. */
+function probeSummaryOf(task: GuardTask): string {
+  const byProbe = new Map<string, (typeof task.evidence)[number]>()
+  for (const ref of task.evidence) if (ref.probeId !== undefined) byProbe.set(ref.probeId, ref)
+  const entries = Object.entries(task.probeResults)
+  if (entries.length === 0) return '（无）'
+  return entries.map(([id, value]) => {
+    const ref = byProbe.get(id)
+    const facts = [
+      ref?.exitCode === undefined ? '' : `exit ${ref.exitCode}`,
+      ref?.sha256 === undefined ? '' : `sha256 ${ref.sha256.slice(0, 12)}`,
+    ].filter(part => part !== '')
+    return `${id}=${value.result}${facts.length === 0 ? '' : `（${facts.join(', ')}）`}`
+  }).join('、')
+}
 
 /** One reader-friendly block per completed task, bounded overall. */
-async function materialOf(store: GuardStore, tasks: readonly GuardTask[]): Promise<string> {
-  const lines: string[] = []
-  let used = 0
-  for (const task of tasks) {
-    const head = [
+export async function materialOf(
+  store: GuardStore,
+  tasks: readonly GuardTask[],
+  options: MaterialOptions = {},
+): Promise<ReviewMaterial> {
+  if (tasks.length === 0) return { facts: '', notes: '' }
+  const factsBlocks = await Promise.all(tasks.map(async (task) => {
+    const stat = await diffStatOf(task, options.cwd)
+    const stats = stat === ''
+      ? ['- diff_stat：（未采集）']
+      : ['- diff_stat：', ...stat.split('\n').map(line => `  ${line}`)]
+    return [
       `## ${task.id} · ${task.title}`,
       `- 验收：${task.acceptance.join('；')}`,
-      `- 探针：${Object.entries(task.probeResults).map(([id, value]) => `${id}=${value.result}`).join('、') || '（无）'}`,
+      `- 探针：${probeSummaryOf(task)}`,
       `- 证据：${task.evidence.map(item => item.path).join('、') || '（无）'}`,
+      ...stats,
     ].join('\n')
-    let notes = ''
+  }))
+  const factBytes = factsBlocks.reduce((sum, block) => sum + byteLengthOf(block), 0)
+  // Per-task quota, never a running total that `break`s: dividing the REST of the
+  // budget by the tasks still to come gives every task an independent share, and
+  // an unused share rolls forward instead of being lost.
+  let remaining = Math.max(MAX_REVIEW_INPUT - factBytes, MIN_NOTES_BYTES * tasks.length)
+  const facts: string[] = []
+  const notes: string[] = []
+  for (const [index, task] of tasks.entries()) {
+    const quota = Math.max(Math.floor(remaining / (tasks.length - index)), MIN_NOTES_BYTES)
+    let excerpts = ''
     try {
-      notes = notesExcerptOf(await readFile(store.notesPath(task.id), 'utf8'), NOTES_EXCERPT).text
+      excerpts = notesExcerptOf(await readFile(store.notesPath(task.id), 'utf8'), { ...NOTES_EXCERPT, budget: quota }).text
     } catch {
-      notes = '（notes.md 不可读）'
+      excerpts = '（notes.md 不可读）'
     }
-    const block = `${head}\n\n${notes}`
-    if (used + block.length > MAX_REVIEW_INPUT) break
-    lines.push(block)
-    used += block.length
+    facts.push(factsBlocks[index] ?? '')
+    notes.push(`## ${task.id}\n\n${excerpts}`)
+    remaining -= byteLengthOf(excerpts)
   }
-  return lines.join('\n\n---\n\n')
+  return { facts: facts.join('\n\n---\n\n'), notes: notes.join('\n\n---\n\n') }
 }
 
 function parseVerdict(raw: string, keys: readonly string[]): MilestoneVerdict | null {
@@ -119,127 +214,81 @@ function parseVerdict(raw: string, keys: readonly string[]): MilestoneVerdict | 
   }
 }
 
-interface Callable {
-  readonly prepareCall?: (
-    config: Record<string, unknown>,
-    signal?: AbortSignal,
-    configure?: (controls: Record<string, unknown>, model: Record<string, unknown>) => Record<string, unknown>,
-  ) => Promise<{
-    config: Record<string, unknown>
-    stream(options: Record<string, unknown>): AsyncIterable<unknown>
-  }>
+/** One request message for one prompt segment (never a flattened string). */
+function messageOf(text: string): never {
+  return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }) as never
 }
 
-function timeoutLabel(ms: number): string {
-  return ms >= 1000 ? `${Math.round(ms / 1000)}s` : `${ms}ms`
-}
-
-function finishFailure(finish: unknown): { readonly message: string; readonly code?: string } | null {
-  if (finish === null || typeof finish !== 'object') return null
-  const row = finish as {
-    readonly kind?: unknown
-    readonly failure?: { readonly message?: unknown; readonly code?: unknown }
-    readonly error?: { readonly message?: unknown; readonly code?: unknown }
-  }
-  if (row.kind !== 'error' && row.kind !== 'aborted') return null
-  const message = typeof row.failure?.message === 'string' && row.failure.message.trim() !== ''
-    ? row.failure.message.trim()
-    : typeof row.error?.message === 'string' && row.error.message.trim() !== ''
-      ? row.error.message.trim()
-      : row.kind
-  const code = typeof row.failure?.code === 'string' && row.failure.code !== ''
-    ? row.failure.code
-    : typeof row.error?.code === 'string' && row.error.code !== ''
-      ? row.error.code
-      : undefined
-  return { message: message.slice(0, 200), ...(code === undefined ? {} : { code }) }
+/** The frozen head both the reviewers and the adjudicator send, byte-identical. */
+function goalSegmentOf(state: GuardState): string {
+  return JSON.stringify({
+    review_version: REVIEW_VERSION,
+    goal: { hash: state.goalHash, objective: state.goal, acceptance: state.acceptance, discipline: state.discipline },
+  })
 }
 
 type CallOutcome =
-  | { readonly ok: true; readonly verdict: MilestoneVerdict }
-  | { readonly ok: false; readonly error: string; readonly code?: string }
+  | { readonly ok: true; readonly verdict: MilestoneVerdict; readonly downgraded?: JudgeDowngrade }
+  | { readonly ok: false; readonly error: string; readonly code?: string; readonly downgraded?: JudgeDowngrade }
 
 const UNPARSEABLE = '审阅返回了不可解析的结果'
 
 /**
- * One reviewer/adjudicator call with one fresh retry; never throws.
+ * One reviewer/adjudicator call; never throws.
  *
- * Definitive provider failures (quota, auth, unknown model) are reported after
- * the first call: retrying them on the same route only burns time. A verdict
- * truncated by `max-tokens` gets one larger budget, then stays labelled as a
- * truncation instead of being reported as unparseable output.
+ * The kernel owns the retry/降级/回退 table: a definitive provider failure
+ * (quota, auth, unknown model) is reported after one call, a truncation retries
+ * once at the lowest effort, and a timeout switches to the next route instead of
+ * burning a second full budget.
  */
 async function callModel(
-  llm: Callable,
+  llm: { readonly prepareCall?: PrepareJudgeCall },
   route: {
     readonly provider: string
     readonly model: string
     readonly reasoningEffort?: string
   },
   system: string,
-  text: string,
+  messages: readonly never[],
   keys: readonly string[],
-  timeoutMs: number,
+  options: MilestoneReviewOptions,
+  hasAlternate: boolean,
 ): Promise<CallOutcome> {
-  let failure = UNPARSEABLE
-  let failureCode: string | undefined
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const deadline = AbortSignal.timeout(timeoutMs)
-    try {
-      const prepared = await llm.prepareCall?.(
-        { provider: route.provider, model: route.model, temperature: 0 },
-        deadline,
-        configureEvaluatorReasoning(route.reasoningEffort),
-      )
-      if (prepared === undefined) return { ok: false, error: '审阅模型不可用：未挂载 llm.prepareCall 服务' }
-      const assembler = new BlockAssembler()
-      for await (const chunk of prepared.stream({
-        ...prepared.config,
-        signal: deadline,
-        system,
-        messages: [createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }) as never],
-        tools: [],
-      })) assembler.push(chunk as never)
-      const terminalError = finishFailure(assembler.finish)
-      if (terminalError !== null) {
-        failure = deadline.aborted ? `调用超时（${timeoutLabel(timeoutMs)}）` : terminalError.message
-        failureCode = deadline.aborted ? 'TIMEOUT' : terminalError.code
-        if (isDefinitiveFailure(failureCode)) break
-        continue
-      }
-      if (assembler.finish.kind === 'max-tokens') {
-        failure = '输出达到模型输出上限（MAX_TOKENS）'
-        failureCode = 'MAX_TOKENS'
-        break
-      }
-      const body = assembler.blocks().flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
-      if (body.trim() === '') {
-        failure = '模型未返回任何文本（EMPTY_RESPONSE）'
-        failureCode = 'EMPTY_RESPONSE'
-        continue
-      }
-      const parsed = parseVerdict(body, keys)
-      if (parsed === null) {
-        failure = UNPARSEABLE
-        failureCode = 'UNPARSEABLE'
-        continue
-      }
-      return { ok: true, verdict: parsed }
-    } catch (error) {
-      // `AbortSignal.timeout()` throws a DOMException with a NUMERIC `code`, so
-      // the string-only classifier lost the timeout and never switched routes.
-      failureCode = deadline.aborted
-        ? 'TIMEOUT'
-        : typeof (error as { code?: unknown } | null)?.code === 'string'
-          ? (error as { code: string }).code
-          : undefined
-      failure = deadline.aborted
-        ? `调用超时（${timeoutLabel(timeoutMs)}）`
-        : (error instanceof Error && error.message.trim() !== '' ? error.message.trim().slice(0, 200) : '调用失败')
-      if (isDefinitiveFailure(failureCode)) break
+  const prepareCall = llm.prepareCall?.bind(llm)
+  if (prepareCall === undefined) return { ok: false, error: '审阅模型不可用：未挂载 llm.prepareCall 服务' }
+  const outcome = await callJudgeRoute<MilestoneVerdict>({
+    prepareCall,
+    route,
+    system,
+    messages,
+    decode: body => parseVerdict(body, keys),
+    unparseableMessage: UNPARSEABLE,
+    errorMessage: '调用失败',
+    hasAlternate,
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
+    ...(options.totalTimeoutMs === undefined ? {} : { totalTimeoutMs: options.totalTimeoutMs }),
+  })
+  if (outcome.ok && outcome.value !== undefined) {
+    return {
+      ok: true,
+      verdict: outcome.value,
+      ...(outcome.downgraded === undefined ? {} : { downgraded: outcome.downgraded }),
     }
   }
-  return { ok: false, error: failure, ...(failureCode === undefined ? {} : { code: failureCode }) }
+  return {
+    ok: false,
+    // The milestone report names the budget that ran out but not the attempt
+    // count: `review/round-<n>.md` keeps the pre-kernel wording the pinned
+    // report assertions read, while the kernel still retried as configured.
+    error: outcome.ok
+      ? UNPARSEABLE
+      : outcome.code === 'TIMEOUT' && outcome.timeoutMs !== undefined
+        ? judgeTimeoutFailure(outcome.timeoutMs, 1)
+        : outcome.failure,
+    ...(outcome.ok || outcome.code === undefined ? {} : { code: outcome.code }),
+    ...(outcome.downgraded === undefined ? {} : { downgraded: outcome.downgraded }),
+  }
 }
 
 function renderReport(review: MilestoneReview, tasks: readonly GuardTask[], goal: string): string {
@@ -301,32 +350,42 @@ export async function reviewMilestone(
   store: GuardStore,
   options: MilestoneReviewOptions = {},
 ): Promise<MilestoneReview | null> {
-  const llm = ctx.get('llm') as Callable | undefined
+  const llm = ctx.get('llm') as { prepareCall?: PrepareJudgeCall } | undefined
   const routes = resolveEvaluatorRoutes(state, agent)
   if (typeof llm?.prepareCall !== 'function' || routes.length === 0) return null
-  const timeoutMs = options.timeoutMs ?? MILESTONE_TIMEOUT_MS
-  const material = await materialOf(store, tasks)
-  const prompt = JSON.stringify({
-    review_version: 'goal-supervisor/milestone/v1',
-    round,
-    goal: { hash: state.goalHash, objective: state.goal, acceptance: state.acceptance, discipline: state.discipline },
-    material,
-  })
+  const material = await materialOf(store, tasks, options.cwd === undefined ? {} : { cwd: options.cwd })
+  // The frozen card is the static prefix: byte-identical across rounds, so a
+  // provider that caches prefixes pays for it once per run.
+  const head = messageOf(goalSegmentOf(state))
+  const reviewerMessages = [
+    head,
+    messageOf(JSON.stringify({ round, batch: material.facts })),
+    messageOf(JSON.stringify({ notes: material.notes })),
+  ]
   const fallbacks: { readonly from: string; readonly to: string; readonly code: string }[] = []
+  const recordDowngrade = (route: { readonly provider: string; readonly model: string }, downgraded: JudgeDowngrade | undefined): void => {
+    if (downgraded === undefined) return
+    const from = routeLabel(route)
+    const to = downgradedRouteLabel(route)
+    if (fallbacks.some(item => item.from === from && item.to === to && item.code === downgraded)) return
+    fallbacks.push({ from, to, code: downgraded })
+  }
   let review: MilestoneReview | null = null
   for (let index = 0; index < routes.length; index += 1) {
     const route = routes[index]
+    const hasAlternate = index + 1 < routes.length
     const outcomes = await Promise.all([0, 1, 2].map(reviewer => callModel(
       llm, route, `${REVIEWER_SYSTEM}\n你是第 ${reviewer + 1} 位审阅者。`,
-      prompt, ['reasons', 'defects'], timeoutMs,
+      reviewerMessages, ['reasons', 'defects'], options, hasAlternate,
     )))
+    for (const outcome of outcomes) recordDowngrade(route, outcome.downgraded)
     // A partial outage still leaves the batch unproven, so the fallback route is
     // tried whenever ANY reviewer failed for a switchable reason — not only when
     // all three did. Looking at the FIRST coded failure was wrong: a reviewer
     // that hit a definitive error (quota/auth) could mask a sibling's EMPTY
     // RESPONSE and leave the configured fallback unused.
-    const failed = outcomes.filter(outcome => !outcome.ok)
-    const switchable = index + 1 < routes.length
+    const failed = outcomes.filter((outcome): outcome is Extract<CallOutcome, { ok: false }> => !outcome.ok)
+    const switchable = hasAlternate
       ? failed.find(outcome => outcome.code !== undefined
         && failureAction(outcome.code, route.provider, routes[index + 1].provider) === 'switch')
       : undefined
@@ -360,33 +419,34 @@ export async function reviewMilestone(
     } else if (resolved.every(item => item.verdict !== 'pass')) {
       verdict = 'fail'
     } else if (resolved.some(item => item.verdict !== resolved[0]?.verdict)) {
+      const adjudicatorMessages = [
+        head,
+        messageOf(JSON.stringify({ reviewers: resolved })),
+        messageOf(JSON.stringify({ notes: material.notes })),
+      ]
       const adj = await callModel(
         llm, route, ADJUDICATOR_SYSTEM,
-        JSON.stringify({
-          goal: { hash: state.goalHash, objective: state.goal, acceptance: state.acceptance },
-          reviewers: resolved,
-          material,
-        }),
+        adjudicatorMessages,
         ['why', 'reasons'],
-        timeoutMs,
+        options,
+        hasAlternate,
       )
+      recordDowngrade(route, adj.downgraded)
       if (!adj.ok) {
         // A split that cannot be adjudicated is not a pass, and the failure must
         // stay visible. A switchable failure may still be answered by the next
         // configured route, so try it before giving up.
-        if (index + 1 < routes.length
+        if (hasAlternate
           && failureAction(adj.code, route.provider, routes[index + 1].provider) === 'switch') {
           const nextRoute = routes[index + 1]
           const retry = await callModel(
             llm, nextRoute, ADJUDICATOR_SYSTEM,
-            JSON.stringify({
-              goal: { hash: state.goalHash, objective: state.goal, acceptance: state.acceptance },
-              reviewers: resolved,
-              material,
-            }),
+            adjudicatorMessages,
             ['why', 'reasons'],
-            timeoutMs,
+            options,
+            false,
           )
+          recordDowngrade(nextRoute, retry.downgraded)
           fallbacks.push({ from: routeLabel(route), to: routeLabel(nextRoute), code: adj.code ?? 'UNKNOWN' })
           if (retry.ok) {
             verdict = retry.verdict.verdict

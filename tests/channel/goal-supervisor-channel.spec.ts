@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
@@ -423,10 +423,17 @@ describe('a supervisor worktree run', () => {
       const meta = JSON.parse(readFileSync(join(root, 'run.json'), 'utf8')) as RunMeta
       writeFileSync(join(root, 'run.json'), JSON.stringify({ ...meta, sessionId: ops.sessionId, phase: 'running' }), 'utf8')
       // Move the run out of the project and into its isolated checkout, exactly
-      // as `worktree: true` lays it out.
+      // as `worktree: true` lays it out. The prepared ledger is plugin-owned now,
+      // so it is relocated from its real root into the checkout's legacy layout;
+      // the recorded plugin-data owner is dropped with the layout (a legacy
+      // ledger never claimed a workspace).
       const worktree = join(ops.cwd, '.guard', 'worktrees', runId)
       mkdirSync(join(worktree, 'docs', 'guard'), { recursive: true })
-      renameSync(join(ops.cwd, 'docs', 'guard', runId), join(worktree, 'docs', 'guard', runId))
+      renameSync(root, join(worktree, 'docs', 'guard', runId))
+      const relocatedMeta = JSON.parse(readFileSync(join(worktree, 'docs', 'guard', runId, 'run.json'), 'utf8')) as Record<string, unknown>
+      delete relocatedMeta.workspace
+      delete relocatedMeta.storageMode
+      writeFileSync(join(worktree, 'docs', 'guard', runId, 'run.json'), JSON.stringify(relocatedMeta, null, 2), 'utf8')
 
       // The header still names the project, where no run exists any more.
       assert.equal(value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId })), null)
@@ -1361,8 +1368,17 @@ describe('guard ops namespace', () => {
     const ops = await boot()
     try {
       const prepared = value(await ops.call({ op: 'guard.prepare', sessionId: ops.sessionId, ...prepareBody() }))
-      assert.ok(String(prepared.root).startsWith(ops.cwd), 'the run lives in the workspace, not in the plugin home')
-      assert.ok(!String(prepared.root).includes(REDLINE_DATA_DIR_NAME))
+      // A new run is plugin-owned (U03/U16): its data directory is the harness
+      // home, and the checkout must not even grow an empty `docs/guard`.
+      assert.ok(
+        String(prepared.root).startsWith(join(ops.home, REDLINE_DATA_DIR_NAME)),
+        'the run lives in the plugin home, not in the workspace',
+      )
+      assert.equal(
+        existsSync(join(ops.cwd, 'docs', 'guard')),
+        false,
+        'a new run leaves no footprint in the checkout',
+      )
     } finally {
       ops.cleanup()
     }

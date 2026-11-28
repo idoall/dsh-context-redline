@@ -1,17 +1,27 @@
 /**
- * The short invariant block injected at the head and the tail of every prompt.
+ * The short invariant block injected ONCE per step.
  *
  * The full goal card is reference material: it is read once, then compressed by
  * the context window and again by compaction. What survives is this block —
  * goal hash, the one task in front of the model, its write scope, the rules
  * that must not bend, and the only conditions that justify stopping. It is
  * rebuilt from the live ledger every turn and kept inside a small budget.
+ *
+ * It used to be rendered twice (a head and a tail copy of the same text), which
+ * doubled the tokens and the truncation events without adding information. The
+ * two sides are now one block, so the single-block budget is the sum of the old
+ * per-side ones rather than a cut.
  */
 
 import type { GuardTask, GuardState } from './schema'
 
-/** Hard budget per side; the block is re-read on every step, so it stays short. */
-export const ANCHOR_BUDGET_BYTES = 2048
+/**
+ * Hard budget for the ONE merged state block; it is re-read on every step, so
+ * it stays short. Two 2048-byte sides were merged into this single block
+ * (U10 §4.6): the same information in one injection, with room to keep the
+ * running task's acceptance and the last judged gap instead of clipping them.
+ */
+export const ANCHOR_BUDGET_BYTES = 2400
 
 /** How much of the run directory the block may spend; a clipped tail still names the root. */
 const RUN_DIR_MAX_BYTES = 120
@@ -20,19 +30,26 @@ const RUN_DIR_MAX_BYTES = 120
 export interface AnchorRenderOptions {
   /** Directory the guarded session runs in: probes and task scopes resolve here. */
   readonly cwd?: string
+  /**
+   * Path label of the run directory the model may write its record files to:
+   * `docs/guard/<id>` or `.guard/runs/<id>` for a workspace layout, or the
+   * absolute plugin-data root. Omitted keeps the historical spelling.
+   */
+  readonly runDir?: string
 }
 
-function rulesFor(enforcement: GuardState['enforcement'], runId: string): string {
+function rulesFor(enforcement: GuardState['enforcement'], runDir: string): string {
   const role = enforcement === 'enforce'
     ? '主会话只规划/分派/审查，不直接写业务代码、不执行命令（工具守卫已硬拦）'
     : '主会话只规划/分派/审查，不直接写业务代码（提醒模式，建议交由子会话执行命令）'
   return `硬规则：${role}；只改本任务 scope 内的文件；不扩范围；所有写入与命令只限运行目录（勿跨工作区施工、勿自建外部 worktree，只读参考可以读）；`
-    + `「## 完成声明」只能由主会话审查子会话产物后亲自写入 docs/guard/${runId}/tasks/<ID>/notes.md（该文件是督导要求主会话写入的例外，即使项目纪律写着不改 docs/guard/**）；不得让子会话代写；写入后立刻结束本回合（勿同回合派下个任务），等督导验收切锚点；`
+    + `「## 完成声明」只能由主会话审查子会话产物后亲自写入 ${runDir}/tasks/<ID>/notes.md（该文件是督导要求主会话写入的例外，即使项目纪律写着不改运行目录/**）；不得让子会话代写；写入后立刻结束本回合（勿同回合派下个任务），等督导验收切锚点；`
     + '不要中途向用户提问、也不要逐任务等确认（若目标或纪律明确要求按里程碑确认，则按其执行）；遇阻塞把原因写入 notes.md 后停下。'
 }
 const STOP = '停止条件：目标或验收要改；实测前提被打破；不可逆或外部副作用；安全或合规冲突。'
 
-function clipBytes(text: string, maxBytes: number): string {
+/** Clip to a UTF-8 byte budget without splitting a code point. */
+export function clipBytes(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
   const ellipsis = '…'
   const room = Math.max(0, maxBytes - Buffer.byteLength(ellipsis, 'utf8'))
@@ -129,12 +146,17 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   // session that has to reverse-engineer it burns the turn on read-only calls
   // and may try to "fix" the mismatch by creating a worktree in another repo.
   const runDir = options?.cwd === undefined ? '' : clipBytes(options.cwd.trim(), RUN_DIR_MAX_BYTES)
+  // Where the model is told to write its record files. The real layout, never a
+  // hard-coded `docs/guard`: a plugin-data run has no such directory at all.
+  const ledgerLabel = options?.runDir === undefined || options.runDir.trim() === ''
+    ? `docs/guard/${state.runId}`
+    : options.runDir.trim()
   const head = [
     '【目标守卫 · 锚点】',
     `目标 hash：${state.goalHash.slice(0, 16)}`,
     ...(runDir === '' ? [] : [`运行目录：${runDir}`]),
   ].join('\n')
-  const tail = [rulesFor(state.enforcement, state.runId), STOP].join('\n')
+  const tail = [rulesFor(state.enforcement, ledgerLabel), STOP].join('\n')
   // A finished run stops being a supervisor: the session must be able to work
   // again (the tool guard stands down in `checkTool` for the same reason).
   if (state.status === 'completed') return completedBody(state, runDir, head, STOP)
@@ -202,7 +224,7 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   // loop blocks it at `IDLE_STALL_LIMIT`, and this line is the way out.
   const idleLines = tasks
     .filter(task => (task.idleStreak ?? 0) > 0)
-    .map(task => `待验收（${task.id}）：探针已通过，但已连续 ${task.idleStreak} 轮无代码改动且未新增「## 完成声明」。请审查产物后在 docs/guard/${state.runId}/tasks/${task.id}/notes.md 追加「## 完成声明」并立刻结束本回合。`)
+    .map(task => `待验收（${task.id}）：探针已通过，但已连续 ${task.idleStreak} 轮无代码改动且未新增「## 完成声明」。请审查产物后在 ${ledgerLabel}/tasks/${task.id}/notes.md 追加「## 完成声明」并立刻结束本回合。`)
   const progressLine = `进度：${passed}/${state.tasks.length}；状态：${state.status}`
 
   // Display order is fixed; the budget is spent in PRIORITY order instead, so a
@@ -260,7 +282,7 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   return { body, full, clipped: clipped || body !== full }
 }
 
-/** Render one anchor side; never throws and never exceeds the budget. */
+/** Render the merged state block; never throws and never exceeds the budget. */
 export function renderAnchor(state: GuardState, options?: AnchorRenderOptions): string {
   return renderAnchorDetailed(state, options).text
 }
@@ -270,7 +292,7 @@ export function renderAnchorUnclipped(state: GuardState, options?: AnchorRenderO
   return buildBody(state, options).full
 }
 
-/** Render one anchor side with the byte accounting used by `anchor.truncated`. */
+/** Render the state block with the byte accounting used by `anchor.truncated`. */
 export function renderAnchorDetailed(state: GuardState, options?: AnchorRenderOptions): RenderedAnchor {
   const { body, full, clipped } = buildBody(state, options)
   // Final guard: the allocation above already fits, but the budget is a hard

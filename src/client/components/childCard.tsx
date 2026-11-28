@@ -28,7 +28,8 @@ import type { ChildIndexRow, ChildRow } from '../childSessions'
 import type { ChildCapacity } from '../../shared/redline-capacity'
 import { splitTaskRow } from '../../shared/redline-supervisor'
 import { planCountsOf, planDecisionSnapshotOf } from '../redlineChannel'
-import type { AnchorInput, AnchorPlan, AnchorStarted, CarrierAnchorMode, CarrierModelOption, ChildPlan, ChildStarted, GuardPrepareInput, GuardPrepared, RedlineResult, RepoFacts } from '../redlineChannel'
+import type { AnchorInput, AnchorPlan, AnchorStarted, CarrierAnchorMode, CarrierModelOption, ChildPlan, ChildStarted, GuardPreflightInput, GuardPrepareInput, GuardPrepared, PreflightReport, RedlineResult, RepoFacts } from '../redlineChannel'
+import { GUARD_TIERS, type GuardTier } from '../../shared/redline-guard-tier'
 
 export interface ChildCardProps {
   /** The parent session the panel is showing. */
@@ -49,8 +50,19 @@ export interface ChildCardProps {
   readonly turnOpen: boolean
   /** How many local edits the confirm box will carry (0 → the sentence says "no edits"). */
   readonly carriedCount: number
-  /** `child.plan` — read-only, builds the confirmation items for this task and optional anchor. */
-  readonly plan: (humanTask: string, anchor?: string, anchorMode?: CarrierAnchorMode) => Promise<RedlineResult<ChildPlan>>
+  /**
+   * `child.plan` — read-only, builds the confirmation items for this task and optional anchor.
+   *
+   * The trailing `guardTier` (U18) is optional so an older caller keeps its exact
+   * three-argument shape: absent means "legacy call", never an implicit L0.
+   */
+  readonly plan: (
+    humanTask: string,
+    anchor?: string,
+    anchorMode?: CarrierAnchorMode,
+    guardTier?: GuardTier,
+    guardRunId?: string,
+  ) => Promise<RedlineResult<ChildPlan>>
   /** `child.start` — the ONLY session write the panel can perform. */
   readonly start: (
     humanTask: string,
@@ -59,6 +71,8 @@ export interface ChildCardProps {
     config?: { provider: string; model: string; reasoningEffort?: string },
     anchor?: string,
     anchorMode?: CarrierAnchorMode,
+    guardTier?: GuardTier,
+    guardRunId?: string,
   ) => Promise<RedlineResult<ChildStarted>>
   /** Read-only preview of one anchored conversation. */
   readonly planAnchor: (input: AnchorInput) => Promise<RedlineResult<AnchorPlan>>
@@ -69,6 +83,13 @@ export interface ChildCardProps {
   readonly readRepo?: () => Promise<RedlineResult<RepoFacts>>
   /** Create the supervisor run directory (the dialog's step two). */
   readonly prepareGuard: (input: GuardPrepareInput) => Promise<RedlineResult<GuardPrepared>>
+  /**
+   * `guard.preflight` — the read-only pre-flight list (U18).
+   *
+   * Optional so a standalone/demo render keeps the historical path; the panel
+   * only runs when the host wired it, and a red light then never passes silently.
+   */
+  readonly preflight?: (input: GuardPreflightInput) => Promise<RedlineResult<PreflightReport>>
   /** The second (and only other) session write: one anchored root conversation. */
   readonly startAnchor: (
     operationId: string,
@@ -240,6 +261,7 @@ interface AnchorDialogProps {
   readonly readRepo: ChildCardProps['readRepo']
   readonly prepareGuard: ChildCardProps['prepareGuard']
   readonly startAnchor: ChildCardProps['startAnchor']
+  readonly preflight?: ChildCardProps['preflight']
   readonly openSession: (sessionId: string) => void
   readonly onClose: () => void
 }
@@ -293,6 +315,190 @@ function bridgeJudge(
 const DEFAULT_DISCIPLINE = '先确认目标与验收标准，再开始执行。\n出现错误时，修正错误、重新验证，继续执行原目标；不得因为出错而修改目标。\n只有验收标准全部通过才算完成；完成前不提出新目标。\n修改必须有测试；有界面的改动必须有头 UAT，通过后再汇报。'
 
 /**
+ * 三档护栏选择器（U18）：迁移弹窗与带规则对话共用的唯一控件。
+ *
+ * 词表来自 `shared/redline-guard-tier`（唯一来源，磁盘与宿主同一套值），界面上的
+ * L0/L1/L2 只存在于文案里。用真的 radio + radiogroup：键盘与读屏器都能选中，
+ * 而不是三个长得像按钮的 div。
+ */
+export interface GuardTierPickerProps {
+  readonly value: GuardTier
+  readonly onChange: (tier: GuardTier) => void
+  readonly t: ViewKit['t']
+  /** Namespace for the radio `name` and the data attribute (two dialogs coexist). */
+  readonly name: string
+  readonly disabled?: boolean
+}
+
+export function GuardTierPicker(props: GuardTierPickerProps): ReactElement {
+  return h('div', {
+    className: 'redline-guard-tier-picker',
+    role: 'radiogroup',
+    'aria-label': props.t('guard.tier.label'),
+    'data-redline-guard-tier-picker': props.name,
+  }, GUARD_TIERS.map(tier => h('label', {
+    key: tier,
+    className: 'redline-guard-tier-option',
+    'data-redline-guard-tier-option': tier,
+  },
+  h('input', {
+    type: 'radio',
+    name: 'redline-guard-tier-' + props.name,
+    value: tier,
+    checked: props.value === tier,
+    'aria-label': props.t('guard.tier.' + tier + '.label'),
+    'data-redline-guard-tier': tier,
+    ...(props.disabled === true ? { disabled: true } : {}),
+    onChange: () => { props.onChange(tier) },
+  }),
+  h('span', { className: 'redline-guard-tier-name' }, props.t('guard.tier.' + tier + '.label')),
+  h('span', { className: 'redline-guard-tier-hint' }, props.t('guard.tier.' + tier + '.hint')))))
+}
+
+/**
+ * 快捷探针模板（docs/21 §4.11 ③）：四个确定性命令，一行填进去。
+ *
+ * 模板只填 `cmd + args`，任务 id 由当前任务表的第一行决定 —— 模板不能替人
+ * 决定「这条验收该由哪个任务跑」。
+ */
+export interface ProbeTemplate {
+  readonly id: string
+  readonly cmd: string
+  readonly args: readonly string[]
+}
+
+export const PROBE_TEMPLATES: readonly ProbeTemplate[] = Object.freeze([
+  Object.freeze({ id: 'tsc', cmd: 'pnpm', args: Object.freeze(['exec', 'tsc', '--noEmit']) }),
+  Object.freeze({ id: 'oxlint', cmd: 'pnpm', args: Object.freeze(['exec', 'oxlint']) }),
+  Object.freeze({ id: 'vitest', cmd: 'pnpm', args: Object.freeze(['exec', 'vitest', 'run', 'tests/unit.spec.ts']) }),
+  Object.freeze({ id: 'node', cmd: 'node', args: Object.freeze(['scripts/check-docs.mjs']) }),
+])
+
+/** 一行探针：`TASK | cmd arg arg`（宿主解析的同一形状）。 */
+export function probeLineOf(template: ProbeTemplate, taskId: string): string {
+  return taskId.trim() + ' | ' + [template.cmd, ...template.args].join(' ')
+}
+
+/** 客户端能按 id 自动修补的三类；其余只给文案（不假装能一键改好）。 */
+export const PREFLIGHT_FIXABLE: readonly string[] = Object.freeze([
+  'rules.visual',
+  'rules.evaluator-fallback',
+  'tasks.scope',
+])
+
+export interface PreflightPanelProps {
+  readonly status: 'idle' | 'running' | 'done' | 'failed'
+  readonly report?: PreflightReport
+  readonly error?: string
+  readonly t: ViewKit['t']
+  /**
+   * 这一轮**真的**能自动修补的 check id。视觉见证只存在于督导运行里：L1 的
+   * 锚点对话没有见证模型，把「开启视觉见证」做成可点按钮就是骗人，所以由调用方
+   * 决定清单，面板只负责渲染。
+   */
+  readonly fixable?: readonly string[]
+  readonly onFix?: (checkId: string) => void
+  /** 红灯/黄灯下的人明确放行；`undefined` = 只读展示。 */
+  readonly onProceed?: () => void
+  readonly onRetry?: () => void
+}
+
+/**
+ * 发车前体检面板（docs/21 §4.11 ②）。
+ *
+ * 四盏灯各自有自己的话：gray 是「未配置、已跳过」，**不是**通过；红/黄必须在
+ * 这里被看见之后才可能发车（红要一次人工确认，黄默认先修）。实测耗时来自报告本身，
+ * 不在客户端重算一个好看的数字。
+ */
+export function PreflightPanel(props: PreflightPanelProps): ReactElement | null {
+  const { status, report, t } = props
+  if (status === 'idle') return null
+  const checks = report?.checks ?? []
+  const hasRed = checks.some(check => check.level === 'red')
+  const hasYellow = checks.some(check => check.level === 'yellow')
+  const fixableIds = props.fixable ?? PREFLIGHT_FIXABLE
+  return h('section', {
+    className: 'redline-guard-preflight',
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-label': t('guard.preflight.title'),
+    'data-redline-preflight': status,
+  },
+  h('div', { className: 'redline-guard-preflight-head' },
+    h('span', { className: 'redline-guard-preflight-title' }, t('guard.preflight.title')),
+    status === 'running'
+      ? h('span', { className: 'redline-guard-preflight-elapsed' }, t('guard.preflight.running'))
+      : report === undefined
+        ? null
+        : h('span', {
+          className: 'redline-guard-preflight-elapsed',
+          'data-redline-preflight-elapsed': String(report.elapsedMs),
+        }, t('guard.preflight.elapsed', { ms: String(report.elapsedMs) }))),
+  status === 'failed'
+    ? h('div', { className: 'redline-guard-preflight-error', role: 'alert', 'data-redline-preflight-error': '1' },
+      h('span', null, t('guard.preflight.error', { reason: props.error ?? '' })),
+      props.onRetry === undefined
+        ? null
+        : h('button', {
+          type: 'button',
+          className: 'redline-confirm-btn redline-confirm-btn-cancel',
+          'data-redline-preflight-retry': '1',
+          'aria-label': t('guard.preflight.retry'),
+          onClick: props.onRetry,
+        }, t('guard.preflight.retry')))
+    : null,
+  checks.length === 0
+    ? null
+    : h('ul', { className: 'redline-guard-preflight-list' }, checks.map((check) => {
+      const fix = check.fix
+      const fixable = fix !== undefined && props.onFix !== undefined && fixableIds.includes(check.id)
+      return h('li', {
+        key: check.id,
+        className: 'redline-guard-preflight-check redline-guard-preflight-' + check.level,
+        'data-redline-preflight-check': check.id,
+        'data-level': check.level,
+      },
+      h('span', { className: 'redline-guard-preflight-level' }, t('guard.preflight.level.' + check.level)),
+      h('div', { className: 'redline-guard-preflight-body' },
+        h('div', { className: 'redline-guard-preflight-check-title' }, check.title),
+        h('div', { className: 'redline-guard-preflight-detail' }, check.detail)),
+      fixable
+        ? h('button', {
+          type: 'button',
+          className: 'redline-confirm-btn redline-confirm-btn-cancel redline-guard-preflight-fix',
+          'data-redline-preflight-fix': check.id,
+          'aria-label': t('guard.preflight.fixLabel', { title: check.title }),
+          onClick: () => { props.onFix?.(check.id) },
+        }, t('guard.preflight.fix'))
+        : fix === undefined
+          ? null
+          : h('span', { className: 'redline-guard-preflight-fix-manual', 'data-redline-preflight-manual': check.id },
+            t('guard.preflight.fixManual', { fix })))
+    })),
+  hasRed
+    ? h('div', { className: 'redline-guard-preflight-actions' },
+      h('div', { className: 'redline-guard-preflight-note', role: 'alert' }, t('guard.preflight.blocked.red')),
+      h('button', {
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-danger',
+        'data-redline-preflight-override': '1',
+        'aria-label': t('guard.preflight.overrideLabel'),
+        onClick: props.onProceed,
+      }, t('guard.preflight.override')))
+    : hasYellow
+      ? h('div', { className: 'redline-guard-preflight-actions' },
+        h('div', { className: 'redline-guard-preflight-note' }, t('guard.preflight.blocked.yellow')),
+        h('button', {
+          type: 'button',
+          className: 'redline-confirm-btn redline-confirm-btn-cancel',
+          'data-redline-preflight-proceed': '1',
+          'aria-label': t('guard.preflight.proceed'),
+          onClick: props.onProceed,
+        }, t('guard.preflight.proceed')))
+      : null)
+}
+
+/**
  * One anchored root conversation: goal + acceptance + discipline become a
  * runtime snapshot; the task is the first user message. Nothing is migrated
  * from the current session and no result is returned to it.
@@ -330,6 +536,17 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const [stage, setStage] = useState<'idle' | 'preparing' | 'starting'>('idle')
   const [prepared, setPrepared] = useState<{ runId: string; count: number; worktreePath?: string } | null>(null)
   const [plan, setPlan] = useState<AnchorPlan | null>(null)
+  // ── U18 · 发车前体检 ──────────────────────────────────────────────────────
+  // 体检放在确认**之前**：红灯在发车后才发现等于没发现。`ack` 只在人明确点过
+  // 「仍要发车」后为 true，且任何字段变化/重开弹窗都会把它清掉。
+  const [preflightState, setPreflightState] = useState<{
+    status: 'idle' | 'running' | 'done' | 'failed'
+    report?: PreflightReport
+    error?: string
+  }>({ status: 'idle' })
+  const preflightAck = useRef(false)
+  /** 任务表输入框：`tasks.scope` 的一键修补就是「把你送到要改的那一行」。 */
+  const tasksRef = useRef<HTMLTextAreaElement | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ code: string; message: string } | null>(null)
   const [route, setRoute] = useState('')
@@ -347,6 +564,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   // refused in the dialog with a clear line-numbered message instead of failing
   // silently or after the run directory exists.
   const supervisorTaskIds = new Set<string>()
+  const supervisorScopeTasks: { id: string; scope: string[] }[] = []
   const supervisorPendingDeps: { lineNo: number; id: string; dep: string }[] = []
   let supervisorTasksErr: string | null = null
   if (supervisorEnabled && supervisorLines.length === 0) {
@@ -394,6 +612,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       continue
     }
     supervisorTaskIds.add(id)
+    // 每个任务的写域，原样交给 preflight 检查顶层路径是否存在（不替宿主归一化）。
+    supervisorScopeTasks.push({ id, scope: parts.length > 3 ? splitCellList(parts[3] ?? '') : [] })
     if (parts.length > 3) {
       for (const entry of splitCellList(parts[3] ?? '')) {
         if (isBadScope(entry) && supervisorEnabled && supervisorTasksErr === null) {
@@ -450,6 +670,11 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     supervisorProbeParsed.push({ id, cmd: argv[0] ?? '', args: argv.slice(1), ok: true })
   }
   const supervisorProbesValid = supervisorProbeParsed.every(probe => probe.ok)
+  // 模板绑定第一个任务的 id：模板不该替人决定「这条验收该由哪个任务跑」。
+  const firstTaskEntry: { readonly id: string } | undefined = supervisorScopeTasks.length === 0
+    ? undefined
+    : supervisorScopeTasks[0]
+  const firstSupervisorTaskId: string | null = firstTaskEntry === undefined ? null : firstTaskEntry.id
   const supervisorValid = !supervisorEnabled || (supervisorTasksValid && supervisorProbesValid)
   const valid = [task, goal, acceptance, discipline].every(value => value.trim() !== '') && supervisorValid
 
@@ -484,6 +709,9 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     setPlan(null)
     setBusy(false)
     setError(null)
+    // 每次重开都从"没体检过"开始：上一轮的绿灯不能替下一轮背书。
+    setPreflightState({ status: 'idle' })
+    preflightAck.current = false
     setRoute('')
     setEffort('')
     modelTouched.current = false
@@ -556,6 +784,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         if (!answer.ok) { setError({ code: answer.code, message: answer.message }); setPlan(null); return }
         setError(null)
         setPlan(answer.value)
+        // 换了确认内容 = 换了一次确认：上一轮的"仍要发车"不能继续替这一轮背书。
+        preflightAck.current = false
         // Only seed route/effort before the human explicitly picks one:
         // re-planning after filling tasks or editing text must NEVER wipe a
         // chosen model or reasoning effort (e.g. Max) back to Default.
@@ -584,7 +814,105 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const selectedModel = models.find(model => JSON.stringify([model.provider, model.model]) === route)
   const selectedEvalModel = models.find(model => JSON.stringify([model.provider, model.model]) === supervisorEvalRoute)
   const refused = !valid || plan === null
+  /**
+   * 这一轮是 L1 还是 L2（带规则对话没有 L0：锚点的意义就是规则）。督导勾选框是
+   * 唯一的开关 —— 界面上的档位行与发给宿主的档位永远同源。
+   */
+  const guardTier: GuardTier = supervisorEnabled ? 'supervised' : 'side-eval'
+  /** 判官路由：显式评估模型优先，否则跟随执行模型（与真发车时的选择同一套）。 */
+  const evaluatorForPreflight = selectedEvalModel !== undefined
+    ? {
+      provider: selectedEvalModel.provider,
+      model: selectedEvalModel.model,
+      ...(supervisorEvalEffort === '' ? {} : { reasoningEffort: supervisorEvalEffort }),
+    }
+    : selectedModel === undefined
+      ? undefined
+      : {
+        provider: selectedModel.provider,
+        model: selectedModel.model,
+        ...(supervisorEvalEffort === '' ? {} : { reasoningEffort: supervisorEvalEffort }),
+      }
+  const preflightInput = (): GuardPreflightInput => {
+    const fallback = routeRequest(evaluatorFallbackRoute, evaluatorFallbackEffort)
+    return {
+      // 督导关掉时没有任务表/探针：如实传空表，让宿主把这两项标灰（跳过 ≠ 通过）。
+      tasks: supervisorEnabled ? supervisorScopeTasks : [],
+      probes: supervisorEnabled
+        ? supervisorProbeParsed.filter(probe => probe.ok).map(probe => ({ id: probe.id, cmd: probe.cmd, args: probe.args }))
+        : [],
+      ...(evaluatorForPreflight === undefined ? {} : { evaluator: evaluatorForPreflight }),
+      ...(fallback === undefined ? {} : { evaluatorFallback: fallback }),
+      ...(supervisorEnabled ? { visualEnabled } : {}),
+      acceptance,
+    }
+  }
+  const runPreflight = async (override?: Partial<GuardPreflightInput>): Promise<PreflightReport | null> => {
+    const check = props.preflight
+    if (check === undefined) return null
+    setPreflightState({ status: 'running' })
+    const answer = await check({ ...preflightInput(), ...override })
+    if (!answer.ok) {
+      // RPC 失败不是绿灯：原句留给界面，重试由人决定。
+      setPreflightState({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
+      return null
+    }
+    setPreflightState({ status: 'done', report: answer.value })
+    return answer.value
+  }
+  const blockedByPreflight = (report: PreflightReport): boolean =>
+    report.checks.some(check => check.level === 'red' || check.level === 'yellow')
+  const rerunPreflight = (override: Partial<GuardPreflightInput>): void => {
+    void (async () => {
+      const report = await runPreflight(override)
+      if (report === null || blockedByPreflight(report)) return
+      preflightAck.current = true
+      launch()
+    })()
+  }
+  /** 一键修补：只做客户端真能替人做的那一步，然后复检（复检干净才发车）。 */
+  const applyPreflightFix = (checkId: string): void => {
+    if (checkId === 'rules.visual') {
+      setVisualEnabled(true)
+      rerunPreflight({ visualEnabled: true })
+      return
+    }
+    if (checkId === 'rules.evaluator-fallback') {
+      const primary = evaluatorForPreflight
+      const candidate = models.find(model => primary === undefined
+        || model.provider !== primary.provider || model.model !== primary.model)
+      if (candidate === undefined) return
+      setEvaluatorFallbackRoute(JSON.stringify([candidate.provider, candidate.model]))
+      setEvaluatorFallbackEffort('')
+      rerunPreflight({ evaluatorFallback: { provider: candidate.provider, model: candidate.model } })
+      return
+    }
+    if (checkId === 'tasks.scope') {
+      // 「改 scope」不是替人改路径：把人送到任务表那一行，拼写由人来定。
+      const area = tasksRef.current
+      if (area !== null) {
+        area.focus()
+        area.scrollIntoView({ block: 'center' })
+      }
+    }
+  }
+  const proceedAfterPreflight = (): void => {
+    preflightAck.current = true
+    launch()
+  }
   const confirm = (): void => {
+    if (busy || !valid || plan === null || preflightState.status === 'running') return
+    if (props.preflight === undefined || preflightAck.current) {
+      launch()
+      return
+    }
+    void (async () => {
+      const report = await runPreflight()
+      if (report === null || blockedByPreflight(report)) return
+      launch()
+    })()
+  }
+  const launch = (): void => {
     if (busy || !valid || plan === null) return
     const frozen = plan
     setBusy(true)
@@ -749,6 +1077,18 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     ),
     h('div', { className: 'redline-confirm-body' },
       h('p', { className: 'redline-confirm-intro' }, t('anchor.intro')),
+      // 发车前体检：红/黄灯留在这里等人处理，绿灯/灰灯不占版面。
+      h(PreflightPanel, {
+        status: preflightState.status,
+        ...(preflightState.report === undefined ? {} : { report: preflightState.report }),
+        ...(preflightState.error === undefined ? {} : { error: preflightState.error }),
+        t,
+        // 视觉见证只在 L2 督导运行里存在；L1 的这条红/黄灯只能人工改验收。
+        fixable: supervisorEnabled ? PREFLIGHT_FIXABLE : ['rules.evaluator-fallback', 'tasks.scope'],
+        onFix: applyPreflightFix,
+        onProceed: proceedAfterPreflight,
+        onRetry: () => { rerunPreflight({}) },
+      }),
       h('div', { className: 'redline-confirm-task' },
         h('span', { className: 'redline-confirm-task-label' }, t('anchor.taskLabel')),
         h('span', { className: 'redline-confirm-task-hint' }, t('anchor.taskHint')),
@@ -798,9 +1138,17 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
           }),
           h('span', null, t('anchor.supervisorLabel'))),
         h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorHint')),
+        // 档位行：界面上看到的 L1/L2 与发给宿主的值同源（勾督导 = L2），
+        // 不是另写一个"看起来像"的标签。
+        h('div', { className: 'redline-guard-tier-current', 'data-redline-anchor-guard-tier': guardTier },
+          h('span', { className: 'redline-guard-row-title' }, t('guard.tier.currentLabel')),
+          h('span', { className: 'redline-guard-tier-name' }, t('guard.tier.' + guardTier + '.label')),
+          h('span', { className: 'redline-guard-row-hint' }, t('guard.tier.' + guardTier + '.hint'))),
         supervisorEnabled
           ? h('textarea', {
             rows: 5, 'data-redline-anchor-supervisor-tasks': '1', placeholder: t('anchor.supervisorTasksPlaceholder'),
+            // `tasks.scope` 的一键修补把人送到这里（拼写由人定）。
+            ref: tasksRef,
             value: supervisorTasks, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setSupervisorTasks(event.target.value) },
           })
           : null,
@@ -818,6 +1166,27 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
             supervisorProbesErr !== null
               ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-supervisor-probes-err': '1' }, supervisorProbesErr)
               : null,
+            h('div', { className: 'redline-guard-probe-templates' },
+              h('span', { className: 'redline-guard-probe-hint' }, t('guard.probe.templates')),
+              PROBE_TEMPLATES.map(template => h('button', {
+                key: template.id,
+                type: 'button',
+                className: 'redline-guard-probe-template',
+                'data-redline-probe-template': template.id,
+                'aria-label': t('guard.probe.' + template.id),
+                disabled: firstSupervisorTaskId === null,
+                title: firstSupervisorTaskId === null
+                  ? t('guard.probe.needTask')
+                  : probeLineOf(template, firstSupervisorTaskId),
+                onClick: () => {
+                  if (firstSupervisorTaskId === null) return
+                  const line = probeLineOf(template, firstSupervisorTaskId)
+                  // 追加而不是覆盖：人可能已经手写过别的探针行。
+                  setSupervisorProbes(current => current.trim() === ''
+                    ? line
+                    : current.replace(/\s+$/, '') + '\n' + line)
+                },
+              }, t('guard.probe.' + template.id)))),
             h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorProbesHint')))
           : null,
         supervisorEnabled
@@ -1029,6 +1398,27 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const [task, setTask] = useState('')
     const [anchor, setAnchor] = useState('')
     const [anchorMode, setAnchorMode] = useState<CarrierAnchorMode>('message')
+    // ── U18 · 统一创建体验：迁移路径也支持 L0/L1/L2 ──────────────────────────
+    // 默认 L0 = 老行为（不注册规则），L1 = 目标/验收/纪律冻结成运行时规则，L2 需要
+    // 督导运行参数：L2 先建台账拿 runId，再把 (tier, runId) 一起交给 carrier.plan/start。
+    const [childTier, setChildTier] = useState<GuardTier>('none')
+    const [childGoal, setChildGoal] = useState('')
+    const [childAcceptance, setChildAcceptance] = useState('')
+    const [childDiscipline, setChildDiscipline] = useState('')
+    const [childTasks, setChildTasks] = useState('')
+    // L2 迁移要一个已经建好的督导台账（U16 的 carrier.plan/start 已接受 guardRunId）。
+    // runId 可以为空 = 还没准备；准备成功后它进确认指纹，换 runId 必须重新预览。
+    const [childRunId, setChildRunId] = useState('')
+    const [childPrepare, setChildPrepare] = useState<{
+      status: 'idle' | 'preparing' | 'ready' | 'failed'
+      error?: string
+    }>({ status: 'idle' })
+    const [childPreflight, setChildPreflight] = useState<{
+      status: 'idle' | 'running' | 'done' | 'failed'
+      report?: PreflightReport
+      error?: string
+    }>({ status: 'idle' })
+    const childPreflightAck = useRef(false)
     const [plan, setPlan] = useState<ChildPlan | null>(null)
     const [finalText, setFinalText] = useState('')
     const [selectedRoute, setSelectedRoute] = useState('')
@@ -1048,6 +1438,16 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setOpen(false)
       setPlan(null)
       setError(null)
+      // 取消 = 什么都不发生：档位与规则字段也不留在界面上。
+      setChildTier('none')
+      setChildGoal('')
+      setChildAcceptance('')
+      setChildDiscipline('')
+      setChildTasks('')
+      setChildRunId('')
+      setChildPrepare({ status: 'idle' })
+      setChildPreflight({ status: 'idle' })
+      childPreflightAck.current = false
     }, [])
 
     useEffect(() => {
@@ -1058,6 +1458,15 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setTask('')
       setAnchor('')
       setAnchorMode('message')
+      setChildTier('none')
+      setChildGoal('')
+      setChildAcceptance('')
+      setChildDiscipline('')
+      setChildTasks('')
+      setChildRunId('')
+      setChildPrepare({ status: 'idle' })
+      setChildPreflight({ status: 'idle' })
+      childPreflightAck.current = false
       setPlan(null)
       setFinalText('')
       setSelectedRoute('')
@@ -1067,6 +1476,65 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setError(null)
     }, [props.sessionId])
 
+    // ── U18 · 档位派生（迁移路径）──────────────────────────────────────────────
+    // L1/L2 的规则就是目标/验收/纪律这三段：它们必须以**每轮运行时规则**注册，
+    // 而不是只出现在第一句话里（否则压缩一轮就没了）。L0 完全走老路径。
+    const childAnchored = childTier !== 'none'
+    const childRuleText = childAnchored
+      ? [
+        t('guard.rule.goal') + childGoal.trim(),
+        t('guard.rule.acceptance') + childAcceptance.trim(),
+        t('guard.rule.discipline') + childDiscipline.trim(),
+      ].join('\n\n')
+      : anchor
+    const childRuleMode: CarrierAnchorMode = childAnchored ? 'runtime' : anchorMode
+    // 缺省即旧形状：L0 不往宿主多送 guardTier/guardRunId。
+    const planTier = childTier === 'none' ? undefined : childTier
+    const childRunReady = childTier !== 'supervised' || childRunId.trim() !== ''
+    const planRunId = childTier === 'supervised' && childRunId.trim() !== '' ? childRunId.trim() : undefined
+    // L2 的任务表是**督导参数**，不是装饰：它同时喂 preflight 的 scope 检查。
+    const childTaskRows = childTasks.split(/\r?\n/).map(line => line.trim()).filter(line => line !== '').map((line) => {
+      const cells = splitTaskRow(line)
+      const id = (cells[0] ?? '').trim()
+      const scope = (cells[3] ?? '').split(/[,，、]\s*/).map(item => item.trim().replace(/^`+|`+$/g, '').trim()).filter(item => item !== '')
+      return { id, scope }
+    }).filter(row => row.id !== '')
+    const childTierMissing: string[] = []
+    if (childAnchored) {
+      if (childGoal.trim() === '') childTierMissing.push(t('guard.field.goal'))
+      if (childAcceptance.trim() === '') childTierMissing.push(t('guard.field.acceptance'))
+      if (childDiscipline.trim() === '') childTierMissing.push(t('guard.field.discipline'))
+    }
+    if (childTier === 'supervised' && childTasks.trim() === '') childTierMissing.push(t('guard.child.tasksLabel'))
+    const childGuardReason = childTierMissing.length > 0
+      ? t('guard.tier.missing', { fields: childTierMissing.join(' / ') })
+      : childTier === 'supervised' && !childRunReady
+        // 没有台账就发不出 L2：说清要先准备，并留一条「改用带规则对话」的出路。
+        ? t('guard.child.runMissing')
+        : null
+    const childGuardReady = childTierMissing.length === 0 && childRunReady
+    /**
+     * 台账是**冻结的卡片**：目标/验收/纪律/任务表一改，这份 run 就不再描述当前
+     * 确认内容，必须重新准备（沿用 runId 重写同一个目录，不留在磁盘上堆孤儿）。
+     */
+    const invalidateChildRun = (): void => {
+      if (childTier !== 'supervised') return
+      if (childRunId === '' && childPrepare.status === 'idle') return
+      setChildRunId('')
+      setChildPrepare({ status: 'idle' })
+    }
+
+    const changeChildTier = (next: GuardTier): void => {
+      // 换档 = 换确认指纹：旧预览与旧体检结果都不能继续用。
+      generation.current += 1
+      childPreflightAck.current = false
+      setChildPreflight({ status: 'idle' })
+      setChildTier(next)
+      setPlan(null)
+      setFinalText('')
+      setError(null)
+    }
+
     // The confirm box's five items come from the host and depend on the task text
     // (item 3 IS that text, and the refusal fires on an empty one), so refetch on change —
     // debounced, because every keystroke would otherwise be a round trip.
@@ -1074,13 +1542,18 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       if (!open) return
       generation.current += 1
       const mine = generation.current
+      // L2 还没有台账时宿主会拒这份预览（supervised 必须有 guardRunId）：那不是
+      // 用户填错了什么，所以不去要一个注定失败的预览，等 runId 到手再请求。
+      if (childTier === 'supervised' && planRunId === undefined) { setPlan(null); return }
       const timer = setTimeout(() => {
         void (async () => {
-          const answer = await props.plan(task, anchor, anchorMode)
+          const answer = await props.plan(task, childRuleText, childRuleMode, planTier, planRunId)
           if (generation.current !== mine) return
           if (!answer.ok) { setError({ code: answer.code, message: answer.message }); setPlan(null); return }
           setError(null)
           setPlan(answer.value)
+          // 同上：任何重新预览都清掉"我已放行"。
+          childPreflightAck.current = false
           setFinalText(answer.value.prompt ?? '')
           if (!childModelTouched.current) {
             const config = answer.value.config
@@ -1091,7 +1564,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         })()
       }, 220)
       return () => { clearTimeout(timer) }
-    }, [open, task, anchor, anchorMode, props.plan])
+    }, [open, task, anchor, anchorMode, childRuleText, childRuleMode, planTier, planRunId, childTier, props.plan])
 
     const catalog = props.models ?? []
     const currentConfig = plan?.config
@@ -1119,8 +1592,9 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       : snapshot.filter(entry => entry.action === 'deleted' || entry.action === 'trimmed')
     // 最终全文被人手改过之后：条目统计降级为"仅默认方案参考"（§4.1 第三层）。
     const finalEdited = plan !== null && plan.prompt !== null && finalText !== plan.prompt
-    const refused = plan !== null && (plan.refusal !== null || finalText.trim() === '' || (!legacyPlan && selectedModel === undefined))
-    const confirm = useCallback(() => {
+    const refused = plan !== null && (plan.refusal !== null || finalText.trim() === '' || (!legacyPlan && selectedModel === undefined) || !childGuardReady)
+    /** 真正发车（体检通过、或人明确放行之后才走到这里）。 */
+    const launchChild = useCallback(() => {
       if (busy || plan === null || refused) return
       setBusy(true)
       setError(null)
@@ -1135,9 +1609,14 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         }
         const answer = legacyPlan
           ? await props.start(task, plan.draftRevision)
-          : anchor.trim() === ''
-            ? await props.start(task, plan.draftRevision, finalText, selectedConfig)
-            : await props.start(task, plan.draftRevision, finalText, selectedConfig, anchor, anchorMode)
+          : childTier === 'supervised'
+            // L2：台账 id 与档位一起交给宿主（确认令牌里已经冻结了同一对值）。
+            ? await props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'supervised', childRunId)
+            : childTier === 'side-eval'
+              ? await props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'side-eval')
+              : anchor.trim() === ''
+                ? await props.start(task, plan.draftRevision, finalText, selectedConfig)
+                : await props.start(task, plan.draftRevision, finalText, selectedConfig, anchor, anchorMode)
         if (startGeneration.current !== mine) return
         setBusy(false)
         if (!answer.ok) { setError({ code: answer.code, message: answer.message }); return }
@@ -1145,7 +1624,106 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         // confirmation with a second success screen that hides that outcome.
         close()
       })()
-    }, [anchor, anchorMode, busy, close, finalText, legacyPlan, plan, refused, selectedEffort, selectedModel, props.start, task])
+    }, [
+      anchor, anchorMode, busy, childAnchored, childRuleText, childTier, close, finalText,
+      legacyPlan, plan, refused, selectedEffort, selectedModel, props.start, task, childRunId,
+    ])
+
+    /**
+     * L1 迁移的体检输入：没有任务表/探针，只有验收标准与执行模型；
+     * 空表会被宿主标灰（跳过 ≠ 通过），这正是迁移路径该有的读数。
+     */
+    const runChildPreflight = async (): Promise<PreflightReport | null> => {
+      const check = props.preflight
+      if (check === undefined) return null
+      setChildPreflight({ status: 'running' })
+      const evaluator = selectedModel === undefined
+        ? undefined
+        : {
+          provider: selectedModel.provider,
+          model: selectedModel.model,
+          ...(selectedEffort === '' ? {} : { reasoningEffort: selectedEffort }),
+        }
+      const answer = await check({
+        // L2 的任务表就是督导参数：scope 的顶层路径检查靠它（L1 没有任务表，如实传空）。
+        tasks: childTier === 'supervised' ? childTaskRows : [],
+        probes: [],
+        ...(evaluator === undefined ? {} : { evaluator }),
+        visualEnabled: false,
+        acceptance: childAcceptance,
+      })
+      if (!answer.ok) {
+        setChildPreflight({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
+        return null
+      }
+      setChildPreflight({ status: 'done', report: answer.value })
+      return answer.value
+    }
+
+    /**
+     * L2 第一步：先建督导台账（`guard.prepare`），拿到 runId 之后预览/发车才能带它。
+     *
+     * 重试时把已有 runId 带回去（宿主的 `runId` 是"重写这个目录"），这样失败重来
+     * 不会在磁盘上留下一串没人挂载的孤儿运行目录。
+     */
+    const prepareChildRun = useCallback(() => {
+      if (childTier !== 'supervised' || childPrepare.status === 'preparing') return
+      if (childGoal.trim() === '' || childAcceptance.trim() === '' || childDiscipline.trim() === ''
+        || childTasks.trim() === '') return
+      setChildPrepare({ status: 'preparing' })
+      setError(null)
+      void (async () => {
+        const answer = await props.prepareGuard({
+          task, goal: childGoal, acceptance: childAcceptance, discipline: childDiscipline,
+          tasks: childTasks,
+          ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
+        })
+        if (!answer.ok) {
+          setChildPrepare({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
+          return
+        }
+        setChildRunId(answer.value.runId)
+        setChildPrepare({ status: 'ready' })
+        // runId 进确认指纹：旧的预览与旧体检结果都不能继续用。
+        generation.current += 1
+        childPreflightAck.current = false
+        setChildPreflight({ status: 'idle' })
+        setPlan(null)
+        setFinalText('')
+      })()
+    }, [
+      childAcceptance, childDiscipline, childGoal, childPrepare.status, childRunId, childTasks,
+      childTier, props.prepareGuard, task,
+    ])
+
+    /** 红灯/黄灯下人的明确放行（只对这一次发车生效）。 */
+    const proceedAfterChildPreflight = (): void => {
+      childPreflightAck.current = true
+      launchChild()
+    }
+    const retryChildPreflight = (): void => {
+      void (async () => {
+        const report = await runChildPreflight()
+        if (report === null) return
+        if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
+        childPreflightAck.current = true
+        launchChild()
+      })()
+    }
+    const confirm = useCallback(() => {
+      if (busy || plan === null || refused) return
+      if (!childAnchored || props.preflight === undefined || childPreflightAck.current) {
+        launchChild()
+        return
+      }
+      void (async () => {
+        const report = await runChildPreflight()
+        if (report === null) return
+        // 红/黄必须先被人看见：绿灯/灰灯才直接发车。
+        if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
+        launchChild()
+      })()
+    }, [busy, childAnchored, launchChild, plan, props.preflight, refused])
 
     // ⚠️ 口径跟 demo（`renderOrch()` 的 `state === 'running' || state === 'idle'`）：
     // 「活跃」= **在场的子会话**（运行中 + 空闲），**不是**"只有正在跑的" ——
@@ -1251,6 +1829,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         readRepo: props.readRepo,
         prepareGuard: props.prepareGuard,
         startAnchor: props.startAnchor,
+        ...(props.preflight === undefined ? {} : { preflight: props.preflight }),
         openSession: props.openSession,
         onClose: () => { setAnchorOpen(false) },
       }),
@@ -1397,6 +1976,138 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                   setError(null)
                 },
               })),
+            h('div', {
+              className: 'redline-confirm-task redline-guard-tier-block',
+              'data-redline-child-guard': childTier,
+            },
+            h('span', { className: 'redline-confirm-task-label' }, t('child.confirm.guardTierLabel')),
+            h('span', { className: 'redline-confirm-task-hint' }, t('guard.child.tierHint')),
+            h(GuardTierPicker, { value: childTier, onChange: changeChildTier, t, name: 'child' }),
+            childAnchored
+              ? [
+                h('label', { key: 'goal', className: 'redline-guard-field' },
+                  h('span', { className: 'redline-confirm-task-label' }, t('guard.field.goal')),
+                  h('textarea', {
+                    rows: 2, 'data-redline-child-goal': '1', value: childGoal,
+                    onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
+                      generation.current += 1
+                      setChildGoal(event.target.value)
+                      invalidateChildRun()
+                      setPlan(null)
+                      setFinalText('')
+                    },
+                  })),
+                h('label', { key: 'acceptance', className: 'redline-guard-field' },
+                  h('span', { className: 'redline-confirm-task-label' }, t('guard.field.acceptance')),
+                  h('textarea', {
+                    rows: 3, 'data-redline-child-acceptance': '1', value: childAcceptance,
+                    onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
+                      generation.current += 1
+                      setChildAcceptance(event.target.value)
+                      invalidateChildRun()
+                      setPlan(null)
+                      setFinalText('')
+                    },
+                  })),
+                h('label', { key: 'discipline', className: 'redline-guard-field' },
+                  h('span', { className: 'redline-confirm-task-label' }, t('guard.field.discipline')),
+                  h('textarea', {
+                    rows: 4, 'data-redline-child-discipline': '1', value: childDiscipline,
+                    onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
+                      generation.current += 1
+                      setChildDiscipline(event.target.value)
+                      invalidateChildRun()
+                      setPlan(null)
+                      setFinalText('')
+                    },
+                  })),
+              ]
+              : null,
+            childTier === 'supervised'
+              ? [
+                h('label', { key: 'tasks', className: 'redline-guard-field' },
+                  h('span', { className: 'redline-confirm-task-label' }, t('guard.child.tasksLabel')),
+                  h('span', { className: 'redline-confirm-task-hint' }, t('guard.child.tasksHint')),
+                  h('textarea', {
+                    rows: 5, 'data-redline-child-tasks': '1', value: childTasks,
+                    placeholder: t('anchor.supervisorTasksPlaceholder'),
+                    onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
+                      generation.current += 1
+                      childPreflightAck.current = false
+                      setChildPreflight({ status: 'idle' })
+                      setChildTasks(event.target.value)
+                      invalidateChildRun()
+                      setPlan(null)
+                      setFinalText('')
+                    },
+                  })),
+                // 第二步：先建台账拿到 runId，再预览/发车（U16 的 carrier 接受 guardRunId）。
+                h('div', {
+                  key: 'run', className: 'redline-guard-run-row', 'data-redline-child-run': childPrepare.status,
+                },
+                h('span', { className: 'redline-confirm-task-label' }, t('guard.child.runLabel')),
+                h('span', { className: 'redline-confirm-task-hint' }, t('guard.child.runHint')),
+                h('button', {
+                  key: 'prepare', type: 'button',
+                  className: 'redline-confirm-btn redline-confirm-btn-cancel',
+                  'data-redline-child-prepare': '1',
+                  disabled: childPrepare.status === 'preparing' || childTierMissing.length > 0,
+                  ...(childTierMissing.length === 0
+                    ? {}
+                    : { title: t('guard.tier.missing', { fields: childTierMissing.join(' / ') }) }),
+                  onClick: prepareChildRun,
+                }, t(childPrepare.status === 'preparing' ? 'guard.child.preparing' : 'guard.child.prepare')),
+                h('input', {
+                  key: 'run-id', type: 'text',
+                  className: 'redline-guard-run-input',
+                  'data-redline-child-run-id': '1',
+                  'aria-label': t('guard.child.runLabel'),
+                  placeholder: t('guard.child.runPlaceholder'),
+                  value: childRunId,
+                  onChange: (event: ChangeEvent<HTMLInputElement>) => {
+                    generation.current += 1
+                    childPreflightAck.current = false
+                    setChildPreflight({ status: 'idle' })
+                    setChildRunId(event.target.value)
+                    setChildPrepare({ status: 'idle' })
+                    setPlan(null)
+                    setFinalText('')
+                  },
+                }),
+                childPrepare.status === 'failed'
+                  ? h('div', {
+                    key: 'prepare-err', className: 'redline-editor-err', role: 'alert',
+                    'data-redline-child-prepare-error': '1',
+                  }, t('guard.child.prepareFailed', { reason: childPrepare.error ?? '' }))
+                  : null,
+                childPrepare.status === 'ready' && childRunId.trim() !== ''
+                  ? h('div', {
+                    key: 'run-ready', className: 'redline-guard-run-hint',
+                    'data-redline-child-run-ready': childRunId,
+                  }, t('guard.child.runReady', { runId: childRunId }))
+                  : null),
+                // 拿不到 runId 时的唯一出路：改走「新建带规则的对话」，而不是假装能挂载。
+                childRunId.trim() === ''
+                  ? h('button', {
+                    key: 'switch', type: 'button',
+                    className: 'redline-confirm-btn redline-confirm-btn-ok',
+                    'data-redline-guard-switch-anchor': '1',
+                    onClick: () => { close(); setAnchorOpen(true) },
+                  }, t('guard.child.switchAnchor'))
+                  : null,
+              ]
+              : null,
+            childGuardReason === null
+              ? null
+              : h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-guard-missing': '1' }, childGuardReason)),
+            h(PreflightPanel, {
+              status: childPreflight.status,
+              ...(childPreflight.report === undefined ? {} : { report: childPreflight.report }),
+              ...(childPreflight.error === undefined ? {} : { error: childPreflight.error }),
+              t,
+              onProceed: proceedAfterChildPreflight,
+              onRetry: retryChildPreflight,
+            }),
             h(CarrierSelectionBar, {
               models: availableModels,
               selectedRoute,

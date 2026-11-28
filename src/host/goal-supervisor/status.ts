@@ -4,6 +4,8 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GuardState, RunMeta, ScopeChangeRequest } from './schema'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
+import { isGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
+import { scanRuns } from './run-location'
 import { runningTasks } from './loop'
 
 async function readJson<T>(path: string): Promise<T | null> {
@@ -21,12 +23,302 @@ function routeLabel(route: { readonly provider: string; readonly model: string; 
     : `${route.provider}/${route.model} (${route.reasoningEffort})`
 }
 
-function summaryOf(runId: string, state: GuardState, meta: RunMeta, pendingRequests: number): SupervisorSummary {
+/**
+ * 结构化中断分类（`docs/21` §4.11，U17 的 `blockCategory`）。
+ *
+ * 界面上的「为什么停了」只有这六种答案。分类由**既有台账文本/事件/失败码**映射而来，
+ * 不新增第二份状态：循环、评估器、side-eval 写的是什么，这里就读什么。未知文案落到
+ * `human-gate`（兜底），而不是替用户猜一个更吓人的原因。
+ */
+export const BLOCK_CATEGORIES = [
+  'infra-timeout',
+  'infra-quota',
+  'evidence-gap',
+  'drift-detected',
+  'scope-violation',
+  'human-gate',
+] as const
+
+export type BlockCategory = (typeof BLOCK_CATEGORIES)[number]
+
+/** 稳定动作 id：界面据此绑按钮，绝不解析下面的中文文案。 */
+export type SuggestedActionId = 'switch-evaluator' | 'switch-executor' | 'resume' | 'rollback' | 'review'
+
+export interface SuggestedAction {
+  readonly id: SuggestedActionId
+  /** 一句可直接展示的中文建议（含该调哪个 op）。 */
+  readonly label: string
+}
+
+const SUGGESTED_ACTIONS: Readonly<Record<BlockCategory, SuggestedAction>> = Object.freeze({
+  'infra-timeout': {
+    id: 'switch-evaluator',
+    label: '切换评估模型或降低评估等级后继续（guard.switch role=evaluator resume=true）',
+  },
+  'infra-quota': {
+    id: 'switch-executor',
+    label: '额度/限流：切换执行模型后继续（guard.switch role=executor resume=true）',
+  },
+  'evidence-gap': {
+    id: 'resume',
+    label: '补齐缺失证据、补跑探针后点「继续运行」（guard.continue）',
+  },
+  'drift-detected': {
+    id: 'rollback',
+    label: '回滚到最近检查点后按原目标重跑（guard.rollback）',
+  },
+  'scope-violation': {
+    id: 'rollback',
+    label: '回滚越界改动，或先审批范围变更（guard.rollback）',
+  },
+  'human-gate': {
+    id: 'review',
+    label: '需要人工确认：处理该红线后点「继续运行」（guard.continue）',
+  },
+})
+
+export function suggestedActionOf(category: BlockCategory): SuggestedAction {
+  return SUGGESTED_ACTIONS[category]
+}
+
+const QUOTA_PATTERNS: readonly RegExp[] = [/quota/i, /rate[\s_-]?limit/i, /额度/, /余额不足/, /限流/, /(^|\D)429(\D|$)/]
+const TIMEOUT_PATTERNS: readonly RegExp[] = [/超时/, /timeout/i, /timed\s*out/i, /etimedout/i, /deadline/i, /未在.*(时间|秒|分钟)内/]
+const EVIDENCE_PATTERNS: readonly RegExp[] = [/insufficient/i, /证据不足/, /缺(少)?证据/, /证据缺失/, /没有证据/, /evidence[\s_-]?gap/i]
+const DRIFT_PATTERNS: readonly RegExp[] = [/drift/i, /漂移/, /偏离/, /goal[\s_-]?alignment/i, /目标一致性/]
+const SCOPE_PATTERNS: readonly RegExp[] = [
+  /scope\s*外/i, /out[\s_-]?of[\s_-]?scope/i, /越界/, /写域/, /超出.*(范围|授权)/, /范围外/, /scope[.\s_-]?violation/i,
+]
+
+function matchesAny(patterns: readonly RegExp[], text: string): boolean {
+  return patterns.some(pattern => pattern.test(text))
+}
+
+/**
+ * 一句阻塞文案 → 六类之一。永远有答案：识别不了就是人工红线。
+ *
+ * 顺序是合同的一部分：`insufficient_quota` 两个词都命中，而它真正的修法是换额度/模型，
+ * 不是补证据，所以额度必须先于 evidence；`scope 外改动` 又常常同时带着“超出范围”，
+ * 所以 scope 只认明确越界的写法，`范围变更等待人工批准` 仍然落到 human-gate。
+ */
+export function classifyBlockText(text: string): BlockCategory {
+  if (matchesAny(QUOTA_PATTERNS, text)) return 'infra-quota'
+  if (matchesAny(TIMEOUT_PATTERNS, text)) return 'infra-timeout'
+  if (matchesAny(EVIDENCE_PATTERNS, text)) return 'evidence-gap'
+  if (matchesAny(DRIFT_PATTERNS, text)) return 'drift-detected'
+  if (matchesAny(SCOPE_PATTERNS, text)) return 'scope-violation'
+  return 'human-gate'
+}
+
+export interface BlockClassification {
+  readonly category: BlockCategory
+  readonly suggestedAction: SuggestedAction
+}
+
+const BLOCK_EVENT_TYPES = new Set(['run.blocked', 'task.blocked', 'eval.unavailable', 'scope.violation', 'setup.failed', 'review.milestone', 'side_eval.skipped'])
+
+/** 最后一条解释了阻塞的事件文本；台账里没有就 undefined。 */
+function lastBlockEventText(events: readonly unknown[]): string | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const bag = plainRecord(events[index])
+    if (bag === null || typeof bag.type !== 'string' || !BLOCK_EVENT_TYPES.has(bag.type)) continue
+    for (const key of ['reason', 'failure', 'code', 'message']) {
+      const value = bag[key]
+      if (typeof value === 'string' && value.trim() !== '') return value
+    }
+  }
+  return undefined
+}
+
+/**
+ * 这轮运行现在有没有阻塞；有就给出分类与建议动作，没有就是 `undefined`。
+ *
+ * 任务级原因优先（`调用超时（60s×2）`、`额度/余额不足（QUOTA）`、`scope 外改动` 都写在
+ * 那里，最具体），再退到运行级原因和最后一条解释性事件。
+ */
+export function blockClassificationOf(
+  state: Pick<GuardState, 'status' | 'tasks' | 'goalBlocked'>,
+  events: readonly unknown[],
+): BlockClassification | undefined {
+  const blockedTask = state.tasks.find(task => task.status === 'BLOCKED')
+  const runBlocked = state.status === 'blocked' || state.goalBlocked !== undefined
+  if (blockedTask === undefined && !runBlocked) return undefined
+  const text = blockedTask?.blocked?.reason ?? state.goalBlocked ?? lastBlockEventText(events) ?? ''
+  const category = classifyBlockText(text)
+  return { category, suggestedAction: suggestedActionOf(category) }
+}
+
+export const SUPERVISOR_TRAJECTORY_LIMIT = 5
+const TRAJECTORY_TEXT_LIMIT = 200
+
+/** 一条 Side-Eval 护航轨迹（有界、纯 JSON，界面直接渲染）。 */
+export interface SupervisorSideEvalTrace {
+  readonly at: number
+  readonly kind: 'done' | 'nudge' | 'skipped'
+  /** 判定状态；`skipped` 时是跳过原因（timeout / unavailable / unparseable …）。 */
+  readonly status?: string
+  /** 触发它的规则 id（当前事件尚未携带；字段保留给后续规则层）。 */
+  readonly rule?: string
+  readonly finding?: string
+  readonly nudge?: string
+}
+
+function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value === null || typeof value !== 'object' || Array.isArray(value)
+    ? null
+    : value as Record<string, unknown>
+}
+
+function boundedText(value: unknown, max: number = TRAJECTORY_TEXT_LIMIT): string | undefined {
+  if (typeof value !== 'string') return undefined
+  // 轨迹是一行摘要，不是 nudge 全文：换行/制表符压成空格，再截断。
+  const flat = value.replace(/\s+/g, ' ').trim()
+  if (flat === '') return undefined
+  return flat.length <= max ? flat : flat.slice(0, max) + '…'
+}
+
+/** `ok:false` = 字段在、但不是字符串：这行事件是坏的，整行不展示（不抹成“没有”）。 */
+type TextField = { readonly ok: true; readonly value?: string } | { readonly ok: false }
+
+function textField(bag: Record<string, unknown>, key: string): TextField {
+  const value = bag[key]
+  if (value === undefined) return { ok: true }
+  const text = boundedText(value)
+  return text === undefined ? { ok: false } : { ok: true, value: text }
+}
+
+/** 一行 `state.jsonl` → 一条轨迹；`null` = 这一行不能安全展示。 */
+function traceOf(raw: unknown): SupervisorSideEvalTrace | null {
+  const bag = plainRecord(raw)
+  if (bag === null) return null
+  // 跨不过 JSON 的值（循环引用、BigInt、函数）不能进摘要：整条事件跳过，
+  // 让缺的是一条轨迹，而不是让整个状态卡崩掉。
+  try { JSON.stringify(raw) } catch { return null }
+  const kind = bag.type === 'side_eval.done'
+    ? 'done' as const
+    : bag.type === 'side_eval.nudge'
+      ? 'nudge' as const
+      : bag.type === 'side_eval.skipped'
+        ? 'skipped' as const
+        : null
+  if (kind === null) return null
+  const at = bag.at
+  if (typeof at !== 'number' || !Number.isFinite(at)) return null
+  const finding = textField(bag, 'finding')
+  if (!finding.ok) return null
+  const rule = textField(bag, 'rule')
+  if (!rule.ok) return null
+  const nudge = textField(bag, 'nudge')
+  if (!nudge.ok) return null
+  let status: TextField = textField(bag, 'status')
+  if (!status.ok) return null
+  if (status.value === undefined && kind === 'skipped') {
+    // 没判定的那条只说明“为什么跳过”：原因就是它的状态。
+    for (const key of ['reason', 'failure', 'code']) {
+      const attempted = textField(bag, key)
+      if (!attempted.ok) return null
+      if (attempted.value !== undefined) { status = attempted; break }
+    }
+  }
+  return {
+    at,
+    kind,
+    ...(status.value === undefined ? {} : { status: status.value }),
+    ...(rule.value === undefined ? {} : { rule: rule.value }),
+    ...(finding.value === undefined ? {} : { finding: finding.value }),
+    ...(nudge.value === undefined ? {} : { nudge: nudge.value }),
+  }
+}
+
+/**
+ * 最近 `limit` 条 Side-Eval 护航轨迹，最新在前。
+ *
+ * 只读 `side_eval.done/nudge/skipped` 三种事件：别的审计事件不是“护航”，混进来只会
+ * 把一条真正的旁路判定挤出卡片。
+ */
+export function sideEvalTrajectoryOf(
+  events: readonly unknown[],
+  limit: number = SUPERVISOR_TRAJECTORY_LIMIT,
+): SupervisorSideEvalTrace[] {
+  const rows: SupervisorSideEvalTrace[] = []
+  for (const raw of events) {
+    const trace = traceOf(raw)
+    if (trace !== null) rows.push(trace)
+  }
+  // 同一毫秒的两条按写入顺序倒排：后写的才是更新的那条。
+  return rows
+    .map((trace, index) => ({ trace, index }))
+    .sort((left, right) => right.trace.at - left.trace.at || right.index - left.index)
+    .slice(0, Math.max(0, Math.trunc(limit)))
+    .map(entry => entry.trace)
+}
+
+const STATE_EVENT_TAIL_BYTES = 1_048_576
+
+/**
+ * 有界读 `state.jsonl`：只看尾部一个窗口，坏行跳过。
+ *
+ * 状态卡每 3 秒轮询一次，所以这里不能整文件重解析一遍；超过上限时从第一个换行处
+ * 切，宁可少看几条老事件，也不能让一次读卡把面板拖死。
+ */
+async function readStateEvents(root: string): Promise<unknown[]> {
+  let text: string
+  try {
+    text = await readFile(join(root, 'state.jsonl'), 'utf8')
+  } catch {
+    return []
+  }
+  if (text.length > STATE_EVENT_TAIL_BYTES) {
+    const cut = text.indexOf('\n', text.length - STATE_EVENT_TAIL_BYTES)
+    text = cut < 0 ? '' : text.slice(cut + 1)
+  }
+  const events: unknown[] = []
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue
+    try {
+      events.push(JSON.parse(line))
+    } catch {
+      /* 一行坏 JSON 不能吞掉其余轨迹 */
+    }
+  }
+  return events
+}
+
+/**
+ * 状态卡读到的摘要：既有字段 + 这一版新增的协议字段。
+ *
+ * 为什么扩展类型放在这里而不是 `shared/redline-supervisor.ts`：这一版只动状态卡
+ * 这条链路（U17/U18），共享类型的改由 U18 落 UI 时统一处理；宿主侧多出来的字段
+ * 结构上兼容旧 `SupervisorSummary`，旧读者不受影响。
+ */
+export interface SupervisorStatusSummary extends SupervisorSummary {
+  /** 这一轮按哪一档护栏准备；旧台账没有记录 = 未分级（缺省，不猜 L0/L2）。 */
+  readonly guardTier?: GuardTier
+  /** 结构化中断分类；没有阻塞时缺省。 */
+  readonly blockCategory?: BlockCategory
+  /** 一键建议动作的展示文案；与 blockCategory 同生同灭。 */
+  readonly suggestedAction?: string
+  /** 稳定动作 id（switch-evaluator / switch-executor / resume / rollback / review）。 */
+  readonly suggestedActionId?: SuggestedActionId
+  /** 最近的 Side-Eval 护航轨迹（最多 5 条，最新在前）；老台账是空数组。 */
+  readonly trajectory: readonly SupervisorSideEvalTrace[]
+}
+
+function summaryOf(
+  runId: string,
+  state: GuardState,
+  meta: RunMeta,
+  pendingRequests: number,
+  events: readonly unknown[],
+): SupervisorStatusSummary {
   const done = state.tasks.filter(task => task.status === 'DONE').length
   // Same rule as the tool guard and the anchors: only a task that can actually
   // run now. A `TODO` whose dependency is still blocked is not "current".
   const active = runningTasks(state).at(0)?.id
     ?? state.tasks.find(task => task.status === 'BLOCKED')?.id
+  // 旧台账的 run.json 可能没有（或带着非法的）guardTier：如实留空，不替它选档。
+  const guardTier = isGuardTier(meta.guardTier) ? meta.guardTier : undefined
+  const block = blockClassificationOf(state, events)
+  const trajectory = sideEvalTrajectoryOf(events)
   return {
     runId,
     phase: meta.phase,
@@ -34,6 +326,15 @@ function summaryOf(runId: string, state: GuardState, meta: RunMeta, pendingReque
     goal: state.goal,
     parallel: state.parallel,
     enforcement: state.enforcement,
+    ...(guardTier === undefined ? {} : { guardTier }),
+    ...(block === undefined
+      ? {}
+      : {
+        blockCategory: block.category,
+        suggestedAction: block.suggestedAction.label,
+        suggestedActionId: block.suggestedAction.id,
+      }),
+    trajectory,
     done,
     total: state.tasks.length,
     ...(active === undefined ? {} : { currentTaskId: active }),
@@ -116,25 +417,37 @@ export async function recallSupervisorRun(
     : null
 }
 
-export async function findSupervisorRun(cwd: string, sessionId: string): Promise<SupervisorSummary | null> {
-  let entries: string[] = []
-  try { entries = await readdir(join(cwd, 'docs', 'guard')) } catch { return null }
+/**
+ * Summarize the newest run mounted for one session.
+ *
+ * All three layouts are scanned: a plugin-data run (the default for a new run),
+ * a `.guard/runs` workspace copy and the historical `docs/guard` ledger. The
+ * caller may pass the harness home it already holds; omitting it falls back to
+ * the default home so a card read still finds the run after a restart.
+ */
+export async function findSupervisorRun(
+  cwd: string,
+  sessionId: string,
+  home?: string | null,
+): Promise<SupervisorSummary | null> {
+  const runs = await scanRuns({ cwd, home, workspace: cwd })
   let best: SupervisorSummary | null = null
-  for (const entry of entries) {
-    const dir = join(cwd, 'docs', 'guard', entry)
-    const meta = await readJson<RunMeta>(join(dir, 'run.json'))
-    if (meta === null || meta.sessionId !== sessionId) continue
-    const state = await readJson<GuardState>(join(dir, 'tasks.json'))
+  for (const run of runs) {
+    if (run.meta.sessionId !== sessionId) continue
+    const state = await readJson<GuardState>(join(run.root, 'tasks.json'))
     if (state === null) continue
+    // The bypass trace and the run-level block explanation live in the
+    // append-only audit, not in `tasks.json`; read a bounded tail of it.
+    const events = await readStateEvents(run.root)
     let pendingRequests = 0
     try {
-      const files = await readdir(join(dir, 'requests'))
+      const files = await readdir(join(run.root, 'requests'))
       for (const file of files) {
-        const request = await readJson<ScopeChangeRequest>(join(dir, 'requests', file))
+        const request = await readJson<ScopeChangeRequest>(join(run.root, 'requests', file))
         if (request?.status === 'pending') pendingRequests += 1
       }
     } catch { /* no requests directory */ }
-    const summary = summaryOf(entry, state, meta, pendingRequests)
+    const summary = summaryOf(run.runId, state, run.meta, pendingRequests, events)
     if (best === null || summary.updatedAt > best.updatedAt) best = summary
   }
   return best

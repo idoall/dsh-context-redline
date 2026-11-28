@@ -20,7 +20,15 @@ import type { ViewKit } from '../viewkit'
 import { makeContextBrowser } from './browser'
 import { makeDiagnosticsCard } from './diagnostics'
 import { useRedlineDrafts } from '../redlineDrafts'
-import { readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor, switchSupervisor } from '../redlineChannel'
+import {
+  planChild, readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor, startChild, switchSupervisor,
+  preflight as runPreflight,
+} from '../redlineChannel'
+import type {
+  CarrierAnchorMode, ChildPlan, ChildStarted, GuardPreflightInput, RedlineResult,
+  SupervisorBlockCategory, SupervisorStatusSummary, SupervisorTrajectoryEntry,
+} from '../redlineChannel'
+import type { GuardTier } from '../../shared/redline-guard-tier'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
 import { useChildSessions } from '../childSessions'
 import { makeChildCard } from './childCard'
@@ -44,6 +52,106 @@ import { makeErrorBoundary } from './errorBoundary'
 const viewScroll = new Map<string, number>()
 
 const EVENT_KINDS = ['inject', 'compaction', 'prune', 'model', 'mode'] as const
+
+/**
+ * 「旁路护航动态」折叠区（U18 · docs/21 §4.11）。
+ *
+ * 只展示宿主给的最近 5 条（宿主已倒序；这里再兜一层上限），每条只报它有的字段：
+ * 没有 `rule` 就不写"规则：空"，没有 `nudge` 就不编一句提醒。轨迹为空时折叠区
+ * 仍然在，并明说"暂无关卡" —— 一个不出现的区块会被读成"没有这个功能"。
+ */
+export interface SupervisorTrajectoryProps {
+  readonly entries?: readonly SupervisorTrajectoryEntry[]
+  readonly t: ViewKit['t']
+}
+
+export function SupervisorTrajectory(props: SupervisorTrajectoryProps): ReactElement {
+  const entries = (props.entries ?? []).slice(0, 5)
+  const { t } = props
+  return h('details', {
+    className: 'redline-guard-trajectory',
+    'data-redline-supervisor-trajectory': String(entries.length),
+  },
+  h('summary', { className: 'redline-guard-trajectory-summary' },
+    t('supervisor.trajectory.title', { count: entries.length })),
+  entries.length === 0
+    ? h('div', { className: 'redline-guard-trajectory-empty' }, t('supervisor.trajectory.empty'))
+    : h('ul', { className: 'redline-guard-trajectory-list' }, entries.map((entry, index) => h('li', {
+      key: String(entry.at) + '-' + String(index),
+      className: 'redline-guard-trajectory-item',
+      'data-redline-trajectory-kind': entry.kind,
+    },
+    h('div', { className: 'redline-guard-trajectory-meta' },
+      h('span', { className: 'redline-guard-trajectory-kind' }, t('supervisor.trajectory.' + entry.kind)),
+      ...(entry.status === undefined ? [] : [h('span', { className: 'redline-guard-trajectory-status' }, entry.status)])),
+    ...(entry.rule === undefined ? [] : [h('div', { className: 'redline-guard-trajectory-text' }, t('supervisor.trajectory.rule', { rule: entry.rule }))]),
+    ...(entry.finding === undefined ? [] : [h('div', { className: 'redline-guard-trajectory-text' }, t('supervisor.trajectory.finding', { finding: entry.finding }))]),
+    ...(entry.nudge === undefined ? [] : [h('div', { className: 'redline-guard-trajectory-text' }, t('supervisor.trajectory.nudgeText', { nudge: entry.nudge }))])))))
+}
+
+/**
+ * 「为什么停了」+ 一键修复（U18）。
+ *
+ * 六类分类各有**固定文案**；动作只认 `suggestedActionId`（switch-evaluator /
+ * switch-executor / resume / rollback / review），**不解析文案**。未知分类或未知
+ * 动作 id 降级成只读文案：宁可少一个按钮，也不给一个按下去不知道会发生什么的按钮。
+ */
+export const SUPERVISOR_BLOCK_ACTIONS: readonly string[] = Object.freeze([
+  'switch-evaluator',
+  'switch-executor',
+  'resume',
+  'rollback',
+  'review',
+])
+
+const SUPERVISOR_BLOCK_CATEGORY_SET = new Set<string>([
+  'infra-timeout',
+  'infra-quota',
+  'evidence-gap',
+  'drift-detected',
+  'scope-violation',
+  'human-gate',
+])
+
+export interface SupervisorBlockRowProps {
+  readonly category?: SupervisorBlockCategory
+  readonly suggestedAction?: string
+  readonly suggestedActionId?: string
+  readonly t: ViewKit['t']
+  readonly disabled?: boolean
+  readonly onAct?: (actionId: string) => void
+}
+
+export function SupervisorBlockRow(props: SupervisorBlockRowProps): ReactElement | null {
+  const { t } = props
+  const category = props.category
+  const actionId = props.suggestedActionId
+  const knownCategory = category !== undefined && SUPERVISOR_BLOCK_CATEGORY_SET.has(category)
+  const knownAction = actionId !== undefined && SUPERVISOR_BLOCK_ACTIONS.includes(actionId)
+  if (category === undefined && actionId === undefined) return null
+  return h('div', {
+    className: 'redline-guard-block',
+    ...(knownCategory ? { 'data-redline-supervisor-block-category': category } : {}),
+    ...(knownCategory ? {} : { 'data-redline-supervisor-block-unknown': '1' }),
+  },
+  knownCategory
+    ? h('div', { className: 'redline-guard-block-copy' }, t('supervisor.block.' + category))
+    : h('div', { className: 'redline-guard-block-copy' }, t('supervisor.block.unknown')),
+  props.suggestedAction === undefined
+    ? null
+    : h('div', { className: 'redline-guard-block-suggestion' }, props.suggestedAction),
+  knownAction && props.onAct !== undefined
+    ? h('button', {
+      type: 'button',
+      className: 'redline-confirm-btn redline-confirm-btn-ok',
+      'data-redline-supervisor-block-action': actionId,
+      'aria-label': t('supervisor.block.action.' + actionId),
+      disabled: props.disabled === true,
+      onClick: () => { props.onAct?.(actionId) },
+    }, t('supervisor.block.action.' + actionId))
+    : h('span', { className: 'redline-guard-block-readonly', 'data-redline-supervisor-block-readonly': '1' },
+      actionId === undefined ? t('supervisor.block.noAction') : t('supervisor.block.unknownAction')))
+}
 
 export function makeContextView(
   ctx: ClientCtx,
@@ -102,7 +210,9 @@ export function makeContextView(
     // one switch, both cards move. It forces total semantics (the bands are the
     // composition), so turning it on parks the Total/Delta switch at total.
     const [dna, setDna] = useState(false)
-    const [supervisor, setSupervisor] = useState<SupervisorSummary | null>(null)
+    // U17/U18 的协议字段（guardTier/blockCategory/suggestedActionId/trajectory）
+    // 由客户端严格解析后随摘要一起到达；状态用扩展类型，旧摘要仍然结构兼容。
+    const [supervisor, setSupervisor] = useState<SupervisorStatusSummary | null>(null)
     const [supervisorBusy, setSupervisorBusy] = useState(false)
     // Only needed when a blocked run has no configured fallback: the ledger still
     // accepts an explicit route, so the card can offer one.
@@ -383,7 +493,7 @@ export function makeContextView(
     // One place for every action answer: the summary replaces the polled one and
     // the two action-only notices are re-derived from THIS reply, so a later
     // poll cannot silently drop the warning.
-    const applySupervisorAnswer = (value: SupervisorSummary | null): void => {
+    const applySupervisorAnswer = (value: SupervisorStatusSummary | null): void => {
       // Any poll still in flight read a ledger older than this reply.
       supervisorPollGen.current += 1
       setSupervisor(value)
@@ -495,6 +605,21 @@ export function makeContextView(
       })
     }
 
+    /**
+     * 一键修复只按 id 派发，绝不解析宿主文案（文案一改就断，是隐藏的耦合）。
+     * `review` 也落回「继续运行」：人工红线处理完之后，走的就是同一条恢复路径。
+     */
+    const actOnSupervisorBlock = (actionId: string): void => {
+      switch (actionId) {
+        case 'switch-evaluator': switchSupervisorModel('evaluator'); break
+        case 'switch-executor': switchSupervisorModel('executor'); break
+        case 'resume':
+        case 'review': resumeSupervisorRun(); break
+        case 'rollback': rollbackSupervisorRun(); break
+        default: break
+      }
+    }
+
     const supervisorCard = supervisor === null ? null : (() => {
       const currentTask = supervisor.tasks.find(task => task.id === supervisor.currentTaskId)
       const blocked = supervisor.tasks.find(task => task.status === 'BLOCKED')
@@ -535,6 +660,22 @@ export function makeContextView(
           h('span', { className: chip }, t(`supervisor.status.${effectiveStatus}`)),
           h('span', { className: 'redline-guard-progress' }, `${supervisor.done}/${supervisor.total}`)),
         h('div', { className: 'redline-guard-run', title: supervisor.runId }, t('supervisor.run', { runId: supervisor.runId })),
+        // 档位：旧台账没有记录就如实说"未分级"，绝不替它猜一个 L0/L2。
+        h('div', {
+          className: 'redline-guard-eval',
+          'data-redline-supervisor-tier': supervisor.guardTier ?? 'unknown',
+        }, supervisor.guardTier === undefined
+          ? t('supervisor.tier.unknown')
+          : t('supervisor.tier', { tier: t('guard.tier.' + supervisor.guardTier + '.label') })),
+        // 「为什么停了」：六类固定文案 + 按 suggestedActionId 绑定的唯一按钮。
+        h(SupervisorBlockRow, {
+          ...(supervisor.blockCategory === undefined ? {} : { category: supervisor.blockCategory }),
+          ...(supervisor.suggestedAction === undefined ? {} : { suggestedAction: supervisor.suggestedAction }),
+          ...(supervisor.suggestedActionId === undefined ? {} : { suggestedActionId: supervisor.suggestedActionId }),
+          t,
+          disabled: supervisorBusy || supervisor.agentLive === false,
+          onAct: actOnSupervisorBlock,
+        }),
         currentTask === undefined ? null : h('div', { className: 'redline-guard-task' },
           t('supervisor.task', { id: currentTask.id, title: currentTask.title })),
         // A block is the one thing a human must act on: give it a callout, not a
@@ -674,7 +815,12 @@ export function makeContextView(
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-switch-apply': '1',
               disabled: supervisorBusy || supervisor.agentLive === false || switchTarget === '',
               onClick: switchEvaluatorTo,
-            }, t('supervisor.switchApply'))))
+            }, t('supervisor.switchApply'))),
+        // 旁路护航动态：最近 5 条 Side-Eval 轨迹（折叠，避免把卡片撑长）。
+        h(SupervisorTrajectory, {
+          ...(supervisor.trajectory === undefined ? {} : { entries: supervisor.trajectory }),
+          t,
+        }))
     })()
 
     // Chat → Context jump, leg 1: pick up the assistant-action relay's request for this session —
@@ -796,6 +942,51 @@ export function makeContextView(
       typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined,
       childCatalog,
     )
+    /**
+     * 迁移路径的护栏档位（U18）。
+     *
+     * `useChildSessions` 的 plan/start 还是 3/6 参数的老形状（那一层不在本卡写域内），
+     * 所以 L1/L2 直接走通道、把档位当最后一个参数送进确认指纹；L0 原样转给
+     * `children.start`，连索引刷新的行为都不变。
+     */
+    const planChildWithTier = useCallback(async (
+      humanTask: string,
+      anchor?: string,
+      anchorMode?: CarrierAnchorMode,
+      guardTier?: GuardTier,
+      guardRunId?: string,
+    ): Promise<RedlineResult<ChildPlan>> => {
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return { ok: false, code: 'redline/not-live', message: 'no session' }
+      }
+      return await planChild(sessionId, humanTask, anchor, anchorMode, guardTier, guardRunId)
+    }, [sessionId])
+    const startChildWithTier = useCallback(async (
+      humanTask: string,
+      confirmationToken: string,
+      finalText?: string,
+      config?: { provider: string; model: string; reasoningEffort?: string },
+      anchor?: string,
+      anchorMode?: CarrierAnchorMode,
+      guardTier?: GuardTier,
+      guardRunId?: string,
+    ): Promise<RedlineResult<ChildStarted>> => {
+      if (guardTier === undefined || guardTier === 'none') {
+        return await children.start(humanTask, confirmationToken, finalText, config, anchor, anchorMode)
+      }
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return { ok: false, code: 'redline/not-live', message: 'no session' }
+      }
+      return await startChild(
+        sessionId, humanTask, confirmationToken, finalText, config, anchor, anchorMode, guardTier, guardRunId,
+      )
+    }, [children.start, sessionId])
+    const childPreflight = useCallback(async (input: GuardPreflightInput) => {
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return { ok: false as const, code: 'redline/not-live', message: 'no session' }
+      }
+      return await runPreflight(sessionId, input)
+    }, [sessionId])
 
     if (!data) {
       return <div className="redline-root" ref={rootRef}><div className="redline-empty">{t('loading')}</div></div>
@@ -1020,8 +1211,9 @@ export function makeContextView(
               live={redline.turn.known}
               turnOpen={redline.turn.open}
               carriedCount={Object.keys(redline.table).length}
-              plan={children.plan}
-              start={children.start}
+              plan={planChildWithTier}
+              start={startChildWithTier}
+              preflight={childPreflight}
               planAnchor={children.planAnchor}
               readRepo={children.readRepo}
               prepareGuard={children.prepareGuard}

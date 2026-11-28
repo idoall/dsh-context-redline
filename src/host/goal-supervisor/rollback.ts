@@ -22,14 +22,14 @@
  *     first task, that single commit).
  */
 
-import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import {
   blobAt, changedPaths, changedPathsSince, commitsAfter, deleteRef, foreignPluginCommitPaths, hasRef, hashPath,
   headBlob, headCommit, isAncestor, isRevertSubject, matchesTaskBaseline, pathInScope, pluginCommitShas, refCommit,
   restorePaths, restoreTrackedToHead, revertCommitsProgress, rollbackToCheckpoint,
 } from './git'
-import { captureBlockedPatch } from './patch'
+import { captureBlockedPatch, captureRollbackBackup } from './patch'
+import { guardDirRelOf, locateRunRoot, defaultDshHome } from './run-location'
 import { notesSnapshot } from './evidence'
 import { orderedByCompletion } from './schema'
 import type { GuardState, GuardTask, RollbackResidueEntry } from './schema'
@@ -40,6 +40,13 @@ export interface RollbackRequest {
   readonly runId: string
   /** Session that owns the run; `undefined` skips the ownership check (tests). */
   readonly sessionId?: string
+  /**
+   * Harness home. A backup of the discarded work goes there, never into the
+   * user's repository. `undefined` follows the run's own layout (a plugin-data
+   * run implies the default home); `null` means "no home", which keeps the
+   * historical in-ledger evidence file.
+   */
+  readonly home?: string | null
 }
 
 export interface RollbackReport {
@@ -112,7 +119,13 @@ async function siblingCheckpointsInRange(
 /** Roll the run back; never throws — every failure is a user-readable reason. */
 export async function rollbackRun(request: RollbackRequest): Promise<RollbackOutcome> {
   const { cwd, runId } = request
-  const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+  // A run may live under docs/guard (historical), .guard/runs (workspace copy)
+  // or the plugin data directory. Resolving it first is what keeps an old ledger
+  // rollback-able AND makes a plugin-data run work with no repository footprint.
+  const located = await locateRunRoot({ cwd, runId, home: request.home, workspace: cwd })
+  if (located === null) return { ok: false, reason: 'run is missing' }
+  const store = new GuardStore(located.root)
+  const guardDir = guardDirRelOf(located.mode, runId)
   let meta
   try {
     meta = await store.readMeta()
@@ -196,7 +209,6 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
   }
   const foreignRevertBase = !reopeningDone && revertFrom === null ? restoreRef : null
 
-  const guardDir = `docs/guard/${runId}`
   const dirty = await changedPaths(cwd, guardDir)
   // The task may have committed its work (a subagent `git commit`, or a DONE task
   // being reopened). `git status` is clean then, so a dirty-only view would
@@ -214,7 +226,18 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
     const flags = await Promise.all(slice.map(path => matchesTaskBaseline(cwd, state.baselineDirty, target.baselineDirty, path)))
     slice.forEach((path, index) => { if (!flags[index]) nonBaselineDirty.push(path) })
   }
-  const captured = nonBaselineDirty.length === 0 ? null : await captureBlockedPatch(cwd, store, target.id, nonBaselineDirty, 0)
+  // Where the anti-loss backup goes: plugin data when a home is available (the user's
+  // checkout gains no .patch at all), otherwise the historical evidence file.
+  const backupHome = request.home === null
+    ? null
+    : typeof request.home === 'string' && request.home.trim() !== ''
+      ? request.home.trim()
+      : located.mode === 'plugin-data' ? defaultDshHome() : null
+  const captured = nonBaselineDirty.length === 0
+    ? null
+    : backupHome === null
+      ? await captureBlockedPatch(cwd, store, target.id, nonBaselineDirty, 0)
+      : await captureRollbackBackup({ cwd, home: backupHome, runId, taskId: target.id, paths: nonBaselineDirty })
   const patch = captured?.path ?? null
   // Coverage is per path: the patch is built from the WHOLE dirty set, so its
   // mere existence proves nothing about any single path below.

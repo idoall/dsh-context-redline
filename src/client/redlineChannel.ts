@@ -26,6 +26,7 @@ import type { OriginRecord } from '../shared/redline-origins'
 import type { DraftTable } from '../shared/redline-drafts'
 import type { TurnState } from '../shared/redline-turn'
 import type { SupervisorSummary } from '../shared/redline-supervisor'
+import { isGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import {
   parseDiagnosticMutationValue,
   parseDiagnosticReadValue,
@@ -339,25 +340,198 @@ export interface GuardPrepared {
   readonly worktreePath?: string
 }
 
-export async function readSupervisor(sessionId: string): Promise<RedlineResult<SupervisorSummary | null>> {
+/**
+ * 状态卡新增的协议字段（U17）：护栏档位、结构化中断分类、一键建议动作、旁路轨迹。
+ *
+ * 词表以宿主 `status.ts` 为唯一来源；客户端这份字面量只用于**接受**判断——未知值被
+ * 丢掉（界面不替宿主编造分类），缺字段则整块缺席（老宿主照旧渲染）。
+ */
+export const SUPERVISOR_BLOCK_CATEGORIES = [
+  'infra-timeout',
+  'infra-quota',
+  'evidence-gap',
+  'drift-detected',
+  'scope-violation',
+  'human-gate',
+] as const
+
+export type SupervisorBlockCategory = (typeof SUPERVISOR_BLOCK_CATEGORIES)[number]
+
+/** 卡片只渲染最近 5 条；宿主已经按时间倒序给，这里再兜一层上限。 */
+export const SUPERVISOR_TRAJECTORY_LIMIT = 5
+const TRAJECTORY_TEXT_LIMIT = 200
+
+export type SupervisorTrajectoryKind = 'done' | 'nudge' | 'skipped'
+
+/** 一条 Side-Eval 护航轨迹（纯展示数据：有界字符串，没有嵌套对象）。 */
+export interface SupervisorTrajectoryEntry {
+  readonly at: number
+  readonly kind: SupervisorTrajectoryKind
+  readonly status?: string
+  readonly rule?: string
+  readonly finding?: string
+  readonly nudge?: string
+}
+
+export interface SupervisorStatusFields {
+  /** 这一轮按哪一档准备；`undefined` = 未分级（旧台账），界面必须如实说“未分级”。 */
+  readonly guardTier?: GuardTier
+  readonly blockCategory?: SupervisorBlockCategory
+  readonly suggestedAction?: string
+  /** 稳定动作 id：界面据此绑按钮，不解析文案。 */
+  readonly suggestedActionId?: string
+  readonly trajectory?: readonly SupervisorTrajectoryEntry[]
+}
+
+export type SupervisorStatusSummary = SupervisorSummary & SupervisorStatusFields
+
+const SUPERVISOR_ADDED_KEYS: readonly string[] = [
+  'guardTier',
+  'blockCategory',
+  'suggestedAction',
+  'suggestedActionId',
+  'trajectory',
+]
+
+function boundedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const flat = value.replace(/\s+/g, ' ').trim()
+  if (flat === '') return undefined
+  return flat.length <= TRAJECTORY_TEXT_LIMIT ? flat : flat.slice(0, TRAJECTORY_TEXT_LIMIT) + '…'
+}
+
+/** 一条轨迹；`null` = 形状不完整，直接不渲染（不猜它的 kind 或时间）。 */
+function trajectoryEntryOf(raw: unknown): SupervisorTrajectoryEntry | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const bag = raw as Record<string, unknown>
+  const at = bag.at
+  if (typeof at !== 'number' || !Number.isFinite(at)) return null
+  const kind: SupervisorTrajectoryKind | null = bag.kind === 'done'
+    ? 'done'
+    : bag.kind === 'nudge'
+      ? 'nudge'
+      : bag.kind === 'skipped'
+        ? 'skipped'
+        : null
+  if (kind === null) return null
+  const status = boundedString(bag.status)
+  const rule = boundedString(bag.rule)
+  const finding = boundedString(bag.finding)
+  const nudge = boundedString(bag.nudge)
+  return {
+    at,
+    kind,
+    ...(status === undefined ? {} : { status }),
+    ...(rule === undefined ? {} : { rule }),
+    ...(finding === undefined ? {} : { finding }),
+    ...(nudge === undefined ? {} : { nudge }),
+  }
+}
+
+/** 轨迹数组：不是数组 = 这个字段缺省；坏条目逐条剔除。 */
+export function supervisorTrajectoryOf(raw: unknown): SupervisorTrajectoryEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const entries: SupervisorTrajectoryEntry[] = []
+  for (const item of raw) {
+    const entry = trajectoryEntryOf(item)
+    if (entry !== null) entries.push(entry)
+  }
+  return entries.slice(0, SUPERVISOR_TRAJECTORY_LIMIT)
+}
+
+/**
+ * 把一个不可信的 `guard.supervisor` 回答读成摘要。
+ *
+ * 老四件（runId/tasks/done/total）仍然决定“这是不是一张卡”；新字段一律重新证明：
+ * 非法的 `guardTier`（`L1`/`L2`/数字）与未知分类都不会出现在结果里，宁可让界面显示
+ * “未分级/未分类”，也不能把宿主的错误配置伪装成有效档位。
+ */
+export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const bag = raw as Record<string, unknown>
+  if (typeof bag.runId !== 'string' || bag.runId === '' || !Array.isArray(bag.tasks)
+    || typeof bag.done !== 'number' || typeof bag.total !== 'number') {
+    return null
+  }
+  const rest: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(bag)) {
+    if (SUPERVISOR_ADDED_KEYS.includes(key)) continue
+    rest[key] = value
+  }
+  const guardTier = isGuardTier(bag.guardTier) ? bag.guardTier : undefined
+  const blockCategory = typeof bag.blockCategory === 'string'
+    && (SUPERVISOR_BLOCK_CATEGORIES as readonly string[]).includes(bag.blockCategory)
+    ? bag.blockCategory as SupervisorBlockCategory
+    : undefined
+  const suggestedAction = boundedString(bag.suggestedAction)
+  const suggestedActionId = boundedString(bag.suggestedActionId)
+  const trajectory = supervisorTrajectoryOf(bag.trajectory)
+  return {
+    ...rest,
+    ...(guardTier === undefined ? {} : { guardTier }),
+    ...(blockCategory === undefined ? {} : { blockCategory }),
+    ...(suggestedAction === undefined ? {} : { suggestedAction }),
+    ...(suggestedActionId === undefined ? {} : { suggestedActionId }),
+    ...(trajectory === undefined ? {} : { trajectory }),
+  } as SupervisorStatusSummary
+}
+
+/** 一次读到的摘要 + 它属于哪个会话（迟到回答的归属标签）。 */
+export interface SupervisorSnapshot {
+  readonly sessionId: string
+  readonly summary: SupervisorStatusSummary | null
+}
+
+/**
+ * 读一次状态卡，并把回答**绑定**到发起读取的 `sessionId`。
+ *
+ * 面板的轮询用代次丢弃迟到的回答；这里再补一层归属：一次读永远只属于它问的那个
+ * 会话，跨会话的迟到响应在 `supervisorOf()` 处被丢掉，不需要界面再自己比一次 id。
+ */
+export async function readSupervisorSnapshot(sessionId: string): Promise<RedlineResult<SupervisorSnapshot>> {
   const answer = await call<unknown>({ op: 'guard.supervisor', sessionId })
   if (!answer.ok) return answer
-  const value = answer.value
-  if (value === null || typeof value !== 'object') return { ok: true, value: null }
-  const bag = value as { runId?: unknown; tasks?: unknown; done?: unknown; total?: unknown }
-  if (typeof bag.runId !== 'string' || !Array.isArray(bag.tasks)
-    || typeof bag.done !== 'number' || typeof bag.total !== 'number') {
-    return { ok: true, value: null }
-  }
-  return { ok: true, value: value as SupervisorSummary }
+  return { ok: true, value: { sessionId, summary: supervisorSummaryOf(answer.value) } }
+}
+
+/**
+ * 当前会话要显示的状态卡：快照不属于 `currentSessionId` 时是 `null`。
+ *
+ * 这是“迟到的回答不污染当前会话”的纯逻辑防线：调用方只要把**读的那一刻**的
+ * 会话 id 传进来，旧会话的回答就不可能写进新会话的 store。
+ */
+export function supervisorOf(
+  currentSessionId: string | null | undefined,
+  snapshot: SupervisorSnapshot | null,
+): SupervisorStatusSummary | null {
+  if (snapshot === null) return null
+  if (typeof currentSessionId !== 'string' || currentSessionId === '') return null
+  return snapshot.sessionId === currentSessionId ? snapshot.summary : null
+}
+
+export async function readSupervisor(sessionId: string): Promise<RedlineResult<SupervisorStatusSummary | null>> {
+  const answer = await readSupervisorSnapshot(sessionId)
+  if (!answer.ok) return answer
+  return { ok: true, value: answer.value.summary }
 }
 
 /**
  * Clear a blocked run and let it continue (no rollback: attempts and
  * `baseCommit` are kept, only the block flag and the outage streak are reset).
  */
-export async function resumeSupervisor(sessionId: string, runId: string): Promise<RedlineResult<SupervisorSummary | null>> {
-  return await call<SupervisorSummary | null>({ op: 'guard.continue', sessionId, runId })
+/**
+ * 写操作的回执也是同一张状态卡：同样重新证明一遍，不盲转。
+ *
+ * `null` 仍是“这个会话没有可显示的状态”，与读取路径同一套降级。
+ */
+async function supervisorReply(body: Record<string, unknown>): Promise<RedlineResult<SupervisorStatusSummary | null>> {
+  const answer = await call<unknown>(body)
+  if (!answer.ok) return answer
+  return { ok: true, value: answer.value === null ? null : supervisorSummaryOf(answer.value) }
+}
+
+export async function resumeSupervisor(sessionId: string, runId: string): Promise<RedlineResult<SupervisorStatusSummary | null>> {
+  return await supervisorReply({ op: 'guard.continue', sessionId, runId })
 }
 
 /** Switch one role's model (optionally clearing a block in the same action). */
@@ -368,12 +542,15 @@ export interface SupervisorSwitchInput {
   readonly resume?: boolean
 }
 
-export async function switchSupervisor(sessionId: string, input: SupervisorSwitchInput): Promise<RedlineResult<SupervisorSummary | null>> {
-  return await call<SupervisorSummary | null>({ op: 'guard.switch', sessionId, ...input })
+export async function switchSupervisor(
+  sessionId: string,
+  input: SupervisorSwitchInput,
+): Promise<RedlineResult<SupervisorStatusSummary | null>> {
+  return await supervisorReply({ op: 'guard.switch', sessionId, ...input })
 }
 
-export async function rollbackSupervisor(sessionId: string, runId: string): Promise<RedlineResult<SupervisorSummary | null>> {
-  return await call<SupervisorSummary | null>({ op: 'guard.rollback', sessionId, runId, confirm: 'rollback' })
+export async function rollbackSupervisor(sessionId: string, runId: string): Promise<RedlineResult<SupervisorStatusSummary | null>> {
+  return await supervisorReply({ op: 'guard.rollback', sessionId, runId, confirm: 'rollback' })
 }
 
 /** Read-only repository facts for the anchor dialog (never writes anything). */
@@ -400,6 +577,132 @@ export async function prepareGuard(sessionId: string, input: GuardPrepareInput):
   return await call<GuardPrepared>({ op: 'guard.prepare', sessionId, ...input })
 }
 
+// ── M5 · 发车前 Preflight（U18）────────────────────────────────────────────
+//
+// 宿主 `guard.preflight` 是**诊断**（docs/21 §4.11）：红灯也是 `ok:true`，判据在
+// `checks[].level` 里。客户端这份解析因此必须比普通回答更严：形状不可信就整份丢掉，
+// 绝不把一份读不懂的报告当成绿灯（那正是"静默放行"的另一种写法）。
+
+/** 四个灯：gray = 未配置、已跳过，**不是**通过。 */
+export const PREFLIGHT_LEVELS = ['green', 'yellow', 'red', 'gray'] as const
+
+export type PreflightLevel = (typeof PREFLIGHT_LEVELS)[number]
+
+/** 一条体检结论。`fix` 是给一键修补用的一句话；能不能真修由界面按 id 决定。 */
+export interface PreflightCheck {
+  readonly id: string
+  readonly level: PreflightLevel
+  readonly title: string
+  readonly detail: string
+  readonly fix?: string
+  /** 本次探活的实测往返（ms），只有两个模型检查带。 */
+  readonly elapsedMs?: number
+}
+
+/** 整份报告：`ok` 恒为 true，判据只看 checks。 */
+export interface PreflightReport {
+  readonly ok: true
+  readonly checks: readonly PreflightCheck[]
+  readonly elapsedMs: number
+}
+
+/** 判官路由（与宿主 `PreflightRoute` 同形）。 */
+export interface PreflightRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+/** 一次只读体检的输入，逐项对应宿主 `guard.preflight` 的参数。 */
+export interface GuardPreflightInput {
+  readonly cwd?: string
+  readonly tasks: readonly { readonly id?: string; readonly scope: readonly string[] }[]
+  readonly probes: readonly { readonly id?: string; readonly cmd: string; readonly args: readonly string[] }[]
+  readonly evaluator?: PreflightRoute
+  readonly evaluatorFallback?: PreflightRoute
+  readonly visualEnabled?: boolean
+  readonly acceptance: string
+}
+
+function levelOf(raw: unknown): PreflightLevel | null {
+  return typeof raw === 'string' && (PREFLIGHT_LEVELS as readonly string[]).includes(raw)
+    ? raw as PreflightLevel
+    : null
+}
+
+/** 一条检查：id/title/detail/level 缺一不可；坏一条 = 整份报告不可信。 */
+export function preflightCheckOf(raw: unknown): PreflightCheck | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const bag = raw as Record<string, unknown>
+  const level = levelOf(bag.level)
+  if (level === null) return null
+  if (typeof bag.id !== 'string' || bag.id.trim() === '') return null
+  if (typeof bag.title !== 'string' || typeof bag.detail !== 'string') return null
+  if (bag.fix !== undefined && typeof bag.fix !== 'string') return null
+  if (bag.elapsedMs !== undefined && (typeof bag.elapsedMs !== 'number' || !Number.isFinite(bag.elapsedMs))) return null
+  return {
+    id: bag.id,
+    level,
+    title: bag.title,
+    detail: bag.detail,
+    ...(typeof bag.fix === 'string' && bag.fix.trim() !== '' ? { fix: bag.fix } : {}),
+    ...(typeof bag.elapsedMs === 'number' ? { elapsedMs: bag.elapsedMs } : {}),
+  }
+}
+
+/** 严格解析：任何一条读不懂就没有报告（`null`），调用方据此报可读错误。 */
+export function preflightReportOf(raw: unknown): PreflightReport | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const bag = raw as Record<string, unknown>
+  if (bag.ok !== true) return null
+  if (typeof bag.elapsedMs !== 'number' || !Number.isFinite(bag.elapsedMs)) return null
+  if (!Array.isArray(bag.checks)) return null
+  const checks: PreflightCheck[] = []
+  for (const item of bag.checks) {
+    const check = preflightCheckOf(item)
+    if (check === null) return null
+    checks.push(check)
+  }
+  return { ok: true, checks, elapsedMs: bag.elapsedMs }
+}
+
+/**
+ * `guard.preflight`：发车前一次性只读体检（零副作用）。
+ *
+ * RPC 失败与"报告读不懂"是两种失败，但都**不能**当绿灯：前者返回宿主的错误码，
+ * 后者用 `redline/internal` + 一句人话回来，界面照旧显示并允许重试。
+ */
+export async function preflight(
+  sessionId: string,
+  input: GuardPreflightInput,
+): Promise<RedlineResult<PreflightReport>> {
+  const answer = await call<unknown>({
+    op: 'guard.preflight',
+    sessionId,
+    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+    tasks: input.tasks.map(task => ({
+      ...(task.id === undefined ? {} : { id: task.id }),
+      scope: [...task.scope],
+    })),
+    probes: input.probes.map(probe => ({
+      ...(probe.id === undefined ? {} : { id: probe.id }),
+      cmd: probe.cmd,
+      args: [...probe.args],
+    })),
+    ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }),
+    ...(input.evaluatorFallback === undefined ? {} : { evaluatorFallback: input.evaluatorFallback }),
+    // 宿主读的是 `visual.enabled`：把布尔包装成它的形状，别让一个裸字段悄悄失效。
+    ...(input.visualEnabled === undefined ? {} : { visual: { enabled: input.visualEnabled } }),
+    acceptance: input.acceptance,
+  })
+  if (!answer.ok) return answer
+  const report = preflightReportOf(answer.value)
+  if (report === null) {
+    return { ok: false, code: REDLINE_ERROR.internal, message: 'guard.preflight returned an unreadable report' }
+  }
+  return { ok: true, value: report }
+}
+
 /** Create the anchored conversation after the human confirmation. */
 export async function startAnchor(
   sessionId: string,
@@ -415,18 +718,30 @@ export async function startAnchor(
   })
 }
 
-/** 开子会话之前问事实（只读，绝不写任何东西）。 */
+/**
+ * 开子会话之前问事实（只读，绝不写任何东西）。
+ *
+ * `guardTier` 是 U18 新增的**可选**第 5 个参数：缺省 = 旧调用形状（不写档位，
+ * 宿主按历史行为处理）；显式传值才会进入确认指纹，所以界面选中 L1/L2 后
+ * 「预览 → 确认」之间换档必须重新预览，而不是拿旧指纹蒙混过关。
+ */
 export async function planChild(
   sessionId: string,
   humanTask: string,
   anchor = '',
   anchorMode: CarrierAnchorMode = 'message',
+  guardTier?: GuardTier,
+  guardRunId?: string,
 ): Promise<RedlineResult<ChildPlan>> {
   const trimmed = anchor.trim()
+  const runId = guardRunId === undefined ? '' : guardRunId.trim()
   return await call<ChildPlan>({
     op: 'carrier.plan', sessionId, humanTask,
     ...(trimmed === '' ? {} : { anchor }),
     ...(anchorMode === 'runtime' ? { anchorMode } : {}),
+    ...(guardTier === undefined ? {} : { guardTier }),
+    // L2 的「准备台账」和档位是一件事：宿主会拒一份没有 run 的 supervised 预览。
+    ...(runId === '' ? {} : { guardRunId: runId }),
   })
 }
 
@@ -471,12 +786,18 @@ export async function startChild(
   config?: { provider: string; model: string; reasoningEffort?: string },
   anchor = '',
   anchorMode: CarrierAnchorMode = 'message',
+  guardTier?: GuardTier,
+  guardRunId?: string,
 ): Promise<RedlineResult<ChildStarted>> {
   const trimmed = anchor.trim()
+  const runId = guardRunId === undefined ? '' : guardRunId.trim()
   return await call<ChildStarted>({
     op: 'carrier.start', sessionId, humanTask, confirmationToken, finalText, config,
     ...(trimmed === '' ? {} : { anchor }),
     ...(anchorMode === 'runtime' ? { anchorMode } : {}),
+    // 同 `planChild`：缺省即旧形状；显式档位/台账进确认指纹。
+    ...(guardTier === undefined ? {} : { guardTier }),
+    ...(runId === '' ? {} : { guardRunId: runId }),
   })
 }
 

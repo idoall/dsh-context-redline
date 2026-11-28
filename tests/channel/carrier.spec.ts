@@ -941,7 +941,9 @@ describe('锚定会话（0.4.0）', () => {
     assert.deepEqual(ops.attachments, [])
     // The route is frozen BEFORE the session exists: recording it afterwards
     // raced the first turn's audit, which could write the ledger back without it.
-    const ledgerPath = join(String(prepared.worktreePath), 'docs', 'guard', String(prepared.runId), 'tasks.json')
+    // The ledger lives where `guard.prepare` put it (plugin data unless the human
+    // explicitly asked for a workspace copy); the checkout is not its home.
+    const ledgerPath = join(String(prepared.root), 'tasks.json')
     const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as { activeExecutor?: { provider: string, model: string, reasoningEffort?: string } }
     assert.deepEqual(ledger.activeExecutor, {
       provider: 'provider-exact', model: 'model-exact', reasoningEffort: 'high',

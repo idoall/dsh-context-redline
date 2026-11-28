@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join } from 'node:path'
-import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { configureEvaluatorReasoning, EVALUATOR_TIMEOUT_MS, resolveEvaluatorRoutes, routeLabel } from './evaluator'
-import { failureAction, failureLabel, isDefinitiveFailure } from './failure-policy'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { resolveEvaluatorRoutes, routeLabel } from './evaluator'
+import { failureAction, failureLabel } from './failure-policy'
+import { callJudgeRoute } from './judge-runtime'
 import type { GuardState, GuardTask, ModelRoute } from './schema'
 
 /** One visual observation. It is evidence, never a verdict. */
@@ -60,7 +61,12 @@ export interface VisualDeps {
       readonly model?: string
     }
   }
+  /** Legacy single budget: arms BOTH timers when neither timer is given. */
   readonly timeoutMs?: number
+  /** Abandon the witness call when the stream stops emitting chunks. */
+  readonly idleTimeoutMs?: number
+  /** Ceiling for one witness call, even while tokens keep flowing. */
+  readonly totalTimeoutMs?: number
   /** Per-image read ceiling; the default is the adapter-safe 20 MiB. */
   readonly maxReadBytes?: number
 }
@@ -118,7 +124,8 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = {
  */
 const MAX_IMAGES = 5
 const MAX_READ_BYTES = 20 * 1024 * 1024
-const WITNESS_TIMEOUT_MS = EVALUATOR_TIMEOUT_MS
+/** The static prefix of every witness request: shared by every task in a run. */
+const WITNESS_INSTRUCTION = '只列出你能在这几张截图里观察到的现象；每条挂到一条验收条目上；不要给通过/不通过结论。'
 const WITNESS_SYSTEM = '你是视觉取证员。你只能观察截图并列出问题，**不得给出通过/不通过的结论**。'
   + '只报告你确实看到的内容；看不清就写“看不清”，不要猜测。'
   + '输出 JSON：{findings:[{criterion,severity:info|warn|fail,what,where}],summary}。'
@@ -164,6 +171,11 @@ async function pickImages(deps: VisualDeps): Promise<readonly PickedImage[]> {
     })
   }
   return picked
+}
+
+/** One request message for one prompt segment (never a flattened string). */
+function messageOf(text: string): never {
+  return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }) as never
 }
 
 interface ParsedFindings {
@@ -266,11 +278,23 @@ export async function runVisualWitness(deps: VisualDeps): Promise<VisualWitness 
     const reason = error instanceof Error ? error.message : String(error)
     return { result: 'unavailable', reason: `截图入库失败：${reason}`, images: hashes }
   }
-  const text = JSON.stringify({
+  // Three segments, never one flattened string: the instruction is the static
+  // prefix (identical for every task in the run, so the provider can cache it),
+  // the task definition is the semi-static middle, and the screenshots are the
+  // dynamic tail.
+  const instruction = messageOf(WITNESS_INSTRUCTION)
+  const taskMessage = messageOf(JSON.stringify({
     task: { id: deps.task.id, title: deps.task.title, acceptance: deps.task.acceptance },
-    instruction: '只列出你能在这几张截图里观察到的现象；每条挂到一条验收条目上；不要给通过/不通过结论。',
-  })
-  const timeoutMs = deps.timeoutMs ?? WITNESS_TIMEOUT_MS
+  }))
+  const imageMessage = createUserMessage({
+    content: [
+      { type: 'text' as const, text: JSON.stringify({ images: hashes }) },
+      ...refs.map(ref => ({ type: 'image' as const, attachment: ref as never })),
+    ],
+    source: { kind: 'user' },
+  }) as never
+  const messages = [instruction, taskMessage, imageMessage]
+  const prepareCall = llm.prepareCall.bind(llm)
   let lastReason = '视觉取证模型不可用'
   let lastCode: string | undefined
   let lastModel: string | undefined
@@ -280,97 +304,42 @@ export async function runVisualWitness(deps: VisualDeps): Promise<VisualWitness 
     // A model whose adapter declared text-only input is unusable for the witness:
     // the runtime does not fail such a call, it swaps the images for a text
     // placeholder, so the reply would be a fabricated (imageless) observation.
-    let modalityBlocked = false
-    // A vision reply can hit the token ceiling before any JSON appears; raise
-    // the budget once, then report a second truncation as MAX_TOKENS.
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const deadline = AbortSignal.timeout(timeoutMs)
-      try {
-        const prepared = await llm.prepareCall(
-          { provider: route.provider, model: route.model, temperature: 0 },
-          deadline,
-          configureEvaluatorReasoning(route.reasoningEffort),
-        )
-        if (Array.isArray(prepared.inputModalities) && !prepared.inputModalities.includes('image')) {
-          modalityBlocked = true
-          lastCode = 'UNSUPPORTED_CONTENT'
-          lastReason = '模型未声明图片输入（UNSUPPORTED_CONTENT）'
-          break
-        }
-        const assembler = new BlockAssembler()
-        for await (const chunk of prepared.stream({
-          ...prepared.config,
-          signal: deadline,
-          system: WITNESS_SYSTEM,
-          messages: [
-            createUserMessage({
-              content: [
-                { type: 'text', text },
-                ...refs.map(ref => ({ type: 'image' as const, attachment: ref as never })),
-              ],
-              source: { kind: 'user' },
-            }) as never,
-          ],
-          tools: [],
-        })) assembler.push(chunk as never)
-        const finish = assembler.finish as {
-          readonly kind?: string
-          readonly failure?: {
-            readonly message?: string
-            readonly code?: string
-          }
-        } | null
-        if (finish !== null && (finish.kind === 'error' || finish.kind === 'aborted')) {
-          // The real adapter reports an aborted call with a NON-EMPTY
-          // `failure.code = 'UNKNOWN' | 'ABORTED'`, so the deadline must win:
-          // otherwise the switchable TIMEOUT classification never applied and
-          // the configured fallback route was never tried.
-          lastCode = deadline.aborted ? 'TIMEOUT' : finish.failure?.code
-          const message = finish.failure?.message
-          lastReason = deadline.aborted
-            ? failureLabel('TIMEOUT')
-            : message !== undefined && message.trim() !== '' ? message.trim().slice(0, 200) : '视觉取证调用失败'
-          if (isDefinitiveFailure(lastCode)) break
-          continue
-        }
-        if (finish !== null && finish.kind === 'max-tokens') {
-          lastCode = 'MAX_TOKENS'
-          lastReason = failureLabel('MAX_TOKENS')
-          break
-        }
-        const body = assembler.blocks().flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
-        if (body.trim() === '') {
-          lastCode = 'EMPTY_RESPONSE'
-          lastReason = '模型未返回任何文本（EMPTY_RESPONSE）'
-          continue
-        }
-        const parsed = parseFindings(body)
-        if (parsed === null) {
-          lastCode = 'UNPARSEABLE'
-          lastReason = '视觉取证返回了不可解析的结果'
-          continue
-        }
-        const artifact = await writeArtifact(deps, lastModel, hashes, parsed)
-        return {
-          result: 'ok',
-          model: lastModel,
-          findings: parsed.findings,
-          ...(parsed.summary === undefined ? {} : { summary: parsed.summary }),
-          images: hashes,
-          ...(artifact === undefined ? {} : { artifact }),
-        }
-      } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code
-        // `AbortSignal.timeout()` throws a DOMException with a NUMERIC `code`, so
-        // a deadline used to look like an unclassified failure and never moved
-        // on to the configured fallback route.
-        lastCode = deadline.aborted
-          ? 'TIMEOUT'
-          : typeof code === 'string' && code !== '' ? code : undefined
-        lastReason = error instanceof Error && error.message.trim() !== '' ? error.message.trim().slice(0, 200) : '视觉取证调用失败'
-        if (isDefinitiveFailure(lastCode)) break
+    const outcome = await callJudgeRoute<ParsedFindings>({
+      prepareCall,
+      route,
+      system: WITNESS_SYSTEM,
+      messages,
+      decode: parseFindings,
+      unparseableMessage: '视觉取证返回了不可解析的结果',
+      errorMessage: '视觉取证调用失败',
+      hasAlternate: index + 1 < routes.length,
+      // The veto runs before `stream()`, so a text-only route is never dispatched.
+      inspect: prepared => (Array.isArray(prepared.inputModalities) && !prepared.inputModalities.includes('image')
+        ? { failure: '模型未声明图片输入（UNSUPPORTED_CONTENT）', code: 'UNSUPPORTED_CONTENT' }
+        : null),
+      ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+      ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
+      ...(deps.totalTimeoutMs === undefined ? {} : { totalTimeoutMs: deps.totalTimeoutMs }),
+    })
+    if (outcome.ok && outcome.value !== undefined) {
+      const artifact = await writeArtifact(deps, lastModel, hashes, outcome.value)
+      return {
+        result: 'ok',
+        model: lastModel,
+        findings: outcome.value.findings,
+        ...(outcome.value.summary === undefined ? {} : { summary: outcome.value.summary }),
+        images: hashes,
+        ...(artifact === undefined ? {} : { artifact }),
       }
     }
+    lastCode = outcome.ok ? 'UNPARSEABLE' : outcome.code
+    const modalityBlocked = lastCode === 'UNSUPPORTED_CONTENT'
+    // The kernel already named the budget that ran out and already classified a
+    // terminal error; `failureLabel` supplies the operator-facing label the
+    // reason renderer de-duplicates against.
+    lastReason = lastCode === 'TIMEOUT' || lastCode === 'MAX_TOKENS'
+      ? failureLabel(lastCode)
+      : outcome.ok ? '视觉取证返回了不可解析的结果' : outcome.failure
     if (index + 1 < routes.length) {
       const next = routes[index + 1]
       // A declared text-only route is a route problem, not a deployment problem:

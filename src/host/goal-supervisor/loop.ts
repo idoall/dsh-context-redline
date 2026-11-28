@@ -29,10 +29,10 @@ import {
   ignoredScopeExcerpt, ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
   scopeDiffPieces, scopeDiffStat, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint, untrackedPaths,
 } from './git'
-import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence } from './evidence'
-import { isNetworkUse, probeEnv, runProbe, runProbes, type ProbeOutcome } from './probes'
+import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, probeOutputExcerpt } from './evidence'
+import { isNetworkUse, probeEnv, runProbe, type ProbeOutcome } from './probes'
 import { processScopeRequests } from './scope'
-import { captureBlockedPatch } from './patch'
+import { buildClaimPayload } from './run-location'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
@@ -132,6 +132,24 @@ export interface LoopDeps {
   readonly runId: string
   readonly store: GuardStore
   readonly mirror?: MirrorConfig
+  /**
+   * Workspace-relative ledger directory, or `''` when the ledger lives outside
+   * the checkout (plugin-data). Every git reader excludes it so the ledger's own
+   * churn never reads as the task's work.
+   */
+  readonly guardDir?: string
+  /** Path label the model may be shown for record files (never hard-code docs/guard). */
+  readonly runLabel?: string
+}
+
+/** The ledger directory to exclude from every change view, defaulting to the old layout. */
+function guardDirOf(deps: LoopDeps): string {
+  return deps.guardDir ?? `docs/guard/${deps.runId}`
+}
+
+/** The path label shown to the model, defaulting to the old layout. */
+function runLabelOf(deps: LoopDeps): string {
+  return deps.runLabel ?? `docs/guard/${deps.runId}`
 }
 
 function digest(text: string | Buffer): string {
@@ -204,6 +222,64 @@ function agyWritePath(args: Record<string, unknown>): string | undefined {
   return undefined
 }
 
+/**
+ * Characters of the assistant summary the evaluator reads.
+ *
+ * Contract §4.9 caps the evaluator's INITIAL payload at 5–8 KB, and the newest
+ * reply is the only part of the summary that states what the task just did.
+ * The budget is sized so that reply survives verbatim while older rounds fill
+ * whatever is left.
+ */
+const CANDIDATE_SUMMARY_BUDGET = 1_200
+const SUMMARY_SEPARATOR = '\n\n---\n\n'
+
+/** Code points in `text`, so a slice never splits a surrogate pair. */
+function codePointsOf(text: string): string[] {
+  return Array.from(text)
+}
+
+function omittedMark(chars: number): string {
+  return `[... 省略前 ${chars} 字 ...]\n`
+}
+
+/**
+ * Recent assistant prose, newest reply first in the budget.
+ *
+ * The old `slice(-3).join('\n').slice(0, 4000)` spent the budget from the
+ * OLDEST reply forward, so two long replies cut the newest one off entirely —
+ * the one turn that states what the task just finished. The newest reply now
+ * takes the budget first (its tail, when it is longer than the budget leaves
+ * room), and older replies fill what is left.
+ */
+export function assistantSummaryOf(replies: readonly string[], budget: number = CANDIDATE_SUMMARY_BUDGET): string {
+  const kept: string[] = []
+  let remaining = budget
+  for (let index = replies.length - 1; index >= 0; index -= 1) {
+    const reply = replies[index] ?? ''
+    if (reply === '') continue
+    const separator = kept.length === 0 ? 0 : SUMMARY_SEPARATOR.length
+    const room = remaining - separator
+    if (room <= 0) break
+    const chars = codePointsOf(reply)
+    if (chars.length <= room) {
+      kept.push(reply)
+      remaining -= separator + chars.length
+      continue
+    }
+    // Longer than the space left: keep its TAIL (the conclusion is there) and
+    // say how much was cut. The marker counts against the same budget.
+    let keep = Math.max(1, room - 28)
+    let body = `${omittedMark(chars.length - keep)}${chars.slice(chars.length - keep).join('')}`
+    while (codePointsOf(body).length > room && keep > 1) {
+      keep -= Math.max(1, codePointsOf(body).length - room)
+      body = `${omittedMark(chars.length - keep)}${chars.slice(chars.length - keep).join('')}`
+    }
+    kept.push(body)
+    break
+  }
+  return kept.reverse().join(SUMMARY_SEPARATOR)
+}
+
 export async function candidateOf(ctx: LoopDeps['ctx'], sessionId: string): Promise<EvalCandidate> {
   const query = ctx.get('sessionQuery') as { readSession?(id: string): Promise<{ readonly events: readonly unknown[] }> } | undefined
   if (typeof query?.readSession !== 'function') return { summary: '', tools: [], writePaths: [], subagents: 0 }
@@ -241,7 +317,7 @@ export async function candidateOf(ctx: LoopDeps['ctx'], sessionId: string): Prom
     }
   }
   return {
-    summary: assistant.slice(-3).join('\n').slice(0, 4000),
+    summary: assistantSummaryOf(assistant),
     tools: tools.slice(-20),
     writePaths: writePaths.slice(-10),
     subagents,
@@ -261,16 +337,85 @@ function describeProbeSpec(spec: ProbeSpec): string {
   }
 }
 
-/** Total bytes of in-scope diff evidence the evaluator receives. */
-const DIFF_EXCERPT_BUDGET = 12_000
+/**
+ * Probe evidence plus the deterministic output record.
+ *
+ * `EvalProbeEvidence` is the contract the judge's prompt describes; the extra
+ * fields ride along in the same JSON object (`deterministic_evidence.probes`),
+ * so the evaluator can compare two runs of the same probe without a second
+ * field in the payload.
+ */
+interface ProbeEvidenceWithOutput extends EvalProbeEvidence {
+  readonly exitCode?: number
+  readonly durationMs?: number
+  readonly sha256?: string
+  readonly outputBytes?: number
+  readonly outputExcerpt?: string
+}
+
+/** Total bytes of in-scope diff evidence the evaluator receives (contract §4.9 budget). */
+const DIFF_EXCERPT_BUDGET = 4_000
 /** Share of that budget reserved for tracked diffs; untracked files take the rest. */
 const EVIDENCE_TRACKED_SHARE = 0.7
 /** Every included file gets at least this much; otherwise one large file can still vanish. */
-const EVIDENCE_FLOOR = 800
+const EVIDENCE_FLOOR = 600
 /** No single file may take more than this, or one large file becomes the whole excerpt. */
-const EVIDENCE_CAP = 6000
+const EVIDENCE_CAP = 2_400
 /** Gitignored in-scope artifacts (screenshots, logs) get their own, smaller budget. */
-const IGNORED_EXCERPT_BUDGET = 2_400
+const IGNORED_EXCERPT_BUDGET = 1_200
+/** Bytes of the notes excerpt the judge reads (the latest declaration, not the history). */
+const NOTES_EXCERPT_BYTES = 1_200
+/** Bytes of one probe payload the judge reads (its tail carries the verdict). */
+const PROBE_EXCERPT_BUDGET = 600
+/** Longest path label a candidate list may carry; the tail is what identifies it. */
+const CANDIDATE_PATH_LIMIT = 160
+
+/**
+ * A path label short enough to keep the bounded lists bounded.
+ *
+ * Generated-artefact prefixes can be arbitrarily long; the file name at the
+ * tail is what identifies the artefact, so the middle is what goes.
+ */
+function candidatePathOf(path: string): string {
+  if (path.length <= CANDIDATE_PATH_LIMIT) return path
+  const tail = path.slice(-40)
+  return `${path.slice(0, CANDIDATE_PATH_LIMIT - 41)}…${tail}`
+}
+
+/**
+ * Deterministic probe evidence for the evaluator.
+ *
+ * Every probe is described by its spec, its verdict AND the shape of its own
+ * output. `outputExcerpt` carries the first and last bytes of the payload (a
+ * 12 KB test log's `test result:` line is the whole point), while
+ * `outputBytes`/`exitCode`/`durationMs`/`sha256` stay present even when stdout
+ * is empty: an empty `task.evidence` must never be the reason a judge cannot
+ * tell whether the probe ran.
+ */
+export function probeEvidenceOf(
+  probes: readonly ProbeDef[],
+  outcomes: Readonly<Record<string, ProbeOutcome | undefined>>,
+  durations: Readonly<Record<string, number>> = {},
+): ProbeEvidenceWithOutput[] {
+  return probes.map((probe) => {
+    const outcome = outcomes[probe.id]
+    const output = outcome?.output ?? ''
+    const outputExcerpt = output === '' ? '' : probeOutputExcerpt(output, PROBE_EXCERPT_BUDGET)
+    return {
+      id: probe.id,
+      weight: probe.weight,
+      spec: describeProbeSpec(probe.spec).slice(0, 200),
+      result: outcome?.result ?? 'unknown',
+      ...(outcome?.detail === undefined || outcome.detail === '' ? {} : { detail: outcome.detail.slice(0, 300) }),
+      // Raw size BEFORE clipping: a 30 KB transcript must not read as 8 KB.
+      outputBytes: outcome?.outputBytes ?? Buffer.byteLength(output, 'utf8'),
+      ...(outcome?.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
+      ...(Object.hasOwn(durations, probe.id) ? { durationMs: durations[probe.id] } : {}),
+      ...(outcome?.sha256 === undefined ? {} : { sha256: outcome.sha256 }),
+      ...(outputExcerpt === '' ? {} : { outputExcerpt }),
+    }
+  })
+}
 
 /**
  * Assemble the bounded candidate + deterministic evidence the evaluator reads.
@@ -285,22 +430,14 @@ async function buildEvalCandidate(
   guardDir: string,
   task: GuardTask,
   probes: readonly ProbeDef[],
-  outcomes: Readonly<Record<string, { result: ProbeResult; detail: string } | undefined>>,
+  outcomes: Readonly<Record<string, ProbeOutcome | undefined>>,
+  durations: Readonly<Record<string, number>>,
 ): Promise<{
   readonly candidate: EvalCandidate
   readonly imagePaths: readonly string[]
 }> {
   const base = await candidateOf(deps.ctx, deps.agent.id)
-  const probeEvidence: EvalProbeEvidence[] = probes.map((probe) => {
-    const outcome = outcomes[probe.id]
-    return {
-      id: probe.id,
-      weight: probe.weight,
-      spec: describeProbeSpec(probe.spec).slice(0, 200),
-      result: outcome?.result ?? 'unknown',
-      ...(outcome?.detail === undefined || outcome.detail === '' ? {} : { detail: outcome.detail.slice(0, 300) }),
-    }
-  })
+  const probeEvidence = probeEvidenceOf(probes, outcomes, durations)
   const changed = (await taskPaths(deps, state, guardDir, task))
     .filter(path => pathInScope(path, task.scope))
     .sort()
@@ -309,7 +446,10 @@ async function buildEvalCandidate(
   // Git-visible work first, ignored artifacts after it. Sorting both pools
   // together put `tmp/**` ahead of `x9-sim/**` and the 30-entry cap cut every
   // tracked change — the acceptance evidence — off the list the judge reads.
+  // Path labels are clipped so a bounded list cannot spend the payload budget on
+  // a generated artefact's directory prefix (see `candidatePathOf`).
   const listedPaths = mergeCandidatePaths(changed, ignoredRecent.map(file => file.path), 30)
+    .map(candidatePathOf)
   // Untracked files come from git, not from the text excerpt: a binary (a
   // screenshot) has no excerpt and no `git diff --stat` row, so deriving the
   // list from `pieces` erased it from every deterministic surface at once.
@@ -331,7 +471,11 @@ async function buildEvalCandidate(
   const diffExcerpt = [plan.text, ignoredExcerpt].filter(part => part !== '').join('\n\n')
   let notesExcerpt = ''
   try {
-    notesExcerpt = notesExcerptOf(await readFile(deps.store.notesPath(task.id), 'utf8')).text
+    // The declaration sits at the END of notes.md; an over-budget excerpt gives
+    // up its head, never its claim (contract §4.8 / §4.9).
+    notesExcerpt = notesExcerptOf(await readFile(deps.store.notesPath(task.id), 'utf8'), {
+      budget: NOTES_EXCERPT_BYTES,
+    }).text
   } catch { /* notes may be absent */ }
   return {
     candidate: {
@@ -340,7 +484,7 @@ async function buildEvalCandidate(
       changedPaths: listedPaths,
       ...(ignoredRecent.length === 0
         ? {}
-        : { ignoredScopePaths: ignoredRecent.slice(0, 30).map(file => `${file.path} (${file.size} B)`) }),
+        : { ignoredScopePaths: ignoredRecent.slice(0, 30).map(file => `${candidatePathOf(file.path)} (${file.size} B)`) }),
       ...(diffExcerpt === '' ? {} : { diffExcerpt }),
       ...(diffStat === '' ? {} : { diffStat }),
       ...(plan.omitted.length === 0 ? {} : { diffOmitted: plan.omitted }),
@@ -610,6 +754,10 @@ async function completionOffset(
   readonly offset: number
   readonly notesHash: string
   readonly declarationHash: string
+  /** The latest `## 完成声明` section itself, for the bounded claim. */
+  readonly declaration: string | null
+  /** The whole file: the claim stores its byte size, never its content. */
+  readonly notesText: string
 }> {
   try {
     const text = await readFile(store.notesPath(task.id), 'utf8')
@@ -627,13 +775,46 @@ async function completionOffset(
     return {
       declared, notesExtended, offset: text.length,
       notesHash: snapshot.notesHash, declarationHash: snapshot.declarationHash,
+      declaration: snapshot.declaration, notesText: text,
     }
   } catch {
     return {
       declared: false, notesExtended: false, offset: task.lastEvalOffset ?? 0,
-      notesHash: '', declarationHash: '',
+      notesHash: '', declarationHash: '', declaration: null, notesText: '',
     }
   }
+}
+
+/**
+ * Persist the bounded structured claim for the latest declaration.
+ *
+ * A 31 KB `notes.md` is a log, not a claim: the ledger needs the last claim, the
+ * hash that identifies it and the paths/evidence it names, and nothing else. The
+ * claim is derived state — the audit keeps going even when it cannot be written.
+ */
+async function recordClaim(
+  deps: LoopDeps,
+  state: GuardState,
+  task: GuardTask,
+  completion: { readonly declarationHash: string; readonly notesText: string },
+  guardDir: string,
+): Promise<void> {
+  if (completion.declarationHash === '' || completion.notesText === '') return
+  const changed = (await taskPaths(deps, state, guardDir, task))
+    .filter(path => pathInScope(path, task.scope))
+  const pointers = [
+    ...task.probes,
+    ...task.evidence.map(item => item.path.split('/').at(-1) ?? item.path),
+  ]
+  const claim = buildClaimPayload({
+    taskId: task.id,
+    notesText: completion.notesText,
+    changedPaths: changed,
+    evidencePointers: pointers,
+    updatedAt: Date.now(),
+  })
+  if (claim === null) return
+  await deps.store.writeClaim(task.id, claim)
 }
 
 function probeVector(task: GuardTask, results: Readonly<Record<string, ProbeResult>>): Record<string, ProbeResult> {
@@ -718,7 +899,7 @@ async function syncMirror(deps: LoopDeps, state: GuardState, note: string): Prom
   // `updatedAt` moved backwards past a concurrent write and the retry window was
   // already partly spent when it was stored.
   if (meta.mirror.nextRetryAt !== undefined && Date.now() < meta.mirror.nextRetryAt) return
-  const runDir = `docs/guard/${deps.runId}`
+  const runDir = runLabelOf(deps)
   let issueNumber = meta.mirror.issueNumber
   let issueUrl = meta.mirror.issueUrl
   if (issueNumber === undefined) {
@@ -864,6 +1045,19 @@ async function finishTurn(deps: LoopDeps, state: GuardState): Promise<GuardState
   return settled
 }
 
+/** Create an empty checkpoint commit; a failure keeps the historical shape (no tag). */
+function commitEmpty(cwd: string, message: string): Promise<{ readonly created: boolean; readonly sha: string | null }> {
+  return new Promise((resolve) => {
+    execFile('git', ['commit', '--allow-empty', '-q', '-m', message], { cwd }, (error) => {
+      if (error !== null) {
+        resolve({ created: false, sha: null })
+        return
+      }
+      void headCommit(cwd).then((sha) => { resolve({ created: sha !== null, sha }) }, () => { resolve({ created: false, sha: null }) })
+    })
+  })
+}
+
 /** Undo one just-created commit so the ledger and the history cannot disagree. */
 /**
  * Commit the task's scope plus the ledger, tag it, then record the commit.
@@ -880,7 +1074,7 @@ async function finishTask(
   changed: readonly string[],
   allDone: boolean,
 ): Promise<GuardState | null> {
-  const guardDir = `docs/guard/${deps.runId}`
+  const guardDir = guardDirOf(deps)
   // Stage only what is DIRTY right now. `changed` also names work the task (or a
   // subagent) already committed; a path that no longer exists in the worktree or
   // the index makes `git add -A -- <path>` fail with "pathspec did not match",
@@ -888,7 +1082,10 @@ async function finishTask(
   // every single turn.
   const dirtyNow = new Set(await changedPaths(deps.cwd, guardDir))
   const staged = changed.filter(path => dirtyNow.has(path))
-  const paths = [...new Set([...staged, guardDir])]
+  // A ledger inside the checkout travels with the commit; a plugin-data ledger is
+  // outside it and must never be named (an empty pathspec would break `git add`).
+  const ledgerDir = guardDir === '' ? undefined : guardDir
+  const paths = [...new Set(ledgerDir === undefined ? staged : [...staged, ledgerDir])]
   const failCommit = async (message: string, reason: string): Promise<GuardState | null> => {
     await resetPaths(deps.cwd, paths)
     return await persist(deps, rollbackState, [
@@ -914,9 +1111,15 @@ async function finishTask(
   if (task.checkpointRef !== undefined && await hasRef(deps.cwd, task.checkpointRef)) {
     return await failCommit(`checkpoint ${task.checkpointRef} already exists`, 'checkpoint tag already exists')
   }
+  const message = `guard(${deps.runId}): ${task.id} DONE`
   let committed: { readonly created: boolean; readonly sha: string | null }
   try {
-    committed = await commitPaths(deps.cwd, paths, `guard(${deps.runId}): ${task.id} DONE`)
+    committed = await commitPaths(deps.cwd, paths, message)
+    // The ledger used to guarantee a commit on every completion, and a DONE row
+    // without a checkpoint could not be rolled back. With the ledger outside the
+    // repository a task that only changed already-committed files would leave no
+    // ref at all, so the checkpoint is anchored on an explicit empty commit.
+    if (!committed.created) committed = await commitEmpty(deps.cwd, message)
   } catch (error) {
     return await failCommit(error instanceof Error ? error.message : 'commit failed', 'commit failed')
   }
@@ -978,7 +1181,7 @@ async function maybeMilestoneReview(deps: LoopDeps, state: GuardState): Promise<
   // ranks by its LAST occurrence and every task appears exactly once, so the batch
   // can neither review the same task twice nor drop a genuinely completed one.
   const batch = orderedByCompletion(state, doneTasks).slice(-every)
-  const review = await reviewMilestone(deps.ctx, deps.agent, state, batch, round, deps.store)
+  const review = await reviewMilestone(deps.ctx, deps.agent, state, batch, round, deps.store, { cwd: deps.cwd })
   if (review !== null) {
     for (const fallback of review.fallbacks ?? []) {
       await deps.store.appendEvents([{
@@ -1390,7 +1593,16 @@ export async function resumeBlockedRun(
   return { ok: true, state: next }
 }
 
-/** Write the BLOCKED row plus its patch evidence; caller decides what happens to the goal. */
+/**
+ * Write the BLOCKED row; the caller decides what happens to the goal.
+ *
+ * No patch is captured. Blocking never touches the working tree — the dirty
+ * files the task produced are still on disk exactly as they were — so a
+ * `blocked-*.patch` only duplicated work nobody had deleted, and a run with
+ * dozens of blocked turns filled the repository with them. A backup exists for
+ * the one operation that really discards work, a human rollback
+ * (`captureRollbackBackup`), and it is written to plugin data.
+ */
 async function blockTask(
   deps: LoopDeps,
   state: GuardState,
@@ -1400,23 +1612,11 @@ async function blockTask(
   events: GuardEvent[],
   attempts?: readonly Attempt[],
 ): Promise<GuardState | null> {
-  const guardDir = `docs/guard/${deps.runId}`
-  // Exclude unchanged pre-existing dirty files from the blocked patch: a dirty
-  // repo with thousands of untracked build-cache files must not be swept into
-  // `git add -N` / `git diff` whenever a task blocks.
-  const dirtyForPatch = await excludeBaseline(deps.cwd, state, task, await changedPaths(deps.cwd, guardDir))
-  const captured = await captureBlockedPatch(
-    deps.cwd, deps.store, task.id, dirtyForPatch, nextAttemptIndex(task),
-  )
-  const evidence = captured === null
-    ? task.evidence
-    : [...task.evidence, { id: `patch-${Date.now()}`, kind: 'patch' as const, path: captured.path.slice(deps.store.root.length + 1), at: Date.now() }]
   const blocked: GuardState = {
     ...state,
     tasks: updateTask(state, task.id, {
       status: 'BLOCKED',
       ...(attempts === undefined ? {} : { attempts }),
-      evidence,
       blocked: blockedTask(reason, next),
       idleStreak: undefined,
     }),
@@ -1436,7 +1636,7 @@ async function blockTask(
 export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: readonly string[] = []): Promise<GuardState | null> {
   const initial = await deps.store.readState()
   if (initial === null || initial.status !== 'active') return initial
-  const guardDir = `docs/guard/${deps.runId}`
+  const guardDir = guardDirOf(deps)
   const task = taskId === undefined
     ? currentTask(initial)
     : initial.tasks.find(item => item.id === taskId)
@@ -1475,8 +1675,16 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   const probeFile = await deps.store.readProbeFile(task.id)
   const probes = probeFile?.probes ?? []
   const light = probes.filter(probe => probe.enabled && probe.weight === 'light')
-  const lightOutcomes = await runProbes(deps.cwd, light)
-  const outcomes: Record<string, { result: ProbeResult; detail: string } | undefined> = { ...lightOutcomes }
+  // Measured per probe, not per batch: `durationMs` is what tells a judge that
+  // a silent probe actually ran. Same sequential order `runProbes` used.
+  const probeDurations: Record<string, number> = {}
+  const lightOutcomes: Record<string, ProbeOutcome> = {}
+  for (const probe of light) {
+    const startedAt = Date.now()
+    lightOutcomes[probe.id] = await runProbe(deps.cwd, probe)
+    probeDurations[probe.id] = Date.now() - startedAt
+  }
+  const outcomes: Record<string, ProbeOutcome | undefined> = { ...lightOutcomes }
   // A sibling audited in this same turn shares the worktree; its scope must not
   // be handed to this task by an auto-approved request.
   const siblingScopesForScope = state.tasks
@@ -1498,6 +1706,10 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   }
 
   const completion = await completionOffset(deps.store, task)
+  // Derived state, written before the (possibly model-backed) evaluation so a
+  // judge outage can never make the claim disappear. A failure here must not
+  // fail the audit: the ledger remains the only source of truth.
+  await recordClaim(deps, state, task, completion, guardDir).catch(() => undefined)
   // After an `insufficient` or `fail` evaluation, adding evidence directly to
   // `notes.md` (without repeating "## 完成声明" or touching code) is a real
   // retry and should re-evaluate instead of idling on probes alone.
@@ -1518,7 +1730,9 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     : (lightAllPass || completion.declared || notesRetried)
   if (runHeavy) {
     for (const probe of probes.filter(item => item.enabled && item.weight === 'heavy')) {
+      const startedAt = Date.now()
       const heavy = await runProbe(deps.cwd, probe)
+      probeDurations[probe.id] = Date.now() - startedAt
       outcomes[probe.id] = heavy
       events.push({
         type: 'probe.run', at, taskId: task.id, probeId: probe.id, weight: 'heavy', result: heavy.result,
@@ -1645,7 +1859,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     }
     const shouldEvaluate = scopeHash !== task.lastEvalScopeHash || completion.declared || notesRetried
     if (shouldEvaluate) {
-      const { candidate, imagePaths } = await buildEvalCandidate(deps, state, guardDir, liveTask, probes, outcomes)
+      const { candidate, imagePaths } = await buildEvalCandidate(deps, state, guardDir, liveTask, probes, outcomes, probeDurations)
       // Visual evidence is observation only: the witness never decides anything.
       // It only runs when this task actually claims visual acceptance or touched
       // a screenshot — a run-level toggle must not turn a pure refactor into a
@@ -1867,7 +2081,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     const idleStreak = (task.idleStreak ?? 0) + 1
     if (idleStreak >= IDLE_STALL_LIMIT) {
       const reason = `探针已通过，但连续 ${idleStreak} 轮无代码改动且未新增「## 完成声明」`
-      const next = `审查产物后在 docs/guard/${deps.runId}/tasks/${task.id}/notes.md 追加「## 完成声明」（该文件是督导允许主会话写入的例外），然后继续运行`
+      const next = `审查产物后在 ${runLabelOf(deps)}/tasks/${task.id}/notes.md 追加「## 完成声明」（该文件是督导允许主会话写入的例外），然后继续运行`
       return await blockTask(deps, state, liveTask, reason, next, events)
     }
     const stalled: GuardState = {

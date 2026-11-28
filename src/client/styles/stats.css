@@ -76,3 +76,23 @@
 .redline-guard-select:disabled { opacity: 0.5; cursor: default; }
 /* The apply button sits next to the two selects: same height, not the dialog's 35px. */
 .redline-guard-switch .redline-confirm-btn { min-height: 29px; font-size: 11px; padding: 0 12px; border-radius: 7px; }
+
+/* ── U18 · 旁路护航动态与「为什么停了」── 全部用别名令牌（深浅色一致）。 */
+.redline-guard-trajectory { border-top: 1px dashed var(--dsw-alias-border-l1); padding-top: 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.redline-guard-trajectory-summary { cursor: pointer; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.redline-guard-trajectory-list { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0; padding: 0; list-style: none; }
+.redline-guard-trajectory-item { padding: 5px 7px; border-radius: 6px; background: var(--dsw-alias-bg-layer-2); overflow-wrap: anywhere; }
+.redline-guard-trajectory-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.redline-guard-trajectory-kind { font-weight: 600; color: var(--dsw-alias-label-primary); }
+.redline-guard-trajectory-status { font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); }
+.redline-guard-trajectory-text { margin-top: 2px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-guard-trajectory-empty { margin-top: 6px; line-height: 1.55; }
+.redline-guard-block { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-left: 3px solid var(--dsw-alias-state-warn-primary); border-radius: 7px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent); font-size: 11px; line-height: 1.6; }
+.redline-guard-block-copy { flex: 1 1 200px; min-width: 0; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+.redline-guard-block-suggestion { flex: 1 1 100%; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-guard-block-readonly { flex: 1 1 100%; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+@media (max-width: 420px) {
+  .redline-guard-block { flex-direction: column; align-items: stretch; }
+  .redline-guard-block-copy { flex: 1 1 auto; }
+}
+

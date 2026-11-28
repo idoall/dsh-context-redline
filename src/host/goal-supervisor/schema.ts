@@ -1,13 +1,17 @@
 /**
  * The on-disk contract for a Goal Supervisor run.
  *
- * One run owns `docs/guard/<run-id>/`; `tasks.json` is the machine source of
- * truth, `state.jsonl` is append-only audit, `run.json` is the mount/mirror
- * metadata, and `TASKS.md` is a pure rendering of `tasks.json` for humans.
+ * One run owns one directory (`<dshHome>/dsh-context-redline/runs/<run-id>/`,
+ * `<cwd>/.guard/runs/<run-id>/` or the historical `docs/guard/<run-id>/` — see
+ * `run-location.ts`); `tasks.json` is the machine source of truth, `state.jsonl`
+ * is append-only audit, `run.json` is the mount/mirror metadata, and `TASKS.md`
+ * is a pure rendering of `tasks.json` for humans.
  *
  * Everything is `version: 1`; a future shape change must go through a
  * migration function instead of silently reinterpreting old files.
  */
+
+import type { GuardTier } from '../../shared/redline-guard-tier'
 
 export const GUARD_SCHEMA_VERSION = 1 as const
 
@@ -51,7 +55,7 @@ export interface Attempt {
 export interface EvidenceRef {
   readonly id: string
   readonly kind: 'probe' | 'command' | 'patch' | 'commit' | 'review'
-  /** Relative to `docs/guard/<run-id>/`. */
+  /** Relative to the run root (see `run-location.ts`). */
   readonly path: string
   readonly sha256?: string
   readonly exitCode?: number
@@ -290,11 +294,43 @@ export function orderedByCompletion(
     .map(entry => entry.task)
 }
 
+/**
+ * Where a run's machine ledger actually lives.
+ *
+ * `plugin-data` is the default for a new run that has a harness home: the
+ * ledger sits under `<dshHome>/dsh-context-redline/runs/<runId>/`, entirely
+ * outside the user's repository. `workspace-ignored` keeps it inside the
+ * workspace but under `.guard/runs/`, which is added to `.git/info/exclude`.
+ * `legacy-docs` is the historical `<cwd>/docs/guard/<runId>` layout, kept
+ * readable forever because a ledger written by an older build has no marker at
+ * all and must keep working.
+ */
+export type StorageMode = 'plugin-data' | 'workspace-ignored' | 'legacy-docs'
+
 /** `run.json`: mount and mirror metadata, not task state. */
 export interface RunMeta {
   readonly version: typeof GUARD_SCHEMA_VERSION
   readonly runId: string
   readonly sessionId?: string
+  /**
+   * Where this run's ledger was written. Absent on a legacy ledger, which is
+   * exactly what makes `storageModeOf()` treat it as `legacy-docs`.
+   */
+  readonly storageMode?: StorageMode
+  /**
+   * The checkout this run works in. Plugin data is shared by every workspace,
+   * so the run id alone could otherwise adopt (or overwrite) a same-named run
+   * from a DIFFERENT project. Absent on a legacy ledger.
+   */
+  readonly workspace?: string
+  /**
+   * 这一轮运行是按哪一档护栏准备的（`docs/21` §4.1）。
+   *
+   * `guard.prepare` 是 L2（`supervised`）的唯一入口，所以新台账由 `prepareGuardRun`
+   * 写入；旧台账没有这个字段，**它就是未分级**：不能按台账形状倒推成 L0/L2，
+   * 否则一次“没记录”会被界面说成“已开启全托管”。
+   */
+  readonly guardTier?: GuardTier
   /** Reserved for the optional epoch fallback; starts at 1. */
   readonly epoch: number
   readonly goalHash: string
@@ -417,3 +453,48 @@ export type GuardEvent =
     readonly skipped?: readonly string[]
   }
   | { readonly type: 'mirror.synced' | 'mirror.skipped' | 'mirror.failed'; readonly at: number; readonly reason?: string }
+  // ── Side-Eval bypass trace (U13) ─────────────────────────────────────────
+  //
+  // The three shapes `side-eval.ts` emits, appended under the run's store lock
+  // through the controller's `onEvent` sink. Fields stay plain, serializable
+  // primitives (a `side_eval` line must never carry a live object), and the
+  // string-valued status/confidence/alignment are re-validated by the
+  // controller before it records anything. `trigger` names the contract
+  // trigger (`steps` / `subagent-completed` / `drift` / `manual`).
+  | {
+    readonly type: 'side_eval.done'
+    readonly at: number
+    readonly trigger: string
+    readonly step: number
+    readonly turn: number
+    readonly status: string
+    readonly confidence: string
+    readonly alignment: string
+    readonly finding: string
+    readonly model: string
+    readonly latencyMs: number
+    readonly delivered: boolean
+  }
+  | {
+    readonly type: 'side_eval.nudge'
+    readonly at: number
+    readonly trigger: string
+    readonly step: number
+    readonly turn: number
+    readonly status: string
+    readonly confidence: string
+    readonly finding: string
+    readonly nudge: string
+  }
+  | {
+    readonly type: 'side_eval.skipped'
+    readonly at: number
+    readonly trigger: string
+    readonly step: number
+    readonly turn: number
+    readonly reason: string
+    readonly failure?: string
+    readonly latencyMs: number
+    readonly code?: string
+    readonly model?: string
+  }

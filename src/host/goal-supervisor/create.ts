@@ -13,8 +13,9 @@
  */
 
 import { access, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { carrierContentFingerprint } from '../../shared/redline-carrier'
+import { parseGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
 import { splitTaskRow } from '../../shared/redline-supervisor'
 import { GUARD_SCHEMA_VERSION } from './schema'
 import type {
@@ -29,10 +30,16 @@ import type {
   VisualEvidenceConfig,
 } from './schema'
 import { buildRunId, SAFE_RUN_ID, sanitizeRefSegment } from './run-id'
+import {
+  guardDirRelOf, isStorageMode, locateRunRoot, pluginDataRunsRoot, readRunMetaAt, runDirLabel, runRootFor,
+  WORKSPACE_IGNORED_EXCLUDE,
+} from './run-location'
+import type { StorageMode } from './run-location'
 import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, hasGit, headCommit, normalizeScopePath } from './git'
 import { isBroadScopePath, isSafeScopePath } from './scope'
 import { shellishProbeArg } from './probes'
 import { notesSnapshot } from './evidence'
+import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { GuardStore } from './store'
 
 export interface PrepareRunInput {
@@ -52,6 +59,16 @@ export interface PrepareRunInput {
   readonly smokeCommand?: { readonly cmd: string; readonly args: readonly string[]; readonly timeoutMs?: number }
   /** Optional explicit run id (used when the dialog retries step two). */
   readonly runId?: string
+  /**
+   * The harness home from `dshHomePath()`. Its presence is what makes a new run
+   * plugin-owned (`plugin-data`) instead of writing into the workspace.
+   */
+  readonly dshHome?: string
+  /**
+   * Force a layout. `plugin-data` needs {@link dshHome}; omitting both keeps the
+   * historical `docs/guard` layout so an old composition keeps working.
+   */
+  readonly storageMode?: StorageMode
   /** Work in an isolated worktree on its own branch when the workspace is a repo; no extra DSH workspace is created. */
   readonly worktree?: boolean
   /** Optional dedicated evaluator model route; defaults to the session's main model. */
@@ -64,6 +81,12 @@ export interface PrepareRunInput {
   readonly executorFallback?: ModelRoute
   /** Observation-only visual witness configuration. */
   readonly visual?: VisualEvidenceConfig
+  /**
+   * 护栏档位，写进 `run.json`。这个入口只建 L2 全托管运行，所以缺省就是
+   * `supervised`；显式给值时必须合法——非法值不静默降级成 `none`（那正好是这次
+   * 升级要消灭的失败模式）。
+   */
+  readonly guardTier?: GuardTier
 }
 
 /** Canonical hash over the frozen goal card and task table. */
@@ -86,6 +109,10 @@ export function guardHashOf(seed: {
 export interface PreparedRun {
   readonly runId: string
   readonly root: string
+  /** Where the ledger lives; the mount and the audit read this instead of guessing. */
+  readonly storageMode: StorageMode
+  /** Path label the model may be shown (`docs/guard/<id>`, `.guard/runs/<id>` or absolute). */
+  readonly label: string
   readonly files: readonly string[]
   /** Set when the run works in its own `<cwd>/.guard/worktrees/<run-id>` checkout. */
   readonly worktreePath?: string
@@ -272,8 +299,36 @@ async function existingRunIds(root: string): Promise<Set<string>> {
   }
 }
 
+/**
+ * One prepare at a time per workspace.
+ *
+ * Two dialog retries that resolve to the same run id (a double click, or the
+ * second step racing its own retry) must not interleave their ledger writes and
+ * leave half of one card on disk.
+ */
+const PREPARE_TAIL = new Map<string, Promise<void>>()
+
+async function withPrepareLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = PREPARE_TAIL.get(key) ?? Promise.resolve()
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const chained = previous.then(() => gate)
+  PREPARE_TAIL.set(key, chained)
+  await previous
+  try {
+    return await task()
+  } finally {
+    release()
+    if (PREPARE_TAIL.get(key) === chained) PREPARE_TAIL.delete(key)
+  }
+}
+
 /** Prepare the run directory. Throws a plain Error with a user-readable message. */
 export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Promise<PreparedRun> {
+  return await withPrepareLock(cwd, async () => await prepareGuardRunLocked(cwd, input))
+}
+
+async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promise<PreparedRun> {
   const goal = input.goal.trim()
   const acceptance = input.acceptance.trim()
   const discipline = input.discipline.trim()
@@ -326,12 +381,32 @@ export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Prom
     }
   }
 
-  const guardRoot = join(cwd, 'docs', 'guard')
+  // Where this ledger belongs. A caller that received a harness home gets the
+  // plugin-owned layout by default; without one (a pure unit test, or a
+  // composition that predates `dshHomePath`) the historical `docs/guard` layout
+  // is kept, which is also the only place an existing old ledger can be.
+  const requestedHome = input.dshHome === undefined || input.dshHome.trim() === ''
+    ? null
+    : input.dshHome.trim()
+  // The harness home is the PARENT of our data directory. A caller that handed us
+  // `…/dsh-context-redline` itself would silently create a nested copy, so the
+  // only accepted spelling is asserted here, against the single name constant
+  // (`docs/02` §6, namespace-contract face 7).
+  if (requestedHome !== null && basename(requestedHome) === REDLINE_DATA_DIR_NAME) {
+    throw new Error('dshHome must be the harness home, not the plugin data directory')
+  }
+  const requestedMode: StorageMode = input.storageMode ?? (requestedHome === null ? 'legacy-docs' : 'plugin-data')
+  if (!isStorageMode(requestedMode)) throw new Error('storage mode is invalid')
+  if (requestedMode === 'plugin-data' && requestedHome === null) {
+    throw new Error('storing a run in plugin data needs the harness home')
+  }
   const gitRepo = await hasGit(cwd)
-  // Include existing `guard/*` branches (and any `.guard/worktrees` dirs) so
-  // auto-minted run ids never collide with a branch or worktree already in git.
+  // Include existing `guard/*` branches (and any run/worktree dirs) so
+  // auto-minted run ids never collide with a branch or a ledger already on disk.
   const taken = new Set([
-    ...await existingRunIds(guardRoot),
+    ...await existingRunIds(join(cwd, 'docs', 'guard')),
+    ...await existingRunIds(join(cwd, '.guard', 'runs')),
+    ...(requestedHome === null ? [] : await existingRunIds(pluginDataRunsRoot(requestedHome))),
     ...await existingRunIds(join(cwd, '.guard', 'worktrees')),
     ...(gitRepo ? await existingGuardBranches(cwd) : []),
   ])
@@ -374,17 +449,27 @@ export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Prom
   // Check both checkout roots BEFORE touching git or creating any directory:
   // one run id may live in at most one checkout mode, and a running/completed
   // run must never be overwritten or forked into a second ledger.
-  const sourceExisting = await new GuardStore(join(cwd, 'docs', 'guard', runId)).readMeta()
-  const worktreeExisting = await new GuardStore(join(worktreeDir, 'docs', 'guard', runId)).readMeta()
+  //
+  // A ledger that already exists keeps ITS OWN layout: re-preparing the same run
+  // id must never leave an old `docs/guard` copy behind while starting a second
+  // plugin-data one.
+  const sourceLocation = await locateRunRoot({ cwd, runId, home: requestedHome, workspace: cwd })
+  // Probed even when this call does NOT want a worktree: a ledger left in one is
+  // what refuses the opposite mode, so dual ledgers can never form.
+  const worktreeLocation = await locateRunRoot({ cwd: worktreeDir, runId, home: requestedHome, workspace: worktreeDir })
+  const sourceExisting = sourceLocation === null ? null : await new GuardStore(sourceLocation.root).readMeta()
+  const worktreeExisting = worktreeLocation === null ? null : await new GuardStore(worktreeLocation.root).readMeta()
   for (const meta of [sourceExisting, worktreeExisting]) {
     if (meta !== null && (meta.phase === 'running' || meta.phase === 'completed' || meta.sessionId !== undefined)) {
       throw new Error('run already exists')
     }
   }
-  if (wantWorktree && sourceExisting !== null) {
+  // A plugin-data ledger is deliberately outside both checkouts, so it is never
+  // a "main workspace" or "worktree" conflict; only an in-workspace copy is.
+  if (wantWorktree && sourceLocation !== null && sourceLocation.mode !== 'plugin-data') {
     throw new Error('run already exists in the main workspace')
   }
-  if (!wantWorktree && worktreeExisting !== null) {
+  if (!wantWorktree && worktreeLocation !== null && worktreeLocation.mode !== 'plugin-data') {
     throw new Error('run already exists in a worktree')
   }
 
@@ -402,11 +487,24 @@ export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Prom
       await createRunWorktree(cwd, worktreePath, `guard/${runId}`)
     }
   }
-  // Runs work in the worktree when they have one; the ledger keeps its
-  // `docs/guard/<run-id>/` layout relative to whatever directory the runs
-  // actually operate in.
+  // Runs work in the worktree when they have one. The ledger itself lives
+  // wherever its storage mode says: plugin data, `.guard/runs` of the checkout
+  // the run operates in, or the historical `docs/guard` layout there.
   const runCwd = worktreePath ?? cwd
-  const root = join(runCwd, 'docs', 'guard', runId)
+  const mode: StorageMode = sourceLocation?.mode ?? worktreeLocation?.mode ?? requestedMode
+  const { root } = runRootFor({ cwd: runCwd, runId, mode, home: requestedHome })
+  // Plugin data is shared by every workspace, so the same id can already belong
+  // to ANOTHER project. Refuse instead of overwriting its ledger.
+  const rootTaken = await readRunMetaAt(root)
+  if (rootTaken !== null && sourceLocation?.root !== root && worktreeLocation?.root !== root
+    && typeof rootTaken.workspace === 'string' && rootTaken.workspace !== '' && rootTaken.workspace !== runCwd) {
+    throw new Error('run already exists for another workspace')
+  }
+  if (mode === 'workspace-ignored' && await hasGit(runCwd)) {
+    // Local-only ignore, never a tracked .gitignore: the workspace copy must be
+    // invisible to `git status` from the first byte on disk.
+    await excludeRunWorktreeRoot(runCwd, WORKSPACE_IGNORED_EXCLUDE)
+  }
   await mkdir(root, { recursive: true })
   const store = new GuardStore(root)
   const existing = wantWorktree ? worktreeExisting : sourceExisting
@@ -415,7 +513,9 @@ export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Prom
   // One baseline for the whole run, taken before any task touches the tree: a
   // file that was already dirty when the run started must never be blamed on a
   // task, and the model's own first-turn writes must never enter the baseline.
-  const baselineDirty = await dirtyHashes(runCwd, `docs/guard/${runId}`)
+  // The ledger's own churn never counts as the task's work; with a plugin-data
+  // ledger there is nothing inside the checkout to exclude at all.
+  const baselineDirty = await dirtyHashes(runCwd, guardDirRelOf(mode, runId))
   const baselineEntries = Object.keys(baselineDirty).length
   // Keep small baselines mirrored onto each task for backwards compatibility
   // with legacy readers; store large baselines only once on `state.baselineDirty`
@@ -475,9 +575,19 @@ export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Prom
   const created: GuardEvent = { type: 'run.created', at: now, runId, goalHash: state.goalHash }
   await store.update(state, [created])
 
+  // 重新证明一次，而不是信类型标注：RPC 的调用参数在运行期仍是 unknown，
+  // 一个非法的档位必须让建台失败，不能悄悄落成 L0。
+  const parsedTier = parseGuardTier(input.guardTier ?? 'supervised')
+  if (!parsedTier.ok) throw new TypeError(parsedTier.message)
   const meta: RunMeta = {
     version: GUARD_SCHEMA_VERSION,
     runId,
+    guardTier: parsedTier.tier,
+    storageMode: mode,
+    // Only the globally shared layout needs an owner: a docs/guard or
+    // .guard/runs ledger already sits inside the one checkout that may read it,
+    // and recording an owner there would break relocating it into a worktree.
+    ...(mode === 'plugin-data' ? { workspace: runCwd } : {}),
     epoch: (existing?.epoch ?? 0) + 1,
     goalHash: state.goalHash,
     phase: 'ready',
@@ -514,7 +624,14 @@ export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Prom
   await writeFileSafe(join(root, 'logs', '.gitignore'), '*\n!.gitignore\n')
   files.push('logs/.gitignore')
 
-  return { runId, root, files, ...(worktreePath === undefined ? {} : { worktreePath }) }
+  return {
+    runId,
+    root,
+    storageMode: mode,
+    label: runDirLabel(mode, root, runId),
+    files,
+    ...(worktreePath === undefined ? {} : { worktreePath }),
+  }
 }
 
 /**
@@ -553,14 +670,27 @@ export function checkpointRefOf(runId: string, taskId: string): string {
  * tell an armed run from one whose first task never arrived.
  */
 /**
+ * The store of an existing run, whichever layout holds it.
+ *
+ * Callers outside this module (the channel) write to a run they already mounted,
+ * but they hold no root: resolving it here keeps a plugin-data run writable
+ * after a restart. A missing ledger keeps the historical path, so the caller's
+ * own read/write still answers "missing" exactly as before.
+ */
+async function runStoreFor(cwd: string, runId: string, home?: string | null): Promise<GuardStore> {
+  const located = await locateRunRoot({ cwd, runId, home, workspace: cwd })
+  return new GuardStore(located?.root ?? join(cwd, 'docs', 'guard', runId))
+}
+
+/**
  * Record the route the anchored session actually runs on.
  *
  * The human's chosen execution model belongs to the session (DSH owns it); the
  * ledger keeps a copy so a later switch is visible and auditable. `executor` is
  * the frozen choice from the dialog, `activeExecutor` the route in force now.
  */
-export async function recordActiveExecutor(cwd: string, runId: string, route: ModelRoute): Promise<void> {
-  const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+export async function recordActiveExecutor(cwd: string, runId: string, route: ModelRoute, home?: string | null): Promise<void> {
+  const store = await runStoreFor(cwd, runId, home)
   // Under the store lock: a first turn racing the cold-start read must not erase
   // whatever the other writer just recorded.
   await store.mutate(current => (
@@ -572,8 +702,8 @@ export async function recordActiveExecutor(cwd: string, runId: string, route: Mo
   ))
 }
 
-export async function markFirstMessageDelivered(cwd: string, runId: string): Promise<void> {
-  const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+export async function markFirstMessageDelivered(cwd: string, runId: string, home?: string | null): Promise<void> {
+  const store = await runStoreFor(cwd, runId, home)
   // Mutate the LATEST meta under the store lock: this call races the first turn's
   // `syncMirror`, and a blind write from a stale snapshot erased the mirror
   // identity (or this very marker) depending on who finished last.
@@ -588,8 +718,9 @@ export async function markSetupFailed(
   runId: string,
   step: 'goal' | 'anchors' | 'guard' | 'firstMessage',
   message: string,
+  home?: string | null,
 ): Promise<void> {
-  const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+  const store = await runStoreFor(cwd, runId, home)
   const updated = await store.updateMeta(meta => ({
     ...meta,
     phase: 'setup-failed',

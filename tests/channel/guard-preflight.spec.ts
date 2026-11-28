@@ -1,0 +1,971 @@
+// U16 · `guard.preflight` (read-only pre-flight) + `guardTier` migration + the
+// channel's plugin-data wiring.
+//
+// What this file pins, and why each assertion is worth a test:
+//   - the preflight op answers a structured green/yellow/red/gray list in ONE
+//     read-only call: a missing probe command, a slow/failed judge route, a
+//     misspelled scope path and a contradictory rule card all have to be visible
+//     BEFORE the human confirms, not on the first failed turn;
+//   - the call has ZERO side effects: no file, no session, no ledger, and five
+//     concurrent calls answer the same thing;
+//   - an illegal parameter is a structured REDLINE_ERROR, never a thrown
+//     exception and never a silent downgrade;
+//   - `guardTier` is frozen into the carrier ledger and reaches the session
+//     request, `none` keeps the L0 session rule-free, and an old ledger without
+//     the field keeps the historical behaviour;
+//   - a plugin-data run is usable through the WHOLE channel chain (prepare /
+//     supervisor / switch / rollback / continue) and an old `docs/guard` ledger
+//     stays usable next to a custom harness home.
+
+import assert from 'node:assert/strict'
+import {
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, test, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { apply, inject, name } from '../../src/host/index'
+import { REDLINE_ERROR } from '../../src/shared/redline-errors'
+import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
+import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
+import {
+  RUNTIME_ANCHOR_NAME,
+  authorizeCarrier,
+  carrierConfigFingerprint,
+  carrierContentFingerprint,
+  carrierFileName,
+  createCarrierPreview,
+  type CarrierConfirmedConfig,
+  type CarrierOperation,
+} from '../../src/shared/redline-carrier'
+import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import { findRunForSession } from '../../src/host/goal-supervisor/attach'
+import { requestOf } from '../../src/host/redline-carrier-recovery'
+import type { PreflightCheck, PreflightReport } from '../../src/host/redline-channel'
+
+type RouteFetch = (request: Request) => Promise<Response>
+interface CapturedRoute { readonly path: string, readonly methods: readonly string[], fetch: RouteFetch }
+
+interface SurfaceEvent { readonly seq: number, readonly type: string, readonly data: Record<string, unknown> }
+
+interface CarrierAgent {
+  readonly id: string
+  readonly session: { readonly id: string }
+  readonly options: Record<string, unknown>
+  readonly ctx: { readonly preset: string }
+  readonly inbox: { readonly nextTurn: unknown[], readonly nextStep: unknown[] }
+  followup(message: unknown): void
+}
+
+const plugin = { name, inject, apply } as never
+const homes: string[] = []
+const workspaces: string[] = []
+
+afterEach(() => {
+  vi.useRealTimers()
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true })
+  for (const dir of workspaces.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+const ORIGINAL_USER = '用户原话：保留完整上下文。'
+const ORIGINAL_ASSISTANT = '助手原话：逐字执行并报告结果。'
+const RUNTIME_ANCHOR = '保持用户意图优先级；所有修改必须做过有头 UAT。'
+
+function sourceEvents(): SurfaceEvent[] {
+  return [
+    { seq: 11, type: 'user/message', data: { content: [{ type: 'text', text: ORIGINAL_USER }] } },
+    { seq: 12, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
+  ]
+}
+
+/** One chunk stream that answers a minimal JSON ping. */
+function jsonPing(text = '{"ok":true}'): AsyncIterable<unknown> {
+  return (async function* () {
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+}
+
+interface BootOptions {
+  readonly cwd?: string
+  readonly home?: string
+  /** The judge-route stream used by the preflight ping. */
+  readonly stream?: (route: { readonly provider: string, readonly model: string }) => AsyncIterable<unknown>
+  readonly turnOpen?: boolean
+}
+
+interface Ops {
+  readonly ctx: Context
+  readonly cwd: string
+  readonly home: string
+  readonly sessionId: string
+  readonly runtimeContexts: Record<string, unknown>[]
+  readonly runtimeSections: Record<string, unknown>[]
+  readonly creates: Record<string, unknown>[]
+  readonly followups: unknown[]
+  readonly flushes: unknown[]
+  readonly goals: { create: number, resume: number, edit: number, block: number, complete: number }
+  setTurnOpen(open: boolean): void
+  call(body: Record<string, unknown>): Promise<Record<string, unknown>>
+}
+
+/** Boot the real plugin entry over a real session plus the minimal host faces. */
+async function boot(options: BootOptions = {}): Promise<Ops> {
+  const home = options.home ?? mkdtempSync(join(tmpdir(), 'preflight-home-'))
+  if (options.home === undefined) homes.push(home)
+  const cwd = options.cwd ?? mkdtempSync(join(tmpdir(), 'preflight-ws-'))
+  if (options.cwd === undefined) workspaces.push(cwd)
+  const turn = { open: options.turnOpen === true }
+  const stream = options.stream ?? (() => jsonPing())
+
+  const routes: CapturedRoute[] = []
+  const runtimeContexts: Record<string, unknown>[] = []
+  const runtimeSections: Record<string, unknown>[] = []
+  const creates: Record<string, unknown>[] = []
+  const followups: unknown[] = []
+  const flushes: unknown[] = []
+  const goals = { create: 0, resume: 0, edit: 0, block: 0, complete: 0 }
+  const carrierAgents = new Map<string, CarrierAgent>()
+  const carrierLogs = new Map<string, unknown[]>()
+  const surface = sourceEvents()
+  const capturedThroughSeq = 12
+
+  const ctx = new Context()
+  ctx.provide('connection', {
+    fetch: { register(route: CapturedRoute) { routes.push(route); return () => {} } },
+  })
+  ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(SessionProjectionRegistry)
+  const session = ctx.sessions.create(undefined, { meta: { cwd } })
+  const sessionId = session.id as unknown as string
+
+  const notFound = (): Error => Object.assign(new Error('missing'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+  ctx.provide('sessionQuery', {
+    async listEvents(id: string) {
+      if (id !== sessionId && !carrierAgents.has(id)) throw notFound()
+      return turn.open ? [{ type: 'turn/start' }] : [{ type: 'turn/start' }, { type: 'turn/end' }]
+    },
+    async readSurface(id: string) {
+      return { session: { id }, inheritedEventCount: 0, capturedThroughSeq, events: structuredClone(surface) }
+    },
+    async readSession(id: string) {
+      const events = carrierLogs.get(id)
+      if (events === undefined) throw notFound()
+      return { session: { id }, events: structuredClone(events) }
+    },
+  })
+  ctx.provide('llm', {
+    listProviders() { return [{ id: 'provider-a', name: 'A' }] },
+    async listModels(provider: string) { return [{ provider, id: 'model-a', name: 'A' }] },
+    async resolveModelInfo(provider: string, model: string) {
+      if (provider === 'missing-provider') throw new Error(`model not found: ${provider}/${model}`)
+      return {
+        provider,
+        model,
+        reasoning: {
+          efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }],
+          defaultEffort: 'low',
+        },
+        inputModalities: ['text', 'image'],
+      }
+    },
+    async prepareCall(config: Record<string, unknown>) {
+      const provider = String(config.provider ?? '')
+      const model = String(config.model ?? '')
+      return {
+        config: { ...config, temperature: 0 },
+        stream: () => stream({ provider, model }),
+      }
+    },
+  })
+  ctx.provide('agentPresets', {
+    async resolve(preset: string) { return { id: preset } },
+    async mount(_agentCtx: unknown, preset: string) { return { id: preset } },
+    presetForSession() { return 'preset-a' },
+    composedPreset(agentCtx: unknown) { return (agentCtx as { preset?: string }).preset },
+  })
+  ctx.provide('workspaceRegistry', {
+    async resolveByPath(path: string) { return { id: 'ws-1', path } },
+    get(id: string) {
+      return id === 'ws-1'
+        ? { path: cwd, async attachSession() { /* accounted, not asserted here */ } }
+        : undefined
+    },
+    async create(path: string) { return { id: 'ws-new', path } },
+  })
+  ctx.provide('sessionTitle', { rename() { return undefined } })
+  const systemPrompt = {
+    context(contribution: Record<string, unknown>) { runtimeContexts.push(contribution); return () => {} },
+    section(contribution: Record<string, unknown>) { runtimeSections.push(contribution); return () => {} },
+  }
+  ctx.provide('systemPrompt', systemPrompt)
+
+  const sourceAgent = {
+    id: sessionId,
+    session,
+    ctx,
+    options: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+    model: { current: () => ({ provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' }) },
+  }
+  ctx.provide('agents', {
+    get(id: string) {
+      if (id === sessionId) return sourceAgent
+      return carrierAgents.get(id)
+    },
+    async create(options: Record<string, unknown>) {
+      creates.push(options)
+      const id = String(options.sessionId)
+      const meta = options.meta as { agentPreset?: unknown }
+      const agent: CarrierAgent = {
+        id,
+        session: { id },
+        options: options.agentOptions as Record<string, unknown>,
+        ctx: { preset: String(meta.agentPreset) },
+        inbox: { nextTurn: [], nextStep: [] },
+        followup(message: unknown) {
+          followups.push(message)
+          carrierLogs.get(id)?.push({ type: 'user/message', data: { message } })
+        },
+      }
+      carrierLogs.set(id, [])
+      const setup = options.setup as (agentCtx: unknown, agent: unknown) => Promise<void>
+      await setup({ scope: 'carrier-created', systemPrompt }, agent)
+      carrierAgents.set(id, agent)
+      return { agent, async dispose() {} }
+    },
+    async resume() { throw new Error('this spec does not resume carrier sessions') },
+  })
+  ctx.provide('workingDirectory', { get: () => undefined, async set() { return undefined } })
+  ctx.provide('goals', {
+    get: () => undefined,
+    create() { goals.create += 1 },
+    resume() { goals.resume += 1 },
+    edit() { goals.edit += 1; return { id: 'goal-1', revision: 2, phase: 'active', activation: 'armed' } },
+    block() { goals.block += 1 },
+    complete() { goals.complete += 1 },
+  })
+  const sessions = ctx.sessions as unknown as { flush(session: unknown): Promise<boolean> }
+  sessions.flush = async (target: unknown) => { flushes.push(target); return true }
+
+  await ctx.plugin(plugin, {} as never)
+  const channel = routes.find(route => route.path === REDLINE_CHANNEL_ROUTE)
+  assert.ok(channel !== undefined, 'the channel registered its namespaced route')
+
+  return {
+    ctx,
+    cwd,
+    home,
+    sessionId,
+    runtimeContexts,
+    runtimeSections,
+    creates,
+    followups,
+    flushes,
+    goals,
+    setTurnOpen(open: boolean) { turn.open = open },
+    async call(body: Record<string, unknown>) {
+      const response = await channel.fetch(new Request(`http://dsh.test${REDLINE_CHANNEL_ROUTE}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }))
+      assert.equal(response.status, 200)
+      return await response.json() as Record<string, unknown>
+    },
+  }
+}
+
+function value(reply: Record<string, unknown>): Record<string, unknown> {
+  assert.equal(reply.ok, true, JSON.stringify(reply))
+  return reply.value as Record<string, unknown>
+}
+
+function codeOf(reply: Record<string, unknown>): string {
+  assert.equal(reply.ok, false, JSON.stringify(reply))
+  return (reply.error as { code: string }).code
+}
+
+function checkOf(report: PreflightReport, id: string): PreflightCheck {
+  const check = report.checks.find(entry => entry.id === id)
+  assert.ok(check !== undefined, `missing preflight check ${id}: ${JSON.stringify(report.checks.map(entry => entry.id))}`)
+  return check
+}
+
+/** Deterministic snapshot of a tree: enough to prove not one byte appeared. */
+function snapshot(dir: string): string {
+  const out: string[] = []
+  const walk = (current: string, prefix: string): void => {
+    let names: string[] = []
+    try { names = readdirSync(current) } catch { return }
+    for (const name of [...names].sort((a, b) => a.localeCompare(b))) {
+      const rel = prefix === '' ? name : `${prefix}/${name}`
+      const absolute = join(current, name)
+      const stat = statSync(absolute)
+      if (stat.isDirectory()) { out.push(`d ${rel}`); walk(absolute, rel); continue }
+      out.push(`f ${rel} ${String(stat.size)}`)
+    }
+  }
+  walk(dir, '')
+  return out.join('\n')
+}
+
+/** Prepare one supervisor run the way the dialog does (plugin-data, this home). */
+async function prepareRun(ops: Ops): Promise<{ runId: string, root: string }> {
+  const prepared = value(await ops.call({
+    op: 'guard.prepare',
+    sessionId: ops.sessionId,
+    ...CARD,
+    tasks: 'T1 | 落盘 | 文件存在 | src/**',
+  }))
+  return { runId: String(prepared.runId), root: String(prepared.root) }
+}
+
+function ledgerOf(home: string, opId: string): CarrierOperation {
+  const file = join(home, REDLINE_DATA_DIR_NAME, carrierFileName(opId))
+  assert.ok(existsSync(file), `carrier ledger exists: ${file}`)
+  return JSON.parse(readFileSync(file, 'utf8')) as CarrierOperation
+}
+
+function operationWithTier(guardTier?: 'none' | 'side-eval' | 'supervised'): CarrierOperation {
+  const config: CarrierConfirmedConfig = {
+    agentPreset: 'preset-a', provider: 'provider-a', model: 'model-a', reasoningEffort: 'high', inheritedFrom: 'confirmation',
+  }
+  const content = '继续完成当前任务'
+  const preview = createCarrierPreview({
+    opId: 'op-guard-tier-1',
+    carrierId: 'session-carrier-tier',
+    mainSessionId: 'session-source',
+    plannedTitle: 'tier',
+    surfaceAsOfSeq: 12,
+    surfaceFingerprint: 'surface-1',
+    manifestFingerprint: 'manifest-1',
+    promptRequestId: 'prompt-1',
+    returnRequestId: 'return-1',
+  })
+  return authorizeCarrier(preview, {
+    userConfirmedAt: '2026-01-01T00:00:00.000Z',
+    manifestFingerprint: 'manifest-1',
+    configFingerprint: carrierConfigFingerprint(config),
+    sourceSessionId: 'session-source',
+    returnSessionId: 'session-source',
+  }, {
+    deliveryContent: content,
+    contentFingerprint: carrierContentFingerprint(content),
+    workspaceId: 'ws-1',
+    cwd: '/workspace/demo',
+    confirmedConfig: config,
+    attachments: [],
+    ...(guardTier === undefined ? {} : { guardTier }),
+  })
+}
+
+const ANCHOR = {
+  task: '把设置页改成深色模式，并补齐移动端断点。',
+  goal: '把设置页改成深色模式',
+  acceptance: '375/430 无横向溢出；深色对比度达标。',
+  discipline: '出错时修正并复验，继续原目标。',
+}
+
+const CARD = {
+  task: '把目标漂移修好',
+  goal: '把目标漂移修好',
+  acceptance: '所有任务 DONE',
+  discipline: '主会话只规划/分派/审查',
+}
+
+
+const PREFLIGHT_IDS = [
+  'models.evaluator',
+  'models.evaluator-fallback',
+  'probes.commands',
+  'tasks.scope',
+  'rules.visual',
+  'rules.evaluator-fallback',
+]
+
+describe('guard.preflight · 只读发车前检查（M5）', () => {
+  test('answers ONE structured check list instead of an RPC failure', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [],
+      probes: [],
+    })) as unknown as PreflightReport
+    assert.ok(Array.isArray(report.checks))
+    assert.equal(typeof report.elapsedMs, 'number')
+    assert.ok(report.elapsedMs >= 0)
+    assert.deepEqual([...report.checks.map(check => check.id)].sort(), [...PREFLIGHT_IDS].sort())
+    for (const check of report.checks) {
+      assert.equal(typeof check.title, 'string')
+      assert.ok(check.title.length > 0)
+      assert.equal(typeof check.detail, 'string')
+      assert.ok(['green', 'yellow', 'red', 'gray'].includes(check.level), `unexpected level ${check.level}`)
+    }
+  })
+
+  test('a probe command that does not resolve is RED with an actionable fix', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      probes: [{ id: 'P1', cmd: 'definitely-not-a-command-u16' }],
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'probes.commands')
+    assert.equal(check.level, 'red')
+    assert.match(check.detail, /definitely-not-a-command-u16/)
+    assert.ok((check.fix ?? '').trim() !== '', 'a red probe command must offer a fix')
+  })
+
+  test('a resolvable probe command is GREEN', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      probes: [{ id: 'P1', cmd: 'sh', args: ['-c', 'true'] }],
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'probes.commands')
+    assert.equal(check.level, 'green', check.detail)
+  })
+
+  test('a judge route that answers only after +30s of measured time is YELLOW with its real ms', async () => {
+    const ops = await boot({
+      stream: () => (async function* () {
+        // Simulate the 30s round trip without waiting: the clock the preflight
+        // measures with is the synchronous `Date` clock, so advancing it is the
+        // exact same code path a real slow provider takes.
+        vi.setSystemTime(Date.now() + 30_000)
+        yield { type: 'text-delta', index: 0, text: '{"ok":true}' }
+      })(),
+    })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      evaluator: { provider: 'provider-a', model: 'model-a' },
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'models.evaluator')
+    assert.equal(check.level, 'yellow', check.detail)
+    assert.ok((check.elapsedMs ?? 0) >= 25_000, `measured ${String(check.elapsedMs)}ms`)
+    assert.match(check.detail, /ms/)
+    assert.ok((check.fix ?? '').trim() !== '', 'a slow judge route must offer a fix')
+  })
+
+  test('a judge route that fails or answers empty text is RED', async () => {
+    const failing = await boot({
+      stream: () => (async function* () {
+        yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
+        throw Object.assign(new Error('provider exploded'), { code: 'PROVIDER_DOWN' })
+      })(),
+    })
+    const failed = value(await failing.call({
+      op: 'guard.preflight',
+      sessionId: failing.sessionId,
+      evaluator: { provider: 'provider-a', model: 'model-a' },
+    })) as unknown as PreflightReport
+    const failedCheck = checkOf(failed, 'models.evaluator')
+    assert.equal(failedCheck.level, 'red', JSON.stringify(failedCheck))
+    assert.match(failedCheck.detail, /provider exploded|PROVIDER_DOWN/)
+
+    const empty = await boot({ stream: () => (async function* () { /* nothing at all */ })() })
+    const emptyReport = value(await empty.call({
+      op: 'guard.preflight',
+      sessionId: empty.sessionId,
+      evaluator: { provider: 'provider-a', model: 'model-a' },
+    })) as unknown as PreflightReport
+    const emptyCheck = checkOf(emptyReport, 'models.evaluator')
+    assert.equal(emptyCheck.level, 'red', JSON.stringify(emptyCheck))
+    assert.match(emptyCheck.detail, /空|empty/i)
+  })
+
+  test('no configured route is GRAY (skipped), never GREEN', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({ op: 'guard.preflight', sessionId: ops.sessionId })) as unknown as PreflightReport
+    for (const id of ['models.evaluator', 'models.evaluator-fallback']) {
+      const check = checkOf(report, id)
+      assert.equal(check.level, 'gray', `${id}: ${check.detail}`)
+      assert.match(check.detail, /未配置|跳过/)
+    }
+  })
+
+  test('acceptance naming screenshots/UAT while visual is off is YELLOW with a one-click fix', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      acceptance: '深色模式截图对比；有头 UAT 通过',
+      visual: { enabled: false },
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'rules.visual')
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok((check.fix ?? '').trim() !== '', 'a visual contradiction must offer a fix')
+    assert.match(check.fix ?? '', /视觉|visual/i)
+
+    const enabled = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      acceptance: '深色模式截图对比；有头 UAT 通过',
+      visual: { enabled: true },
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(enabled, 'rules.visual').level, 'green')
+  })
+
+  test('evaluator effort=max without an evaluator fallback is YELLOW with a fix', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      evaluator: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'max' },
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'rules.evaluator-fallback')
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok((check.fix ?? '').trim() !== '', 'a missing evaluator fallback must offer a fix')
+
+    const withFallback = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      evaluator: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'max' },
+      evaluatorFallback: { provider: 'provider-a', model: 'model-b' },
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(withFallback, 'rules.evaluator-fallback').level, 'green')
+  })
+
+  test('a misspelled scope path is YELLOW; the real top-level path is GREEN', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const misspelled = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [
+        { id: 'T1', title: '落盘', scope: ['src/**'] },
+        { id: 'T2', title: '文档', scope: ['nope-dir/**'] },
+      ],
+    })) as unknown as PreflightReport
+    const check = checkOf(misspelled, 'tasks.scope')
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.match(check.detail, /nope-dir/)
+    assert.ok((check.fix ?? '').trim() !== '', 'a typo scope must offer a fix')
+
+    const healthy = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(healthy, 'tasks.scope').level, 'green')
+  })
+
+  test('is side-effect free: not one byte, session, agent or goal appears', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'src', 'a.ts'), 'export const a = 1\n')
+    const before = `${snapshot(ops.cwd)}\n--\n${snapshot(ops.home)}`
+    const call = async (): Promise<PreflightReport> => value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
+      probes: [{ id: 'P1', cmd: 'definitely-not-a-command-u16' }],
+      acceptance: '截图对比；有头 UAT',
+      visual: { enabled: false },
+      evaluator: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'max' },
+    })) as unknown as PreflightReport
+    const report = await call()
+    assert.ok(report.checks.length > 0)
+    const after = `${snapshot(ops.cwd)}\n--\n${snapshot(ops.home)}`
+    assert.equal(after, before, 'the preflight wrote a file')
+    assert.equal(ops.creates.length, 0, 'the preflight created a session')
+    assert.equal(ops.followups.length, 0, 'the preflight queued a message')
+    assert.equal(ops.flushes.length, 0)
+    assert.deepEqual(ops.goals, { create: 0, resume: 0, edit: 0, block: 0, complete: 0 })
+  })
+
+  test('五路并发结果一致且不抛异常', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const bodyOf = (): Record<string, unknown> => ({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
+      probes: [{ id: 'P1', cmd: 'sh', args: ['-c', 'true'] }],
+      acceptance: '所有任务 DONE',
+      evaluator: { provider: 'provider-a', model: 'model-a' },
+    })
+    const reports = await Promise.all([1, 2, 3, 4, 5].map(async () => value(await ops.call(bodyOf()))))
+    // The stopwatch (and the ms it embeds in `detail`) is not a result: the
+    // check identity, level and fix must be identical across all five.
+    const verdicts = (report: Record<string, unknown>): string => JSON.stringify(
+      (report.checks as { id: string, level: string, title: string, fix?: string }[]).map(check => ({
+        id: check.id,
+        level: check.level,
+        title: check.title,
+        fix: check.fix ?? null,
+      })),
+    )
+    const first = verdicts(reports[0] as Record<string, unknown>)
+    for (const report of reports) assert.equal(verdicts(report as Record<string, unknown>), first)
+  })
+
+  test('非法参数一律结构化 REDLINE_ERROR，不抛未捕获异常', async () => {
+    const ops = await boot()
+    const cases: Record<string, unknown>[] = [
+      { tasks: 'T1 | 落盘 | 文件存在' },
+      { tasks: [{ id: 'T1', scope: '../escape.ts' }] },
+      { tasks: [{ id: 'T1', scope: 'src/a.ts' }] },
+      { probes: [{ id: 'P1' }] },
+      { probes: [{ id: 'P1', cmd: 'sh', args: '-c' }] },
+      { evaluator: { model: 'model-a' } },
+      { evaluatorFallback: { provider: 'provider-a' } },
+      { visual: 'yes' },
+      { acceptance: 42 },
+    ]
+    for (const extra of cases) {
+      const reply = await ops.call({ op: 'guard.preflight', sessionId: ops.sessionId, ...extra })
+      assert.equal(codeOf(reply), REDLINE_ERROR.badRequest, JSON.stringify(extra))
+    }
+    // Missing everything that could locate a workspace is also a refusal, not a crash.
+    const anonymous = await ops.call({ op: 'guard.preflight' })
+    assert.equal(codeOf(anonymous), REDLINE_ERROR.badRequest)
+  })
+})
+
+describe('guardTier · 迁移会话的护栏档位', () => {
+  test('L2 迁移全链路：supervised + guardRunId 冻结进台账、挂载督导并命中 findRunForSession', async () => {
+    const ops = await boot()
+    const run = await prepareRun(ops)
+    const body = {
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+      guardTier: 'supervised',
+      guardRunId: run.runId,
+    }
+    const preview = value(await ops.call(body))
+    const started = value(await ops.call({
+      ...body,
+      op: 'carrier.start',
+      confirmationToken: preview.draftRevision,
+    }))
+    assert.equal(ops.creates.length, 1)
+    const ledger = ledgerOf(ops.home, String(preview.operationId))
+    assert.equal(ledger.executionInput?.guardTier, 'supervised', 'the durable ledger keeps the tier')
+    assert.equal(ledger.executionInput?.guardRunId, run.runId, 'the durable ledger keeps the run')
+    // L2 freezes the card as a SECTION (U10), never as a second context.
+    assert.deepEqual(ops.runtimeSections.map(entry => entry.name), [RUNTIME_ANCHOR_NAME])
+    assert.deepEqual(ops.runtimeContexts, [], 'one frozen card, and it is the section')
+    // The run is bound to the new session, i.e. the supervisor attach really ran.
+    const bound = await findRunForSession(ops.cwd, String(started.carrierId), ops.home)
+    assert.ok(bound !== null, 'findRunForSession must hit the mounted run')
+    assert.equal(bound?.runId, run.runId)
+  })
+
+  test('guardTier=supervised 但没有 guardRunId 是结构化 bad-request', async () => {
+    const ops = await boot()
+    const reply = await ops.call({
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      guardTier: 'supervised',
+    })
+    assert.equal(codeOf(reply), REDLINE_ERROR.badRequest)
+    assert.match((reply.error as { message: string }).message, /guardRunId/)
+  })
+
+  test('给了 guardRunId 却不是 supervised 档位是结构化 bad-request', async () => {
+    const ops = await boot()
+    const run = await prepareRun(ops)
+    for (const guardTier of [undefined, 'none', 'side-eval']) {
+      const reply = await ops.call({
+        op: 'carrier.plan',
+        sessionId: ops.sessionId,
+        humanTask: '继续完成当前任务',
+        ...(guardTier === undefined ? {} : { guardTier }),
+        guardRunId: run.runId,
+      })
+      assert.equal(codeOf(reply), REDLINE_ERROR.badRequest, String(guardTier))
+      assert.match((reply.error as { message: string }).message, /supervised/)
+    }
+  })
+
+  test('不存在的 guardRunId 是结构化 bad-request，并说明原因', async () => {
+    const ops = await boot()
+    const reply = await ops.call({
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      guardTier: 'supervised',
+      guardRunId: '20260101-missing-run',
+    })
+    assert.equal(codeOf(reply), REDLINE_ERROR.badRequest)
+    assert.match((reply.error as { message: string }).message, /missing|不存在|missing-run/i)
+  })
+
+  test('确认之后被换成一个合法 run 也必须重看（令牌指纹不符）', async () => {
+    const ops = await boot()
+    const first = await prepareRun(ops)
+    const second = await prepareRun(ops)
+    const planBody = {
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+      guardTier: 'supervised',
+      guardRunId: first.runId,
+    }
+    const preview = value(await ops.call(planBody))
+    const swapped = await ops.call({
+      ...planBody,
+      op: 'carrier.start',
+      guardRunId: second.runId,
+      confirmationToken: preview.draftRevision,
+    })
+    assert.equal(codeOf(swapped), REDLINE_ERROR.draftsChanged)
+    assert.equal(ops.creates.length, 0, 'a swapped run must not create a session')
+  })
+
+  test('guardTier=none 不注册 runtimeAnchor（L0 保持纯净）', async () => {
+    const ops = await boot()
+    const preview = value(await ops.call({
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+      guardTier: 'none',
+    }))
+    value(await ops.call({
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+      guardTier: 'none',
+      confirmationToken: preview.draftRevision,
+    }))
+    assert.equal(ops.creates.length, 1)
+    assert.deepEqual(ops.runtimeContexts, [], 'an L0 session must not receive a rule card')
+    assert.deepEqual(ops.runtimeSections, [], 'an L0 session must not receive a frozen-card section either')
+    const ledger = ledgerOf(ops.home, String(preview.operationId))
+    assert.equal(ledger.executionInput?.guardTier, 'none')
+  })
+
+  test('旧台账没有 guardTier 时沿用历史行为（注册运行时规则）', async () => {
+    const ops = await boot()
+    const preview = value(await ops.call({
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+    }))
+    value(await ops.call({
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+      confirmationToken: preview.draftRevision,
+    }))
+    assert.deepEqual(ops.runtimeContexts.map(entry => entry.name), [RUNTIME_ANCHOR_NAME])
+    const ledger = ledgerOf(ops.home, String(preview.operationId))
+    assert.equal(Object.hasOwn(ledger.executionInput ?? {}, 'guardTier'), false, 'an old-shaped ledger stays old-shaped')
+  })
+
+  test('非法档位是结构化 REDLINE_ERROR，绝不静默降级成 L0', async () => {
+    const ops = await boot()
+    for (const tier of ['L1', 'bogus', 'SUPERVISED', 2, null]) {
+      const plan = await ops.call({
+        op: 'carrier.plan',
+        sessionId: ops.sessionId,
+        humanTask: '继续完成当前任务',
+        guardTier: tier,
+      })
+      assert.equal(codeOf(plan), REDLINE_ERROR.badRequest, `plan accepted ${JSON.stringify(tier)}`)
+      assert.match((plan.error as { message: string }).message, /guard.?tier|档位/i)
+    }
+    assert.equal(ops.creates.length, 0)
+  })
+
+  test('recovery 的 requestOf 透传 guardTier', () => {
+    const supervised = requestOf(operationWithTier('supervised'))
+    assert.ok(supervised !== null)
+    assert.equal(supervised.guardTier, 'supervised')
+    const none = requestOf(operationWithTier('none'))
+    assert.equal(none?.guardTier, 'none')
+    const legacy = requestOf(operationWithTier())
+    assert.ok(legacy !== null)
+    assert.equal(Object.hasOwn(legacy, 'guardTier'), false, 'an old ledger must not invent a tier')
+  })
+})
+
+describe('L2 · 冻结卡注册面（U10 衔接）', () => {
+  test('督导创建请求把 runtimeAnchor 注册为 SECTION，且只有一份同名冻结卡', async () => {
+    const ops = await boot()
+    const prepared = value(await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      ...CARD,
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+    }))
+    const preview = value(await ops.call({ op: 'anchor.plan', sessionId: ops.sessionId, ...ANCHOR }))
+    value(await ops.call({
+      op: 'anchor.start',
+      sessionId: ops.sessionId,
+      operationId: 'anchor-op-l2',
+      ...ANCHOR,
+      guardRunId: String(prepared.runId),
+      snapshotFingerprint: preview.snapshotFingerprint,
+      requestFingerprint: preview.requestFingerprint,
+    }))
+    assert.equal(ops.creates.length, 1)
+    const sections = ops.runtimeSections.filter(entry => entry.name === RUNTIME_ANCHOR_NAME)
+    assert.equal(sections.length, 1, 'the supervised session gets exactly ONE frozen-card section')
+    assert.equal(
+      ops.runtimeContexts.filter(entry => entry.name === RUNTIME_ANCHOR_NAME).length,
+      0,
+      'one name must never stack as both a section and a context',
+    )
+  })
+
+  test('普通/L1 迁移仍用 CONTEXT 注册，不产生同名 SECTION', async () => {
+    const ops = await boot()
+    const preview = value(await ops.call({
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+    }))
+    value(await ops.call({
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      anchor: RUNTIME_ANCHOR,
+      anchorMode: 'runtime',
+      confirmationToken: preview.draftRevision,
+    }))
+    const contexts = ops.runtimeContexts.filter(entry => entry.name === RUNTIME_ANCHOR_NAME)
+    assert.equal(contexts.length, 1, 'a plain/L1 migration keeps the historical context registration')
+    assert.equal(
+      ops.runtimeSections.filter(entry => entry.name === RUNTIME_ANCHOR_NAME).length,
+      0,
+      'a non-supervised migration must not grow a section of the same name',
+    )
+  })
+})
+
+describe('guard channel · plugin-data 与老台账', () => {
+  test('guard.prepare 把新 run 落在插件数据目录（自定义 DSH_HOME）', async () => {
+    const ops = await boot()
+    const prepared = value(await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      ...CARD,
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+    }))
+    const root = String(prepared.root)
+    assert.equal(root.startsWith(join(ops.home, REDLINE_DATA_DIR_NAME)), true, root)
+    assert.equal(existsSync(join(ops.cwd, 'docs', 'guard')), false, 'a new run leaves no footprint in the checkout')
+    const meta = JSON.parse(readFileSync(join(root, 'run.json'), 'utf8')) as { storageMode?: string }
+    assert.equal(meta.storageMode, 'plugin-data')
+  })
+
+  test('plugin-data run 的 supervisor/switch/rollback/continue 全链路可用', async () => {
+    const ops = await boot()
+    // Built exactly as `guard.prepare` builds it now: an explicit harness home
+    // makes the run plugin-owned (`<home>/dsh-context-redline/runs/<id>`), so it
+    // is deliberately NOT under the checkout's `docs/guard`.
+    const prepared = await prepareGuardRun(ops.cwd, {
+      ...CARD,
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      dshHome: ops.home,
+    } as never)
+    assert.equal(prepared.storageMode, 'plugin-data')
+    const runId = prepared.runId
+    const root = prepared.root
+    const metaPath = join(root, 'run.json')
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>
+    writeFileSync(metaPath, JSON.stringify({ ...meta, sessionId: ops.sessionId, phase: 'running' }, null, 2), 'utf8')
+
+    const summary = value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId }))
+    assert.equal(summary.runId, runId, 'the status card finds the plugin-data ledger')
+
+    const switched = value(await ops.call({
+      op: 'guard.switch',
+      sessionId: ops.sessionId,
+      runId,
+      role: 'evaluator',
+      route: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+    }))
+    assert.equal(switched.runId, runId)
+    const afterSwitch = JSON.parse(readFileSync(join(root, 'tasks.json'), 'utf8')) as {
+      evaluator?: { provider: string, model: string, reasoningEffort?: string }
+    }
+    assert.deepEqual(afterSwitch.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
+
+    // The run exists but has no checkpoint: an actionable reason, not "run is missing".
+    const rolled = await ops.call({ op: 'guard.rollback', sessionId: ops.sessionId, runId, confirm: 'rollback' })
+    assert.equal(rolled.ok, false)
+    assert.match((rolled.error as { message: string }).message, /nothing to roll back/)
+
+    const tasksPath = join(root, 'tasks.json')
+    const ledger = JSON.parse(readFileSync(tasksPath, 'utf8')) as {
+      status: string,
+      goalBlocked?: string,
+      tasks: { id: string, status: string, blocked?: unknown }[],
+    }
+    writeFileSync(tasksPath, JSON.stringify({
+      ...ledger,
+      status: 'blocked',
+      goalBlocked: 'T1 已阻塞：评估器连续 3 次不可用',
+      tasks: ledger.tasks.map(task => ({
+        ...task,
+        status: 'BLOCKED',
+        blocked: { reason: '评估器连续 3 次不可用', next: '继续重试', remainingCandidates: [], at: 1 },
+      })),
+    }, null, 2), 'utf8')
+
+    const continued = value(await ops.call({ op: 'guard.continue', sessionId: ops.sessionId, runId }))
+    assert.equal(continued.runId, runId)
+    const afterContinue = JSON.parse(readFileSync(tasksPath, 'utf8')) as {
+      status: string,
+      goalBlocked?: string,
+      tasks: { id: string, status: string }[],
+    }
+    assert.equal(afterContinue.status, 'active')
+    assert.equal(afterContinue.goalBlocked, undefined)
+    assert.equal(afterContinue.tasks[0]?.status, 'IN_PROGRESS')
+  })
+
+  test('老 docs/guard 台账在自定义 home 下仍可 switch/rollback', async () => {
+    const ops = await boot()
+    const prepared = await prepareGuardRun(ops.cwd, {
+      ...CARD,
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      storageMode: 'legacy-docs',
+    } as never)
+    assert.equal(prepared.storageMode, 'legacy-docs')
+    const metaPath = join(prepared.root, 'run.json')
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>
+    writeFileSync(metaPath, JSON.stringify({ ...meta, sessionId: ops.sessionId, phase: 'running' }, null, 2), 'utf8')
+
+    const summary = value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId }))
+    assert.equal(summary.runId, prepared.runId)
+    const switched = value(await ops.call({
+      op: 'guard.switch',
+      sessionId: ops.sessionId,
+      runId: prepared.runId,
+      role: 'evaluator',
+      route: { provider: 'provider-a', model: 'model-a' },
+    }))
+    assert.equal(switched.runId, prepared.runId)
+    const rolled = await ops.call({ op: 'guard.rollback', sessionId: ops.sessionId, runId: prepared.runId, confirm: 'rollback' })
+    assert.equal(rolled.ok, false)
+    assert.match((rolled.error as { message: string }).message, /nothing to roll back/)
+  })
+})

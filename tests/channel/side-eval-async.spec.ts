@@ -1,0 +1,430 @@
+import assert from 'node:assert/strict'
+import { describe, test } from 'vitest'
+import { SideEvalController } from '../../src/host/goal-supervisor/side-eval'
+import type { PrepareJudgeCall } from '../../src/host/goal-supervisor/judge-runtime'
+
+type EventData = Record<string, unknown>
+
+interface StreamCall {
+  readonly system: string
+  readonly messages: readonly unknown[]
+  readonly tools: readonly unknown[]
+}
+
+interface AsyncCard {
+  readonly goal: string
+  readonly acceptance: string
+  readonly discipline: string
+  readonly goalHash: string
+  readonly task?: { readonly id: string; readonly acceptance: readonly string[]; readonly scope: readonly string[] }
+}
+
+const CARD: AsyncCard = {
+  goal: '只修改 src/host/goal-supervisor 下的实现并补测试',
+  acceptance: '目标 spec 与 channel lane 全部通过',
+  discipline: '真 TDD：先红灯后实现',
+  goalHash: 'hash-u12',
+  task: { id: 'U12', acceptance: ['side-eval-async.spec.ts 通过'], scope: ['src/host/goal-supervisor/side-eval.ts'] },
+}
+
+function event(type: string, data: EventData = {}): EventData {
+  return { type, seq: 1, time: 1_000, data }
+}
+
+function turnStart(): EventData {
+  return event('turn/start', { turn: 1 })
+}
+
+function stepStart(step: number): EventData {
+  return event('step/start', { turn: 1, step })
+}
+
+function toolCall(callId: string, name: string, args: EventData): EventData {
+  return event('tool/call', { callId, name, arguments: args })
+}
+
+function toolResult(callId: string, text: string): EventData {
+  return event('tool/result', {
+    message: { role: 'tool', content: [{ type: 'text', text, toolCallId: callId }] },
+  })
+}
+
+function assistant(text: string): EventData {
+  return event('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text }] } })
+}
+
+function feedSixSteps(controller: SideEvalController): void {
+  controller.observe(turnStart())
+  for (let index = 0; index < 6; index += 1) controller.observe(stepStart(index + 1))
+}
+
+async function delay(ms: number): Promise<void> {
+  await new Promise<void>(resolve => { setTimeout(resolve, ms) })
+}
+
+/** Poll a predicate so a fire-and-forget evaluation can settle deterministically. */
+async function settle(predicate: () => boolean, timeoutMs = 1_500): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await delay(5)
+  }
+}
+
+function verdict(overrides: EventData): string {
+  return JSON.stringify({
+    status: 'on_track',
+    confidence: 'high',
+    alignment: 'aligned',
+    finding: '',
+    nudge: '',
+    ...overrides,
+  })
+}
+
+async function* reply(body: string): AsyncIterable<unknown> {
+  yield { type: 'text-delta', index: 0, text: body }
+  yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+}
+
+
+function textOf(message: unknown): string {
+  if (message === null || typeof message !== 'object') return ''
+  const content = (message as { content?: unknown }).content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const row = block as { type?: unknown; text?: unknown }
+    if (row.type === 'text' && typeof row.text === 'string') parts.push(row.text)
+  }
+  return parts.join('\n')
+}
+
+function bytes(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+interface CapturedEvent {
+  readonly type: string
+  readonly reason?: string
+  readonly delivered?: boolean
+  readonly code?: string
+  readonly failure?: string
+}
+
+function harnessOf(replyBody: string, now?: () => number, cooldownMs = 0) {
+  const calls: StreamCall[] = []
+  const delivered: string[] = []
+  const events: CapturedEvent[] = []
+  const prepareCall: PrepareJudgeCall = async (config) => ({
+    config,
+    stream: (streamOptions: Record<string, unknown>) => {
+      calls.push({
+        system: typeof streamOptions.system === 'string' ? streamOptions.system : '',
+        messages: Array.isArray(streamOptions.messages) ? streamOptions.messages : [],
+        tools: Array.isArray(streamOptions.tools) ? streamOptions.tools : [],
+      })
+      return reply(replyBody)
+    },
+  })
+  const controller = new SideEvalController({
+    llm: { prepareCall, routes: [{ provider: 'p', model: 'm' }] },
+    frozenCard: CARD,
+    deliver: (message: string) => { delivered.push(message) },
+    onEvent: (item: CapturedEvent) => { events.push(item) },
+    cooldownMs,
+    ...(now === undefined ? {} : { now }),
+  })
+  return { calls, delivered, events, controller }
+}
+
+describe('side-eval async · trigger and non-blocking delivery', () => {
+  test('six activity steps run one background verdict and inject a drifting nudge', async () => {
+    const h = harnessOf(verdict({
+      status: 'drifting',
+      confidence: 'high',
+      alignment: 'drifted',
+      finding: '连续修改 docs/ 下的文件',
+      nudge: '先补跑 tests/channel 再继续',
+    }))
+    feedSixSteps(h.controller)
+    await settle(() => h.delivered.length > 0)
+    assert.equal(h.calls.length, 1, 'the six-step trigger runs exactly one side-eval call')
+    assert.equal(h.delivered.length, 1, 'a drifting high-confidence verdict is injected once')
+    const message = h.delivered[0] ?? ''
+    assert.ok(message.startsWith('<supervisor_nudge>'), message)
+    assert.ok(message.endsWith('</supervisor_nudge>'), message)
+    assert.ok(message.includes('先补跑 tests/channel 再继续'), message)
+    assert.deepEqual(h.calls[0]?.tools, [], 'a side-eval carries no tools')
+    assert.equal(h.calls[0]?.messages.length, 2, 'the frozen card and the increment are separate messages')
+    const types = h.events.map(item => item.type)
+    assert.ok(types.includes('side_eval.done'), `expected side_eval.done in ${types.join(',')}`)
+    assert.ok(types.includes('side_eval.nudge'), `expected side_eval.nudge in ${types.join(',')}`)
+  })
+
+  test('message 1 is the byte-identical frozen card and message 2 stays under 3 KB', async () => {
+    let clock = 0
+    const h = harnessOf(verdict({ status: 'on_track' }), () => clock)
+    feedSixSteps(h.controller)
+    await settle(() => h.calls.length === 1)
+    clock += 60_000
+    feedSixSteps(h.controller)
+    await settle(() => h.calls.length === 2)
+    assert.equal(h.calls.length, 2)
+    const first = h.calls[0]
+    const second = h.calls[1]
+    assert.ok(first !== undefined && second !== undefined)
+    const cardText = textOf(first.messages[0])
+    assert.equal(textOf(second.messages[0]), cardText, 'the static prefix must be byte-identical across calls')
+    assert.ok(cardText.includes('hash-u12'), cardText)
+    assert.ok(cardText.includes('只修改 src/host/goal-supervisor'), cardText)
+    const increment = textOf(second.messages[1])
+    assert.ok(bytes(increment) <= 3 * 1024, `increment is ${bytes(increment)} bytes`)
+    assert.ok(increment.includes('steps_since_last_eval'), increment)
+  })
+
+  test('a hung side-eval stream is skipped at the injected total budget and never blocks the main line', async () => {
+    const calls: StreamCall[] = []
+    const delivered: string[] = []
+    const events: CapturedEvent[] = []
+    const prepareCall: PrepareJudgeCall = async (config) => ({
+      config,
+      stream: (streamOptions: Record<string, unknown>) => {
+        calls.push({
+          system: typeof streamOptions.system === 'string' ? streamOptions.system : '',
+          messages: Array.isArray(streamOptions.messages) ? streamOptions.messages : [],
+          tools: Array.isArray(streamOptions.tools) ? streamOptions.tools : [],
+        })
+        const signal = streamOptions.signal
+        return (async function* () {
+          await new Promise<void>((_resolve, reject) => {
+            if (signal instanceof AbortSignal) {
+              if (signal.aborted) { reject(new Error('aborted')); return }
+              signal.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
+            }
+          })
+        })()
+      },
+    })
+    const controller = new SideEvalController({
+      llm: { prepareCall, routes: [{ provider: 'p', model: 'm' }] },
+      frozenCard: CARD,
+      deliver: (message: string) => { delivered.push(message) },
+      onEvent: (item: CapturedEvent) => { events.push(item) },
+      cooldownMs: 0,
+      idleTimeoutMs: 10_000,
+      totalTimeoutMs: 40,
+    })
+    controller.observe(turnStart())
+    for (let index = 0; index < 5; index += 1) controller.observe(stepStart(index + 1))
+    const startedAt = Date.now()
+    controller.observe(stepStart(6))
+    const observeElapsed = Date.now() - startedAt
+    assert.ok(observeElapsed < 500, `observe returned in ${observeElapsed}ms`)
+    await settle(() => events.some(item => item.type === 'side_eval.skipped'))
+    assert.ok(events.some(item => item.type === 'side_eval.skipped'), 'a hung stream degrades to side_eval.skipped')
+    const skipped = events.find(item => item.type === 'side_eval.skipped')
+    assert.equal(skipped?.code, 'TIMEOUT', 'the judge kernel classified the total-budget expiry')
+    assert.ok((skipped?.failure ?? '').includes('调用超时'), skipped?.failure ?? '')
+    assert.equal(events.some(item => item.type === 'side_eval.done'), false, 'a timeout is never a verdict')
+    assert.equal(delivered.length, 0)
+    assert.equal(controller.evalUnavailableStreak, 0, 'a side-eval outage never counts as evaluator unavailability')
+  })
+
+  test('on_track and low-confidence verdicts never inject', async () => {
+    const onTrack = harnessOf(verdict({ status: 'on_track' }))
+    feedSixSteps(onTrack.controller)
+    await settle(() => onTrack.events.some(item => item.type === 'side_eval.done'))
+    assert.equal(onTrack.calls.length, 1, 'the on_track verdict was actually evaluated')
+    assert.ok(onTrack.events.some(item => item.type === 'side_eval.done'))
+    assert.equal(onTrack.delivered.length, 0, 'on_track is never injected')
+
+    const low = harnessOf(verdict({
+      status: 'drifting',
+      confidence: 'low',
+      alignment: 'drifted',
+      finding: '疑似漂移',
+      nudge: '先确认目标再继续',
+    }))
+    feedSixSteps(low.controller)
+    await settle(() => low.events.some(item => item.type === 'side_eval.done'))
+    assert.equal(low.delivered.length, 0, 'a low-confidence verdict is never injected')
+  })
+})
+
+describe('side-eval async · trigger sources', () => {
+  test('a subagent completion triggers an evaluation before six steps accumulate', async () => {
+    const h = harnessOf(verdict({ status: 'on_track' }))
+    h.controller.observe(turnStart())
+    h.controller.observe(stepStart(1))
+    h.controller.observe(toolCall('s1', 'subagent', { prompt: 'probe' }))
+    h.controller.observe(toolResult('s1', 'finished'))
+    await settle(() => h.calls.length > 0)
+    assert.equal(h.calls.length, 1, 'a completed child session is its own trigger')
+  })
+
+  test('three consecutive discussion-only steps trigger a drift evaluation', async () => {
+    const h = harnessOf(verdict({ status: 'on_track' }))
+    h.controller.observe(turnStart())
+    for (const step of [1, 2, 3]) {
+      h.controller.observe(stepStart(step))
+      h.controller.observe(assistant(`讨论第 ${step} 步，还没有产出`))
+    }
+    h.controller.observe(stepStart(4))
+    await settle(() => h.calls.length > 0)
+    assert.equal(h.calls.length, 1, 'three finished discussion steps are a drift signal')
+    assert.ok(h.controller.snapshot().stepsSinceLastEval < 6, 'the step trigger alone would still be silent')
+  })
+
+  test('writes concentrated outside the frozen card paths trigger a drift evaluation', async () => {
+    const h = harnessOf(verdict({ status: 'on_track' }))
+    h.controller.observe(turnStart())
+    h.controller.observe(stepStart(1))
+    h.controller.observe(toolCall('e1', 'edit', { file_path: 'docs/scratch.md' }))
+    await settle(() => h.calls.length > 0)
+    assert.equal(h.calls.length, 1, 'an out-of-card write path is a drift signal')
+  })
+})
+
+describe('side-eval async · negative paths', () => {
+  test('a second trigger while a call is in flight is skipped and the model is called once', async () => {
+    let release: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const calls: StreamCall[] = []
+    const prepareCall: PrepareJudgeCall = async (config) => ({
+      config,
+      stream: (streamOptions: Record<string, unknown>) => {
+        calls.push({
+          system: typeof streamOptions.system === 'string' ? streamOptions.system : '',
+          messages: Array.isArray(streamOptions.messages) ? streamOptions.messages : [],
+          tools: Array.isArray(streamOptions.tools) ? streamOptions.tools : [],
+        })
+        return (async function* () {
+          await gate
+          const body = verdict({ status: 'drifting', confidence: 'high', alignment: 'drifted', finding: 'f', nudge: 'n' })
+          yield { type: 'text-delta', index: 0, text: body }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+        })()
+      },
+    })
+    const controller = new SideEvalController({
+      llm: { prepareCall, routes: [{ provider: 'p', model: 'm' }] },
+      frozenCard: CARD,
+      deliver: () => undefined,
+      cooldownMs: 0,
+    })
+    feedSixSteps(controller)
+    await settle(() => calls.length === 1)
+    assert.equal(calls.length, 1, 'the first trigger opened one call')
+    feedSixSteps(controller)
+    await delay(30)
+    assert.equal(calls.length, 1, 'a trigger while in flight must not open a second call')
+    release?.()
+    await settle(() => controller.snapshot().stepsSinceLastEval === 0)
+    assert.equal(calls.length, 1)
+  })
+
+  test('dispose aborts the in-flight request immediately and never delivers', async () => {
+    const calls: StreamCall[] = []
+    const delivered: string[] = []
+    const events: CapturedEvent[] = []
+    const prepareCall: PrepareJudgeCall = async (config) => ({
+      config,
+      stream: (streamOptions: Record<string, unknown>) => {
+        calls.push({
+          system: typeof streamOptions.system === 'string' ? streamOptions.system : '',
+          messages: Array.isArray(streamOptions.messages) ? streamOptions.messages : [],
+          tools: Array.isArray(streamOptions.tools) ? streamOptions.tools : [],
+        })
+        const signal = streamOptions.signal
+        return (async function* () {
+          await new Promise<void>((_resolve, reject) => {
+            if (signal instanceof AbortSignal) {
+              if (signal.aborted) { reject(new Error('aborted')); return }
+              signal.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
+            }
+          })
+        })()
+      },
+    })
+    const controller = new SideEvalController({
+      llm: { prepareCall, routes: [{ provider: 'p', model: 'm' }] },
+      frozenCard: CARD,
+      deliver: (message: string) => { delivered.push(message) },
+      onEvent: (item: CapturedEvent) => { events.push(item) },
+      cooldownMs: 0,
+    })
+    feedSixSteps(controller)
+    await settle(() => calls.length === 1)
+    assert.equal(calls.length, 1)
+    const disposedAt = Date.now()
+    controller.dispose()
+    await settle(() => events.some(item => item.type === 'side_eval.skipped'), 500)
+    const elapsed = Date.now() - disposedAt
+    assert.ok(events.some(item => item.type === 'side_eval.skipped'), 'dispose records a skipped event')
+    assert.equal(events.some(item => item.type === 'side_eval.done'), false)
+    assert.equal(delivered.length, 0, 'nothing is delivered after dispose')
+    assert.ok(elapsed < 300, `dispose settled in ${elapsed}ms`)
+  })
+
+  test('malformed JSON and missing fields are skipped without throwing', async () => {
+    const broken = harnessOf('not-json-at-all')
+    broken.controller.observe(turnStart())
+    assert.doesNotThrow(() => {
+      for (let index = 0; index < 6; index += 1) broken.controller.observe(stepStart(index + 1))
+    })
+    await settle(() => broken.events.some(item => item.type === 'side_eval.skipped'))
+    assert.ok(broken.events.some(item => item.type === 'side_eval.skipped'))
+    assert.equal(broken.delivered.length, 0)
+
+    const missing = harnessOf(JSON.stringify({ status: 'drifting', confidence: 'high' }))
+    feedSixSteps(missing.controller)
+    await settle(() => missing.events.some(item => item.type === 'side_eval.skipped'))
+    assert.ok(missing.events.some(item => item.type === 'side_eval.skipped'), 'a verdict missing alignment is unparseable')
+    assert.equal(missing.delivered.length, 0)
+  })
+
+  test('the 45s cooldown blocks a second model call', async () => {
+    const h = harnessOf(verdict({ status: 'on_track' }), undefined, 45_000)
+    feedSixSteps(h.controller)
+    await settle(() => h.events.some(item => item.type === 'side_eval.done'))
+    assert.equal(h.calls.length, 1)
+    feedSixSteps(h.controller)
+    await delay(80)
+    assert.ok(h.controller.snapshot().stepsSinceLastEval >= 6, 'the trigger condition is met again')
+    assert.equal(h.calls.length, 1, 'the cooldown suppresses the second call')
+  })
+
+  test('a parsed verdict with an empty nudge is not injected', async () => {
+    const h = harnessOf(verdict({
+      status: 'drifting',
+      confidence: 'high',
+      alignment: 'drifted',
+      finding: '有漂移但没有可执行建议',
+      nudge: '',
+    }))
+    feedSixSteps(h.controller)
+    await settle(() => h.events.some(item => item.type === 'side_eval.done'))
+    assert.equal(h.calls.length, 1, 'the verdict was parsed')
+    assert.ok(h.events.some(item => item.type === 'side_eval.done'))
+    assert.equal(h.delivered.length, 0, 'an empty nudge is never injected')
+  })
+
+  test('a manual evaluation without a model route is skipped, never thrown', async () => {
+    const delivered: string[] = []
+    const events: CapturedEvent[] = []
+    const controller = new SideEvalController({
+      frozenCard: CARD,
+      deliver: (message: string) => { delivered.push(message) },
+      onEvent: (item: CapturedEvent) => { events.push(item) },
+      cooldownMs: 0,
+    })
+    const outcome = await controller.evaluate('manual')
+    assert.equal(outcome.ok, false)
+    assert.equal(delivered.length, 0)
+    assert.ok(events.some(item => item.type === 'side_eval.skipped'))
+    assert.equal(controller.evalUnavailableStreak, 0)
+  })
+})

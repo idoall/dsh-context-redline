@@ -26,14 +26,28 @@ export interface ProbeOutcome {
   readonly detail: string
   readonly exitCode?: number
   readonly sha256?: string
-  /** Clipped stdout+stderr, persisted as evidence by the loop. */
+  /** Head+tail clipped stdout+stderr with an explicit omission marker; the loop persists it. */
   readonly output?: string
+  /**
+   * Raw byte size of stdout+stderr BEFORE clipping.
+   *
+   * `output` is bounded by {@link MAX_EVIDENCE}, so measuring `output` reported a
+   * clipped probe as a small one: a 30 KB transcript looked like 8 KB and the
+   * judge could not tell a noisy failure from a quiet pass. The evaluator's
+   * `outputBytes` must be this number.
+   */
+  readonly outputBytes?: number
 }
 
 const SECRET_ENV = /(TOKEN|KEY|SECRET|PASS|CREDENTIAL|COOKIE|DATABASE_URL)/i
 const MAX_OUTPUT = 4 * 1024 * 1024
 const MAX_DETAIL = 300
+/** Evidence budget for one probe payload, in UTF-8 bytes. */
 const MAX_EVIDENCE = 8192
+/** Head slice: the command banner, the first failure, the starting context. */
+const EVIDENCE_HEAD = 2048
+/** Tail slice: `test result:`, the last stack frame, the error that ended it. */
+const EVIDENCE_TAIL = 6144
 /** A dead proxy makes best-effort network use fail fast instead of leaking. */
 const BLACKHOLE_PROXY = 'http://127.0.0.1:1'
 const NETWORK_COMMANDS = new Set([
@@ -43,9 +57,37 @@ const GIT_NETWORK_ARGS = new Set(['push', 'fetch', 'pull', 'clone', 'ls-remote',
 const PACKAGE_NETWORK_ARGS = new Set(['install', 'add', 'update', 'upgrade', 'publish', 'i', 'ci'])
 const PACKAGE_COMMANDS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx'])
 
-/** Common install dirs the DSH process may not inherit (Homebrew, local bins). */
+/**
+ * Common install dirs the DSH process may not inherit.
+ *
+ * A probe runs in a non-interactive child that never sources a shell rc, so a
+ * `dsh web` started by launchd/systemd sees a minimal PATH. Without these
+ * entries `cargo`, `go`, `pnpm` and even the running `node` resolve to nothing
+ * and a perfectly healthy workspace reports `unknown` ("tool is unavailable").
+ * Order is stable and duplicates are dropped: PATH entries must not repeat.
+ */
 function toolchainDirs(): string[] {
-  return ['/opt/homebrew/bin', '/usr/local/bin', join(homedir(), '.local', 'bin'), join(homedir(), 'bin')]
+  const declared = [
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(homedir(), '.local', 'bin'),
+    join(homedir(), 'bin'),
+    join(homedir(), '.cargo', 'bin'),
+    join(homedir(), 'go', 'bin'),
+    join(homedir(), '.volta', 'bin'),
+    join(homedir(), '.fnm', 'current', 'bin'),
+    // The directory of the node binary that runs this plugin: under nvm it is
+    // also where pnpm/npm/npx live, and it is the toolchain the probes must use.
+    dirname(process.execPath),
+  ]
+  const seen = new Set<string>()
+  const dirs: string[] = []
+  for (const dir of declared) {
+    if (dir === '' || seen.has(dir)) continue
+    seen.add(dir)
+    dirs.push(dir)
+  }
+  return dirs
 }
 
 /** A scrubbed environment for probe commands: toolchains kept, secrets dropped, network dead. */
@@ -55,11 +97,20 @@ export function probeEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
     if (SECRET_ENV.test(name)) continue
     env[name] = value
   }
-  const current = env.PATH ?? ''
-  const seen = new Set(current.split(':').filter(part => part !== ''))
-  const parts = [...seen]
+  // Keep the inherited order (it is the caller's PATH priority) but never list
+  // one directory twice, whether it was inherited twice or is also a toolchain
+  // dir. `seen` is updated as entries are appended so appends cannot repeat.
+  const parts: string[] = []
+  const seen = new Set<string>()
+  for (const part of (env.PATH ?? '').split(':')) {
+    if (part === '' || seen.has(part)) continue
+    seen.add(part)
+    parts.push(part)
+  }
   for (const dir of toolchainDirs()) {
-    if (!seen.has(dir)) parts.push(dir)
+    if (seen.has(dir)) continue
+    seen.add(dir)
+    parts.push(dir)
   }
   env.PATH = parts.join(':')
   env.HTTP_PROXY = BLACKHOLE_PROXY
@@ -202,10 +253,74 @@ function clip(text: string): string {
   return text.trim().slice(0, MAX_DETAIL)
 }
 
-/** Evidence payload: both streams, clipped, with the exit code on its own line. */
+function byteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+/**
+ * The longest prefix of `text` whose UTF-8 encoding is at most `maxBytes`.
+ *
+ * The budget is counted in bytes, but a slice may not end inside a character:
+ * cutting a multi-byte code point leaves a lead byte that decodes to U+FFFD, so
+ * the head backs off to the previous character boundary.
+ */
+function headWithin(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8')
+  if (bytes.length <= maxBytes) return text
+  let end = maxBytes
+  while (end > 0 && isContinuationByte(bytes[end])) end -= 1
+  return bytes.subarray(0, end).toString('utf8')
+}
+
+/** The longest suffix of `text` within `maxBytes`, starting on a character boundary. */
+function tailWithin(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8')
+  if (bytes.length <= maxBytes) return text
+  let start = bytes.length - maxBytes
+  while (start < bytes.length && isContinuationByte(bytes[start])) start += 1
+  return bytes.subarray(start).toString('utf8')
+}
+
+/** UTF-8 continuation bytes are `10xxxxxx`; a clip must never start or end on one. */
+function isContinuationByte(byte: number): boolean {
+  return (byte & 0b1100_0000) === 0b1000_0000
+}
+
+/** Code points in `text` (a surrogate pair is one character, not two units). */
+function countChars(text: string): number {
+  let count = 0
+  for (let index = 0; index < text.length; index += 1) {
+    count += 1
+    const code = text.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) index += 1
+    }
+  }
+  return count
+}
+
+/**
+ * Evidence payload: both streams with an explicit omission marker.
+ *
+ * A head-only clip keeps the banner and silently drops the only lines a human
+ * (or the evaluator) needs: `test result: ok. 145 passed`, the final stack
+ * frame, the assertion that ended the run. Both ends are kept instead — 2048 B
+ * of head, 6144 B of tail — and the middle is replaced by a marker that states
+ * how many characters were dropped, so a shortened log is never mistaken for a
+ * complete one. Total payload stays near the 8192-byte budget.
+ */
 function outputOf(outcome: Extract<CommandOutcome, { kind: 'ok' }>): string {
   const body = [outcome.stdout.trim(), outcome.stderr.trim()].filter(part => part !== '').join('\n--- stderr ---\n')
-  return body.slice(0, MAX_EVIDENCE)
+  if (byteLength(body) <= MAX_EVIDENCE) return body
+  const head = headWithin(body, EVIDENCE_HEAD)
+  const tail = tailWithin(body, EVIDENCE_TAIL)
+  // Defensive: with multi-byte text the two slices cannot overlap, but a clamp
+  // keeps the accounting honest instead of reporting a negative count.
+  const middleStart = Math.min(head.length, body.length)
+  const middleEnd = Math.max(middleStart, body.length - tail.length)
+  const omitted = countChars(body.slice(middleStart, middleEnd))
+  return `${head}\n[... omitted ${omitted} chars ...]\n${tail}`
 }
 
 export type CommandOutcome =
@@ -341,7 +456,7 @@ async function runSpec(cwd: string, spec: ProbeSpec, timeoutMs: number): Promise
       return {
         result: matched ? 'pass' : 'fail',
         detail: matched ? `${hits.length} matching file(s)` : 'match expectation not met',
-        ...(hits.length === 0 ? {} : { output: outputOf(run) }),
+        ...(hits.length === 0 ? {} : { output: outputOf(run), outputBytes: Buffer.byteLength(run.stdout, 'utf8') }),
       }
     }
     case 'number_gte': {
@@ -389,6 +504,9 @@ async function runSpec(cwd: string, spec: ProbeSpec, timeoutMs: number): Promise
         exitCode: run.code,
         sha256: digest(`${run.stdout}\n${run.stderr}`),
         output: outputOf(run),
+        // Sum of the halves, not of the joined text: an empty stdout+stderr must
+        // measure 0, not the 1 byte of the separator.
+        outputBytes: Buffer.byteLength(run.stdout, 'utf8') + Buffer.byteLength(run.stderr, 'utf8'),
       }
     }
     case 'scan': {
@@ -415,7 +533,13 @@ async function runSpec(cwd: string, spec: ProbeSpec, timeoutMs: number): Promise
       const hits = run.stdout.split('\n').map(line => line.trim()).filter(line => line !== '')
       return hits.length === 0
         ? { result: 'pass', detail: 'no findings' }
-        : { result: 'fail', detail: `${hits.length} finding(s)`, sha256: digest(run.stdout), output: outputOf(run) }
+        : {
+          result: 'fail',
+          detail: `${hits.length} finding(s)`,
+          sha256: digest(run.stdout),
+          output: outputOf(run),
+          outputBytes: Buffer.byteLength(run.stdout, 'utf8'),
+        }
     }
   }
 }

@@ -13,6 +13,7 @@
 import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import type { RunClaim } from './run-location'
 import type { GuardEvent, GuardState, RunMeta, TaskProbeFile } from './schema'
 
 const TASKS_FILE = 'tasks.json'
@@ -159,7 +160,7 @@ function mutationEventsOf(value: GuardState | GuardMutation): readonly GuardEven
   return isMutation(value) ? (value.events ?? []) : []
 }
 
-/** Storage rooted at one run directory (`docs/guard/<run-id>/`). */
+/** Storage rooted at one run directory (see `run-location.ts` for the layouts). */
 export class GuardStore {
   private readonly lock: SerialLock
 
@@ -173,6 +174,8 @@ export class GuardStore {
   get renderedPath(): string { return join(this.root, RENDERED_FILE) }
   probePath(taskId: string): string { return join(this.root, 'probes', `${taskId}.json`) }
   notesPath(taskId: string): string { return join(this.root, 'tasks', taskId, 'notes.md') }
+  /** The bounded structured claim derived from the latest `## 完成声明`. */
+  claimPath(taskId: string): string { return join(this.root, 'tasks', taskId, 'claim.json') }
   evidencePath(taskId: string, name: string): string { return join(this.root, 'tasks', taskId, 'evidence', name) }
 
   async readState(): Promise<GuardState | null> {
@@ -268,6 +271,19 @@ export class GuardStore {
       if (next === null) return current
       await writeFileAtomic(this.metaPath, serialize(next))
       return next
+    })
+  }
+
+  /**
+   * Write the short claim under the same lock as the ledger.
+   *
+   * It is derived state (the ledger stays the only source of truth), so a
+   * failure here must never be mistaken for an audit failure — the caller
+   * decides whether to swallow it.
+   */
+  async writeClaim(taskId: string, claim: RunClaim): Promise<void> {
+    await this.lock.run(async () => {
+      await writeFileAtomic(this.claimPath(taskId), serialize(claim))
     })
   }
 

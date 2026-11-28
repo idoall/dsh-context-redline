@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
-import { describe, test } from 'vitest'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { afterEach, describe, test } from 'vitest'
 import { ANCHOR_BUDGET_BYTES, renderAnchor, renderAnchorDetailed, renderAnchorUnclipped } from '../../src/host/goal-supervisor/anchor'
 import { GUARD_SCHEMA_VERSION, type GuardState } from '../../src/host/goal-supervisor/schema'
+import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import {
+  attachSupervisor, forgetSessionAttachments, SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
+} from '../../src/host/goal-supervisor/attach'
+import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../src/shared/redline-carrier'
 
 function state(overrides: Partial<GuardState> = {}): GuardState {
   return {
@@ -325,5 +334,489 @@ describe('goal-supervisor anchor — long run guidance', () => {
     const text = renderAnchorUnclipped(state())
     assert.match(text, /docs\/guard\/20261124-demo\/tasks\/<ID>\/notes\.md/)
     assert.match(text, /例外/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U10 · one dynamic state block (§4.6) and the pre-step round override (§4.3.5)
+//
+// The run's prompt used to carry two byte-identical `<system-reminder>` anchors
+// (head + tail) plus the frozen card as a runtime CONTEXT, so every step re-sent
+// the same block twice. The contract is one dynamic `SUPERVISOR_ANCHOR_STATE`
+// context plus one static frozen-card SECTION, and a pre-step that navigates a
+// host goal round WITHOUT touching the message `goal-round-driver` reserved.
+// ---------------------------------------------------------------------------
+
+interface ContextContribution {
+  readonly name: string
+  readonly order: number
+  readonly text: string | (() => string)
+  readonly interpolate?: boolean
+  readonly required?: boolean
+}
+
+interface SectionContribution {
+  readonly name: string
+  readonly order: number
+  readonly text: string | (() => string)
+  readonly interpolate?: boolean
+}
+
+type Hook = (...args: unknown[]) => unknown
+
+interface MountedRun {
+  readonly cwd: string
+  readonly runId: string
+  readonly tasksPath: string
+  readonly contexts: ContextContribution[]
+  readonly sections: SectionContribution[]
+  readonly hooks: Map<string, Hook[]>
+  readonly attached: Awaited<ReturnType<typeof attachSupervisor>>
+}
+
+const u10Roots: string[] = []
+const u10Sessions: string[] = []
+let u10Seq = 0
+
+afterEach(async () => {
+  for (const id of u10Sessions.splice(0)) forgetSessionAttachments(id)
+  await Promise.all(u10Roots.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
+})
+
+async function workspaceDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'guard-u10-'))
+  u10Roots.push(dir)
+  return dir
+}
+
+/** Mount one prepared run and capture every prompt contribution it registers. */
+async function mountRun(): Promise<MountedRun> {
+  const cwd = await workspaceDir()
+  const runId = (await prepareGuardRun(cwd, {
+    goal: '把目标漂移修好',
+    acceptance: '所有任务 DONE',
+    discipline: '主会话只规划/分派/审查',
+    tasks: 'T1 | 第一步 | 文件存在 | a.ts\nT2 | 第二步 | 文件存在 | b.ts',
+    probes: [
+      { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+      { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+    ],
+  })).runId
+  const contexts: ContextContribution[] = []
+  const sections: SectionContribution[] = []
+  const hooks = new Map<string, Hook[]>()
+  const sessionId = `u10-anchor-${u10Seq += 1}`
+  u10Sessions.push(sessionId)
+  const attached = await attachSupervisor({
+    ctx: { get: () => undefined } as never,
+    agentCtx: {
+      get(name: string) {
+        if (name !== 'systemPrompt') return undefined
+        return {
+          context: (input: ContextContribution) => { contexts.push(input) },
+          section: (input: SectionContribution) => { sections.push(input) },
+        }
+      },
+      on(event: string, hook: Hook) {
+        hooks.set(event, [...(hooks.get(event) ?? []), hook])
+      },
+    } as never,
+    agent: { id: sessionId } as never,
+    runId,
+    cwd,
+  })
+  return { cwd, runId, tasksPath: join(cwd, 'docs', 'guard', runId, 'tasks.json'), contexts, sections, hooks, attached }
+}
+
+function textOfContribution(contribution: { readonly text: string | (() => string) }): string {
+  return typeof contribution.text === 'function' ? contribution.text() : contribution.text
+}
+
+async function patchState(path: string, patch: (state: GuardState) => GuardState): Promise<void> {
+  const current = JSON.parse(await readFile(path, 'utf8')) as GuardState
+  await writeFile(path, JSON.stringify(patch(current), null, 2), 'utf8')
+}
+
+interface ColdStarted {
+  readonly contexts: ContextContribution[]
+  readonly sections: SectionContribution[]
+}
+
+/** Reopen a run in a fresh process: only `run.json.sessionId` binds it. */
+async function coldStart(sessionId: string): Promise<ColdStarted> {
+  const cwd = await workspaceDir()
+  const runId = (await prepareGuardRun(cwd, {
+    goal: '把目标漂移修好',
+    acceptance: '所有任务 DONE',
+    discipline: '主会话只规划/分派/审查',
+    tasks: 'T1 | 第一步 | 文件存在 | a.ts',
+    probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+  })).runId
+  const metaPath = join(cwd, 'docs', 'guard', runId, 'run.json')
+  const meta = JSON.parse(await readFile(metaPath, 'utf8')) as Record<string, unknown>
+  await writeFile(metaPath, JSON.stringify({ ...meta, sessionId }, null, 2), 'utf8')
+  const contexts: ContextContribution[] = []
+  const sections: SectionContribution[] = []
+  const listeners: ((payload: { agent: unknown }) => void | Promise<void>)[] = []
+  const agent = {
+    id: sessionId,
+    session: { header: { cwd } },
+    ctx: {
+      get(name: string) {
+        if (name !== 'systemPrompt') return undefined
+        return {
+          context: (input: ContextContribution) => { contexts.push(input) },
+          section: (input: SectionContribution) => { sections.push(input) },
+        }
+      },
+      on() { /* the handler set is not what this test measures */ },
+    },
+  }
+  const ctx = {
+    get(name: string) {
+      // The deferred `armSupervisorGoal` must not see this agent as live.
+      return name === 'agents' ? { get: () => undefined } : undefined
+    },
+    on(name: string, handler: (payload: { agent: unknown }) => void | Promise<void>) {
+      if (name === 'agent/created') listeners.push(handler)
+    },
+  }
+  u10Sessions.push(sessionId)
+  watchGoalSupervisors(ctx as never)
+  assert.equal(listeners.length, 1)
+  await listeners[0]!({ agent })
+  return { contexts, sections }
+}
+
+interface StepMessage {
+  readonly id: string
+  readonly role: string
+  readonly content: readonly { readonly type: string; readonly text: string }[]
+  readonly source: { readonly kind: string; readonly round?: number; readonly goalId?: string; readonly revision?: number }
+}
+
+/** The host `<goal_round>` message `goal-round-driver` injects for a driven round. */
+function goalRoundMessage(round: number): StepMessage {
+  return {
+    id: `goal-round-${round}`,
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: `<goal_round round="${round}">\n目标：把目标漂移修好\n完成目标后调用 update_goal(complete)。\n</goal_round>`,
+    }],
+    source: { kind: 'goal', goalId: 'goal-1', revision: 3, round },
+  }
+}
+
+function userMessage(id: string, text: string): StepMessage {
+  return { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }
+}
+
+/**
+ * The two checks `goal-round-driver` makes after `next()` resolves
+ * (`validReservation` → `sameQueued`): the reserved round still identifies this
+ * goal, and the submitted content is byte-identical to the claim.
+ */
+function validReservation(messages: readonly unknown[], claim: StepMessage): boolean {
+  const submitted = messages.find(message =>
+    (message as { readonly source?: { readonly kind?: unknown } }).source?.kind === 'goal') as StepMessage | undefined
+  if (submitted === undefined) return false
+  return submitted.source.goalId === claim.source.goalId
+    && submitted.source.revision === claim.source.revision
+    && submitted.source.round === claim.source.round
+    && isDeepStrictEqual(submitted.content, claim.content)
+}
+
+function messageText(message: unknown): string {
+  const content = (message as { readonly content?: unknown }).content
+  if (!Array.isArray(content)) return ''
+  return content.map((block) => {
+    const face = block as { readonly type?: unknown; readonly text?: unknown }
+    return face.type === 'text' && typeof face.text === 'string' ? face.text : ''
+  }).join('')
+}
+
+async function preStep(mounted: MountedRun, messages: readonly unknown[], next: () => unknown): Promise<unknown> {
+  const hook = mounted.hooks.get('agent/pre-step')?.[0]
+  assert.ok(hook !== undefined, 'attach installs an agent/pre-step listener')
+  return await hook({ agent: {}, messages, turn: 2, step: 1 }, next)
+}
+
+describe('goal-supervisor single state anchor (U10 §4.6)', () => {
+  test('registers exactly one dynamic state block instead of duplicate head/tail anchors', async () => {
+    const mounted = await mountRun()
+    assert.deepEqual(
+      mounted.contexts.map(item => item.name),
+      [SUPERVISOR_ANCHOR_STATE],
+      'the run must declare ONE dynamic state block',
+    )
+    assert.deepEqual(mounted.contexts.map(item => item.order), [900])
+    assert.equal(mounted.contexts[0]?.interpolate, false)
+    assert.equal(mounted.contexts[0]?.required, true)
+    // The old composition registered the SAME text twice (head + tail): two
+    // identical runtime blocks per step. A merged block has no byte-identical twin.
+    const rendered = mounted.contexts.map(textOfContribution)
+    assert.equal(new Set(rendered).size, 1, 'no duplicate anchor is injected twice')
+    assert.match(rendered[0] ?? '', /目标守卫 · 锚点/)
+    assert.ok(
+      !mounted.contexts.some(item => /head|tail/.test(item.name)),
+      `no head/tail halves survive: ${mounted.contexts.map(item => item.name).join(', ')}`,
+    )
+  })
+
+  test('a cold start declares the frozen card as a SECTION, not a second context', async () => {
+    const started = await coldStart('u10-cold-one')
+    assert.deepEqual(started.contexts.map(item => item.name), [SUPERVISOR_ANCHOR_STATE])
+    assert.deepEqual(started.sections.map(item => item.name), [RUNTIME_ANCHOR_NAME])
+    assert.equal(started.sections[0]?.order, RUNTIME_ANCHOR_ORDER)
+    assert.equal(started.sections[0]?.interpolate, false)
+    const card = textOfContribution(started.sections[0]!)
+    assert.match(card, /^目标：/)
+    assert.match(card, /验收：/)
+    assert.match(card, /纪律：/)
+    // The merged state block is not a second copy of the frozen card.
+    const stateText = textOfContribution(started.contexts[0]!)
+    assert.ok(!stateText.includes(card), 'the state block does not repeat the frozen card')
+  })
+
+  test('the frozen card and the state block re-render byte-identically after compaction', async () => {
+    const started = await coldStart('u10-cold-rebuild')
+    const section = started.sections[0]
+    const context = started.contexts[0]
+    assert.ok(section !== undefined && context !== undefined)
+    // A rebuilt prompt re-evaluates both contributions from the same live
+    // ledger: the bytes the model already saw must come back unchanged.
+    const cardOnce = textOfContribution(section!)
+    const cardAgain = textOfContribution(section!)
+    assert.equal(cardOnce, cardAgain)
+    assert.match(cardOnce, /把目标漂移修好/)
+    const stateOnce = textOfContribution(context!)
+    const stateAgain = textOfContribution(context!)
+    assert.equal(stateOnce, stateAgain)
+    assert.match(stateOnce, /当前任务：T1/)
+    assert.match(stateOnce, /硬规则：/)
+    assert.match(stateOnce, /停止条件：/)
+    assert.ok(Buffer.byteLength(stateOnce, 'utf8') <= 2400, String(Buffer.byteLength(stateOnce, 'utf8')))
+  })
+})
+
+describe('goal-supervisor state anchor budget (U10: one merged block)', () => {
+  test('the single-block budget is 2400 bytes, not two 2048-byte sides', () => {
+    assert.equal(ANCHOR_BUDGET_BYTES, 2400)
+  })
+
+  test('a ledger whose full block fits 2400 B is rendered untruncated', () => {
+    const base = state()
+    const only = base.tasks[0]!
+    let title = only.title
+    let full = renderAnchorUnclipped(state({ tasks: [{ ...only, title }] }))
+    // Grow the one running task until the UNCLIPPED block sits just under the
+    // merged budget: the retired 2048-per-side budget cut this block, the single
+    // 2400-byte block must deliver it whole.
+    while (Buffer.byteLength(full, 'utf8') < 2300) {
+      title += '长'
+      full = renderAnchorUnclipped(state({ tasks: [{ ...only, title }] }))
+    }
+    assert.ok(
+      Buffer.byteLength(full, 'utf8') <= ANCHOR_BUDGET_BYTES,
+      `${Buffer.byteLength(full, 'utf8')} <= ${ANCHOR_BUDGET_BYTES}`,
+    )
+    const rendered = renderAnchorDetailed(state({ tasks: [{ ...only, title }] }))
+    assert.equal(rendered.truncated, false, `kept=${rendered.keptBytes} original=${rendered.originalBytes}`)
+    assert.equal(rendered.text, full)
+    assert.match(rendered.text, /本任务 scope：src\/host\/goal-supervisor/)
+    assert.match(rendered.text, /本任务验收：文件存在；测试通过/)
+  })
+
+  test('an oversized ledger is clipped to 2400 B with the core fields intact', () => {
+    const only = state().tasks[0]!
+    const extra = Array.from({ length: 14 }, (_, index) => ({
+      ...only,
+      id: `T${index + 2}`,
+      title: `未来任务 ${index + 2}`,
+      status: 'TODO' as const,
+      dependsOn: [],
+      scope: Array.from({ length: 4 }, (_, slot) => `very/long/declared/scope/segment-${index}-${slot}`),
+      acceptance: ['验收'.repeat(40)],
+      evidence: Array.from({ length: 30 }, (_, id) => ({
+        id: `E${index}-${id}`,
+        kind: 'probe' as const,
+        path: `probes/ev-${index}-${id}.json`,
+        at: 1,
+      })),
+    }))
+    const running = {
+      ...only,
+      status: 'IN_PROGRESS' as const,
+      scope: ['src/task-one'],
+      acceptance: ['文件存在', '测试通过'],
+      lastEval: {
+        verdict: 'insufficient' as const,
+        reason: '证据不足'.repeat(10),
+        missing: Array.from({ length: 12 }, (_, index) => `缺项 ${index + 1}`),
+        correction: '补跑探针'.repeat(20),
+        at: 1,
+        model: 'p/m',
+      },
+    }
+    const ledger = state({
+      goal: '很长的目标描述。'.repeat(120),
+      tasks: [running, ...extra],
+      activeTaskIds: ['T1'],
+    })
+    const text = renderAnchor(ledger)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= 2400, String(Buffer.byteLength(text, 'utf8')))
+    assert.match(text, /当前任务：T1/)
+    assert.match(text, /本任务 scope：src\/task-one/)
+    assert.match(text, /本任务验收：文件存在；测试通过/)
+    assert.match(text, /上次评估（T1）：insufficient/)
+    assert.match(text, /硬规则：/)
+    assert.match(text, /停止条件：/)
+    const detailed = renderAnchorDetailed(ledger)
+    assert.ok(detailed.truncated, 'the oversized ledger is reported as truncated')
+    assert.ok(detailed.originalBytes > ANCHOR_BUDGET_BYTES)
+    assert.ok(detailed.keptBytes <= ANCHOR_BUDGET_BYTES)
+  })
+})
+
+describe('goal-supervisor pre-step round override (U10 §4.3.5)', () => {
+  test('a BLOCKED run rejects the step instead of burning a model round', async () => {
+    const mounted = await mountRun()
+    await patchState(mounted.tasksPath, current => ({
+      ...current,
+      status: 'blocked',
+      goalBlocked: '里程碑审阅未通过（第 1 轮）',
+      activeTaskIds: [],
+    }))
+    await mounted.attached.refresh()
+    let nextCalls = 0
+    const decision = await preStep(mounted, [userMessage('u1', '继续')], () => {
+      nextCalls += 1
+      return { kind: 'enter', messages: [] }
+    })
+    assert.deepEqual(decision, { kind: 'reject' })
+    assert.equal(nextCalls, 0, 'a rejected step never reaches the model')
+  })
+
+  test('a run whose every remaining task is BLOCKED rejects the step too', async () => {
+    const mounted = await mountRun()
+    await patchState(mounted.tasksPath, current => ({
+      ...current,
+      status: 'active',
+      goalBlocked: undefined,
+      activeTaskIds: [],
+      tasks: current.tasks.map(task => ({
+        ...task,
+        status: 'BLOCKED' as const,
+        blocked: { reason: '探针一直失败', next: '回退后换个思路', remainingCandidates: [], at: 1 },
+      })),
+    }))
+    await mounted.attached.refresh()
+    let nextCalls = 0
+    const decision = await preStep(mounted, [userMessage('u1', '继续')], () => {
+      nextCalls += 1
+      return { kind: 'enter', messages: [] }
+    })
+    assert.deepEqual(decision, { kind: 'reject' }, 'a human-blocked batch is not a step')
+    assert.equal(nextCalls, 0)
+  })
+
+  test('a completed run is not rejected: it is an ordinary conversation again', async () => {
+    const mounted = await mountRun()
+    await patchState(mounted.tasksPath, current => ({
+      ...current,
+      status: 'completed',
+      activeTaskIds: [],
+      tasks: current.tasks.map(task => ({ ...task, status: 'DONE' as const })),
+    }))
+    await mounted.attached.refresh()
+    const messages = [userMessage('u1', '继续')]
+    const base = { kind: 'enter', messages }
+    let nextCalls = 0
+    const decision = await preStep(mounted, messages, () => {
+      nextCalls += 1
+      return base
+    })
+    assert.equal(nextCalls, 1)
+    assert.deepEqual(decision, base, 'a finished run keeps its ordinary behaviour')
+  })
+
+  test('the host goal round is preserved byte-for-byte and ONE override is appended', async () => {
+    const mounted = await mountRun()
+    const round = goalRoundMessage(1)
+    const claim = structuredClone(round)
+    const plain = userMessage('m0', '上次的说明')
+    const messages = [plain, round]
+    let nextCalls = 0
+    const decision = await preStep(mounted, messages, () => {
+      nextCalls += 1
+      return { kind: 'enter', messages }
+    }) as { kind: string; messages: unknown[] }
+    assert.equal(nextCalls, 1, 'the waterfall still runs')
+    assert.equal(decision.kind, 'enter')
+    assert.equal(decision.messages.length, 3, 'exactly one navigation message is appended')
+    // Zero change on every submitted message: `validReservation` re-checks them.
+    assert.ok(isDeepStrictEqual(decision.messages[0], plain))
+    assert.ok(isDeepStrictEqual(decision.messages[1], round))
+    assert.equal(decision.messages[1], round, 'the goal message object is reused, not copied')
+    assert.ok(validReservation(decision.messages, claim), 'validReservation still passes')
+    // The control: the naive in-place rewrite is exactly what the host rejects.
+    const naive = decision.messages.map(message =>
+      (message as { readonly source?: { readonly kind?: unknown } }).source?.kind === 'goal'
+        ? {
+          ...(message as StepMessage),
+          content: [...(message as StepMessage).content, { type: 'text', text: '覆盖' }],
+        }
+        : message)
+    assert.equal(validReservation(naive, claim), false, 'rewriting the round message breaks validReservation')
+    const appended = decision.messages[2] as StepMessage
+    assert.deepEqual(appended.source, { kind: 'user' }, 'the override never forges a goal source')
+    const text = messageText(appended)
+    assert.match(text, /<supervisor_round_override>/)
+    assert.match(text, /<\/supervisor_round_override>/)
+    assert.match(text, /Goal Supervisor/)
+    assert.match(text, /update_goal\(complete\)/)
+    assert.match(text, /当前任务：T1/)
+    assert.match(text, /完成声明/)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= 1200, String(Buffer.byteLength(text, 'utf8')))
+  })
+
+  test('several goal rounds all survive and only one override is appended', async () => {
+    const mounted = await mountRun()
+    const first = goalRoundMessage(1)
+    const second = goalRoundMessage(2)
+    const messages = [first, userMessage('m1', '中间说明'), second]
+    const decision = await preStep(mounted, messages, () => ({ kind: 'enter', messages })) as {
+      kind: string
+      messages: unknown[]
+    }
+    assert.equal(decision.messages.length, 4)
+    assert.ok(isDeepStrictEqual(decision.messages.slice(0, 3), messages), 'every round is untouched')
+    assert.equal(decision.messages[0], first)
+    assert.equal(decision.messages[2], second)
+    const overrides = decision.messages.filter(message => messageText(message).includes('<supervisor_round_override>'))
+    assert.equal(overrides.length, 1, 'one override, not one per round')
+    assert.equal(decision.messages[3], overrides[0], 'the override is the LAST message')
+  })
+
+  test('without a goal round the pre-step keeps its audit behaviour and appends nothing', async () => {
+    const mounted = await mountRun()
+    const notesPath = join(mounted.cwd, 'docs', 'guard', mounted.runId, 'tasks', 'T1', 'notes.md')
+    await writeFile(join(mounted.cwd, 'a.ts'), 'ok')
+    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 完成声明\nT1 完成\n`)
+    const messages = [userMessage('m0', '继续')]
+    const base = { kind: 'enter', messages }
+    let nextCalls = 0
+    const decision = await preStep(mounted, messages, () => {
+      nextCalls += 1
+      return base
+    })
+    assert.equal(nextCalls, 1)
+    assert.deepEqual(decision, base, 'no message is appended without a goal round')
+    // The audit still runs: the probe really executed and the task started,
+    // even though no evaluator route is composed here to pass it.
+    const audited = mounted.attached.state.tasks[0]
+    assert.equal(audited?.status, 'IN_PROGRESS', 'the completion claim starts the audit in pre-step')
+    assert.equal(audited?.probeResults.P1?.result, 'pass', 'the probe behind the claim ran')
   })
 })
