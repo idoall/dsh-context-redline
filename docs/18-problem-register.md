@@ -1,0 +1,334 @@
+# 问题档案：跨版本缺陷、根因与防回归
+
+状态：**历史档案（非产品合同）**。整理日期：2026-11-28；合并到 `dev` 时按 0.10.0 的树做了适配。最初覆盖 0.1.0 诊断线（`a4b4442`）与 `release/*` 的 0.1.1–0.3.0；本次新增 dev 0.2–0.10 的补记，并把 0.1.0 诊断线的条目明确标成历史。当前行为以 dev 的代码与 `docs/12`–`docs/15`、`docs/17-goal-supervisor-design.md` 为准。
+
+> 本文回答三个问题：**出过什么问题、为什么会出、现在靠什么防止再出**。它不是产品合同，也不能扩大权限或作为验收通过的依据。
+
+## 0. 阅读说明
+
+### 0.1 什么算“问题”
+
+- 真实出现过的症状：用户可见、真机可复现、门禁可复现，或确实产生过错误结论的工程判断。
+- 能追到根因，并且有修复、绕开方式或明确的硬约束。
+- 不含纯设计变更、审美调整和“可能会发生”的假设。
+
+### 0.2 状态口径
+
+| 状态 | 含义 |
+|---|---|
+| 已修复·现行（自动门禁） | 当前代码包含修复，且有测试/脚本会在回归时变红。 |
+| 已修复·现行（人工验证） | 当前代码包含修复，但只有真机测量或人工核对，没有自动门禁。 |
+| 已修复·现行（范围受限） | 当前代码有修复和门禁，但门禁只证明限定范围，限制写在 §5。 |
+| 已修复·已移除 | 问题所在模块已随重写或减法删除；代码不再存在，但教训适用于后续实现。 |
+| 已修复·发布分支 | 修复先在 `release/*` 分支发布；dev 0.10 已包含，0.1.0 worktree HEAD 不含。 |
+| 已修复·dev 历史 | 修复在 dev 的 0.1.1–0.10 版本线内；当前 dev 已包含。 |
+| 已修复·诊断线 | 修复属于 0.1.0 体检 V1 线；该功能未进入 dev 0.10，仅作历史证据。 |
+| 已缓解·待生效 | 代码已改，但需要重启或真实环境验证才能确认生效。 |
+| 约束 | 平台或流程的硬约束，不是可以“修掉”的 bug。 |
+| 未决 | 已知限制、文档矛盾或验收口径问题，尚未处理。 |
+
+### 0.3 严重度
+
+| 级别 | 判据 |
+|---|---|
+| P0 | 会丢数据、破坏许可/隐私边界，或让用户未审阅的内容被投递。 |
+| P1 | 功能整体失效、静默给出错误结论，或需要回滚大量代码。 |
+| P2 | 局部功能/交互/文档/发布卫生问题，有明确绕开方式。 |
+
+### 0.4 证据与复现
+
+- 现行提交：`git log --oneline`；本档案中的短哈希都可以用 `git show <hash>` 复核。
+- 归档文档：`docs/00`–`docs/11` 已在 `445f2f1` 删除，**不要恢复**；需要历史证据时用
+  `git show bc9f918:docs/01-platform-facts.md`、`git show bc9f918:docs/10-execution-checklist.md`、
+  `git show bc9f918:docs/11-session-handoff.md`。
+- 现行文档：dev 的 `docs/12`–`docs/15` 与 `docs/17-goal-supervisor-design.md`。0.1.0 诊断线的 `docs/16-context-diagnostics-v1.md` 与 `docs/17-context-diagnostics-execution.md` **不在 dev**；本文只把它们当历史证据，不冒充 dev 合同。
+- 发布分支：`release/0.1.1`–`release/0.3.0` 上有 0.1.1–0.3.0 的提交；**dev 0.10 已包含它们，0.1.0 worktree HEAD 不含**。用
+  `git show release/0.1.1:docs/releases/v0.1.1.md` 等方式复核，本文把它们单列为“发布分支补记”，避免和 0.1.0 诊断线混在一起。
+- 链接范围：本文的本地链接已按 dev 树校验；0.1.0 诊断线的 `docs/16`/`docs/17` 与体检测试在 dev 不存在，相关条目的链接已改成代码路径。
+- 门禁：`node scripts/check-docs.mjs`、`node scripts/release-check.mjs` 以及 `AGENTS.md` 的完整命令表。
+
+### 0.5 规模
+
+本档案收录 **58** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 11 条 dev 0.2–0.10 补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
+
+### 0.6 在 dev 上的读法
+
+本档案是跨版本历史，不是“dev 当前代码体检报告”。状态列描述的是**条目所属版本线**上的最后状态；合并到 dev 后，请按下面的适用范围阅读：
+
+| 范围 | 在 dev 0.10 上的读法 |
+|---|---|
+| §2.1 命名空间、§2.3 本地数据、§2.4 CAR-01/CAR-02 | 多数仍是 dev 的现行约束；具体文件/测试以 dev 树为准。 |
+| §2.2.1 PLT-09–PLT-14 | dev 已包含 0.1.1–0.3.0；它们是 dev 的早期历史，不是“待修”。 |
+| §2.5 DIA、CAR-03/CAR-04 | 属于 0.1.0 体检 V1 线，**没有进入 dev 0.10**；保留为历史证据，相关链接已改成代码路径。 |
+| §2.6 界面、§2.7 发布门禁、§3 过程教训 | 多数是通用教训；dev 的界面/发布流程已演进，不能逐条当作现状。 |
+| §2.8 dev 工作线补记 | 本次为 dev 0.2–0.10 新增，直接对应 dev 的提交与测试。 |
+
+## 1. 总览
+
+### 1.1 产品问题中的六个 P0
+
+| ID | 一句话 | 真实后果 |
+|---|---|---|
+| PLT-01 | 系统/开发者消息的正文取错字段 | 系统提示词全文恒为空串；错误夹具还把 bug 锁成绿色。 |
+| PLT-02 | 把 80 字列表预览当正文 | 早期尝试点一次“编辑+应用”就把整条消息截成 80 字。 |
+| DAT-01 | 草稿并发保存没有串行化 | 两个标签页同时保存，静默丢一条本地改动，或 `ENOENT` 保存失败。 |
+| DAT-02 | 草稿文件名大小写折叠/超长/无归属校验 | 不同会话串档、超长 id 无法保存、可能读到别的会话草稿。 |
+| DAT-03 | 宿主不做二次能力校验 | 旧页面可把 `assistant/message` 存成本地改动，后续当“用户改好的上下文”投递。 |
+| CAR-01 | 确认框审阅的字节与实际投递的草稿脱钩 | 用户确认的是 A，实际创建会话写入的是 B。 |
+
+### 1.2 七个反复出现的根因
+
+1. **字符串身份没有分家。**（NS-01–NS-06）路由、投影 key、slot id、设置命名空间、CSS 类名、`data-*`、工具归因标记——平台大多按字符串相等分派；同名往往静默顶掉或共用，只有少数会抛错。
+2. **“声明”与“真实形状”不一致。**（PLT-01、PLT-03）事件正文是一层还是两层、投影 schema 是否 `.strict()`、state 与 wire 是否都声明了新字段、安装树 `.d.ts` 的真实签名——任何一处靠猜，都会得到空串、丢字段或运行时 `unrecognized_keys`。
+3. **本地唯一副本缺少并发与归属保护。**（DAT-01–DAT-03）草稿、体检决定、承载台账都不在会话日志里；它们一旦被覆盖，没有第二份可恢复。
+4. **预览、摘要、缓存被当成权威全文。**（PLT-02、CAR-03）80 字预览、列表摘要、旧确认 token、不同捕获的指纹，都不能替代“用户审阅时的那份字节”。
+5. **门禁的“绿”被错误读取。**（REL-07、PR-03、PR-05）只看 `tail -1`、只看退出码、只看自己跑过的 lane、把 fixture 当生产——都会让真正的红被读成绿。
+6. **文档覆盖用户的删除决定。**（PR-01）旧计划行没有在用户裁定后同一轮标作废，下一个会话就会把已删功能“做回来”。
+7. **改动宿主半边却只刷新客户端。**（PLT-05）客户端 bundle 按请求下发，宿主插件在进程启动时加载；两者不是同一次更新。
+
+## 2. 分类台账
+
+### 2.1 共存与命名空间（NS）
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| NS-01 · P1 | 复制上游后，同路径 HTTP 路由注册直接抛错；同投影 key 同 `stateVersion` 静默共用先注册者的定义，不同 `stateVersion` 直接抛错。 | 路由 path 与投影 key 原样继承；平台按字符串相等分派。 | `7226301` 完成命名空间分家；现行路由见 [redline-route.ts](<../src/shared/redline-route.ts>)，投影 key 为 `redlineTimeline` / `redlineHeaders` / `redlineActivity`。 | `scripts/namespace-contract.mjs` 面 1–3；[namespace.spec.ts](<../tests/edit/namespace.spec.ts>)。 | 已修复·现行（自动门禁） |
+| NS-02 · P1 | 设置命名空间、`conversation.view` 等 slot id、localStorage key、locale 命名空间与上游同名；改一边另一边跟着变，或后注册者顶掉先注册者，控制台无报错。 | 身份字符串原样复制；这些面多数是静默失败。 | `7226301` 全部分家；宿主设置注册后来在 `a2ce25b` 整段删除（目标运行时没有 `settings.register`），偏好改走 loader Config。 | namespace 面 4–7；[settings.spec.ts](<../tests/client/settings.spec.ts>)、[index.spec.ts](<../tests/client/index.spec.ts>)。 | 已修复·现行（自动门禁） |
+| NS-03 · P1 | 与上游共用 13 个 CSS 变量、36 个通用工具类、`.lc-*` 类名；两边样式都注入同一 document，同特异性下后注入者覆盖先注入者，无报错。 | 复制上游 chrome 时没有做 CSS 闭包；Tailwind 工具类与变量同名。 | `7226301` 改 `redline-*` 前缀；`fa175e2` 用 `:where(.redline-root, …)` 零特异性收缩、独立色板、`@theme inline` 间距。 | [css-closure.mjs](<../scripts/css-closure.mjs>) ②′；namespace 面 8。 | 已修复·现行（自动门禁） |
+| NS-04 · P1 | 修共享色板时把 `@theme static` 的键改成 `--redline-color-*`，Tailwind 整块不再发射，所有 `var(--redline-color-*)` 失效；产物里声明 0 次。 | Tailwind theme 命名空间是固定的；改键名等于删声明。 | `fa175e2` 改用普通 `:root` CSS 变量，不再依赖 theme 命名空间。 | css-closure ②′ 自足检查：每个读取点必须有同名声明；反向验证删掉色板块会红。 | 已修复·现行（自动门禁） |
+| NS-05 · P1 | 与上游共用字符串属性 `attributedOriginal` 做工具归因剥壳标记；上游把我们的 wrapper 当成它自己的旧 wrapper 剥掉，归因静默失效。另：hook 持有整个 `Context`，把 agent/会话日志钉在内存。 | 字符串键跨插件可见；长生命周期 hook 不应持有 request-scoped context。 | `39ebe86` 改用 `Symbol.for('dsh-context-redline/tools.register.original')`；只存 `reader.fiber.name`；用 `rawInstanceOf` 取稳定实例。 | [attribution.spec.ts](<../tests/host/attribution.spec.ts>) 22 条。 | 已修复·现行（自动门禁） |
+| NS-06 · P1 | 五个 `data-*`（`data-agent` / `data-cat` / `data-catdim` / `data-seq` / `data-kind`）与上游同名，QA 选择器同时命中两边；`placement:'all'` 时面板同时挂 tab 与侧栏，三个写死的 DOM id 在同一 document 里重复。 | 诊断属性与 DOM id 没有命名空间/实例隔离。 | `6bb6479` 全部改 `data-redline-*`；`a978613` 用 `useId()` 生成每实例唯一 id，并加数据属性锚给测试/QA。 | namespace 面 5/5′。 | 已修复·现行（自动门禁） |
+
+> **深读 A：为什么同名冲突多半是静默的。**
+> 路由和投影 key 走的是“先查表、再决定抛错还是复用”的路径；slot、设置命名空间、localStorage、CSS 则连表都不查。两个插件同时挂载时，后加载的一方只是覆盖前者的字符串键，界面看起来“有点不对”，控制台却是干净的。`namespace-contract.mjs` 的价值不是“检查命名风格”，而是把每个已知静默面变成一条会红的断言；新增任何全局字符串键，都必须同时加面。
+
+### 2.2 平台契约与版本（PLT）
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| PLT-01 · P0 | 系统提示词/开发者消息的全文恒为空串；`node.read` 对 `system/message` 永远返回 `''`。 | 只有 `user/message` 把消息直接挂 `data.content`，其余是 `data.message.content`；实现把 system 与 user 归成一支，`developer/message` 完全未处理；测试夹具是手搓错形状，反而把 bug 锁绿。 | `9ed47a5` 分两支读取并补 developer；夹具换成真实 durable 形状。 | [fulltext.spec.ts](<../tests/edit/fulltext.spec.ts>) 的“one extraction per underlying event type (REAL durable shapes)”与表驱动“every durable surface type…”。 | 已修复·现行（自动门禁） |
+| PLT-02 · P0 | 更早的 v2 尝试把上游投影的 `text`（80 字、空白折叠预览）当编辑器正文；点一次“编辑+应用”把整条消息截成 80 字。 | 列表预览与 durable 全文是两个东西；当时没有全文读取路径。 | 走 Session Query / `node.read` 全文；[docs/13](<13-context-migration.md>) 明确禁止用预览代替全文。 | `fulltext.spec.ts` 的“the prefill is the FULL text, never the 80-character preview”；[redline-edit.spec.ts](<../tests/client-ui/redline-edit.spec.ts>) 的全文本预填断言。 | 已修复·现行（自动门禁） |
+| PLT-03 · P1 | 运行时升级到 `0.2.1-alpha.1` 后，投影 wire 校验报 `unrecognized_keys: notices, lastRequestSeq`；旧版本上 state schema 静默丢弃这两个字段，所以一直没暴露。 | wire schema `.strict()` 未声明新字段；state schema 非严格 `z.object` 静默丢弃；两份 schema 都用 `as unknown as` 转型，TypeScript 查不到接口与 schema 的差异。 | `a4df1ed` 在 state 与 wire 两份 schema 都声明字段，并加“state schema 必须声明这两个键”的守卫。 | 当时的 `tests/host/index.spec.ts`；规则保留：新增投影字段必须同时改两份 schema。字段后来随团队功能回退删除（`ffd63e9`）。 | 已修复·已移除 |
+| PLT-04 · P1 | `installSettings()` 调 `ctx.settings.register(ns, schema)`，目标运行时没有这个方法；整段注册永不生效，但也不报错。 | 照上游/旧注释假设 API 存在，未在安装树 `.d.ts` 核实。 | `a2ce25b` 删除 `src/host/settings.ts` 与调用；偏好改用 loader Config 的 `.volatile()` 字段和 `plugins.bundle.config` 卡片。 | 当前实现只保留一条偏好活路；[settingsCard.tsx](<../src/client/components/settingsCard.tsx>)。 | 已修复·现行 |
+| PLT-05 · P1 | 新增宿主 op / 改投影 schema / 改 `child.start` 后，运行中的 `dsh web` 仍答 `unknown-op` 或旧行为；客户端硬刷新只更新 bundle，不会重载宿主插件。 | 宿主插件在进程启动时加载；客户端 bundle 按请求下发。 | 流程约束：宿主半边改动必须等用户重启；验收记录必须区分“客户端刷新可见”与“宿主重启后可见”。参见 `f1bfc73`、`a4df1ed`、`546452f`、`dba9a97`、`4cc6222`。 | 文档门禁与 `AGENTS.md` 的“不重启生产”硬约束；无自动测试。 | 约束（流程） |
+| PLT-06 · P1 | 直接读 `session.v4.jsonl.zstd` 只能解出第一帧（session 头一行），拿不到事件；Node 的 zstd 只解第一帧，本机也没有 zstd CLI。 | 会话日志是多帧 zstd 追加文件，不是普通单帧压缩。 | `068665f` 放弃直读文件，改走平台读路径（`sessionQuery.observeSession` / detail route）。 | 归档 `docs/01` F60；当前代码只走 Session Query。 | 已绕开（约束） |
+| PLT-07 · P1 | `child.start` 报 `Cannot read properties of undefined (reading 'header')`；官方团队答 `agent "undefined" is not a member`；`spawnTeammate` 拒绝中文显示名。 | `request.parent` 要活 Agent 对象不是 id；`prompt` 要 `ContentBlock[]`；`signal` 在最外层；Agent 身份在 `id` 而 `sessionId` 为 null；成员名必须 lower-kebab、≤64、≠`lead`。 | `f1bfc73`、`546452f`、`dba9a97`。 | 当时 [child.spec.ts](<../tests/channel/child.spec.ts>) 的形状/身份/名字断言。 | 已修复·已移除 |
+| PLT-08 · P1 | 设计前提写“fork 种子为空，子会话不带历史”；真机 V11 发现子会话日志 5699 条（父 5686 + 13），完整继承父历史；但本地草稿仍不在日志里。 | 从静态类型/不完整探针推断平台行为，未做端到端验证。 | `588a789` 记录 F50 并改正文档；把“为什么逐字写首条任务”的理由从“没有历史”改成“有历史但没有本地改动”。 | 真机探针记录；当前 carrier 不再使用 fork。 | 已修复·已移除 |
+
+> **深读 B：错误形状会被“绿测试”保护。**
+> PLT-01 最危险的地方不是读错字段，而是测试夹具也按错误形状手搓。实现和测试共享同一个错误假设，门禁越绿，越说明这条错误被固定住了。修法不是“改一个字段”，而是把夹具换成真实 durable 形状，再加一条表驱动守卫：以后新增一种 durable 事件，必须先补一行真实形状夹具，否则红。PLT-03 是同一根因的另一种表现：state 与 wire 两份 schema 一份宽、一份严，窄的那份在旧版本上把问题藏住，严的那份在升级后才爆。
+
+### 2.2.1 发布分支补记（0.1.1–0.3.0，dev 已包含）
+
+以下 6 条先在 `release/*` 分支发布；**dev 0.10 已包含，0.1.0 worktree HEAD 不含**。单独列出是为了保留版本线出处，避免把 0.1.1–0.3.0 的修复和 0.1.0 诊断线混在一起。
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| PLT-09 · P1 | 用户在会话里切换模型/推理档后，承载预览仍显示启动时的旧模型；省略推理档会继承旧值；恢复承载会话时也没有按当前实际模型核对。 | 读 `agent.options`（启动配置）而不是 Session 当前的 `agent.model.current()`；没有“当前选择”这一面。 | `7919ace`（0.1.1）：新增 `currentModelSelection()`；预览与恢复都读当前选择；未知/不一致停止，不自动改模型。 | `release/0.1.1` 的 `tests/channel/carrier.spec.ts`（“preview reads the current model selection…”）；当前 worktree 的同名测试文件没有这些用例。 | 已修复·dev 历史 |
+| PLT-10 · P1 | 用户切换预设后，承载预览仍用创建时的固定头 `session.header.agentPreset`；预设读不出来时可能退回旧创建预设。 | 把不可变的创建头当成当前选择；没有走 `agentPresets.presetForSession`。 | `7919ace`：读当前记录预设；未知预设保持未知，绝不复活创建预设。 | 同分支测试“preview uses the selected preset…”“unresolved authoritative preset never revives…”。 | 已修复·dev 历史 |
+| PLT-11 · P1 | DSH 0.2.2 把会话投影注册改成异步；`apply()` 没有 await，插件可能在投影就绪前激活；详情读取用已弃用的 `stateOf(key)`；注册失败可能被当成成功。 | 平台契约从同步改为异步，代码仍按同步假设；没有保留 registration handle。 | `7919ace`：`apply` 改 async，await 三个注册，保留 `timeline` handle 传给详情通道；注册失败 reject 激活。 | 同分支 `tests/host/projection-activation.spec.ts`。 | 已修复·dev 历史 |
+| PLT-12 · P1 | 新版工具结果历史把输出直接放在 `message` 上（`role: 'tool'`），旧代码只读 `tool-result` 包装块，导致历史详情的正文、`toolCallId` 配对、错误状态丢失。 | 只兼容旧日志形状，没兼容新形状。 | `7919ace`：`historyPage.ts` 先读 message 上的 `toolCallId`/内容，再回退旧 block；两种形状都保留。 | 同分支 `tests/client/historyPage.spec.ts`。 | 已修复·dev 历史 |
+| PLT-13 · P2 | 发布工作流里 GitHub Release 只 `needs: package`，npm 发布失败也可能创建 Release，造成同一版本 npm 与 GitHub 发布状态不一致。 | 发布步骤之间没有“npm 成功”依赖。 | `7919ace`：GitHub Release 改为 `needs: [package, publish]`。 | 同分支 `.github/workflows/release.yml`；当前 worktree 无此改动。 | 已修复·dev 历史 |
+| PLT-14 · P2 | 支持基线/依赖契约随 DSH 0.2.2-rc.1→rc.5 漂移：`engines.dsh`、Node 下限、Zod 4.6.6、`dsh-error` peer、投影异步注册、工具结果形状；不更新会让用户在新 DSH 上装到不兼容版本。 | 支持范围写死在旧基线；没有把 DSH rc 变更逐项复核。 | `7919ace`（rc.1）、`a0ae601`（rc.4）、`187412e`（rc.5）：更新 `engines`/peers、测试 fixture、README/CHANGELOG；0.1.2/0.1.3 复核未移除所用接口。 | 各分支 `docs/releases/v0.1.1.md`–`v0.1.3.md`；`tests/edit/release-metadata.spec.ts`、`tests/host/version.spec.ts`。 | 已修复·dev 历史 |
+
+> `0.2.0` / `0.3.0` 是功能新增（首尾锚点、每轮运行时规则），不是缺陷修复；它们保留上述 0.1.x 修复，故不单列为问题条目。发布说明见各分支的 `docs/releases/v0.2.0.md`、`docs/releases/v0.3.0.md`。
+
+### 2.3 本地数据与并发（DAT）
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| DAT-01 · P0 | 两个标签页同时保存：后写覆盖先写（静默丢一条本地改动）；或两者用同一个 `.tmp-` 名，一个 rename 后另一个 `ENOENT`。 | `draft.update` 是“读整表→改一条→整文件覆写”，没有按会话串行；临时文件名同 pid 同毫秒会撞。 | `63f6cc6` 加 `withSessionLock`：同一会话串行、不同会话并行；临时名加 ticket。 | [redline-ops.spec.ts](<../tests/channel/redline-ops.spec.ts>) 的“two saves started together both survive”与“a save racing a discard keeps the final file coherent”。 | 已修复·现行（自动门禁） |
+| DAT-02 · P0 | macOS 大小写不敏感，`Session-A` 与 `session-a` 落到同一草稿文件；超长 session id 撞 255 字节上限 `ENAMETOOLONG`；读回时不核对文件里的 `sessionId`，可能把别人的草稿当自己的。 | 文件名只用百分号编码；无归属校验。 | `b737d13` 改成“可读前缀 40 字 + FNV-1a 哈希”，`readTable` 校验期望的 `sessionId`。 | [draft-files.spec.ts](<../tests/edit/draft-files.spec.ts>) 7 条。 | 已修复·现行（自动门禁） |
+| DAT-03 · P0 | 宿主 `draft.update` 只校验 `sessionId`/`seq`/字段类型/live/轮次，不校验底层事件类型；旧页面、另一标签页或直接 POST 可把 `assistant/message` 存成本地改动，后续当“用户改好的上下文”写进首条消息。另有 `shadowed` 被当成“没有这一条”，错误码是手写字符串、客户端没有句子。 | 客户端能力判断被当成宿主校验；错误码未收进单一码表。 | `b2a9256` 宿主侧二次 `ability()` 校验；拆分 `not-found` / `shadowed`；错误码收进 `REDLINE_ERROR` 并补齐中英文；`draft.drop` 同一道门，无可丢时不建空文件。 | `redline-ops.spec.ts` 的类型拒绝/not-live/turn-open/no-op 用例；[error-copy.spec.ts](<../tests/client-logic/error-copy.spec.ts>)。 | 已修复·现行（自动门禁） |
+
+> **深读 C：本地唯一副本的三条底线。**
+> 草稿、体检决定、承载台账都不在会话日志里；它们是唯一副本。因此：(1) 同一会话的“读—改—写”必须串行，临时文件名必须唯一；(2) 文件身份必须能区分大小写、长度安全，读回时必须核对归属；(3) 客户端说“这个类型能改”不算数，宿主必须按真实 durable 类型再判一次。三条缺任何一条，症状都不是“报错”，而是“看起来保存成功，实际上少了/串了/投递了别的东西”。
+
+### 2.4 迁移与承载（CAR）
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| CAR-01 · P0 | 确认框里审阅的是草稿 A；点确认前另一个标签页把草稿改成 B，`child.start` 仍按最新草稿创建，实际投递的不是审阅过的字节。 | `child.plan` 与 `child.start` 之间没有版本绑定/临界区。 | `e353877` 在 plan 返回 `draftRevision`，start 在 per-session lock 内重验，不一致返回 `redline/drafts-changed`。当前 carrier 用不透明确认 token 绑定来源/草稿/最终全文，见 [docs/13](<13-context-migration.md>) 与 [docs/15](<15-carrier-lifecycle.md>)。 | [carrier.spec.ts](<../tests/channel/carrier.spec.ts>) 的“changing either the draft or source surface after preview rejects the old token before creation”。 | 已修复·现行（自动门禁） |
+| CAR-02 · P1 | 生产 `0.2.1-rc.2` 上 `agent.followup` 后 `sessions.flush()` 返回 `true`，但紧接的 `readSession()` 有时看不到刚写入的事件；创建侧报 `prompt-not-persisted`，回程侧落 `uncertain`。 | flush 不保证读可见；代码只读一次就判定 `absent`。 | `0a6065f` 加 `coldMatchWithRetry`：只在 `absent` 时按 200/500/1000ms 重读，最多 3 次；`exact`/`conflict` 立即返回；用尽仍 `absent` 照旧失败，不重发。 | [carrier-control.spec.ts](<../tests/channel/carrier-control.spec.ts>) 的“a cold read that becomes visible a moment after flush…”“the return delivery retries a lagging cold read…”“a request-id conflict is definite and is never retried”。 | 已缓解·待生效 |
+| CAR-03 · P1 | 每条已接受的体检裁剪在 `carrier.plan` 里都被判 stale，裁剪永远不生效。 | 写决定时用体检捕获的 `surfaceFingerprint`/`draftRevision`，plan 却用严格捕获的指纹去比；两份算法不同。 | plan 在有决定时用 `runDiagnostic` 重算 scope，与写决定时同一份观察；无决定时保持旧行为；算不出报告则拒绝。 | `tests/channel/diagnostic-carrier.spec.ts`（0.1.0 诊断线）的“closed loop: read → decide → plan → confirm → recovery”。 | 已修复·诊断线（0.1.0） |
+| CAR-04 · P1 | 宿主读不出轮次边界（`turnKnown=false`）时被当成“已闭合”，`diagnostic.decide` 在连普通草稿都不许写的会话上接受裁剪。 | 把 `live`（进程是否托管）与 `turnKnown`（边界是否读得出）混成一个状态。 | 拆分两态；`readOnly` 包含 `turnKnown === false`；三个 op 按 `notLive` 拒绝。 | `diagnostic-carrier.spec.ts` 的“D1: an unreadable turn boundary is read-only and refuses every local write”。 | 已修复·诊断线（0.1.0） |
+
+> CAR-03/CAR-04 属于 0.1.0 体检 V1 线；该功能没有进入 dev 0.10，相关测试与 `docs/16` 也不在 dev，保留为历史证据。
+
+> **深读 D：确认绑定的是一个“时点”，不是一段文本。**
+> CAR-01 和 CAR-03 是同一个错误的两个方向：一个把“最新草稿”当成“审阅时的草稿”，一个把“另一份捕获的指纹”当成“写决定时的指纹”。只比较文本还不够——文本可能相同而来源版本、草稿版本、规则版本已经变了。正确的对象是“审阅那一刻的完整 scope”：来源指纹、草稿 revision、最终全文、体检决定 revision、模型配置，全部冻结进确认 token；确认后只重放这份冻结输入，不再读当前草稿。
+
+### 2.5 上下文体检（DIA，0.1.0 诊断线）
+
+> 本节属于 0.1.0 体检 V1；dev 0.10 没有 `docs/16`/`docs/17` 诊断合同与 `diagnostic.*` 实现。以下条目只作历史证据，相关链接已改成代码路径。
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| DIA-01 · P1 | `rulesVersion` 变化被 store 当 corrupt 拒绝，导致 `docs/16-context-diagnostics-v1.md`（0.1.0 诊断线） §6.2 的“规则变化 = 整体 stale，可查看/清除”永不可达。 | store 把“格式版本”与“规则版本”混成一个 expected 校验。 | store 不再传 `expectedRulesVersion`；staleness 交给 `isDiagnosticDecisionStale`；缺/非法 `rulesVersion` 仍拒绝。 | `tests/channel/diagnostic-store.spec.ts`（0.1.0 诊断线）的“a changed rulesVersion is readable and stale”与“a MISSING rulesVersion is still refused”；carrier 的 D2。 | 已修复·诊断线（0.1.0） |
+| DIA-02 · P1 | D01 用 A 来源的占用除以 B 来源的窗口；一边有快照、另一边没有，也被当成同一切面。 | 只比较单位/数值，没有 `sameBasis`（同单位 + 同 source + 快照一致）。 | D01 改用与 D04 同一条 `sameBasis` 判据；一边缺快照也算不一致。 | `tests/edit/diagnose.spec.ts`（0.1.0 诊断线）的“不同来源的占用与窗口不相除”“一边有快照、另一边没有也不相除”。 | 已修复·诊断线（0.1.0） |
+| DIA-03 · P1 | `dismiss` 决定落在 `finding:<id>` 级 key，但撤销时客户端仍带 `sourceKey`，点“撤销”像坏掉。 | finding 级与 sourceKey 级决定的 key 形状不同；UI 没有按决定层级发请求。 | 撤销 finding 级决定时不带 `sourceKey`；`diagnostic.decide` 对 `dismiss`/`clear` 走 finding 分支。 | `tests/client-ui/diagnostics.spec.tsx`（0.1.0 诊断线）的“dismiss 是 finding 级决定：撤销时不带 sourceKey”。 | 已修复·诊断线（0.1.0） |
+| DIA-04 · P2 | 同一附件同时产生 `unsupported-media`（宿主）与 `rejected-media`（诊断器）两个同义阻断码。 | 两半各写一套码，没有共享词表/去重。 | 统一为 `unsupported-media`，按身份去重；测试与 demo fixture 同步。 | `tests/edit/diagnose.spec.ts`（0.1.0 诊断线）的 D06 用例；`tests/channel/diagnostic-capture.spec.ts`（0.1.0 诊断线）。 | 已修复·诊断线（0.1.0） |
+
+### 2.6 界面与可访问性（UI）
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| UI-01 · P2 | 点“丢弃这条改动”后编辑器仍显示被丢弃的正文，像没生效；保存后再点编辑，编辑器预填原文而非已保存版本，像改动丢了/不能再改。 | 丢弃只删草稿表，没清 `editor` 状态；编辑预填用原文而不是“当前生效版本”。 | `c0359f0` 丢弃时收起编辑器并清错误/成功态；`ea1d494` 预填上次保存的正文，行上显示当前生效版本。 | `redline-edit.spec.ts` 的“discarding… COLLAPSES the editor”；[drafts.spec.ts](<../tests/edit/drafts.spec.ts>) 的“with a local edit the row shows YOUR saved version”。 | 已修复·现行（自动门禁） |
+| UI-02 · P2 | 编辑器“保存”左上角有飘的 `?` 角标压住按钮；高级编辑处有 `cursor: help` 问号光标但点不了；未配对工具名渲染成 `?`。 | 批注时代留下的角标/光标样式未随功能删除；工具名兜底成 `?`。 | `4d490ca` 删角标、说明改挂 `title`；`cc957bb` 删 3 处 `cursor: help` 与 1 条死规则；`e2af0a6` 工具名认不出时不渲染标签。 | `redline-edit.spec.ts` 的 qfloat=0；`css-closure.mjs` ②‴ 0 个 `cursor: help`；真机复核 0 个 `?`。 | 已修复·现行（自动门禁） |
+| UI-03 · P2 | 粗指针下“比前步/比前轮”仅 17px 高、下拉 25px，低于 44px 触控目标。 | coarse 规则只放大 `.redline-btn`，没有覆盖 demo 的宽集合。 | `9e34944` 把 `.btn` / `.btn.sm` / `.seg` / `.chipstep` / `.sw` / `.catrow` / `.row-main` / `.tcell` 纳入 `min-height:44px`。 | [browser.css](<../src/client/styles/browser.css>) 的 coarse 规则 + 真机测量；无自动测试。 | 已修复·现行（人工验证） |
+| UI-04 · P2 | 确认框里的 `**最后聊完的那一轮**` 原样显示成光秃秃星号，因为纯文本渲染不解析 markdown。 | 文案把文档强调语法带进 UI；渲染层坚持纯文本。 | `bc9f918` 把 `**` 改成中文引号或去掉；不改渲染层。 | [copy.spec.ts](<../tests/client-logic/copy.spec.ts>) 词典任何值不许含 `**`/反引号；[orchestrate.spec.ts](<../tests/edit/orchestrate.spec.ts>) 规定项。 | 已修复·现行（自动门禁） |
+| UI-05 · P2 | 重写底栏时删掉提供 `display:flex` 的通用规则，两个按钮左对齐贴在一起；浅色主题下任务块/输入框与背景同为 `#fff`，placeholder 用 `label-dimmed` 几乎不可见。 | 只留 `justify-content`/`gap` 没有 `display`；误把 `label-dimmed` 当文字色；浅色主题 `bg-base`/`bg-layer-1..3` 都是 `#fff`。 | `5cb4c8b` 底栏自带 `display:flex`；任务块用 `interactive-bg-hover-solid`，输入框 `bg-layer-1` + `border-l4`，placeholder 用 `label-caption`。 | [child-card.spec.ts](<../tests/client-ui/child-card.spec.ts>) 的两条 CSS 原文断言。 | 已修复·现行（自动门禁） |
+| UI-06 · P1 | 统计卡仍在顶部整宽横幅；三格网格退化成单列（`grid-template-columns: 451.5px`），因为 Tailwind 任意值类 `grid-cols-[repeat(auto-fit,minmax(108px,1fr))]` 没有被生成。 | 误判“用户没刷新”，没先 fetch 组合 bundle 验证；Tailwind 任意值候选不在生成结果里。 | `0a0b9ee` 统计卡移入左列第一位、删 `.redline-head` 拉伸规则；网格写进 [stats.css](<../src/client/styles/stats.css>)。 | [panel-cards.spec.ts](<../tests/client-ui/panel-cards.spec.ts>) 断言统计卡在 masonry 左列、TSX 不许再用 `grid-cols-[`。 | 已修复·现行（自动门禁） |
+| UI-07 · P1 | 宿主级 CSS 用 `:has(.redline-root)` 间接限定；若宿主改成“常驻只隐藏”，面板在别的 tab（包括上游插件）仍存在，规则会藏掉宿主输入框/宽度拖柄。 | 把“挂载”当成“可见”，没有真实可见性标记。 | `88a735a` 加 `useSurfaceVisibility`（IntersectionObserver）维护 `data-redline-active`；宿主级规则要求该标记；无 API 时退回挂载即活跃。 | [surface-visibility.spec.ts](<../tests/client-ui/surface-visibility.spec.ts>) + css-closure ②″。 | 已修复·现行（自动门禁） |
+| UI-08 · P2 | 按文件名整份删除 `fileCard.css` 时，把两张卡共用选择器列表里仍活着的 `.redline-br-toolctl` / `.redline-br-tool-search` 一起删掉，浏览器卡出现裸样式（无定义）。 | 以文件名/注释判断样式归属，没有按选择器核对。 | `c8bac94` 把两条规则迁进 `browser.css`。 | `css-closure.mjs` ③ 自足（组件用的类必须有定义）——这次在删除方向也救了场。 | 已修复·现行（自动门禁） |
+
+### 2.7 发布、打包与门禁（REL）
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| REL-01 · P1 | `repository.url` 缺失导致插件信息卡 GitHub 行空白；`prepack` 缺失导致干净 clone 发布空 `lib/`；`files` 缺 `CHANGELOG.md`；两份 README 的 40 个仓库相对链接在 npm 页面 404。 | 只按本地工作区验证，没按 npm 包内容验证。 | `632ec54` 补 `repository`/`prepack`/`files`；`9b8aee3` README 链接改绝对 URL，新增 `pack:check`。 | [check-release-ready.mjs](<../scripts/check-release-ready.mjs>)（README 不许相对链接、npm 前提）、[check-package.mjs](<../scripts/check-package.mjs>)、`pnpm pack --dry-run`。 | 已修复·现行（自动门禁） |
+| REL-02 · P1 | 两个临时探针（宿主 `probe.services`、客户端 `?redline-probe=1`）可能随发布；其中 `probe.services` 会回传被遮蔽原文的前 40 字。 | 调试面没有发布门禁；探针口径超出“只回答在不在”。 | `632ec54` 删掉正文片段，只留三态 readback；新增 `check-release-ready`，探针还在时它红，删掉后自动绿；探针最终移除。 | `check-release-ready.mjs` + [release-check.mjs](<../scripts/release-check.mjs>)。 | 已修复·现行（自动门禁） |
+| REL-03 · P2 | `package.json` 的 SPDX 许可写成 `MIT`，但复制自 `dsh-context` 的部分是 Apache-2.0。 | 只看了原创代码许可，漏了上游部分。 | `a664af6` 改为 `MIT AND Apache-2.0`；`NOTICE` / `LICENSE-Apache-2.0` / `UPSTREAM.md` 保留。 | `check-package.mjs` 校验 license 表达式。 | 已修复·现行（自动门禁） |
+| REL-04 · P1 | `publishConfig.provenance = true` 让本地 `npm publish` 在不支持的 provider 上失败。 | 把 CI 的 provenance 需求写进通用 `publishConfig`。 | `cccf150` 从 `publishConfig` 移除，CI 命令显式 `--provenance`。 | `check-package.mjs` 禁止 `publishConfig` 强制 provenance；[check-workflows.mjs](<../scripts/check-workflows.mjs>) 校验 CI 命令。 | 已修复·现行（自动门禁） |
+| REL-05 · P2 | 版本探针的 fixture 目录含 `node_modules`，被 `node_modules/` 忽略规则吞掉；干净 clone 没有 fixture manifest，测试靠仓库真实依赖“碰巧”通过。 | 忽略规则与 fixture 需求冲突；本地有文件所以没暴露。 | `143857d` 加 `!tests/host/fixtures/**/node_modules/` 例外并提交 fixture。 | `.gitignore` 例外 + [version.spec.ts](<../tests/host/version.spec.ts>)。 | 已修复·现行（自动门禁） |
+| REL-06 · P2 | GitHub Actions 用浮动 tag、无 concurrency，发布产物的不可变、SBOM 与字节校验都不足；同一版本可能先 npm 后 GitHub Release 附不同字节。 | 发布链路只验证“能发”，没验证“发的是同一份字节”。 | `27864bc` 固定 Action SHA、加 concurrency、校验 16 文件 tarball、已有版本复用 registry tarball、SHA-256 校验、CycloneDX SBOM、workflow/package 契约进 CI。 | `check-workflows.mjs`、`check-package.mjs`、`release-check.mjs`。 | 已修复·现行（自动门禁） |
+| REL-07 · P2 | M2 提交声称 `oxlint 0 error`，实际 23 个 error；原因是用 `tail -1` 取到“Finished in…”，不是判定行 `Found N warnings and M errors`；lint 当时不在 CI/门禁里。 | 读数只看最后一行；检查没进门禁。 | `b246335` 修 23 处，lint 进 CI 与 `verify`；[release-check.spec.ts](<../tests/edit/release-check.spec.ts>) 钉住“每步必须命名判定行，退出码与判定都要查”。 | `release-check.mjs` + `release-check.spec.ts`。 | 已修复·现行（自动门禁） |
+| REL-08 · P2 | 文档计数/表格反复漂移：表格行被裸竖线冲歪、`AGENTS.md` 进度停在 184/269、§11 计数写错、改状态漏更新总数，`check-docs` 多次因此红；另有 0.1.0 诊断线的 `docs/16` 链接指向未跟踪的 `tests/spike/carrier-seed.spec.ts`，干净检出必红。 | 文档状态靠手写；链接目标未纳入版本库。 | 多次修正（`ad9ae4d`、`2e07548`、`f720f4a`、`92ee935`、`24b65da` 等）；`check-docs` 纳入全部当前文档并检查本地链接；0.1.0 诊断线已把该链接改为代码路径（见 §5）；dev 没有这个文件。 | [check-docs.mjs](<../scripts/check-docs.mjs>) + `release-check.mjs`。 | 已修复·现行（自动门禁） |
+
+### 2.8 dev 工作线补记（0.2–0.10）
+
+以下 11 条直接来自 dev 的提交，对应 dev 的代码与测试；它们补齐了 0.1.0 诊断线没有覆盖的锚定会话、督导运行和客户端兼容问题。
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| DEV-01 · P1 | DSH web 用 `http://<lan-ip>:<port>` 打开（非安全上下文）时，锚定会话卡一渲染就抛 `crypto.randomUUID is not a function`，操作 id 铸不出来。 | `crypto.randomUUID` 只在安全上下文可用；卡片在 render 期间铸 operation id。 | `84dd3db`（0.8.4）新增 `src/client/ids.ts`：native randomUUID → `crypto.getRandomValues` → `Math.random`，都产出 RFC 4122 v4；锚定对话框两处使用。 | `tests/client-logic/ids.spec.ts` 钉三条路径；`tests/client-ui/child-card.spec.ts` 删除 randomUUID 后仍能渲染/打开/确认。 | 已修复·dev 历史 |
+| DEV-02 · P1 | DSH 0.2.3-alpha.2 上系统提示词读数偏小/错；section updates 被当整段 prompt；被压缩遮蔽的 `system/message` 节点未剔除；缓存 projection 不重折叠。 | `inspectSession` 在该版本移除；`system/message` 是 section update 不是整段；没有汇总所有存活 `system/message` 并剔除 compaction shadow；`stateVersion` 未升。 | `6073e74`（0.8.3）汇总存活 `system/message`、剔除 shadow、head + section updates 展示、DNA strip 同口径、`stateVersion` 25、基线/依赖/Node 同步。 | dev 的 `tests/host/fold-*` 与 `tests/edit/release-metadata.spec.ts`；本档案不把旧读数当现状。 | 已修复·dev 历史 |
+| DEV-03 · P2 | 锚定对话框内容超过视口后整张卡滚动；`.redline-confirm-body` 的 `overscroll-behavior: contain` 吞掉 textarea 上的滚轮/拖拽，指针要移出并失焦后才能滚。 | 用了通用 modal 卡（整卡滚动），没有 confirm dialog 的固定头/单一滚动体/固定底栏骨架；嵌套滚动容器互相吃事件。 | `5db7ce9`（0.9.3）给 `[data-redline-anchor-modal]` 固定头、一个滚动 body、固定底栏、`max-height`、`overflow:hidden`。 | CSS 回归测试钉住骨架。 | 已修复·dev 历史 |
+| DEV-04 · P1 | 六任务 handoff 卡产生六次中断；真实会话在 T1 后就停下来问 T1 是否通过。 | 纪律模板要求每个任务后停下等用户明确通过；模板自身还矛盾（“即使不确认也只取消里程碑确认” vs 每任务门）。 | `6097f8a`（0.9.4）主会话按验收标准 review 后继续；每个里程碑一次报告；只在目标/验收变化、前提破裂、不可逆/外部副作用、安全合规冲突时停。 | spec 钉住新节奏与“没有每任务门”。 | 已修复·dev 历史 |
+| DEV-05 · P1 | 真实会话 `session-anchor-c3075660…` 的 guard 卡在 `current=0/fail`，完全不评估；主会话写自己的 plan/review 记录被当成违规，审计在 evaluator 前短路。 | observe 模式把所有写都当违规；但主会话必须写自己的记录；`lastAudit` 没记录 evaluator 是否运行。 | `a0cdf68`（0.9.5）observe 模式始终评估；candidate 带 `main_write_paths`，evaluator 判“自己的记录可以，业务代码/shell 不行”；`lastAudit` 记录未运行原因；高服从切片在 prompt order 90/900 注入不变式块。 | 真实会话 + 后续 guard 测试；release notes 记录 0.9.5。 | 已修复·dev 历史 |
+| DEV-06 · P1 | 对话框承诺“隔离分支，完成后合入”，但插件只 `git worktree add -b guard/<runId>`，提交和 tag 后不合并；用户的工作停在一个没人告诉他的分支。 | 表面承诺超过行为；没有 merge-back 实现。 | `5a9b23c` 在对话框、`TASKS.md`、督导卡三处改成“分支不会自动合回，需要手动合并”；不改行为，只让承诺与行为一致。 | 2003/2003 + 三个 mutation checks（`TASKS.md` 行、summary 字段、卡片行）。 | 已修复·dev 历史 |
+| DEV-07 · P1 | 会话未加载（关标签/重启未重挂）时督导卡消失；台账还在磁盘，但没卡、没回退按钮、没解释。 | `guard.supervisor` 需要活 agent 才能知道 workspace，未加载就回 `notLive`；面板把拒绝当“没有 run”。 | `7404c2d` mount 把 run 位置记到 `<data>/supervisor/<sessionId>.json`；op 回退读取；记住的 run 以 `agentLive:false` 渲染为只读；从未有 run 的会话仍 `notLive`；回退按钮可见但禁用。 | 2000/2000 + 三个 mutation checks。 | 已修复·dev 历史 |
+| DEV-08 · P1 | 真实两任务 run 在 30 秒任务上花了 25 分钟；台账只有 `eval.done verdict=insufficient model="" latencyMs=0`，四种故障共享同一形状，无法诊断；两轮空评估被算两次失败。 | evaluator 对 reasoning 模型传 `maxTokens: 2500`，思考 token 吃掉上限，没有 text block；evidence 只有 `{C1:pass}` + 最近三条 assistant 回复；outage 与 verdict 混在一起。 | `d3dfb27`（0.10.0）通过 `llm.prepareCall` 传 `configureLowestReasoning`，主评估 4000 tokens；terminal finish error 报告 adapter 原文；evaluator 获得 probe 定义/结果、scope 变更路径、diff/file 摘录、notes 尾部；`evaluated.unavailable` 第三态，不消耗 attempt、不推进 hash/offset。 | 0.10.0 的 evaluator/guard specs；本档案只记根因，不把 25 分钟当性能基准。 | 已修复·dev 历史 |
+| DEV-09 · P1 | 真实两任务 run 因 T1 写 `src/math.test.ts` 被阻断，而那是 T2 已声明的文件；evaluator 同一毫秒判 T1 pass，整轮因假阳性停住。 | sibling exemption 只覆盖当前并行批次；`parallel:1` 时批次只有 T1，T2 的声明文件看起来越界；anchor 也没告诉模型“这是别人的 scope”。 | `d127f78`（0.10.0）未开始任务仍拥有其声明文件；DONE 任务 scope 不豁免；rollback 重开任务重新拥有；anchor 列出其他任务 scope。 | rollback-residue 回归 + 同分支 guard 测试。 | 已修复·dev 历史 |
+| DEV-10 · P1 | 真实 run 的 probe 使用 shell 管道和带引号的参数；对话框按空白拆分、runner 用 `execFile` 不带 shell，grep 收到碎片后退出 2，永远不过；台账只说任务失败，不说是 probe 写法问题。 | probe 输入不支持 shell 语法但没有拒绝；对话框也没有说明“按空白拆分、无 shell”。 | `52b7283`（0.10.0）在写 run 目录前拒绝边缘引号、奇数引号、独立 `>`、`<`、`;`、`&&`、`$(`；报错点名参数和修法；hint 双语说明；参数内部的引号与正则交替仍合法。 | 同分支 create/probe 测试 + 真实 run 案例。 | 已修复·dev 历史 |
+| DEV-11 · P1 | 督导 run 被宿主 256 轮默认上限截断；没有 supervisor 块的 run 可能永远显示 “running”；没有轻量 probe 的任务每轮重跑重型 probe；空转轮次烧预算。 | goal 没有按任务数 arm 轮次预算；空 probe 列表 `.every()` 恒真；`idleStreak` 不收敛；`hostGoal` 没传给卡片。 | `a4d6676`（0.10.0）arm `max(2000, tasks*200)` 轮并随进度前滚；空轻量 probe 不再重跑重型；idle 达 `IDLE_STALL_LIMIT` 用 `notes.md` 路径收敛；`SupervisorSummary.hostGoal` 透传；`update_goal` 拒绝时点名任务/计数/notes。 | 同分支 guard specs（含 14 条 supervisor specs）。 | 已修复·dev 历史 |
+
+## 3. 过程性教训
+
+这些不是产品代码缺陷，但都真实发生过，且比单个 bug 更容易复发。
+
+| ID | 发生了什么 | 根因 | 处理与防回归 | 状态 |
+|---|---|---|---|---|
+| PR-01 · P1 | 用户在 2026-10-02 明确删掉“待处理结果/已查看”和“官方团队块”；10-06/07 两个会话照着旧的 `docs/10` M5-07/M5-18/M5-19 又把它们做回插件，净删 1460 行才收回。 | 用户裁定后没有在同一轮把旧计划行标作废；后续会话把文档当权威，违反“用户表述 > 仓库实测 > 文档”。 | `ffd63e9` 整块撤下：界面、宿主 op、shared 模块、i18n 一起删；`docs/10` 10 行转作废；`docs/11` D55 记录教训。 | 已修复·现行（自动门禁） |
+| PR-02 · P2 | 反向验证时用 `git checkout -- src/client/styles/browser.css` 还原探针，把这一轮未提交的正式修改一起冲掉；门禁报 2 条红才发现。 | 对含未提交修改的文件用 git 恢复。 | 重做；教训写进 `docs/11` D41。 | 约束（流程） |
+| PR-03 · P2 | 三次提交时 `release-check` 是红的：新错误码缺人话 + 3 条 lint、JSX 缩进 8 条 + 多余可选链、caller 修复后一批；都是“跑了、看到了、还是提交了”。 | 只看输出尾部/只跑部分 lane；“先提交再补 fix”让坏版本进历史。 | `docs/11` D58 规矩：判定行看全 13 步，除设计性红项外必须“12 ✅ + 1 故意红”才提交；修完重跑。 | 约束（流程） |
+| PR-04 · P2 | 用户截图显示统计卡是顶部整宽三行；助手断定“新 bundle 没被 GUI 载入”，让用户硬刷新/重启；实际 bundle 早已是新版，真正的问题是统计卡位置和 Tailwind 任意值未生成两个 bug。 | 没先 fetch 组合 bundle URL 验证服务端下发内容，就把自己的 bug 归因到用户环境。 | `0a0b9ee` 修两个真 bug；`docs/11` D60 记录验证方法。 | 已修复·现行（bug）；过程教训保留 |
+| PR-05 · P0 | 错形状夹具保护 P0 系统提示词空串；“read writes nothing”只做目录树/字节比对；“keep/dismiss/clear on incomplete”只测了 dismiss；manifest 的“dismiss 零变化”传入 `buildManifest` 从不读的字段，恒真；只读证明只覆盖插件数据目录。 | 红灯不是行为红灯；夹具不是真实形状；断言挑最容易绿的那条路径。 | `9ed47a5` 换真实形状夹具并加表驱动守卫；0.1.0 诊断线的 `docs/17` 对抗审查逐条改名/补断言/改真跨边界。 | 已修复·现行（范围受限） |
+| PR-06 · P1 | 自动化/fixture 全绿被写成“生产验证通过”；实际大内容 carrier 未验；0.1.0 诊断线的 `docs/17` 顶部仍写“生产验收待用户执行”，第 7 节却记录 2026-10-20 生产验证；0.1.0 诊断线的 `AGENTS.md` 仍写 production visual/manual acceptance outstanding。 | 状态行与证据段没有同一轮同步；fixture 与生产边界没有统一口径。 | 不擅自裁决；本文 §5 标为未决，建议由验收所有者确认后统一。 | 未决 |
+
+## 4. 仍然有效的红线
+
+| 红线 | 对应的历史问题 | 现在由什么保证 |
+|---|---|---|
+| 来源会话日志只追加，不改写；删除只影响迁移副本。 | DAT-03、CAR-01 | `docs/13` 合同；`draft.update` 只写插件文件；`namespace-contract` 面 7。 |
+| 编辑器预填/提交必须用 full durable text，不能用 80 字预览。 | PLT-01、PLT-02 | `fulltext.spec.ts`；`redline-edit.spec.ts`。 |
+| 宿主必须按真实 durable 类型做二次能力校验，不能只信客户端。 | DAT-03 | `redline-ops.spec.ts` 的类型拒绝用例。 |
+| 同一 request ID 必须匹配精确正文；`unknown` 不重发；只有 `absent` 才受控重试。 | CAR-02、PLT-07 | `docs/15` 三态语义；`carrier-control.spec.ts`。 |
+| 用户确认的最终全文/来源/草稿/配置必须一起冻结；恢复只重放 `executionInput`。 | CAR-01、CAR-03 | `carrier.spec.ts`；0.1.0 诊断线的 `tests/channel/diagnostic-carrier.spec.ts`；`docs/15`。 |
+| 未接受的体检建议不得改变 delivery；`dismiss` 只隐藏；`unknown` 不是 0。 | DIA-01、DIA-02、DIA-03 | 0.1.0 诊断线的 `tests/edit/diagnose.spec.ts`、`tests/channel/diagnostic-carrier.spec.ts`、`tests/client-ui/diagnostics.spec.tsx`。 |
+| 体检读取零副作用；只有人的明确操作才写插件本地决定。 | CAR-04、DIA-01 | 0.1.0 诊断线的 `tests/client-ui/diagnostics.spec.tsx`、`tests/channel/diagnostic-store.spec.ts`；`docs/16-context-diagnostics-v1.md`。 |
+| 宿主半边改动必须等用户重启；客户端刷新不能证明宿主已更新。 | PLT-05 | `AGENTS.md` 的“不重启生产”；`docs/15` 与 0.1.0 诊断线 `docs/17` 的验收前提。 |
+| 支持范围与依赖契约必须随 DSH 升级逐项复核；发布线修复不等于当前分支已有。 | PLT-14 | `release/*` 的 release notes 与 `tests/edit/release-metadata.spec.ts`；`engines.dsh` 与 peer 契约。 |
+| 不提交、不推送、不打 tag、不发布、不安装 bundle、不改 profile。 | PR-03、REL-01–REL-06 | `AGENTS.md` 硬约束；所有发布动作是单独授权。 |
+| 用户表述 > 仓库实测 > 文档；旧计划行必须在同一轮标作废。 | PR-01、PR-04 | `AGENTS.md` 优先级；`docs/10` 的作废行；`child-card.spec.ts` 的“只有两块”。 |
+| 反向验证不要对含未提交修改的文件跑 `git checkout --`。 | PR-02 | 流程约定；无自动门禁。 |
+| 报告“通过”必须引用判定行，不是输出最后一行；必须看全部门禁步骤。 | REL-07、PR-03 | `release-check.spec.ts`；`release-check.mjs` 的判定行。 |
+
+## 5. 未决与待验证
+
+以下问题在整理时仍然存在，**不能**写成“全部通过”。
+
+1. **CAR-02 的冷读修复是否已在生产进程生效，仓库无法证明。** 代码已有 `coldMatchWithRetry`，测试已锁住；但 `dsh web` 是用户重启的，运行中的进程是否加载了 `0a6065f`，需要下一次重启后的台账/日志才能确认。影响：创建侧仍可能偶发 `prompt-not-persisted`，回程侧仍可能落 `uncertain`（安全但少报）。
+2. **承载“大量真实用户内容”的会话尚未做确认创建。** 2026-10-20 的生产验证用的是零条目会话，证明接线与回程路径，但没有搬运大量真实内容。影响：大上下文的文本/指纹/性能边界仍属待验，不等于已知失败。
+3. **只读证明的范围有限。** 现有测试能证明插件数据目录与草稿/会话写入路径零变化，但不能拦截数据目录之外的任意 `fs` 写入；0.1.0 诊断线的 `docs/17` 已把测试名改为它真正证明的范围。影响：不能把“read writes nothing”外推成“进程级零写”。
+4. **触控目标只有人工测量。** `browser.css` 的 coarse 规则覆盖了主要控件，但 44px 没有自动门禁；新增按钮/下拉时可能再次漏掉。影响：需要真机粗指针复核。
+5. **0.1.0 诊断线的 `docs/16` §8 仍写“当前 plan 尚未接诊断决定；本任务负责接线”。** 这与 §1 状态行、0.1.0 诊断线 `docs/17` 的 C12/C13 和该线代码不一致；该文件是用户新增的合同，本文不擅自改合同正文。建议合同所有者确认后改成“已接线（C12/C13）”。
+6. **0.1.0 诊断线的 `docs/17` 顶部状态与第 7 节生产验证记录口径不一致。** 顶部仍写“生产视觉/真实会话验收待用户执行”，第 7 节记录了 2026-10-20 的生产验证；0.1.0 诊断线的 `AGENTS.md` 又写 production visual/manual acceptance outstanding。影响：读者无法判断当前验收状态。建议由验收所有者统一口径；本文不擅自宣布通过。
+7. **0.1.0 诊断线的 `docs/16` 指向未跟踪 spike 的链接已改为代码路径。** 原链接在干净检出上必然 404（`tests/spike/carrier-seed.spec.ts` 从未纳入版本库）；改为 `tests/spike/carrier-seed.spec.ts` 后仍保留证据指向，但不恢复该文件，也不把它纳入发布包。dev 没有这个文件。
+8. **dev 的 `AGENTS.md` 仍引用 `docs/16-goal-guard.md`，但该文件不在 dev 树中。** `check-docs` 只校验 `required` 列表，不校验 AGENTS 内链接，所以门禁一直绿。影响：读者按 AGENTS 找不到该文档。建议补文件或删条目；本文只记录，不改 dev 合同。
+
+## 6. 维护约定
+
+1. **新增条目时必须有五件事**：真实症状、根因、修复提交/绕开方式、防回归、状态。缺任何一件，不要写进台账。
+2. **不要删除“已修复·已移除”的条目。** 模块删了，教训还在；状态改成“已修复·已移除”，并写清是哪次重写/减法删的。
+3. **没有自动门禁就写“人工验证”或“约束”**，不要把人工测量写成自动门禁。
+4. **修复提交优先用短哈希 + 一句话**；不要只写“已修复”。如果修复在归档文档里，写 `git show bc9f918:docs/...` 的路径，不要恢复旧文档。
+5. **当前行为以 dev 的代码与 `docs/12`–`docs/15`、`docs/17-goal-supervisor-design.md` 为准**；本档案与代码冲突时，先修代码/合同，再回来改档案。
+6. **每次用户可见的 bug 修复后**，检查是否需要新增条目；如果同一个根因再次出现，优先加门禁，而不是只加一条记录。
+7. **文档门禁**：新增/修改本档案后运行 `node scripts/check-docs.mjs`；所有本地链接必须存在，不能用未跟踪文件做链接目标。
+
+## 附录：证据入口
+
+### A. 归档文档（只在历史中读取，不恢复）
+
+| 路径（`bc9f918`） | 内容 | 用法 |
+|---|---|---|
+| `docs/01-platform-facts.md` | F1–F60 平台事实（命名空间、会话读写、fork/团队、zstd 日志等） | `git show bc9f918:docs/01-platform-facts.md` |
+| `docs/10-execution-checklist.md` | 旧执行清单与逐项状态 | `git show bc9f918:docs/10-execution-checklist.md` |
+| `docs/11-session-handoff.md` | D1–D66 决策与教训（D17/D36/D41/D43/D54/D55/D58/D60/D62/D66 等） | `git show bc9f918:docs/11-session-handoff.md` |
+
+### B. 最常被引用的提交
+
+| 提交 | 主题 |
+|---|---|
+| `7226301` | 骨架与身份：复制上游基线并完成命名空间分家 |
+| `9ed47a5` | system/developer 消息正文取错字段 |
+| `b2a9256` | 宿主二次能力校验、错误码语义、空文件 |
+| `63f6cc6` | 草稿并发保存串行化 |
+| `39ebe86` | 工具归因 Symbol 与 Context 持有 |
+| `632ec54` | 探针收面与发布就绪门禁 |
+| `fa175e2` | 与参考插件的 JS/CSS 共享状态清零 |
+| `88a735a` | 宿主级 CSS 只在面板可见时生效 |
+| `a978613` | DOM id 每实例唯一 |
+| `b737d13` | 草稿文件名与归属校验 |
+| `6bb6479` | `data-*` 前缀化 |
+| `a2ce25b` | 删除不存在的 `settings.register` 死路 |
+| `a4df1ed` | 投影 schema 两份同步声明 |
+| `f1bfc73` | `child.start` 真实签名 |
+| `546452f` / `dba9a97` | 官方身份字段 / 成员名约束 |
+| `588a789` | 推翻“fork 种子为空” |
+| `ffd63e9` | 撤下用户已删除的团队/已查看块 |
+| `068665f` | 多帧 zstd 日志改走平台读路径 |
+| `e353877` | 确认绑定已审阅草稿版本 |
+| `0a0b9ee` | 统计卡位置与 Tailwind 任意值 |
+| `5cb4c8b` | 底栏 flex 与浅色对比度 |
+| `445f2f1` | 重写为普通零历史承载会话 |
+| `27864bc` | CI/发布产物硬化 |
+| `0a6065f` | 冷读有界重试 |
+| `a4b4442` | 上下文体检 V1 |
+
+### C. 发布分支提交（dev 已包含；0.1.0 worktree 的 HEAD 不含）
+
+| 提交 | 版本线 | 主题 |
+|---|---|---|
+| `7919ace` | `release/0.1.1` | DSH 0.2.2-rc.1 兼容、当前模型/预设、异步投影、工具结果历史、发布顺序 |
+| `a0ae601` | `release/0.1.2` | DSH 0.2.2-rc.4 验证基线 |
+| `187412e` | `release/0.1.3` | DSH 0.2.2-rc.5 验证基线 |
+| `261eb33` | `release/0.2.0` | 首尾锚点（功能新增） |
+| `8713730` | `release/0.3.0` | 每轮运行时规则锚点（功能新增） |
+
+### D. dev 工作线提交（0.2–0.10）
+
+| 提交 | 主题 |
+|---|---|
+| `6073e74` | 0.8.3：DSH 0.2.3-alpha.2 的 system message 计价与 stateVersion |
+| `84dd3db` | 0.8.4：非安全上下文不依赖 crypto.randomUUID |
+| `5db7ce9` | 0.9.3：锚定对话框只保留一个滚动体 |
+| `6097f8a` | 0.9.4：review 与用户批准分离 |
+| `a0cdf68` | 0.9.5：observe 模式评估与 head/tail 锚点 |
+| `5a9b23c` | 0.10.0：隔离 worktree 不自动合回，如实说明 |
+| `7404c2d` | 0.10.0：会话未加载时督导卡不消失 |
+| `d3dfb27` | 0.10.0：评估器 outage 是第三态，不是失败 |
+| `d127f78` | 0.10.0：后续任务的声明文件不算越界 |
+| `52b7283` | 0.10.0：拒绝只有 shell 才懂的 probe 参数 |
+| `a4d6676` | 0.10.0：长跑轮次预算、空转收敛与 host goal 对齐 |

@@ -83,4 +83,5 @@ dsh --profile web --dump-config
 - `docs/15-carrier-lifecycle.md`: durable operation, creation, recovery, result attribution, and return lifecycle.
 - `docs/16-goal-guard.md`: the observe-only goal guard — scope, frozen goal card, task ledger, evaluator contract, storage, limits, and the boundaries that keep 0.9.0 observational.
 - `docs/17-goal-supervisor-design.md`: the opt-in supervised run (0.10.0) — frozen card, run ledger, probes, evaluator, per-task commit and checkpoint tags, strict mode, scope change requests, rollback, milestones, mirror, the platform constraints, and the known deviations with their reasons.
+- `docs/18-problem-register.md`: cross-version defect register (symptom, root cause, fix commit, regression guard). It is reference material, not a current product contract.
 - `UPSTREAM.md`: provenance and Apache-2.0 modification record.

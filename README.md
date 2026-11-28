@@ -141,6 +141,7 @@ Pushing a `v*` tag runs the version and bilingual-release-note gate, tests, pack
 - [System prompt and injection boundaries](https://github.com/idoall/dsh-context-redline/blob/main/docs/14-system-prompt-and-injection.md)
 - [Carrier lifecycle](https://github.com/idoall/dsh-context-redline/blob/main/docs/15-carrier-lifecycle.md)
 - [Goal supervisor design](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
+- [Problem register: cross-version defects and regression guards](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [Upstream provenance and modifications](https://github.com/idoall/dsh-context-redline/blob/main/UPSTREAM.md)
 
 ## License

@@ -141,6 +141,7 @@ pnpm pack --dry-run
 - [系统提示词与注入边界](https://github.com/idoall/dsh-context-redline/blob/main/docs/14-system-prompt-and-injection.md)
 - [承载会话生命周期](https://github.com/idoall/dsh-context-redline/blob/main/docs/15-carrier-lifecycle.md)
 - [督导运行设计](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
+- [问题档案：跨版本缺陷与防回归](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [上游来源与修改记录](https://github.com/idoall/dsh-context-redline/blob/main/UPSTREAM.md)
 
 ## 许可

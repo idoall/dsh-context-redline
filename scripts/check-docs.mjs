@@ -10,6 +10,8 @@ const required = [
   'AGENTS.md', 'README.md', 'README.zh.md', 'CHANGELOG.md', 'NOTICE', 'UPSTREAM.md',
   'docs/12-user-guide.md', 'docs/13-context-migration.md',
   'docs/14-system-prompt-and-injection.md', 'docs/15-carrier-lifecycle.md',
+  // Cross-version defect register: reference material, not a product contract.
+  'docs/18-problem-register.md',
 ]
 const removedHistory = [
   'docs/00-scope.md', 'docs/01-platform-facts.md', 'docs/02-architecture.md', 'docs/03-ui-spec.md',
