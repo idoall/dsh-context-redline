@@ -80,6 +80,15 @@ interface Ops {
   /** The source project: a real repository with `main` checked out and a `dev` branch. */
   readonly cwd: string
   readonly sessionId: string
+  /** The live source session: its header keeps naming the SOURCE project. */
+  readonly session: { readonly header: { readonly cwd: string } }
+  /**
+   * What `workingDirectory.get(session)` answers — the ONE piece of live state a
+   * real supervisor session has, and the reason `effectiveCwdOf` stops naming
+   * the source project once `control.start` moved the session into the checkout.
+   * `undefined` keeps the pre-move composition every other fixture expects.
+   */
+  readonly live: { cwd: string | undefined }
   call(body: Record<string, unknown>): Promise<Record<string, unknown>>
 }
 
@@ -115,6 +124,7 @@ async function boot(options: { readonly worktrees?: boolean, readonly home?: boo
   const ctx = new Context()
   const routes: CapturedRoute[] = []
   const carrierLogs = new Map<string, unknown[]>()
+  const live: { cwd: string | undefined } = { cwd: undefined }
 
   const systemPrompt = {
     context() { return () => {} },
@@ -192,7 +202,7 @@ async function boot(options: { readonly worktrees?: boolean, readonly home?: boo
     },
   })
 
-  ctx.provide('workingDirectory', { get: () => undefined, async set() { return undefined } })
+  ctx.provide('workingDirectory', { get: () => live.cwd, async set() { return undefined } })
   ctx.provide('sessionTitle', { rename() { return undefined } })
   ctx.provide('systemPrompt', systemPrompt)
   ctx.provide('agents', {
@@ -220,6 +230,8 @@ async function boot(options: { readonly worktrees?: boolean, readonly home?: boo
     home,
     cwd,
     sessionId,
+    session: sourceSession as unknown as { readonly header: { readonly cwd: string } },
+    live,
     async call(body: Record<string, unknown>) {
       const response = await channel.fetch(new Request(`http://dsh.test${REDLINE_CHANNEL_ROUTE}`, {
         method: 'POST',
@@ -322,6 +334,46 @@ async function mergeFixture(
 
 function readStateFile(runRoot: string): GuardState {
   return JSON.parse(readFileSync(join(runRoot, 'tasks.json'), 'utf8')) as GuardState
+}
+
+/**
+ * One completed `'plugin'` run: the plugin created the checkout itself at
+ * `<repo>/.guard/worktrees/<runId>`, and the ledger records no `sourceWorkspace`
+ * (that field is what `finalizeDshWorktreeRun` freezes for a DSH run).
+ *
+ * This is the shape whose OWNER was mis-resolved: `sourceWorkspace` is absent, so
+ * the fallback decided `ownerCwd` — and the fallback was the session's current
+ * directory, which a live run has already moved into the checkout.
+ */
+async function pluginMergeFixture(label: string): Promise<MergeFixture> {
+  const ops = await boot()
+  const devWorktree = join(ops.root, 'wt-dev')
+  await git(ops.cwd, 'worktree', 'add', '-q', devWorktree, 'dev')
+  const runId = `20261129-${label}`
+  const sourceBranch = `guard/${runId}`
+  const prepared = await prepareGuardRun(ops.cwd, {
+    goal: '把本地合并确认接到宿主通道上',
+    acceptance: '所有任务 DONE',
+    discipline: '只做本地 --no-ff 合并，不 push、不 tag',
+    tasks: 'T1 | 落盘 | 文件存在 | src/**',
+    worktree: true,
+    worktreeMode: 'plugin',
+    worktreeFrom: 'dev',
+    dshHome: ops.home,
+    storageMode: 'plugin-data',
+    runId,
+  })
+  const runCwd = join(ops.cwd, '.guard', 'worktrees', runId)
+  const state = JSON.parse(readFileSync(join(prepared.root, 'tasks.json'), 'utf8')) as GuardState
+  assert.equal(state.worktree.mode ?? 'plugin', 'plugin', 'a plugin run records no dsh mode')
+  assert.equal(state.worktree.path, runCwd, 'the ledger points at the checkout the plugin created')
+  const meta = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as { sourceWorkspace?: string }
+  assert.equal(meta.sourceWorkspace, undefined, 'a plugin run never freezes a sourceWorkspace')
+  writeFileSync(join(runCwd, 'feature.txt'), 'feature\n')
+  await git(runCwd, 'add', '.')
+  await git(runCwd, 'commit', '-qm', 'feature commit')
+  await finishRun(prepared.root)
+  return { ops, runId, sourceBranch, runCwd, runRoot: prepared.root, devWorktree }
 }
 
 function eventsOf(runRoot: string): GuardEvent[] {
@@ -653,6 +705,46 @@ async function finalizedDshRun(
     created: { path: runCwd, branch: `guard/${runId}`, baseCommit, repositoryRoot: ops.cwd },
   })
   return { runId, runCwd, runRoot: prepared.root }
+}
+
+/**
+ * Drop `run.json.sourceWorkspace` the way a pre-field build (or a hand edit) does.
+ *
+ * The frozen owner is what `ledgerOwnsPendingBranch` reads; without it the record
+ * has no answer to "which project owns this checkout", and the fallback decides —
+ * which is exactly the reading under test. The stripped value is returned so the
+ * test can prove it really was the source project.
+ */
+async function stripSourceWorkspace(runRoot: string): Promise<string> {
+  const store = new GuardStore(runRoot)
+  const meta = await store.readMeta()
+  assert.ok(meta !== null, 'the run record is readable')
+  assert.equal(typeof meta.sourceWorkspace, 'string', 'finalize froze the source project')
+  const frozen = meta.sourceWorkspace as string
+  const stripped: Record<string, unknown> = { ...meta }
+  delete stripped.sourceWorkspace
+  await store.writeMeta(stripped as unknown as typeof meta)
+  return frozen
+}
+
+/**
+ * The PRODUCTION call shape: a live session and no `cwd`.
+ *
+ * This is the shape in which `guardPreflight` has to resolve the directory itself
+ * (`effectiveCwdOf`), which is why it is the one where "the session's current
+ * directory" and "the session's project" can disagree — a supervised worktree run
+ * has already moved the session into its own checkout.
+ */
+async function worktreeCheckOfSession(ops: Ops, runId: string): Promise<PreflightCheck> {
+  return checkOf(reportOf(await ops.call({
+    op: 'guard.preflight',
+    sessionId: ops.sessionId,
+    tasks: [{ id: 'T1', scope: ['src'] }],
+    acceptance: '文件存在',
+    worktree: true,
+    worktreeFrom: 'dev',
+    runId,
+  })), 'worktree.service')
 }
 
 describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式）', () => {
@@ -1245,6 +1337,111 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.ok(both.detail.includes('目录已缺失'), both.detail)
     assert.ok(both.detail.includes('已不在本仓'), both.detail)
   })
+
+  // R7 P1（preflight 侧）· `guardPreflight` 把「会话当前目录」当成了本仓。
+  //
+  // 真实运行中的 worktree 会话里 `header.cwd` 才是源项目，`workingDirectory.get(session)`
+  // 已经指向检出（`control.start` 就是靠搬动工作目录进检出的）。台账缺 `sourceWorkspace`
+  // 时（历史台账 / 手工改写），`ledgerOwnsPendingBranch` 的兜底取 `cwd` —— 而 `cwd`
+  // **就是检出本身**，于是 `checkoutUsability(cwd, checkout)` 两端自比，恒等 `'ok'`：
+  // 异仓软链被判成 `'own'`，preflight 给出绿灯，而 `anchor.start` 随后硬拒。
+  // 判据必须是 `ownerCwd = header.cwd`：唯一从头到尾没被搬动过的源项目。
+  test('⑬ 台账缺 sourceWorkspace + 会话已搬进检出：检出被换成异仓软链 → 红灯并说清「另一个仓库」',
+    async () => {
+      const ops = await boot({ worktrees: true })
+      const run = await finalizedDshRun(ops, 'lost-owner-foreign')
+      // A record written before the field existed (or damaged by hand): the frozen
+      // owner is gone, so the fallback decides. It was the self-comparing directory.
+      const frozen = await stripSourceWorkspace(run.runRoot)
+      assert.equal(frozen, ops.cwd, 'the stripped owner was the SOURCE project')
+      const meta = JSON.parse(readFileSync(join(run.runRoot, 'run.json'), 'utf8')) as {
+        workspace?: string, sourceWorkspace?: string
+      }
+      assert.equal(meta.sourceWorkspace, undefined, 'the ledger no longer names an owner')
+      assert.equal(meta.workspace, run.runCwd, 'it still names the checkout it works in')
+
+      // Exactly the shape `control.start` leaves behind: the header keeps the source
+      // project, the working directory already IS the run's own checkout.
+      ops.live.cwd = run.runCwd
+      assert.equal(ops.session.header.cwd, ops.cwd, 'the header still names the SOURCE project')
+      // The intact shape really is startable: the retarget below is the only variable.
+      const intact = await worktreeCheckOfSession(ops, run.runId)
+      assert.equal(intact.level, 'green', JSON.stringify(intact))
+
+      // A DIFFERENT repository that also owns `guard/<runId>` and `dev`: "the branch
+      // exists" and "the directory exists" both stay useless as evidence.
+      const foreign = await gitRepo(tempRoot('w09-owner-lost-'))
+      await git(foreign, 'branch', `guard/${run.runId}`, 'dev')
+      assert.notEqual(await commonDirOf(foreign), await commonDirOf(ops.cwd), 'different repositories')
+      assert.equal(await branchExists(foreign, `guard/${run.runId}`), true)
+
+      rmSync(run.runCwd, { recursive: true, force: true })
+      symlinkSync(foreign, run.runCwd, 'dir')
+      assert.equal(statSync(join(run.runCwd, '.git')).isDirectory(), true, 'the link target is a real checkout')
+
+      const check = await worktreeCheckOfSession(ops, run.runId)
+      assert.equal(check.level, 'red', JSON.stringify(check))
+      assert.ok(check.detail.includes('另一个仓库'), check.detail)
+      assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+    })
+
+  // The fix must not turn "the owner is the source project" into "never green".
+  test('⑬b 同一形状但检出没被替换 → 仍判绿', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'lost-owner-intact')
+    await stripSourceWorkspace(run.runRoot)
+    ops.live.cwd = run.runCwd
+
+    const check = await worktreeCheckOfSession(ops, run.runId)
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+  })
+
+  // …and the OLD call shape (an explicit `cwd`, no live session) keeps its answer:
+  // with nothing but a `cwd` there is no header to prefer, so that `cwd` IS the owner
+  // — the one trade-off this fix takes, because a caller that names no session has
+  // named its workspace and nothing else.
+  test('⑬c 显式 cwd、无活会话的老调用形状：本仓检出仍按今天的行为判绿', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'lost-owner-legacy-cwd')
+    // No session at all: `sessionIdOf(call)` is null, which is the historical caller.
+    const check = await worktreeCheckAt(ops, ops.cwd, run.runId)
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+
+    // The same legacy call still refuses a retargeted checkout: the `cwd` it named
+    // is the source project, and it is not the repository the checkout belongs to.
+    const foreign = await gitRepo(tempRoot('w09-owner-lost-legacy-'))
+    await git(foreign, 'branch', `guard/${run.runId}`, 'dev')
+    rmSync(run.runCwd, { recursive: true, force: true })
+    symlinkSync(foreign, run.runCwd, 'dir')
+    const retargeted = await worktreeCheckAt(ops, ops.cwd, run.runId)
+    assert.equal(retargeted.level, 'red', JSON.stringify(retargeted))
+    assert.ok(retargeted.detail.includes('另一个仓库'), retargeted.detail)
+  })
+
+  // The plugin layout has the same split, and it is where the anchor change bites:
+  // a plugin checkout IS `<project>/.guard/worktrees/<runId>`, so asking `<cwd>/.guard/…`
+  // while `cwd` is the checkout asked the checkout for a `.guard` of its own — the
+  // live run then read as somebody else's branch. Anchored on the owner it is `own`.
+  test('⑬d 会话已搬进 plugin 检出：仍判绿；检出被换成异仓软链后仍报红', async () => {
+    const ops = await boot({ worktrees: true })
+    const { runId, checkout } = await preparePluginRun(ops, 'live-plugin-own')
+    assert.equal(await branchExists(ops.cwd, `guard/${runId}`), true, 'a plugin run always has its branch')
+    ops.live.cwd = checkout
+
+    const live = await worktreeCheckOfSession(ops, runId)
+    assert.equal(live.level, 'green', JSON.stringify(live))
+    assert.ok(!live.detail.includes('已被别的运行占用'), live.detail)
+
+    const foreign = await gitRepo(tempRoot('w09-live-plugin-'))
+    await git(foreign, 'branch', `guard/${runId}`, 'dev')
+    rmSync(checkout, { recursive: true, force: true })
+    symlinkSync(foreign, checkout, 'dir')
+    const retargeted = await worktreeCheckOfSession(ops, runId)
+    assert.equal(retargeted.level, 'red', JSON.stringify(retargeted))
+    assert.ok(retargeted.detail.includes(`guard/${runId}`), retargeted.detail)
+  })
 })
 
 // ── 2. the confirmation gate ────────────────────────────────────────────────
@@ -1490,6 +1687,142 @@ describe('guard.merge.* · the run checkout must still belong to this repository
       assert.equal(await git(foreign, 'rev-parse', 'dev'), foreignDevBefore, 'the foreign target must not move')
       assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
     })
+})
+
+// ── 4c. the owner is the SOURCE project, not the session's current directory ─
+
+// R7 P1 · `mergeRunTargetOf` 把「本仓」取成了**会话当前目录**。真实运行中的 worktree
+// 会话里 `header.cwd` 才是源项目，`workingDirectory.get(session)` 已经指向检出
+// （`control.start` 就是靠搬动工作目录进检出的），于是 `sourceCwd === runCwd`：
+// `checkoutUsability(ownerCwd, runCwd)` 两端自比，恒等 `'ok'`。plugin 模式（以及
+// 没有 `sourceWorkspace` 的 DSH 兜底分支）因此把异仓当成「本仓」，合并会在异仓里
+// 预览并落地。判据必须是 `headerCwd`：那是唯一一直没被搬动过的源项目。
+describe('guard.merge.* · a live plugin run is owned by its SOURCE project (R7 P1)', () => {
+  test('a session already moved into the run checkout refuses a checkout retargeted at another repository',
+    async () => {
+      const fixture = await pluginMergeFixture('live-foreign')
+      const ops = fixture.ops
+      // Exactly the shape `control.start` leaves behind: the header keeps the
+      // source project, the working directory is the run's own checkout.
+      assert.equal(ops.session.header.cwd, ops.cwd, 'the header still names the SOURCE project')
+      ops.live.cwd = fixture.runCwd
+      assert.equal(statSync(fixture.runCwd).isDirectory(), true)
+
+      const foreign = await gitRepo(tempRoot('w09-live-foreign-'))
+      // The foreign repository carries the same branch name AND the same target,
+      // and its run branch is ahead of `dev`, so a merge there would really move
+      // refs — "the branch exists" and "the directory exists" both stay useless.
+      await git(foreign, 'checkout', '-q', '-b', `guard/${fixture.runId}`, 'dev')
+      writeFileSync(join(foreign, 'foreign.txt'), 'foreign\n')
+      await git(foreign, 'add', '.')
+      await git(foreign, 'commit', '-qm', 'foreign feature')
+      await git(foreign, 'checkout', '-q', 'main')
+      assert.notEqual(
+        await commonDirOf(foreign),
+        await commonDirOf(ops.cwd),
+        'the link target really is a DIFFERENT repository',
+      )
+      assert.notEqual(await git(foreign, 'branch', '--list', `guard/${fixture.runId}`), '')
+      assert.notEqual(await git(foreign, 'branch', '--list', 'dev'), '')
+      assert.notEqual(await git(foreign, 'rev-list', '--count', `dev..guard/${fixture.runId}`), '0')
+      const foreignDevBefore = await git(foreign, 'rev-parse', 'dev')
+
+      // Somebody retargets the run's checkout at that repository.
+      rmSync(fixture.runCwd, { recursive: true, force: true })
+      symlinkSync(foreign, fixture.runCwd, 'dir')
+      assert.equal(statSync(fixture.runCwd).isDirectory(), true, 'stat follows the link: a plain stat check still says "alive"')
+
+      const { preview, applied, writes } = await withGitRecorder(ops.root, async recorded => {
+        const preview = failure(await ops.call({
+          op: 'guard.merge.preview', sessionId: ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+        }))
+        const applied = failure(await ops.call({
+          op: 'guard.merge.apply',
+          sessionId: ops.sessionId,
+          runId: fixture.runId,
+          targetBranch: 'dev',
+          mergeToken: 'stale-token',
+          confirm: 'merge',
+        }))
+        return { preview, applied, writes: writesOf(await recorded()) }
+      })
+
+      const message = 'the run worktree belongs to another repository; nothing can be merged'
+      assert.equal(preview.code, REDLINE_ERROR.badRequest)
+      assert.equal(preview.message, message)
+      assert.equal(applied.code, REDLINE_ERROR.badRequest)
+      assert.equal(applied.message, message)
+      // Decided BEFORE the first write of the merge engine.
+      console.log('[R7 P1] git write calls on the refusal path:', JSON.stringify(writes))
+      assert.deepEqual(writes, [], `the refusal must not write:\n${writes.join('\n')}`)
+      assert.equal(await git(foreign, 'rev-parse', 'dev'), foreignDevBefore, 'the foreign target must not move')
+      assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+    })
+
+  // The fix must not turn "the owner is the source project" into "a live run can
+  // never merge": the same live shape still merges when the checkout is really
+  // this repository.
+  test('the same live plugin run still previews and applies when the checkout IS this repository', async () => {
+    const fixture = await pluginMergeFixture('live-same')
+    fixture.ops.live.cwd = fixture.runCwd
+
+    const preview = value(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+    assert.equal(preview.reasonCode, 'ready', JSON.stringify(preview))
+
+    const applied = value(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    }))
+    const mergeSha = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+    assert.equal(applied.mergeSha, mergeSha, 'the source project is the repository that moves')
+    assert.equal(await git(fixture.devWorktree, 'rev-parse', 'HEAD'), mergeSha)
+    assert.equal(
+      eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged').length,
+      1,
+      'the merge is audited in the run ledger',
+    )
+  })
+
+  // The other half of the same line: a DSH ledger that lost `sourceWorkspace`
+  // (a record written by a build before the field existed, or a damaged one) has
+  // no frozen owner either — and it used to fall back to the same self-comparing
+  // directory.
+  test('a DSH run whose ledger lost sourceWorkspace is anchored to the header as well', async () => {
+    const fixture = await mergeFixture('dsh-nosource')
+    const store = new GuardStore(fixture.runRoot)
+    const meta = await store.readMeta()
+    assert.ok(meta !== null)
+    assert.equal(meta.sourceWorkspace, fixture.ops.cwd, 'finalize froze the source project')
+    const stripped: Record<string, unknown> = { ...meta }
+    delete stripped.sourceWorkspace
+    await store.writeMeta(stripped as unknown as typeof meta)
+    fixture.ops.live.cwd = fixture.runCwd
+
+    const foreign = await gitRepo(tempRoot('w09-live-foreign-dsh-'))
+    await git(foreign, 'checkout', '-q', '-b', `guard/${fixture.runId}`, 'dev')
+    writeFileSync(join(foreign, 'foreign.txt'), 'foreign\n')
+    await git(foreign, 'add', '.')
+    await git(foreign, 'commit', '-qm', 'foreign feature')
+    await git(foreign, 'checkout', '-q', 'main')
+    const foreignDevBefore = await git(foreign, 'rev-parse', 'dev')
+    rmSync(fixture.runCwd, { recursive: true, force: true })
+    symlinkSync(foreign, fixture.runCwd, 'dir')
+
+    const preview = failure(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.code, REDLINE_ERROR.badRequest)
+    assert.equal(preview.message, 'the run worktree belongs to another repository; nothing can be merged')
+    assert.equal(await git(foreign, 'rev-parse', 'dev'), foreignDevBefore, 'the foreign target must not move')
+    assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+  })
 })
 
 // ── 5. preview and preflight are read-only ──────────────────────────────────
