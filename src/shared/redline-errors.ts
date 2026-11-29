@@ -82,6 +82,8 @@ export const REDLINE_ERROR = {
   diagnosticCorrupt: 'redline/diagnostic-corrupt',
   /** The submitted target is not a decidable finding in this exact report (forged/foreign/stale target). */
   invalidTarget: 'redline/invalid-target',
+  /** 本地合并在锁内重验时发现分支已移动或有冲突：必须重新预览，且本次零写入。 */
+  conflict: 'redline/conflict',
 } as const
 
 export type RedlineErrorCode = (typeof REDLINE_ERROR)[keyof typeof REDLINE_ERROR]
@@ -123,6 +125,7 @@ export const REDLINE_ERROR_MESSAGE: Readonly<Record<RedlineErrorCode, string>> =
   [REDLINE_ERROR.diagnosticIncomplete]: 'this diagnostic report is incomplete, so no new trim can be accepted',
   [REDLINE_ERROR.diagnosticCorrupt]: 'the diagnostic decision file is not readable',
   [REDLINE_ERROR.invalidTarget]: 'that target is not a decidable finding in this report',
+  [REDLINE_ERROR.conflict]: 'the branches moved or conflict; preview again',
 }
 
 /** Whether `code` is one of ours (used by the client to pick the R4.7 wording). */

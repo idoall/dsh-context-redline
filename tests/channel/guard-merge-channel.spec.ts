@@ -1,0 +1,772 @@
+/**
+ * W09 · 把 `guard.repo` 扩展 / `guard.preflight` 第 7 项 / 合并两个 op 接到宿主通道上
+ * （`docs/23` §M3 + §M4/§4.5，`docs/24` §3 W09 行、§4 矩阵第 8 行）。
+ *
+ * 为什么这些断言值得写：合并是这套插件里**唯一会改写用户分支**的动作，它的三条入口
+ * 只要有一条没接对，就会出现本次升级要消灭的失败模式：
+ *
+ *   1. **预检漏项**：`guard.preflight` 只报 6 项时，人在发车前看不到「基础分支不存在」
+ *      和「`guard/<runId>` 已存在」，错误要等到建树那一步才炸（第 7 项是发车前的唯一闸门）；
+ *   2. **确认可绕过**：`guard.merge.apply` 不校验 `confirm:'merge'` / `mergeToken` 时，
+ *      缺参调用照样会真合并 —— 矩阵第 8 行要求「缺确认硬拒且 0 次 git 写」；
+ *   3. **只读不纯**：`guard.merge.preview` / `guard.preflight` 若在预览时写台账或动 ref，
+ *      预览就不再是「只读预览」，取消按钮也就没有意义。
+ *
+ * 测试全部走**真实入口注册的路由**（`watchRedlineChannel` 捕获），台账用真实
+ * `prepareGuardRun(worktreeMode:'dsh')` + 真实 `finalizeDshWorktreeRun`，检出用真实
+ * `git worktree add`，冲突/落后用真实 git 判定，所以「字节未变」「ref 未前进」都是真判据。
+ */
+
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, test } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { apply, inject, name } from '../../src/host/index'
+import { REDLINE_ERROR } from '../../src/shared/redline-errors'
+import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
+import { finalizeDshWorktreeRun, prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import { GuardStore } from '../../src/host/goal-supervisor/store'
+import type { GuardEvent, GuardState } from '../../src/host/goal-supervisor/schema'
+import type { PreflightCheck, PreflightReport } from '../../src/host/redline-channel'
+
+type GitExec = (file: string, args: readonly string[], options: { cwd: string }) => Promise<{ stdout: string }>
+const runGit = promisify(execFile) as unknown as GitExec
+
+const plugin = { name, inject, apply } as never
+const roots: string[] = []
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
+/** `git` for real: every "unchanged" claim below has to be a real git fact. */
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const { stdout } = await runGit('git', args, { cwd })
+  return stdout.trim()
+}
+
+function tempRoot(prefix: string): string {
+  const root = mkdtempSync(join(tmpdir(), prefix))
+  roots.push(root)
+  return root
+}
+
+function notFound(): Error & { code: string } {
+  return Object.assign(new Error('missing'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+}
+
+// ── the host boot ───────────────────────────────────────────────────────────
+
+interface CapturedRoute {
+  readonly path: string
+  readonly methods: readonly string[]
+  fetch(request: Request): Promise<Response>
+}
+
+interface Ops {
+  readonly ctx: Context
+  /** Temp root holding the fake home, the repo and every worktree of one fixture. */
+  readonly root: string
+  /** Fake harness home: the plugin-data ledger lives under it. */
+  readonly home: string
+  /** The source project: a real repository with `main` checked out and a `dev` branch. */
+  readonly cwd: string
+  readonly sessionId: string
+  call(body: Record<string, unknown>): Promise<Record<string, unknown>>
+}
+
+/** A fresh temp root with `home/` and a real `repo/` (one commit, `main` + `dev`). */
+async function gitRepo(root: string): Promise<string> {
+  const cwd = join(root, 'repo')
+  mkdirSync(join(cwd, 'src'), { recursive: true })
+  await git(cwd, 'init', '-q', '-b', 'main')
+  await git(cwd, 'config', 'user.email', 'w09@test')
+  await git(cwd, 'config', 'user.name', 'w09')
+  await git(cwd, 'config', 'commit.gpgsign', 'false')
+  writeFileSync(join(cwd, 'README.md'), 'base\n')
+  writeFileSync(join(cwd, 'src', 'app.ts'), 'export const base = 1\n')
+  await git(cwd, 'add', '.')
+  await git(cwd, 'commit', '-qm', 'base')
+  await git(cwd, 'branch', 'dev')
+  return cwd
+}
+
+/**
+ * Boot the real entry over recording fakes.
+ *
+ * `worktrees: true` composes the host worktree service — the ONE difference that
+ * decides `guard.repo.worktreeServiceAvailable` and the preflight green/yellow
+ * level, so each fixture can ask for the composition it means to test.
+ */
+async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops> {
+  const root = tempRoot('w09-')
+  const home = join(root, 'home')
+  mkdirSync(home, { recursive: true })
+  const cwd = await gitRepo(root)
+
+  const ctx = new Context()
+  const routes: CapturedRoute[] = []
+  const carrierLogs = new Map<string, unknown[]>()
+
+  const systemPrompt = {
+    context() { return () => {} },
+    section() { return () => {} },
+  }
+
+  ctx.provide('connection', {
+    fetch: { register(route: CapturedRoute) { routes.push(route); return () => {} } },
+  })
+  ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(SessionProjectionRegistry)
+  const sourceSession = ctx.sessions.create(undefined, { meta: { cwd } })
+  const sessionId = sourceSession.id as unknown as string
+
+  const sourceAgent = {
+    id: sessionId,
+    session: sourceSession,
+    ctx,
+    options: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+    inbox: { nextTurn: [] as unknown[], nextStep: [] as unknown[] },
+    followup() { /* this spec never opens a child session */ },
+  }
+
+  ctx.provide('sessionQuery', {
+    // A closed turn: every merge op requires a turn boundary (`anchorGate`).
+    async listEvents() { return [{ type: 'turn/start' }, { type: 'turn/end' }] },
+    async readSurface(id: string) {
+      if (id !== sessionId) throw notFound()
+      return { session: { id }, inheritedEventCount: 0, capturedThroughSeq: 0, events: [] }
+    },
+    async readSession(id: string) {
+      const events = carrierLogs.get(id)
+      if (events === undefined) throw notFound()
+      return { session: { id }, events: structuredClone(events) }
+    },
+    async observeSession() { return { events: [] } },
+  })
+
+  ctx.provide('llm', {
+    listProviders() { return [{ id: 'provider-a', name: 'Provider A' }] },
+    async listModels() { return [{ id: 'model-a', name: 'Model A' }] },
+    async resolveModelInfo(provider: string, model: string) {
+      return {
+        provider,
+        model,
+        reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' },
+        inputModalities: ['text'],
+      }
+    },
+    async prepareCall(config: Record<string, unknown>) {
+      return {
+        config: { ...config },
+        stream: () => (async function* () { yield { type: 'text-delta', index: 0, text: '{"ok":true}' } })(),
+      }
+    },
+  })
+
+  ctx.provide('agentPresets', {
+    presetForSession() { return 'preset-a' },
+    async resolve(preset: string) { return { id: preset } },
+    async mount(_agentCtx: unknown, preset: string) { return { id: preset } },
+    composedPreset(agentCtx: unknown) { return (agentCtx as { preset?: string }).preset },
+  })
+
+  ctx.provide('workspaceRegistry', {
+    async resolveByPath(path: string) { return { id: 'ws-1', path } },
+    get(id: string) {
+      if (id !== 'ws-1') return undefined
+      return { path: cwd, async attachSession() { /* not reached by these ops */ } }
+    },
+  })
+
+  ctx.provide('workingDirectory', { get: () => undefined, async set() { return undefined } })
+  ctx.provide('sessionTitle', { rename() { return undefined } })
+  ctx.provide('systemPrompt', systemPrompt)
+  ctx.provide('agents', {
+    get(id: string) { return id === sessionId ? sourceAgent : undefined },
+    async create() { throw new Error('w09 spec does not create sessions') },
+    async resume() { throw new Error('w09 spec does not resume sessions') },
+  })
+
+  if (options.worktrees === true) {
+    ctx.provide('worktrees', {
+      async create() { throw new Error('w09 spec never creates a worktree through the service') },
+    })
+  }
+
+  const sessions = ctx.sessions as unknown as { flush(session: unknown): Promise<boolean> }
+  sessions.flush = async () => true
+
+  await ctx.plugin(plugin, {} as never)
+  const channel = routes.find(route => route.path === REDLINE_CHANNEL_ROUTE)
+  assert.ok(channel !== undefined, 'the real host plugin registered its redline route')
+
+  return {
+    ctx,
+    root,
+    home,
+    cwd,
+    sessionId,
+    async call(body: Record<string, unknown>) {
+      const response = await channel.fetch(new Request(`http://dsh.test${REDLINE_CHANNEL_ROUTE}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }))
+      assert.equal(response.status, 200)
+      return await response.json() as Record<string, unknown>
+    },
+  }
+}
+
+function value(reply: Record<string, unknown>): Record<string, unknown> {
+  assert.equal(reply.ok, true, JSON.stringify(reply))
+  return reply.value as Record<string, unknown>
+}
+
+function failure(reply: Record<string, unknown>): { readonly code: string, readonly message: string } {
+  assert.equal(reply.ok, false, JSON.stringify(reply))
+  return reply.error as { readonly code: string, readonly message: string }
+}
+
+// ── the run fixture ─────────────────────────────────────────────────────────
+
+interface MergeFixture {
+  readonly ops: Ops
+  readonly runId: string
+  readonly sourceBranch: string
+  /** The run's own checkout (`created.path` of the DSH worktree). */
+  readonly runCwd: string
+  readonly runRoot: string
+  /** The checkout that has `dev` checked out (branch A target). */
+  readonly devWorktree: string
+}
+
+/** Mark the prepared ledger as a finished run, exactly the way the driver would. */
+async function finishRun(runRoot: string): Promise<void> {
+  const store = new GuardStore(runRoot)
+  const state = await store.readState()
+  assert.ok(state !== null, 'the prepared ledger is readable')
+  const done: GuardState = {
+    ...state,
+    tasks: state.tasks.map(task => ({ ...task, status: 'DONE' as const })),
+    status: 'completed',
+    updatedAt: Date.now(),
+  }
+  await store.update(done)
+  const meta = await store.readMeta()
+  assert.ok(meta !== null, 'the prepared run record is readable')
+  await store.writeMeta({ ...meta, phase: 'completed', updatedAt: Date.now() })
+}
+
+/**
+ * One completed `'dsh'` run: real ledger, real worktree, real feature commit.
+ *
+ * `dev` is checked out in its own worktree by default, because that is the only
+ * shape in which the merge engine can merge WITHOUT checking a branch out of
+ * somebody else's directory.
+ */
+async function mergeFixture(
+  label: string,
+  options: { readonly worktrees?: boolean, readonly commitFeature?: boolean, readonly checkedOutTarget?: boolean } = {},
+): Promise<MergeFixture> {
+  const ops = await boot(options.worktrees === undefined ? {} : { worktrees: options.worktrees })
+  let devWorktree = ''
+  if (options.checkedOutTarget !== false) {
+    devWorktree = join(ops.root, 'wt-dev')
+    await git(ops.cwd, 'worktree', 'add', '-q', devWorktree, 'dev')
+  }
+  const runId = `20261129-${label}`
+  const sourceBranch = `guard/${runId}`
+  const prepared = await prepareGuardRun(ops.cwd, {
+    goal: '把本地合并确认接到宿主通道上',
+    acceptance: '所有任务 DONE',
+    discipline: '只做本地 --no-ff 合并，不 push、不 tag',
+    tasks: 'T1 | 落盘 | 文件存在 | src/**',
+    worktree: true,
+    worktreeMode: 'dsh',
+    worktreeFrom: 'dev',
+    dshHome: ops.home,
+    storageMode: 'plugin-data',
+    runId,
+  })
+  const runCwd = join(ops.root, 'wt-guard')
+  await git(ops.cwd, 'worktree', 'add', '-q', '-b', sourceBranch, runCwd, 'dev')
+  const baseCommit = await git(ops.cwd, 'rev-parse', 'dev')
+  await finalizeDshWorktreeRun({
+    home: ops.home,
+    runId,
+    created: { path: runCwd, branch: sourceBranch, baseCommit, repositoryRoot: ops.cwd },
+  })
+  if (options.commitFeature !== false) {
+    writeFileSync(join(runCwd, 'feature.txt'), 'feature\n')
+    await git(runCwd, 'add', '.')
+    await git(runCwd, 'commit', '-qm', 'feature commit')
+  }
+  await finishRun(prepared.root)
+  return { ops, runId, sourceBranch, runCwd, runRoot: prepared.root, devWorktree }
+}
+
+function readStateFile(runRoot: string): GuardState {
+  return JSON.parse(readFileSync(join(runRoot, 'tasks.json'), 'utf8')) as GuardState
+}
+
+function eventsOf(runRoot: string): GuardEvent[] {
+  let text = ''
+  try { text = readFileSync(join(runRoot, 'state.jsonl'), 'utf8') } catch { return [] }
+  return text.split('\n').filter(line => line !== '').map(line => JSON.parse(line) as GuardEvent)
+}
+
+/** The bytes of one file, as a hash: "unchanged" has to mean byte-identical. */
+function hashOf(file: string): string {
+  return createHash('sha256').update(readFileSync(file)).digest('hex')
+}
+
+/** Every entry below `dir` with its size (files) or a `d` marker, sorted. */
+function treeOf(dir: string, base: string = dir): string[] {
+  const out: string[] = []
+  for (const name of readdirSync(dir).sort()) {
+    const full = join(dir, name)
+    const stat = statSync(full)
+    const rel = relative(base, full)
+    if (stat.isDirectory()) {
+      out.push(`d ${rel}`)
+      out.push(...treeOf(full, base))
+      continue
+    }
+    out.push(`f ${rel} ${hashOf(full)}`)
+  }
+  return out
+}
+
+/** Only the file entries of a {@link treeOf} snapshot (the hashes, without the `d` markers). */
+function filesOnly(snapshot: readonly string[]): string[] {
+  return snapshot.filter(line => line.startsWith('f '))
+}
+
+function checkOf(report: PreflightReport, id: string): PreflightCheck {
+  const check = report.checks.find(entry => entry.id === id)
+  assert.ok(check !== undefined, `missing preflight check ${id}: ${JSON.stringify(report.checks.map(entry => entry.id))}`)
+  return check
+}
+
+function reportOf(reply: Record<string, unknown>): PreflightReport {
+  return value(reply) as unknown as PreflightReport
+}
+
+// ── 1. the seventh preflight check ──────────────────────────────────────────
+
+describe('guard.preflight · worktree.service (docs/23 §M3-2)', () => {
+  // 红灯 A：天真实现（只有 6 项）必须在这里被抓住 —— 发车前看不到工作树风险。
+  test('reports the seventh worktree.service check', async () => {
+    const fixture = await mergeFixture('seven')
+    const report = reportOf(await fixture.ops.call({
+      op: 'guard.preflight',
+      cwd: fixture.ops.cwd,
+      worktree: true,
+      worktreeFrom: 'dev',
+      runId: '20261129-seven-fresh',
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '文件存在',
+    }))
+    assert.equal(report.checks.length, 7, JSON.stringify(report.checks.map(entry => entry.id)))
+    assert.ok(report.checks.some(entry => entry.id === 'worktree.service'))
+    // Every historical check keeps answering: the new one is ADDITIVE.
+    for (const id of ['models.evaluator', 'models.evaluator-fallback', 'probes.commands', 'tasks.scope', 'rules.visual', 'rules.evaluator-fallback']) {
+      checkOf(report, id)
+    }
+  })
+
+  // 红灯 B：四个层级 + 参数守卫。
+  test('levels: red for a bad base ref and an existing guard branch, gray when off, green with the service, yellow without it', async () => {
+    // `worktrees: true` on purpose: a red light must win over the green service.
+    const fixture = await mergeFixture('levels', { worktrees: true })
+    const base = { op: 'guard.preflight', cwd: fixture.ops.cwd, tasks: [{ id: 'T1', scope: ['src'] }], acceptance: '文件存在' }
+
+    // 0 · 老调用方（根本不传 `worktree`）零行为变化：只多一行灰的「跳过」。
+    const untouched = checkOf(reportOf(await fixture.ops.call({ ...base })), 'worktree.service')
+    assert.equal(untouched.level, 'gray')
+    assert.equal(untouched.detail, '未启用独立工作树，跳过')
+    assert.equal(untouched.fix, undefined, 'a skipped check never suggests a repair')
+
+    // 1 · not ticked → gray, and a gray skip carries no fix. This also proves the
+    //     gray branch is decided BEFORE any of the red/green ones.
+    const gray = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: false, worktreeFrom: 'nope', runId: 'x' })), 'worktree.service')
+    assert.equal(gray.level, 'gray')
+    assert.equal(gray.title, '工作树')
+    assert.ok(gray.detail.includes('未启用'), gray.detail)
+    assert.equal(gray.fix, undefined, 'a skipped check never suggests a repair')
+
+    // 2 · a base ref that does not exist locally → red, with the picker entries.
+    const missingBase = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'nope' })), 'worktree.service')
+    assert.equal(missingBase.level, 'red', JSON.stringify(missingBase))
+    assert.ok(missingBase.detail.includes('nope'), missingBase.detail)
+    assert.ok(missingBase.detail.includes('不存在或不合法'), missingBase.detail)
+    assert.ok((missingBase.fix ?? '').includes('dev'), String(missingBase.fix))
+    assert.ok((missingBase.fix ?? '').includes('main'), String(missingBase.fix))
+
+    // 3 · an unsafe base ref is refused by the same rule (it would reach git).
+    const unsafeBase = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: '--force' })), 'worktree.service')
+    assert.equal(unsafeBase.level, 'red', JSON.stringify(unsafeBase))
+
+    // 4 · the run branch already exists → red, refresh the run id.
+    const taken = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'dev', runId: fixture.runId })), 'worktree.service')
+    assert.equal(taken.level, 'red', JSON.stringify(taken))
+    assert.ok(taken.detail.includes(`guard/${fixture.runId}`), taken.detail)
+    assert.equal(taken.fix, '重新生成 runId')
+
+    // 5 · service + home → green (the native pool).
+    const green = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'dev', runId: '20261129-fresh' })), 'worktree.service')
+    assert.equal(green.level, 'green', JSON.stringify(green))
+    assert.ok(green.detail.includes('.agents/worktrees'), green.detail)
+    assert.equal(green.fix, undefined)
+
+    // 6 · no service → yellow (plugin fallback, no archive reclamation).
+    const fallback = await mergeFixture('levels-noservice')
+    const yellow = checkOf(reportOf(await fallback.ops.call({
+      op: 'guard.preflight',
+      cwd: fallback.ops.cwd,
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '文件存在',
+      worktree: true,
+      worktreeFrom: 'dev',
+      runId: '20261129-fresh',
+    })), 'worktree.service')
+    assert.equal(yellow.level, 'yellow', JSON.stringify(yellow))
+    assert.ok(yellow.detail.includes('.guard/worktrees'), yellow.detail)
+    assert.ok((yellow.fix ?? '').includes('dsh-experimental-worktree'), String(yellow.fix))
+
+    // 7 · an illegal parameter is a structured refusal, never a silent skip.
+    const badWorktree = failure(await fixture.ops.call({ ...base, worktree: 'yes' }))
+    assert.equal(badWorktree.code, REDLINE_ERROR.badRequest)
+    assert.equal(badWorktree.message, 'worktree must be a boolean')
+    const badFrom = failure(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 42 }))
+    assert.equal(badFrom.code, REDLINE_ERROR.badRequest)
+    assert.equal(badFrom.message, 'worktreeFrom must be a string')
+    const badRunId = failure(await fixture.ops.call({ ...base, worktree: true, runId: 42 }))
+    assert.equal(badRunId.code, REDLINE_ERROR.badRequest)
+    assert.equal(badRunId.message, 'runId must be a string')
+  })
+})
+
+// ── 2. the confirmation gate ────────────────────────────────────────────────
+
+describe('guard.merge.apply · the explicit confirmation (docs/23 §M4-3, docs/24 §4 row 8)', () => {
+  // 红灯 C：天真实现会「缺 confirm 也照合并」。
+  test('a missing confirm or an empty mergeToken is refused with badRequest and zero git writes', async () => {
+    const fixture = await mergeFixture('confirm')
+    const ledgerBefore = hashOf(join(fixture.runRoot, 'tasks.json'))
+    const devBefore = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+    const preview = value(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+    const token = String(preview.mergeToken)
+
+    const unconfirmed = failure(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      mergeToken: token,
+    }))
+    assert.equal(unconfirmed.code, REDLINE_ERROR.badRequest)
+    assert.equal(unconfirmed.message, 'merge needs an explicit confirmation')
+
+    const emptyToken = failure(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      confirm: 'merge',
+      mergeToken: '',
+    }))
+    assert.equal(emptyToken.code, REDLINE_ERROR.badRequest)
+
+    // Zero git writes: the ledger, the target ref and the audit log are untouched.
+    assert.equal(hashOf(join(fixture.runRoot, 'tasks.json')), ledgerBefore, 'tasks.json must keep its bytes')
+    assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'dev'), devBefore, 'refs/heads/dev must not move')
+    assert.equal(await git(fixture.devWorktree, 'rev-parse', 'HEAD'), devBefore, 'the dev checkout must not move')
+    assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+  })
+
+  // 矩阵第 8 行的第一项：`status='active'` 的运行必须硬拒，且原因可诊断。
+  test('a run that stopped being completed between preview and apply is refused without writing', async () => {
+    const fixture = await mergeFixture('notcompleted')
+    const preview = value(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+
+    // The driver reopened the run after the human opened the dialog.
+    const store = new GuardStore(fixture.runRoot)
+    const state = await store.readState()
+    assert.ok(state !== null)
+    await store.update({ ...state, status: 'active', updatedAt: Date.now() })
+    const ledgerBefore = hashOf(join(fixture.runRoot, 'tasks.json'))
+    const devBefore = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+
+    const refused = failure(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    // The reason code rides inside the message (the envelope shape is frozen), so
+    // the card can still say WHY instead of a generic refusal.
+    assert.ok(refused.message.includes('not-completed'), refused.message)
+    assert.equal(hashOf(join(fixture.runRoot, 'tasks.json')), ledgerBefore)
+    assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'dev'), devBefore)
+    assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+  })
+})
+
+// ── 3. ownership ────────────────────────────────────────────────────────────
+
+describe('guard.merge.* · ownership (docs/23 §M4-1)', () => {
+  test('a ledger owned by another session is refused and keeps its bytes', async () => {
+    const fixture = await mergeFixture('owner')
+    const store = new GuardStore(fixture.runRoot)
+    const meta = await store.readMeta()
+    assert.ok(meta !== null)
+    await store.writeMeta({ ...meta, sessionId: 'someone-else' })
+    const ledgerBefore = hashOf(join(fixture.runRoot, 'tasks.json'))
+    const devBefore = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+
+    const preview = failure(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.code, REDLINE_ERROR.badRequest)
+
+    const applied = failure(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      mergeToken: 'any-token',
+      confirm: 'merge',
+    }))
+    assert.equal(applied.code, REDLINE_ERROR.badRequest)
+
+    assert.equal(hashOf(join(fixture.runRoot, 'tasks.json')), ledgerBefore)
+    assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'dev'), devBefore)
+    assert.deepEqual(
+      eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'),
+      [],
+      'a foreign run is never merged',
+    )
+  })
+})
+
+// ── 4. illegal targets ──────────────────────────────────────────────────────
+
+describe('guard.merge.* · illegal targets (docs/23 §5 item 4)', () => {
+  test('preview diagnoses every illegal target and apply refuses with badRequest without writing', async () => {
+    const fixture = await mergeFixture('targets')
+    const ledgerBefore = hashOf(join(fixture.runRoot, 'tasks.json'))
+    const devBefore = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+
+    for (const targetBranch of ['--force', 'guard/foo', 'nonexistent']) {
+      const preview = value(await fixture.ops.call({
+        op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch,
+      }))
+      // A preview is a DIAGNOSTIC: the refusal is a value, not an RPC failure.
+      assert.equal(preview.canMerge, false, `${targetBranch}: ${JSON.stringify(preview)}`)
+      assert.equal(preview.reasonCode, 'invalid-target', `${targetBranch}: ${JSON.stringify(preview)}`)
+
+      const applied = failure(await fixture.ops.call({
+        op: 'guard.merge.apply',
+        sessionId: fixture.ops.sessionId,
+        runId: fixture.runId,
+        targetBranch,
+        mergeToken: 'stale-token',
+        confirm: 'merge',
+      }))
+      assert.equal(applied.code, REDLINE_ERROR.badRequest, `${targetBranch}: ${JSON.stringify(applied)}`)
+    }
+
+    assert.equal(hashOf(join(fixture.runRoot, 'tasks.json')), ledgerBefore)
+    assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'dev'), devBefore)
+    assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+  })
+})
+
+// ── 5. preview and preflight are read-only ──────────────────────────────────
+
+describe('guard.merge.preview + guard.preflight · zero writes (docs/23 §M3-2)', () => {
+  test('the ledger tree, git status and refs/heads/dev are identical before and after', async () => {
+    const fixture = await mergeFixture('readonly')
+    const ledgerBefore = treeOf(fixture.runRoot)
+    const statusBefore = await git(fixture.ops.cwd, 'status', '--porcelain')
+    const devBefore = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+
+    const preview = value(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+
+    const report = reportOf(await fixture.ops.call({
+      op: 'guard.preflight',
+      cwd: fixture.ops.cwd,
+      worktree: true,
+      worktreeFrom: 'dev',
+      runId: '20261129-readonly-fresh',
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '文件存在',
+    }))
+    checkOf(report, 'worktree.service')
+
+    // Read the ledger twice: a snapshot taken before the comparison would hide a
+    // write that happened between the two ops.
+    const after = treeOf(fixture.runRoot)
+    const statusAfter = await git(fixture.ops.cwd, 'status', '--porcelain')
+    const devAfter = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+    // Printed on purpose (this repo's evidence style): the hand-off quotes these
+    // lines, and re-running the file reproduces the same hashes.
+    console.log('[W09 readonly] ledger before:', filesOnly(ledgerBefore).join(' | '))
+    console.log('[W09 readonly] ledger after: ', filesOnly(after).join(' | '))
+    console.log('[W09 readonly] status:', JSON.stringify(statusAfter), 'refs/heads/dev:', devBefore, '->', devAfter)
+
+    assert.deepEqual(after, ledgerBefore, 'the ledger tree must be byte-identical')
+    assert.equal(statusAfter, statusBefore, 'the checkout must stay clean')
+    assert.equal(devAfter, devBefore, 'refs/heads/dev must not move')
+    assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+  })
+})
+
+// ── 6. the real merge ───────────────────────────────────────────────────────
+
+describe('guard.merge.apply · one local --no-ff merge (docs/23 §M4-3)', () => {
+  test('a clean completed run previews ready, then applies one merge into dev', async () => {
+    const fixture = await mergeFixture('ready')
+    const devBefore = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+    const mainBefore = await git(fixture.ops.cwd, 'rev-parse', 'main')
+    const sourceHead = await git(fixture.runCwd, 'rev-parse', 'HEAD')
+
+    const preview = value(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+    assert.equal(preview.reasonCode, 'ready')
+    assert.equal(preview.sourceBranch, fixture.sourceBranch)
+    assert.equal(preview.sourceHeadSha, sourceHead)
+    assert.equal(preview.targetHeadSha, devBefore)
+    assert.equal(preview.aheadCount, 1)
+    assert.equal(preview.targetWorktreePath, await realpath(fixture.devWorktree))
+    assert.notEqual(String(preview.mergeToken), '')
+    assert.ok(String(preview.commandPreview).includes('merge --no-ff'), String(preview.commandPreview))
+    assert.deepEqual(preview.conflictFiles, [])
+
+    const applied = value(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    }))
+    const mergeSha = String(applied.mergeSha)
+    assert.match(mergeSha, /^[0-9a-f]{40}$/)
+    assert.equal(applied.sourceBranch, fixture.sourceBranch)
+    assert.equal(applied.targetBranch, 'dev')
+
+    // The merge really happened, in the checkout that had `dev`, and nowhere else.
+    assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'dev'), mergeSha)
+    assert.equal(await git(fixture.devWorktree, 'rev-parse', 'HEAD'), mergeSha)
+    assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'main'), mainBefore, 'only the confirmed target moves')
+    assert.equal(await git(fixture.ops.cwd, 'status', '--porcelain'), '', 'the source checkout stays clean')
+    assert.deepEqual(await git(fixture.ops.cwd, 'tag', '--list'), '', 'no tag is ever created')
+    assert.equal(await git(fixture.ops.cwd, 'for-each-ref', '--format=%(refname)', 'refs/remotes/'), '', 'nothing is pushed')
+
+    // tasks.json is the source of truth; state.jsonl is the append-only audit.
+    const state = readStateFile(fixture.runRoot)
+    assert.equal(state.merged?.mergeSha, mergeSha)
+    assert.equal(state.merged?.to, 'dev')
+    assert.equal(state.merged?.from, fixture.sourceBranch)
+    const merged = eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged')
+    assert.equal(merged.length, 1)
+    assert.equal(merged[0]?.type === 'run.merged' ? merged[0].mergeSha : '', mergeSha)
+    const text = readFileSync(join(fixture.runRoot, 'state.jsonl'), 'utf8').trimEnd().split('\n')
+    assert.equal(JSON.parse(text[text.length - 1] ?? '{}').type, 'run.merged')
+  })
+})
+
+// ── 7. a stale token ────────────────────────────────────────────────────────
+
+describe('guard.merge.apply · the token is a CAS (docs/23 §M4-3)', () => {
+  test('a token from a stale preview is refused with redline/conflict and writes nothing', async () => {
+    const fixture = await mergeFixture('stale')
+    const preview = value(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+    // The human opened the dialog, then somebody else committed on `dev`.
+    writeFileSync(join(fixture.devWorktree, 'outside.txt'), 'outside\n')
+    await git(fixture.devWorktree, 'add', '.')
+    await git(fixture.devWorktree, 'commit', '-qm', 'outside commit')
+    const movedDev = await git(fixture.ops.cwd, 'rev-parse', 'dev')
+    const ledgerBefore = hashOf(join(fixture.runRoot, 'tasks.json'))
+
+    const stale = failure(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    }))
+    // The literal wire code is pinned on purpose: the constant alone would let a
+    // missing entry answer `undefined` and still compare equal to itself.
+    assert.equal(stale.code, 'redline/conflict')
+    assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'dev'), movedDev)
+    assert.equal(hashOf(join(fixture.runRoot, 'tasks.json')), ledgerBefore)
+    assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+  })
+})
+
+// ── 8. guard.repo ───────────────────────────────────────────────────────────
+
+describe('guard.repo · the read-only facts the dialog needs (docs/23 §M3-1)', () => {
+  test('answers worktreeServiceAvailable, localBranches and only real mergeTargets', async () => {
+    const fixture = await mergeFixture('repo')
+    const plain = value(await fixture.ops.call({ op: 'guard.repo', sessionId: fixture.ops.sessionId }))
+    assert.equal(plain.isGit, true)
+    assert.equal(plain.worktreeServiceAvailable, false, 'no worktrees service composed in this boot')
+
+    const branches = (plain.localBranches as string[] | undefined) ?? []
+    assert.ok(branches.includes('dev'), JSON.stringify(branches))
+    assert.ok(branches.includes('main'), JSON.stringify(branches))
+    // Every name offered must really exist, or the picker offers a broken choice.
+    const real = (await git(fixture.ops.cwd, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/')).split('\n')
+    for (const name of branches) assert.ok(real.includes(name), `${name} is not a real local branch`)
+
+    const targets = (plain.mergeTargets as { readonly branch: string, readonly checkedOutAt?: string }[] | undefined) ?? []
+    assert.deepEqual(targets.map(entry => entry.branch), ['dev', 'main'])
+    for (const entry of targets) {
+      assert.notEqual(
+        await git(fixture.ops.cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${entry.branch}`),
+        '',
+        `${entry.branch} must really exist`,
+      )
+    }
+    const dev = targets.find(entry => entry.branch === 'dev')
+    assert.equal(dev?.checkedOutAt, await realpath(fixture.devWorktree))
+
+    // The same probe with the host service composed must say so.
+    const served = await mergeFixture('repo-service', { worktrees: true })
+    const withService = value(await served.ops.call({ op: 'guard.repo', sessionId: served.ops.sessionId }))
+    assert.equal(withService.worktreeServiceAvailable, true)
+  })
+})

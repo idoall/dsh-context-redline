@@ -378,11 +378,17 @@ const CARD = {
 }
 
 
+// `docs/23` §M3-2 / `docs/24` W09 追加了第 7 项只读预检 `worktree.service`。这份清单
+// 是**精确集合**断言（deepEqual + 逐项 level/detail 判据），所以新增检查必须在这里
+// 按**真实输出顺序**登记 —— 这不是放宽断言，而是把新的合同写进同一份冻结清单。
+// 顺序与 `guardPreflight` 的产出顺序一致：Promise.all 的四项，然后 worktree.service，
+// 最后是两项纯规则检查。
 const PREFLIGHT_IDS = [
   'models.evaluator',
   'models.evaluator-fallback',
   'probes.commands',
   'tasks.scope',
+  'worktree.service',
   'rules.visual',
   'rules.evaluator-fallback',
 ]
@@ -399,7 +405,18 @@ describe('guard.preflight · 只读发车前检查（M5）', () => {
     assert.ok(Array.isArray(report.checks))
     assert.equal(typeof report.elapsedMs, 'number')
     assert.ok(report.elapsedMs >= 0)
+    // The count is pinned too: `docs/23` §M3-2 makes the worktree probe the
+    // seventh check, so a build that silently drops one is caught here even if
+    // the surviving ids happen to sort back into a subset.
+    assert.equal(report.checks.length, 7)
     assert.deepEqual([...report.checks.map(check => check.id)].sort(), [...PREFLIGHT_IDS].sort())
+    // An older caller that never sends `worktree` must keep its behaviour: the
+    // new row is a gray "skipped", never a green light or a red block.
+    const worktree = report.checks.find(check => check.id === 'worktree.service')
+    assert.ok(worktree !== undefined)
+    assert.equal(worktree.level, 'gray')
+    assert.equal(worktree.detail, '未启用独立工作树，跳过')
+    assert.equal(worktree.fix, undefined)
     for (const check of report.checks) {
       assert.equal(typeof check.title, 'string')
       assert.ok(check.title.length > 0)

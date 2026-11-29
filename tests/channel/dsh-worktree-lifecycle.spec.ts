@@ -40,6 +40,7 @@ import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
 import { finalizeDshWorktreeRun, markSetupFailed, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
 import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
+import { harnessHomeOf } from '../../src/host/goal-supervisor/run-location'
 import {
   createRedlineSessionControl,
   type CarrierSessionControlContext,
@@ -113,6 +114,17 @@ interface RigKnobs {
   readonly serviceAvailable?: boolean
   /** `false` behaves like a host without the sandbox-policy service. */
   readonly presetAvailable?: boolean
+  /** `false` behaves like a host that exposes no harness home at all. */
+  readonly homeService?: boolean
+  /**
+   * Records the finalize call WITHOUT touching a ledger.
+   *
+   * Only for the no-home case: a `dsh` run's ledger is plugin-data, so without a
+   * home there is no layout to write to (`prepareGuardRun` refuses that pairing
+   * outright). The seam is what that case is about — the home must travel as
+   * `null` and the orchestration must not fail because of it.
+   */
+  readonly stubFinalize?: boolean
   /** Error code the fake `worktrees.create` rejects with. */
   readonly createError?: string
   /** Makes the injected supervisor mount reject. */
@@ -301,7 +313,9 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       if (name === 'worktrees') return knobs.serviceAvailable === false ? undefined : worktrees
       if (name === 'permissionPresets') return knobs.presetAvailable === false ? undefined : presets
       if (name === 'goals') return goals
-      if (name === 'dshHomePath') return (...segments: string[]) => join(home, ...segments)
+      if (name === 'dshHomePath') {
+        return knobs.homeService === false ? undefined : (...segments: string[]) => join(home, ...segments)
+      }
       return undefined
     },
   }
@@ -321,6 +335,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
     finalizeWorktree: async (input) => {
       calls.push('finalize')
       finalizeCalls.push({ home: input.home, runId: input.runId, created: input.created })
+      if (knobs.stubFinalize === true) return { root: 'stub-run-root' }
       return await finalizeDshWorktreeRun(input)
     },
     markSetupFailed: async (cwd, runId, step, message, homePath) => {
@@ -703,5 +718,35 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     assert.equal(rig.createCount, 2)
     assert.match(recovered.cause, /^worktree-create-failed:/)
     assert.equal(rig.calls.filter(call => call === 'followup').length, 1, 'no second first-message')
+  })
+
+  test('W04-12 run-location.harnessHomeOf 的三种边界：抛错的 registry / 空串与纯空白 / 需要 trim', () => {
+    // 1) a registry that throws is not a home
+    assert.equal(harnessHomeOf({ get(): unknown { throw new Error('registry is gone') } }), null)
+    // 2) an empty or whitespace-only answer is not a home
+    assert.equal(harnessHomeOf({ get: () => () => '' }), null)
+    assert.equal(harnessHomeOf({ get: () => () => '   \t\n ' }), null)
+    // 3) a real path is trimmed, because it is about to become a path segment
+    assert.equal(harnessHomeOf({ get: () => () => '  /x/y  ' }), '/x/y')
+    // …and a missing service is null, never `defaultDshHome()`
+    assert.equal(harnessHomeOf({ get: () => undefined }), null)
+    assert.equal(harnessHomeOf({}), null)
+    assert.equal(harnessHomeOf(null), null)
+    assert.equal(harnessHomeOf(undefined), null)
+    // A joiner that throws on use (not on lookup) is null as well.
+    assert.equal(harnessHomeOf({ get: () => () => { throw new Error('no home') } }), null)
+  })
+
+  test('W04-13 ctx 完全没有 dshHomePath：dsh 路径照常启动，finalize 收到 home=null', async () => {
+    const rig = await makeRig({ homeService: false, stubFinalize: true })
+    const result = await rig.start(dshRequest(rig))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.finalizeCalls.length, 1)
+    assert.equal(rig.finalizeCalls[0].home, null, 'an absent home travels as null, never a guessed default')
+    assert.deepEqual(rig.calls, ['preset', 'create', 'finalize', `attach:${rig.createdPath}`, 'followup'])
+    // Nothing to arm: without a home no ledger is reachable, and that is not a failure.
+    assert.equal(rig.calls.includes('goal'), false)
+    assert.equal(rig.attachCalls[0].cwd, rig.createdPath)
   })
 })

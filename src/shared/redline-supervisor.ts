@@ -39,6 +39,43 @@ export interface SupervisorSummary {
    * nothing here merges it back, so the card has to name it.
    */
   readonly worktreeBranch?: string
+  /**
+   * Which worktree implementation this run uses (`dsh` = the host's shared
+   * `.agents/worktrees` pool, `plugin` = the historical `.guard/worktrees`).
+   * Absent = the host predates DSH worktrees, so nothing was recorded.
+   */
+  readonly worktreeMode?: 'dsh' | 'plugin'
+  /**
+   * The checkout this run works in. Absent = the run works in the session's own
+   * directory, or the host predates worktree reporting.
+   */
+  readonly worktreePath?: string
+  /**
+   * True when the recorded checkout is gone (removed by hand or reclaimed by the
+   * host). The card must say so and must NOT offer merge/rollback: those would
+   * act on a directory that no longer exists.
+   */
+  readonly worktreeMissing?: boolean
+  /**
+   * The last locally confirmed merge of this run. Written only after a human
+   * clicked confirm (`docs/23` §4.5); absent = nothing has been merged yet, or
+   * the host predates the merge engine.
+   */
+  readonly merged?: {
+    readonly from: string
+    readonly fromSha: string
+    readonly to: string
+    readonly toSha: string
+    readonly mergeSha: string
+    readonly at: number
+    readonly targetWorktreePath?: string
+  }
+  /**
+   * Local branches a finished run may be merged into, with the checkout each one
+   * really lives in (a target with no checkout omits `checkedOutAt`).
+   * Absent = no target was probed (in-flight run, not a repository, old host).
+   */
+  readonly mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
   /** Configured dedicated evaluator route (`provider/model`), omitted when following main session. */
   readonly evaluatorModel?: string
   /** Configured evaluator fallback route. */

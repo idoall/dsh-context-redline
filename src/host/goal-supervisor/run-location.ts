@@ -67,6 +67,37 @@ export function defaultDshHome(): string {
   return join(homedir(), '.dsh')
 }
 
+/**
+ * The harness home itself, or `null` when this composition exposes none.
+ *
+ * This is the ONE place in our code allowed to ask the host for its home
+ * (namespace-contract face 7): every data path is built here, next to
+ * {@link REDLINE_DATA_DIR_NAME}, so no other module ever joins a home of its
+ * own. `dshHomePath(...)` is the host's own joiner, so calling it with no
+ * segments asks for the home directory itself.
+ *
+ * `null` is meaningful and never guessed: a caller that receives it must skip
+ * the plugin-data layout instead of substituting {@link defaultDshHome}, or a
+ * bare composition would adopt a ledger from the user's real home.
+ */
+export function harnessHomeOf(ctx: { get?(name: string): unknown } | null | undefined): string | null {
+  // A service registry that throws is "no home", exactly like a missing one: the
+  // caller only ever decides between "plugin-data addressable" and "not".
+  let homePath: unknown
+  try {
+    homePath = ctx?.get?.('dshHomePath')
+  } catch {
+    return null
+  }
+  if (typeof homePath !== 'function') return null
+  try {
+    const value = (homePath as () => unknown)()
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+  } catch {
+    return null
+  }
+}
+
 /** `<home>/.dsh-context-redline/runs` equivalent, shared by every plugin-data run. */
 export function pluginDataRunsRoot(home: string): string {
   return join(home, REDLINE_DATA_DIR_NAME, 'runs')

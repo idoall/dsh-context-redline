@@ -82,7 +82,8 @@ import {
   isSafeBaseBranchRef,
   readSessionCreatedWorktrees,
 } from './dsh-worktree'
-import { repoFacts } from './goal-supervisor/git'
+import { hasGit, hasRef, repoFacts } from './goal-supervisor/git'
+import { applyRunMerge, previewRunMerge } from './goal-supervisor/merge'
 import { SAFE_RUN_ID as SAFE_RUN_ID_OF_RUN } from './goal-supervisor/run-id'
 import { routeLabel } from './goal-supervisor/evaluator'
 import { findSupervisorRun, recallSupervisorRun } from './goal-supervisor/status'
@@ -2611,7 +2612,18 @@ const readGuardRepo: RedlineOpHandler = async ({ ctx, call }) => {
   if (agent === undefined || headerCwd === undefined) return fail(REDLINE_ERROR.notLive)
   const cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
   try {
-    return redlineOk(await repoFacts(cwd))
+    const facts = await repoFacts(cwd)
+    return redlineOk({
+      ...facts,
+      // The dialog words its worktree checkbox from THIS field (`docs/23` §M3-1):
+      // a host without the optional service gets the compatible `.guard/worktrees`
+      // wording instead of a promise the runtime cannot keep. A boolean, always.
+      worktreeServiceAvailable: dshWorktreeServiceOf(ctx) !== undefined,
+      // `repoFacts` already carries both when they exist; naming them here keeps
+      // the key visible to an older reader that only knows the historical shape.
+      ...(facts.localBranches === undefined ? {} : { localBranches: facts.localBranches }),
+      ...(facts.mergeTargets === undefined ? {} : { mergeTargets: facts.mergeTargets }),
+    })
   } catch (error) {
     return fail(REDLINE_ERROR.internal, `repository probe failed: ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -2954,6 +2966,12 @@ interface PreflightRequest {
   readonly evaluatorFallback?: PreflightRoute
   readonly visualEnabled?: boolean
   readonly acceptance: string
+  /** The dialog's「在独立工作树中运行」checkbox (`docs/23` §M3-2). */
+  readonly worktree?: boolean
+  /** Base branch/commit the checkout would be created from. */
+  readonly worktreeFrom?: string
+  /** The run id the dialog is about to use, so a taken `guard/<id>` branch is visible. */
+  readonly runId?: string
 }
 
 const PREFLIGHT_PING_SYSTEM = '你是部署自检探针。只输出 JSON，不要解释。'
@@ -3068,6 +3086,22 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
     return { ok: false, message: 'acceptance must be a string' }
   }
 
+  // The worktree fields are tri-state on purpose: absent means "the dialog did
+  // not offer it", and a wrong type is a refusal rather than a silent skip — a
+  // preflight that quietly ignored `worktree` would report a green light for a
+  // run the human asked to isolate.
+  if (call.worktree !== undefined && typeof call.worktree !== 'boolean') {
+    return { ok: false, message: 'worktree must be a boolean' }
+  }
+  if (call.worktreeFrom !== undefined && typeof call.worktreeFrom !== 'string') {
+    return { ok: false, message: 'worktreeFrom must be a string' }
+  }
+  if (call.runId !== undefined && typeof call.runId !== 'string') {
+    return { ok: false, message: 'runId must be a string' }
+  }
+  const worktreeFrom = typeof call.worktreeFrom === 'string' ? call.worktreeFrom.trim() : ''
+  const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
+
   return {
     ok: true,
     value: {
@@ -3078,6 +3112,9 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
       ...(evaluatorFallback.value === undefined ? {} : { evaluatorFallback: evaluatorFallback.value }),
       ...(visualEnabled === undefined ? {} : { visualEnabled }),
       acceptance: typeof call.acceptance === 'string' ? call.acceptance : '',
+      ...(typeof call.worktree === 'boolean' ? { worktree: call.worktree } : {}),
+      ...(worktreeFrom === '' ? {} : { worktreeFrom }),
+      ...(runId === '' ? {} : { runId }),
     },
   }
 }
@@ -3362,6 +3399,87 @@ function preflightEvaluatorFallbackRule(request: PreflightRequest): PreflightChe
 }
 
 /**
+ * Whether `ref` names a commit in `cwd`, as a local branch, a tag or a raw id.
+ *
+ * Read-only by construction (`rev-parse --verify --quiet`), and the caller has
+ * already proved the value against {@link isSafeBaseBranchRef}, so nothing here
+ * ever hands an unvalidated string to git.
+ */
+async function baseRefExists(cwd: string, ref: string): Promise<boolean> {
+  if (!(await hasGit(cwd))) return false
+  for (const candidate of [`refs/heads/${ref}`, `refs/tags/${ref}`, ref]) {
+    if (await hasRef(cwd, candidate)) return true
+  }
+  return false
+}
+
+/**
+ * The seventh preflight check: what the isolated-worktree option would do.
+ *
+ * The order is the contract (`docs/23` §M3-2) and is not negotiable: a red light
+ * must win over the green one, because "the base branch is gone" is precisely the
+ * failure the human must see before the dispatch, not after the worktree step.
+ * Everything here is a read: no directory, no ref, no exclude line.
+ */
+async function preflightWorktreeCheck(
+  ctx: Context,
+  cwd: string,
+  request: PreflightRequest,
+): Promise<PreflightCheck> {
+  const id = 'worktree.service'
+  const title = '工作树'
+  if (request.worktree !== true) {
+    // Gray means "not configured, skipped" — not "passed", and it has no repair
+    // to suggest because the human simply did not ask for a worktree.
+    return { id, level: 'gray', title, detail: '未启用独立工作树，跳过' }
+  }
+  if (request.worktreeFrom !== undefined) {
+    const from = request.worktreeFrom
+    const usable = isSafeBaseBranchRef(from) && await baseRefExists(cwd, from)
+    if (!usable) {
+      const facts = await repoFacts(cwd)
+      const names = (facts.localBranches ?? []).slice(0, 5)
+      return {
+        id,
+        level: 'red',
+        title,
+        detail: '基础分支 ' + from + ' 不存在或不合法',
+        fix: '可选本地分支：' + (names.length === 0 ? '（无本地分支）' : names.join(', ')),
+      }
+    }
+  }
+  if (request.runId !== undefined) {
+    const runBranch = 'guard/' + request.runId
+    // An id with no legal branch shape cannot collide with one; probing it would
+    // only feed git a ref nobody could have created.
+    if (isSafeBaseBranchRef(runBranch) && await baseRefExists(cwd, runBranch)) {
+      return {
+        id,
+        level: 'red',
+        title,
+        detail: '分支 ' + runBranch + ' 已存在，请刷新 runId',
+        fix: '重新生成 runId',
+      }
+    }
+  }
+  if (dshWorktreeServiceOf(ctx) !== undefined && dshHomeOf(ctx) !== null) {
+    return {
+      id,
+      level: 'green',
+      title,
+      detail: '将使用 DSH 原生工作树池（.agents/worktrees，归档自动回收）',
+    }
+  }
+  return {
+    id,
+    level: 'yellow',
+    title,
+    detail: '未发现 DSH 工作树服务：将回落到插件内置 .guard/worktrees（无归档自动回收）',
+    fix: '在 profile 中启用 @deepseek-ai/dsh-experimental-worktree',
+  }
+}
+
+/**
  * guard.preflight — the whole pre-flight list in ONE read-only call.
  *
  * The op is a DIAGNOSTIC: red lights are reported inside checks, never as an
@@ -3394,6 +3512,9 @@ const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
     preflightModelCheck(ctx, 'models.evaluator-fallback', '评估回退模型', request.evaluatorFallback),
     preflightProbeCheck(cwd, request.probes),
     preflightScopeCheck(cwd, request.tasks),
+    // Read-only git probes only (`rev-parse --verify`, `for-each-ref`): the whole
+    // list stays side-effect free, which is what makes concurrent calls safe.
+    preflightWorktreeCheck(ctx, cwd, request),
   ])
   checks.push(preflightVisualRule(request), preflightEvaluatorFallbackRule(request))
   const report: PreflightReport = {
@@ -3402,6 +3523,163 @@ const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
     elapsedMs: Math.max(0, Date.now() - startedAt),
   }
   return redlineOk(report)
+}
+
+// ── M4 · guard.merge.preview / guard.merge.apply ───────────────────────────
+//
+// 人工确认的本地合并（`docs/23` §M4 / §4.5）：**只由人点确认触发**，绝不注册成模型
+// 工具，也绝不在任务完成时自动执行。预览是只读诊断，执行在会话锁内重验一次。
+
+interface MergeRunTarget {
+  readonly runRoot: string
+  readonly runCwd: string
+}
+
+type MergeTargetProbe =
+  | { readonly ok: true; readonly value: MergeRunTarget }
+  | { readonly ok: false; readonly envelope: RedlineEnvelope<never> }
+
+/**
+ * Resolve the run a merge may touch, and prove the caller owns it.
+ *
+ * Shared by the read-only preview and the write so both refuse for exactly the
+ * same reasons: an unowned run, a missing ledger, or a worktree directory the
+ * host has already archived away (a merge from a vanished checkout would land on
+ * commits nobody reviewed).
+ */
+async function mergeRunTargetOf(ctx: Context, sessionId: string, runId: string): Promise<MergeTargetProbe> {
+  const agents = ctx.get('agents') as { get?(id: string): SupervisorAgent | undefined } | undefined
+  const agent = agents?.get?.(sessionId)
+  const headerCwd = agent?.session?.header?.cwd
+  if (agent === undefined || headerCwd === undefined) {
+    return { ok: false, envelope: fail(REDLINE_ERROR.notLive) }
+  }
+  const sourceCwd = effectiveCwdOf(ctx, agent.session, headerCwd)
+  const probed = await probeGuardRunRoot(ctx, sessionId, sourceCwd, runId, dshHomeOf(ctx), { includeOwnedCheckout: true })
+  if (!probed.ok) return { ok: false, envelope: fail(REDLINE_ERROR.badRequest, probed.message) }
+  const owner = await ownershipGate(new GuardStore(probed.root), sessionId)
+  if (owner !== null) return { ok: false, envelope: owner }
+  const recorded = probed.state?.worktree.path
+  const runCwd = typeof recorded === 'string' && recorded !== ''
+    ? recorded
+    : probed.path ?? sourceCwd
+  if (!(await isDirectoryPath(runCwd))) {
+    return { ok: false, envelope: fail(REDLINE_ERROR.badRequest, 'the run worktree is missing; nothing can be merged') }
+  }
+  return { ok: true, value: { runRoot: probed.root, runCwd } }
+}
+
+/** `targetBranch` of one merge call, or a structured refusal. */
+function mergeTargetBranchOf(call: RedlineCall): string | null {
+  const raw = typeof call.targetBranch === 'string' ? call.targetBranch.trim() : ''
+  return raw === '' ? null : raw
+}
+
+/** Read-only merge preview: one merge-tree probe, zero writes. */
+const previewMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
+  const sessionId = sessionIdOf(call)
+  if (sessionId === null) return fail(REDLINE_ERROR.badRequest)
+  const gate = await anchorGate(ctx, sessionId)
+  if (gate !== null) return gate
+  const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
+  if (!isSafeRunId(runId)) return fail(REDLINE_ERROR.badRequest)
+  const targetBranch = mergeTargetBranchOf(call)
+  if (targetBranch === null) return fail(REDLINE_ERROR.badRequest, 'targetBranch must be a non-empty branch name')
+  const target = await mergeRunTargetOf(ctx, sessionId, runId)
+  if (!target.ok) return target.envelope
+  return redlineOk(await previewRunMerge({
+    runRoot: target.value.runRoot,
+    runCwd: target.value.runCwd,
+    runId,
+    targetBranch,
+  }))
+}
+
+/** The only confirmation word `guard.merge.apply` accepts. */
+const MERGE_CONFIRMATION: string = 'merge'
+
+/**
+ * The one sentence a refused merge answers with, structured details included.
+ *
+ * `fail()` carries a code and a message and nothing else, and the envelope shape
+ * is frozen (`docs/02` §5.1): so the conflict list, the dirty list and the
+ * reason code ride INSIDE the message. A card that cannot say which file
+ * conflicts is a card the human cannot act on.
+ */
+function mergeFailureMessageOf(outcome: {
+  readonly reasonCode: string
+  readonly message: string
+  readonly conflictFiles?: readonly string[]
+  readonly dirtyFiles?: readonly string[]
+}): string {
+  const parts = [outcome.message + '（' + outcome.reasonCode + '）']
+  if (outcome.conflictFiles !== undefined && outcome.conflictFiles.length > 0) {
+    parts.push('冲突：' + outcome.conflictFiles.join(', '))
+  }
+  if (outcome.dirtyFiles !== undefined && outcome.dirtyFiles.length > 0) {
+    parts.push('脏文件：' + outcome.dirtyFiles.join(', '))
+  }
+  return parts.join('；')
+}
+
+/**
+ * Perform the merge a human confirmed.
+ *
+ * Two refusals happen before ANY git process can be started: a missing
+ * `confirm:'merge'` and an empty `mergeToken`. That order is the whole point of
+ * the card (matrix row 8) — a call that only forgot the confirmation must be
+ * unable to rewrite a branch.
+ *
+ * The repository lock is NOT taken here: `applyRunMerge` owns
+ * `withRepoMergeLock`, and nesting two repo locks would deadlock the second
+ * tab instead of serializing it.
+ */
+const applyMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
+  const sessionId = sessionIdOf(call)
+  if (sessionId === null) return fail(REDLINE_ERROR.badRequest)
+  if (call.confirm !== MERGE_CONFIRMATION) {
+    return fail(REDLINE_ERROR.badRequest, 'merge needs an explicit confirmation')
+  }
+  const mergeToken = typeof call.mergeToken === 'string' ? call.mergeToken.trim() : ''
+  if (mergeToken === '') return fail(REDLINE_ERROR.badRequest, 'merge needs a preview token')
+  const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
+  if (!isSafeRunId(runId)) return fail(REDLINE_ERROR.badRequest)
+  const targetBranch = mergeTargetBranchOf(call)
+  if (targetBranch === null) return fail(REDLINE_ERROR.badRequest, 'targetBranch must be a non-empty branch name')
+  const gate = await anchorGate(ctx, sessionId)
+  if (gate !== null) return gate
+  const target = await mergeRunTargetOf(ctx, sessionId, runId)
+  if (!target.ok) return target.envelope
+  return await withSessionLock(sessionId, async () => {
+    // Queued behind other writes for this session: a new turn may have opened
+    // while this call waited, and a merge must land on a turn boundary.
+    const inside = await anchorGate(ctx, sessionId)
+    if (inside !== null) return inside
+    const outcome = await applyRunMerge({
+      runRoot: target.value.runRoot,
+      runCwd: target.value.runCwd,
+      runId,
+      targetBranch,
+      mergeToken,
+      confirm: 'merge',
+    })
+    if (!outcome.ok) {
+      const message = mergeFailureMessageOf(outcome)
+      // `conflict` / `token-mismatch` mean "the pair you reviewed is not the pair
+      // on disk any more": the repair is to preview again, never to retry the
+      // same call. Everything else is an illegal or unfinished state.
+      return outcome.reasonCode === 'conflict' || outcome.reasonCode === 'token-mismatch'
+        ? fail(REDLINE_ERROR.conflict, message)
+        : fail(REDLINE_ERROR.badRequest, message)
+    }
+    return redlineOk({
+      mergeSha: outcome.mergeSha,
+      sourceBranch: outcome.sourceBranch,
+      targetBranch: outcome.targetBranch,
+      ...(outcome.targetWorktreePath === undefined ? {} : { targetWorktreePath: outcome.targetWorktreePath }),
+      preview: outcome.preview,
+    })
+  })
 }
 
 /** Read-only supervisor summary for one session (null when it has no run). */
@@ -3455,6 +3733,8 @@ const OPS = new Map<string, RedlineOpHandler>([
   ['guard.repo', readGuardRepo],
   ['guard.prepare', guardPrepare],
   ['guard.preflight', guardPreflight],
+  ['guard.merge.preview', previewMergedRun],
+  ['guard.merge.apply', applyMergedRun],
   ['guard.supervisor', readSupervisor],
   ['guard.continue', resumeSupervisor],
   ['guard.switch', switchSupervisorModel],

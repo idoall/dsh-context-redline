@@ -5,7 +5,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { attachSupervisor, armSupervisorGoal } from './goal-supervisor/attach'
 import { finalizeDshWorktreeRun, markSetupFailed } from './goal-supervisor/create'
-import { locateRunRoot } from './goal-supervisor/run-location'
+import { harnessHomeOf, locateRunRoot } from './goal-supervisor/run-location'
 import { GuardStore } from './goal-supervisor/store'
 import {
   dshWorktreeServiceOf,
@@ -305,25 +305,6 @@ function failureCause(error: unknown): string {
   return codeOf(error) ?? (error instanceof Error ? error.message : String(error))
 }
 
-/**
- * The harness home itself (`~/.dsh`), or `null` when the host exposes none.
- *
- * `dshHomePath(...)` is the host's own joiner; calling it with no segments asks
- * for the home. A plugin-data run can only be located with it, and `null` is
- * meaningful: it keeps a bare composition from adopting a ledger in the real
- * user home.
- */
-function dshHomeOf(ctx: CarrierSessionControlContext): string | null {
-  const homePath = ctx.get?.('dshHomePath')
-  if (typeof homePath !== 'function') return null
-  try {
-    const value = (homePath as () => unknown)()
-    return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
-  } catch {
-    return null
-  }
-}
-
 /** True when `path` is an existing directory (a checkout, not a stray file). */
 async function isDirectory(path: string): Promise<boolean> {
   try {
@@ -468,7 +449,7 @@ export function createRedlineSessionControl(
     const headerCwd = typeof request.projectCwd === 'string' && request.projectCwd !== ''
       ? request.projectCwd
       : request.cwd
-    const home = dshHomeOf(ctx)
+    const home = harnessHomeOf(ctx)
     let agent = ctx.agents.get(SessionId(request.carrierId))
     let mode: 'live' | 'created' | 'resumed' = 'live'
     let presenceSnapshot: unknown

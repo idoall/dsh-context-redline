@@ -258,6 +258,17 @@ export interface AnchorInput {
   readonly guardRunId?: string
   /** Run worktree the new session works in; never registered as a DSH workspace. */
   readonly guardWorktreePath?: string
+  /**
+   * Run this conversation in an isolated worktree (`docs/23` §4.4.1). Optional
+   * and absent by default: a call that never asks keeps the historical shape and
+   * works in the source checkout.
+   */
+  readonly worktree?: boolean
+  /**
+   * Base branch/commit the worktree is created from (a picker value from
+   * `guard.repo.localBranches`). Omitted = the host's own default.
+   */
+  readonly worktreeFrom?: string
   /** Optional explicit permission preset applied to the newly created session. */
   readonly permissionPreset?: 'danger-full-access'
 }
@@ -280,11 +291,44 @@ export interface AnchorStarted {
   readonly mode: 'created' | 'resumed' | 'live'
   readonly delivery: 'sent' | 'already-present'
   readonly messageId: string
+  /**
+   * The branch the host really created the checkout on (L1 worktree runs).
+   * Absent = no worktree was used, or an old host that does not report it.
+   */
+  readonly worktreeBranch?: string
+}
+
+/**
+ * The worktree intent of one `carrier.plan` / `carrier.start`.
+ *
+ * Both keys are optional so an existing call site stays byte-identical on the
+ * wire; the host reads the run's own ledger for L2 and this pair for a migration
+ * that has not been prepared yet.
+ */
+export interface CarrierWorktreeInput {
+  readonly worktree?: boolean
+  readonly worktreeFrom?: string
+}
+
+/** The wire keys of a worktree intent: absent stays absent, blank is dropped. */
+function worktreeBody(input: CarrierWorktreeInput | undefined): Record<string, unknown> {
+  if (input === undefined) return {}
+  const from = typeof input.worktreeFrom === 'string' ? input.worktreeFrom.trim() : ''
+  return {
+    ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+    ...(from === '' ? {} : { worktreeFrom: from }),
+  }
+}
+
+/** The anchor body: the human fields plus an optional worktree intent. */
+function anchorBody(input: AnchorInput): Record<string, unknown> {
+  const { worktree, worktreeFrom, ...rest } = input
+  return { ...rest, ...worktreeBody({ worktree, worktreeFrom }) }
 }
 
 /** Read-only preview of one anchored conversation; creates nothing. */
 export async function planAnchor(sessionId: string, input: AnchorInput): Promise<RedlineResult<AnchorPlan>> {
-  return await call<AnchorPlan>({ op: 'anchor.plan', sessionId, ...input })
+  return await call<AnchorPlan>({ op: 'anchor.plan', sessionId, ...anchorBody(input) })
 }
 
 /** One deterministic probe the plugin will run itself (never the model). */
@@ -311,6 +355,14 @@ export interface GuardPrepareInput {
   readonly tasks: string
   readonly parallel?: number
   readonly worktree?: boolean
+  /**
+   * Which worktree implementation to prepare (`dsh` = the host's shared pool,
+   * `plugin` = `.guard/worktrees`). Omitted = the host's own default, which is
+   * `dsh` when the service is available and `plugin` otherwise (`docs/23` R9).
+   */
+  readonly worktreeMode?: 'dsh' | 'plugin'
+  /** Base branch/commit for a `dsh` worktree; omitted = the run's own default. */
+  readonly worktreeFrom?: string
   /** Strict mode: deny out-of-scope writes and shell tools. */
   readonly enforcement?: 'enforce'
   /** Optional dedicated evaluator model route; defaults to the session's main model. */
@@ -391,7 +443,40 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'suggestedAction',
   'suggestedActionId',
   'trajectory',
+  // W10 · DSH 工作树与完工合并（`docs/23` §4.6-2）。它们是**白名单**的一部分，
+  // 所以既不会随 `rest` 原样透传，也不会被静默丢掉：下面逐字段重新证明后才回填。
+  'worktreeMode',
+  'worktreePath',
+  'worktreeMissing',
+  'merged',
+  'mergeTargets',
 ]
+
+/**
+ * One `merged` record, or `undefined` when ANY field is unreadable.
+ *
+ * Deliberately all-or-nothing: a partial record would render "已合并到 dev
+ * (sha?)" with a missing SHA, and the merge SHA is the one thing the user uses to
+ * check the work actually landed.
+ */
+function mergedRecordOf(raw: unknown): SupervisorSummary['merged'] {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  const from = nonEmptyString(bag.from)
+  const fromSha = nonEmptyString(bag.fromSha)
+  const to = nonEmptyString(bag.to)
+  const toSha = nonEmptyString(bag.toSha)
+  const mergeSha = nonEmptyString(bag.mergeSha)
+  const at = bag.at
+  if (from === undefined || fromSha === undefined || to === undefined
+    || toSha === undefined || mergeSha === undefined) return undefined
+  if (typeof at !== 'number' || !Number.isFinite(at)) return undefined
+  const targetWorktreePath = nonEmptyString(bag.targetWorktreePath)
+  return {
+    from, fromSha, to, toSha, mergeSha, at,
+    ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+  }
+}
 
 function boundedString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
@@ -466,6 +551,15 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
   const suggestedAction = boundedString(bag.suggestedAction)
   const suggestedActionId = boundedString(bag.suggestedActionId)
   const trajectory = supervisorTrajectoryOf(bag.trajectory)
+  // W10 · 工作树与合并五件：逐字段重新证明，缺省就是"老宿主没有这个能力"，
+  // 界面据此不画选项/不画合并区，而不是拿一个猜出来的值渲染。
+  const worktreeMode: SupervisorSummary['worktreeMode'] = bag.worktreeMode === 'dsh'
+    ? 'dsh'
+    : bag.worktreeMode === 'plugin' ? 'plugin' : undefined
+  const worktreePath = nonEmptyString(bag.worktreePath)
+  const worktreeMissing = typeof bag.worktreeMissing === 'boolean' ? bag.worktreeMissing : undefined
+  const merged = mergedRecordOf(bag.merged)
+  const mergeTargets = mergeTargetsOf(bag.mergeTargets)
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -473,6 +567,11 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(suggestedAction === undefined ? {} : { suggestedAction }),
     ...(suggestedActionId === undefined ? {} : { suggestedActionId }),
     ...(trajectory === undefined ? {} : { trajectory }),
+    ...(worktreeMode === undefined ? {} : { worktreeMode }),
+    ...(worktreePath === undefined ? {} : { worktreePath }),
+    ...(worktreeMissing === undefined ? {} : { worktreeMissing }),
+    ...(merged === undefined ? {} : { merged }),
+    ...(mergeTargets === undefined ? {} : { mergeTargets }),
   } as SupervisorStatusSummary
 }
 
@@ -560,6 +659,124 @@ export interface RepoFacts {
   readonly defaultBranch?: string
   readonly remoteKind?: 'gitlab' | 'github' | 'other'
   readonly remoteHost?: string
+  /**
+   * Local branch names (at most 50) the worktree dialog offers as a base.
+   * Absent on an old host (or outside a repository), so the picker falls back to
+   * free text instead of showing a half-read list.
+   */
+  readonly localBranches?: readonly string[]
+  /**
+   * Local branches a finished run may be merged into, with the worktree each one
+   * is really checked out in. A target with no checkout omits `checkedOutAt`; it
+   * is never present as an empty string.
+   */
+  readonly mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
+  /**
+   * Whether the host exposes the DSH `worktrees` service. Absent/false means the
+   * dialog must offer the historical `plugin` mode, never a DSH checkout.
+   */
+  readonly worktreeServiceAvailable?: boolean
+}
+
+const REPO_UNREADABLE = 'guard.repo answer is not readable'
+
+/** Local branch lists are a dialog's picker, not a data dump: 50 is plenty. */
+export const REPO_BRANCH_LIMIT = 50
+
+/** One non-empty string, or `undefined` — the shape every optional wire key uses. */
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/**
+ * One string list from the wire: not an array at all = the key is absent, and a
+ * non-string/empty entry is dropped. The list is display material (file names,
+ * branch names) — never a value anything is keyed off.
+ */
+function textListOf(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && item !== '') out.push(item)
+  }
+  return out
+}
+
+/**
+ * Local branch names: every entry must be a non-empty string (ONE bad entry
+ * drops the whole key — half a list would make the picker offer a base branch
+ * that was never validated), duplicates collapse, and the result is capped.
+ * An empty array means "no branches known", which is the same as absent.
+ */
+function branchListOf(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const seen: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item === '') return undefined
+    if (!seen.includes(item)) seen.push(item)
+  }
+  if (seen.length === 0) return undefined
+  return seen.slice(0, REPO_BRANCH_LIMIT)
+}
+
+/**
+ * Merge targets: an invalid ENTRY is dropped, not the whole key (one unreadable
+ * target must not hide the other legal ones), and an empty result is absent.
+ */
+function mergeTargetsOf(raw: unknown): { branch: string; checkedOutAt?: string }[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: { branch: string; checkedOutAt?: string }[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const bag = item as Record<string, unknown>
+    const branch = nonEmptyString(bag.branch)
+    if (branch === undefined) continue
+    const checkedOutAt = nonEmptyString(bag.checkedOutAt)
+    // `checkedOutAt` present but unreadable is a malformed entry, not "no checkout":
+    // treating it as absent would claim the target is not checked out anywhere.
+    if (bag.checkedOutAt !== undefined && checkedOutAt === undefined) continue
+    out.push({ branch, ...(checkedOutAt === undefined ? {} : { checkedOutAt }) })
+  }
+  return out.length === 0 ? undefined : out
+}
+
+/**
+ * Re-prove one `guard.repo` answer before the dialog reads it.
+ *
+ * ⚠️ `null` means **the answer is not readable**, which is NOT `isGit: false`:
+ * the second sentence makes the dialog offer the plain (non-git) path, so a
+ * garbled answer must never be coerced into it.
+ */
+export function repoFactsOf(raw: unknown): RepoFacts | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const bag = raw as Record<string, unknown>
+  // Without a boolean `isGit` there is no fact to show at all.
+  if (typeof bag.isGit !== 'boolean') return null
+  const branch = nonEmptyString(bag.branch)
+  const defaultBranch = nonEmptyString(bag.defaultBranch)
+  const remoteHost = nonEmptyString(bag.remoteHost)
+  const remoteKind: RepoFacts['remoteKind'] = bag.remoteKind === 'gitlab'
+    ? 'gitlab'
+    : bag.remoteKind === 'github'
+      ? 'github'
+      : bag.remoteKind === 'other'
+        ? 'other'
+        : undefined
+  const localBranches = branchListOf(bag.localBranches)
+  const mergeTargets = mergeTargetsOf(bag.mergeTargets)
+  const worktreeServiceAvailable = typeof bag.worktreeServiceAvailable === 'boolean'
+    ? bag.worktreeServiceAvailable
+    : undefined
+  return {
+    isGit: bag.isGit,
+    ...(branch === undefined ? {} : { branch }),
+    ...(defaultBranch === undefined ? {} : { defaultBranch }),
+    ...(remoteKind === undefined ? {} : { remoteKind }),
+    ...(remoteHost === undefined ? {} : { remoteHost }),
+    ...(localBranches === undefined ? {} : { localBranches }),
+    ...(mergeTargets === undefined ? {} : { mergeTargets }),
+    ...(worktreeServiceAvailable === undefined ? {} : { worktreeServiceAvailable }),
+  }
 }
 
 /**
@@ -570,7 +787,275 @@ export interface RepoFacts {
  * asks first and can pre-select the safe option. The call writes nothing.
  */
 export async function readRepo(sessionId: string): Promise<RedlineResult<RepoFacts>> {
-  return await call<RepoFacts>({ op: 'guard.repo', sessionId })
+  const answer = await call<unknown>({ op: 'guard.repo', sessionId })
+  if (!answer.ok) return answer
+  const facts = repoFactsOf(answer.value)
+  if (facts === null) return { ok: false, code: REDLINE_ERROR.internal, message: REPO_UNREADABLE }
+  return { ok: true, value: facts }
+}
+
+// ── 完工人工合并确认（`docs/23` §4.5）：只读预览 + 需确认令牌的执行 ─────────────
+//
+// 这两个 op 是本插件里唯一"回答了就被当成许可"的地方，所以客户端这份解析比普通
+// 回答更严：`reasonCode` 只认宿主那 9 个字面量，`aheadCount` 必须是有限非负整数。
+// 读不懂 ⟹ `redline/internal` + 坏掉的字段名，绝不把一份读不懂的预览当成绿灯
+// （那正是"静默放行"的另一种写法，也是 `docs/24` §4 矩阵第 8 行的反面）。
+
+/** The nine `reasonCode` literals the merge engine can answer with. */
+export const MERGE_REASON_CODES = [
+  'ready',
+  'already-merged',
+  'conflict',
+  'source-dirty',
+  'target-dirty',
+  'invalid-target',
+  'not-completed',
+  'no-worktree',
+  'token-mismatch',
+] as const
+
+export type MergeReasonCode = (typeof MERGE_REASON_CODES)[number]
+
+/** One read-only merge preview, exactly as `guard.merge.preview` answers it. */
+export interface MergePreviewValue {
+  readonly canMerge: boolean
+  readonly reasonCode: MergeReasonCode
+  /** Host-written readable detail; only shown when the host sent a non-empty one. */
+  readonly reason?: string
+  readonly runId: string
+  readonly sourceBranch: string
+  readonly sourceHeadSha: string
+  readonly targetBranch: string
+  readonly targetHeadSha: string
+  /** Commits the target is behind; `0` is legal (`already-merged` / `token-mismatch`). */
+  readonly aheadCount: number
+  /** Where the target branch is checked out; absent means "not checked out anywhere". */
+  readonly targetWorktreePath?: string
+  readonly conflictFiles: readonly string[]
+  readonly dirtyFiles: readonly string[]
+  /** CAS token frozen over `(runId, sourceBranch, sourceHeadSha, targetBranch, targetHeadSha)`. */
+  readonly mergeToken: string
+  /** Exact manual command the user may copy instead of clicking confirm. */
+  readonly commandPreview: string
+}
+
+/** One preview bound to the session that asked for it (the late-answer label). */
+export interface MergePreviewSnapshot {
+  readonly sessionId: string
+  readonly preview: MergePreviewValue
+}
+
+/** One applied merge, as `guard.merge.apply` answers it. */
+export interface MergeApplyValue {
+  readonly mergeSha: string
+  readonly sourceBranch: string
+  readonly targetBranch: string
+  readonly targetWorktreePath?: string
+  readonly preview: MergePreviewValue
+}
+
+/** One applied merge bound to the session that asked for it. */
+export interface MergeAppliedSnapshot {
+  readonly sessionId: string
+  readonly applied: MergeApplyValue
+}
+
+/**
+ * Keys that must ALWAYS be non-empty: they identify the question that was asked,
+ * so an empty one cannot be explained by any `reasonCode` — the answer is simply
+ * not about a preview we can show.
+ */
+const MERGE_PREVIEW_IDENTITY_FIELDS = ['runId', 'targetBranch'] as const
+
+/**
+ * Keys derived from the two refs. A refused preview legitimately stops BEFORE
+ * they exist: `docs/23` §4.5-2 reads the SHAs at step 6, while the first five
+ * gates (`not-completed`, `no-worktree`, `invalid-target`, `source-dirty`) and
+ * every non-ready gate after them answer with a `reasonCode` and nothing to
+ * freeze. `commandPreview` exists only for a READY merge, by construction.
+ *
+ * So: always a string, and non-empty as soon as the answer claims `canMerge`.
+ * The strictness that matters — "a green preview must be complete, or the confirm
+ * button would hand the host an empty token" — is kept exactly where it belongs.
+ */
+const MERGE_PREVIEW_DERIVED_FIELDS = [
+  'sourceBranch',
+  'sourceHeadSha',
+  'targetHeadSha',
+  'mergeToken',
+  'commandPreview',
+] as const
+
+/**
+ * Why one preview is unreadable, as the offending FIELD name (`null` = readable).
+ *
+ * The field name is not decoration: it goes into the client-side message, so a
+ * refusal reads "…not readable: reasonCode" instead of a generic "merge preview
+ * failed" the user cannot act on.
+ */
+function mergePreviewProblemOf(raw: unknown): string | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return 'the answer'
+  const bag = raw as Record<string, unknown>
+  if (typeof bag.canMerge !== 'boolean') return 'canMerge'
+  const canMerge = bag.canMerge
+  // Only the nine literals the engine can answer with. A new/unknown code means
+  // this client cannot say what the state is, so it must not render a button.
+  if (typeof bag.reasonCode !== 'string'
+    || !(MERGE_REASON_CODES as readonly string[]).includes(bag.reasonCode)) return 'reasonCode'
+  for (const field of MERGE_PREVIEW_IDENTITY_FIELDS) {
+    if (nonEmptyString(bag[field]) === undefined) return field
+  }
+  for (const field of MERGE_PREVIEW_DERIVED_FIELDS) {
+    if (typeof bag[field] !== 'string') return field
+    // `canMerge: true` with an empty token/command is a promise we cannot keep.
+    if (canMerge && bag[field] === '') return field
+  }
+  const aheadCount = bag.aheadCount
+  if (typeof aheadCount !== 'number' || !Number.isFinite(aheadCount)
+    || !Number.isInteger(aheadCount) || aheadCount < 0) return 'aheadCount'
+  // An unreadable file list is not "no conflicts": it is a preview we cannot show.
+  if (!Array.isArray(bag.conflictFiles)) return 'conflictFiles'
+  if (!Array.isArray(bag.dirtyFiles)) return 'dirtyFiles'
+  return null
+}
+
+/** Strict parse of one preview; `null` = unreadable (never a guess). */
+export function mergePreviewOf(raw: unknown): MergePreviewValue | null {
+  if (mergePreviewProblemOf(raw) !== null) return null
+  const bag = raw as Record<string, unknown>
+  const reason = nonEmptyString(bag.reason)
+  const targetWorktreePath = nonEmptyString(bag.targetWorktreePath)
+  return {
+    canMerge: bag.canMerge as boolean,
+    reasonCode: bag.reasonCode as MergeReasonCode,
+    ...(reason === undefined ? {} : { reason }),
+    runId: bag.runId as string,
+    sourceBranch: bag.sourceBranch as string,
+    sourceHeadSha: bag.sourceHeadSha as string,
+    targetBranch: bag.targetBranch as string,
+    targetHeadSha: bag.targetHeadSha as string,
+    aheadCount: bag.aheadCount as number,
+    ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+    conflictFiles: textListOf(bag.conflictFiles),
+    dirtyFiles: textListOf(bag.dirtyFiles),
+    mergeToken: bag.mergeToken as string,
+    commandPreview: bag.commandPreview as string,
+  }
+}
+
+/** Why one applied merge is unreadable, as the offending field name. */
+function appliedMergeProblemOf(raw: unknown): string | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return 'the answer'
+  const bag = raw as Record<string, unknown>
+  if (nonEmptyString(bag.mergeSha) === undefined) return 'mergeSha'
+  if (nonEmptyString(bag.sourceBranch) === undefined) return 'sourceBranch'
+  if (nonEmptyString(bag.targetBranch) === undefined) return 'targetBranch'
+  // The outer SHA alone proves nothing: the frozen preview is what says WHICH
+  // merge was applied, so a broken nested preview voids the whole answer.
+  return mergePreviewProblemOf(bag.preview) === null ? null : 'preview'
+}
+
+/** Strict parse of one applied merge; the nested preview is re-proved too. */
+export function appliedMergeOf(raw: unknown): MergeApplyValue | null {
+  if (appliedMergeProblemOf(raw) !== null) return null
+  const bag = raw as Record<string, unknown>
+  const preview = mergePreviewOf(bag.preview)
+  if (preview === null) return null
+  const targetWorktreePath = nonEmptyString(bag.targetWorktreePath)
+  return {
+    mergeSha: bag.mergeSha as string,
+    sourceBranch: bag.sourceBranch as string,
+    targetBranch: bag.targetBranch as string,
+    ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+    preview,
+  }
+}
+
+/**
+ * `guard.merge.preview`: read-only. Writes nothing, and never merges.
+ *
+ * The answer is a **diagnostic**: `canMerge: false` still arrives as `ok: true`
+ * with a `reasonCode`, so the dialog can explain the refusal instead of showing
+ * a generic failure.
+ */
+export async function previewMerge(
+  sessionId: string,
+  input: { readonly runId: string; readonly targetBranch: string },
+): Promise<RedlineResult<MergePreviewSnapshot>> {
+  const answer = await call<unknown>({
+    op: 'guard.merge.preview',
+    sessionId,
+    runId: input.runId,
+    targetBranch: input.targetBranch,
+  })
+  if (!answer.ok) return answer
+  const problem = mergePreviewProblemOf(answer.value)
+  const preview = problem === null ? mergePreviewOf(answer.value) : null
+  if (preview === null) {
+    return {
+      ok: false,
+      code: REDLINE_ERROR.internal,
+      message: `guard.merge.preview answer is not readable: ${problem ?? 'the answer'}`,
+    }
+  }
+  return { ok: true, value: { sessionId, preview } }
+}
+
+/**
+ * `guard.merge.apply`: the ONLY local merge entry point.
+ *
+ * `confirm: 'merge'` is written HERE, never taken from the caller: the host
+ * refuses a body without it, and exposing the parameter to the UI is how a
+ * mis-wired dialog silently merges on open. The write happens only after the
+ * human clicked confirm; this function is never called by a timer or a poll.
+ */
+export async function applyMerge(
+  sessionId: string,
+  input: { readonly runId: string; readonly targetBranch: string; readonly mergeToken: string },
+): Promise<RedlineResult<MergeAppliedSnapshot>> {
+  const answer = await call<unknown>({
+    op: 'guard.merge.apply',
+    sessionId,
+    runId: input.runId,
+    targetBranch: input.targetBranch,
+    mergeToken: input.mergeToken,
+    confirm: 'merge',
+  })
+  if (!answer.ok) return answer
+  const problem = appliedMergeProblemOf(answer.value)
+  const applied = problem === null ? appliedMergeOf(answer.value) : null
+  if (applied === null) {
+    return {
+      ok: false,
+      code: REDLINE_ERROR.internal,
+      message: `guard.merge.apply answer is not readable: ${problem ?? 'the answer'}`,
+    }
+  }
+  return { ok: true, value: { sessionId, applied } }
+}
+
+/**
+ * The preview the current session may show: `null` when the snapshot belongs to
+ * another session (a late answer from a previous session must never land in the
+ * new one's store). Same shape as {@link supervisorOf}.
+ */
+export function mergePreviewFor(
+  currentSessionId: string | null | undefined,
+  snapshot: MergePreviewSnapshot | null,
+): MergePreviewValue | null {
+  if (snapshot === null) return null
+  if (typeof currentSessionId !== 'string' || currentSessionId === '') return null
+  return snapshot.sessionId === currentSessionId ? snapshot.preview : null
+}
+
+/** The applied merge the current session may show; `null` for another session. */
+export function mergeAppliedFor(
+  currentSessionId: string | null | undefined,
+  snapshot: MergeAppliedSnapshot | null,
+): MergeApplyValue | null {
+  if (snapshot === null) return null
+  if (typeof currentSessionId !== 'string' || currentSessionId === '') return null
+  return snapshot.sessionId === currentSessionId ? snapshot.applied : null
 }
 
 export async function prepareGuard(sessionId: string, input: GuardPrepareInput): Promise<RedlineResult<GuardPrepared>> {
@@ -588,7 +1073,13 @@ export const PREFLIGHT_LEVELS = ['green', 'yellow', 'red', 'gray'] as const
 
 export type PreflightLevel = (typeof PREFLIGHT_LEVELS)[number]
 
-/** 一条体检结论。`fix` 是给一键修补用的一句话；能不能真修由界面按 id 决定。 */
+/**
+ * 一条体检结论。`fix` 是给一键修补用的一句话；能不能真修由界面按 id 决定。
+ *
+ * `id` 是普通字符串（不枚举）：宿主今天发的是模型探活与探针行，`docs/23` §4.6-1
+ * 新增的第七项是 **`'worktree.service'`**（DSH 工作树服务可用性与基础分支是否合法）。
+ * 界面按 id 绑那一行的一键修补（W11），不要为它加枚举。
+ */
 export interface PreflightCheck {
   readonly id: string
   readonly level: PreflightLevel
@@ -622,6 +1113,12 @@ export interface GuardPreflightInput {
   readonly evaluatorFallback?: PreflightRoute
   readonly visualEnabled?: boolean
   readonly acceptance: string
+  /** Ask the host to check the DSH worktree service (the `worktree.service` row). */
+  readonly worktree?: boolean
+  /** Base branch the dialog selected: an unknown or unborn ref must turn that row yellow. */
+  readonly worktreeFrom?: string
+  /** Prepared run id, so the row can also flag an already existing `guard/<runId>`. */
+  readonly runId?: string
 }
 
 function levelOf(raw: unknown): PreflightLevel | null {
@@ -676,6 +1173,8 @@ export async function preflight(
   sessionId: string,
   input: GuardPreflightInput,
 ): Promise<RedlineResult<PreflightReport>> {
+  // 空的基础分支 = 没选，不是"选了当前目录"：键干脆不出现。
+  const worktreeFrom = typeof input.worktreeFrom === 'string' ? input.worktreeFrom.trim() : ''
   const answer = await call<unknown>({
     op: 'guard.preflight',
     sessionId,
@@ -693,6 +1192,10 @@ export async function preflight(
     ...(input.evaluatorFallback === undefined ? {} : { evaluatorFallback: input.evaluatorFallback }),
     // 宿主读的是 `visual.enabled`：把布尔包装成它的形状，别让一个裸字段悄悄失效。
     ...(input.visualEnabled === undefined ? {} : { visual: { enabled: input.visualEnabled } }),
+    // 第 7 项 `worktree.service`（`docs/23` §4.6-1）：缺省即"这次没问"，老宿主照旧六项。
+    ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+    ...(worktreeFrom === '' ? {} : { worktreeFrom }),
+    ...(input.runId === undefined ? {} : { runId: input.runId }),
     acceptance: input.acceptance,
   })
   if (!answer.ok) return answer
@@ -713,7 +1216,7 @@ export async function startAnchor(
   config?: { provider: string; model: string; reasoningEffort?: string },
 ): Promise<RedlineResult<AnchorStarted>> {
   return await call<AnchorStarted>({
-    op: 'anchor.start', sessionId, operationId, ...input, snapshotFingerprint, requestFingerprint,
+    op: 'anchor.start', sessionId, operationId, ...anchorBody(input), snapshotFingerprint, requestFingerprint,
     ...(config === undefined ? {} : { config }),
   })
 }
@@ -732,6 +1235,7 @@ export async function planChild(
   anchorMode: CarrierAnchorMode = 'message',
   guardTier?: GuardTier,
   guardRunId?: string,
+  worktree?: CarrierWorktreeInput,
 ): Promise<RedlineResult<ChildPlan>> {
   const trimmed = anchor.trim()
   const runId = guardRunId === undefined ? '' : guardRunId.trim()
@@ -742,6 +1246,8 @@ export async function planChild(
     ...(guardTier === undefined ? {} : { guardTier }),
     // L2 的「准备台账」和档位是一件事：宿主会拒一份没有 run 的 supervised 预览。
     ...(runId === '' ? {} : { guardRunId: runId }),
+    // 迁移新建 L2 的 DSH 工作树意图（`docs/23` §4.4.3）：缺省即旧形状。
+    ...worktreeBody(worktree),
   })
 }
 
@@ -788,6 +1294,7 @@ export async function startChild(
   anchorMode: CarrierAnchorMode = 'message',
   guardTier?: GuardTier,
   guardRunId?: string,
+  worktree?: CarrierWorktreeInput,
 ): Promise<RedlineResult<ChildStarted>> {
   const trimmed = anchor.trim()
   const runId = guardRunId === undefined ? '' : guardRunId.trim()
@@ -798,6 +1305,8 @@ export async function startChild(
     // 同 `planChild`：缺省即旧形状；显式档位/台账进确认指纹。
     ...(guardTier === undefined ? {} : { guardTier }),
     ...(runId === '' ? {} : { guardRunId: runId }),
+    // 同 `planChild`：工作树意图必须是确认过的那一份（宿主按指纹再比一次）。
+    ...worktreeBody(worktree),
   })
 }
 

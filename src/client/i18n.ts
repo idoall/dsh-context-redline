@@ -333,6 +333,9 @@ export const DICT_ZH: Record<string, string> = {
   'redline.err.diagnostic-incomplete': '这次体检的覆盖不完整：不能接受新的「本次不迁移」，请重新体检（已有的保留/忽略仍然有效）',
   'redline.err.diagnostic-corrupt': '本地那份体检决定文件读不出来（可能被手改过或写坏过）：删掉它就能重建；这只影响体检决定，不影响任何会话',
   'redline.err.invalid-target': '这条体检目标在当前报告里不存在（可能是旧页面，或来源已经变了）：请重新体检',
+  // 本地合并的冲突/令牌失配（`docs/23` §4.5）：拒绝不是错误码堆砌 —— 必须说清「为什么」
+  // 与「下一步」（重新预览后再确认），并明确本次零写入。
+  'redline.err.conflict': '合并前校验发现分支已移动或存在冲突：请重新预览后再确认（本次没有写入任何内容）',
   'redline.advancedToggle': '高级编辑',
   'redline.advancedToggle.tip': '打开后，工具结果的「编辑」会出现（默认收起，避免几十条工具结果把常用动作淹掉）。',
   'browser.live': '当前（下一次请求）',
@@ -885,6 +888,7 @@ export const DICT_EN: Record<string, string> = {
   'redline.err.diagnostic-incomplete': 'This checkup did not cover everything: no new “do not migrate” can be accepted — run it again (existing keep/ignore still apply)',
   'redline.err.diagnostic-corrupt': 'The local checkup decision file cannot be read (hand-edited or written badly): deleting it rebuilds it; this only affects checkup decisions, never a session',
   'redline.err.invalid-target': 'That checkup target is not in the current report (an older page, or the source changed): run the checkup again',
+  'redline.err.conflict': 'The merge pre-check found moved branches or a conflict: preview again and reconfirm. Nothing was written.',
   'redline.advancedToggle': 'Advanced editing',
   'redline.advancedToggle.tip': 'Turn on to reveal Edit on tool results (hidden by default so dozens of tool results cannot bury the common actions).',
   'browser.live': 'Live (Next Request)',
