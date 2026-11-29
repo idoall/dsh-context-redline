@@ -34,6 +34,7 @@ import { createFallbackActivityDefinition, createFallbackHeadersDefinition, crea
 import { createContextHeadersDefinition } from './headers'
 import { watchRedlineChannel } from './redline-channel'
 import { registerHandoffSkill } from './handoff-skill'
+import { registerExecutionSkill } from './execution-skill'
 import { watchGoalSupervisors } from './goal-supervisor/attach'
 import { watchCarrierRecovery } from './redline-carrier-recovery'
 import { watchStepIdentity } from './stepIdentity'
@@ -56,6 +57,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // arm it before the baseline gate so even a below-baseline harness whose
   // skills registry exists still gets the guidance.
   registerHandoffSkill(ctx)
+  registerExecutionSkill(ctx)
   // OUR edit-surface channel (redline-channel.ts — the single file of ours that
   // upstream's host entry wires). Armed BEFORE the baseline gate and therefore
   // on BOTH sides of it: it owns its own namespaced route and depends on no

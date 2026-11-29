@@ -1,4 +1,15 @@
+/**
+ * `docs/23` §1.3 / §2.2 / §4.6: the handoff card is a runtime skill whose body
+ * lives in `systemPrompt.context`. It must describe the single DSH worktree
+ * pool, the base-branch choice and the human-confirmed merge, and it must never
+ * name a concrete provider or present `.guard/worktrees` as the default
+ * location. Every assertion below is written against that requirement, not
+ * against the current prose: each one goes red when the corresponding promise
+ * disappears or is weakened.
+ */
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { describe, test } from 'vitest'
 import {
   HANDOFF_SKILL_CONTENT,
@@ -7,41 +18,67 @@ import {
   registerHandoffSkill,
 } from '../../src/host/handoff-skill'
 
-describe('context handoff skill (0.9.4)', () => {
-  test('the registration is kebab-case and pins the four copy-paste blocks', () => {
+const content = HANDOFF_SKILL_CONTENT
+
+/** Slice one fenced `text` block out of the card body by its parent section. */
+function templateOf(body: string, heading: string): string {
+  const section = body.split(heading)[1]?.split('```text')[1]?.split('```')[0]
+  assert.ok(section !== undefined && section.length > 0, `missing ${heading} template`)
+  return section
+}
+
+describe('context handoff skill (v4.1)', () => {
+  test('the registration is kebab-case and pins the four copy-paste fields', () => {
     const skill = handoffSkillRegistration()
     assert.equal(skill.name, HANDOFF_SKILL_NAME)
+    assert.equal(skill.name, 'context-redline-handoff', 'the public skill name is a contract, not a renameable constant')
     assert.equal(skill.source, 'runtime')
     assert.match(skill.name, /^[a-z][a-z0-9-]*$/)
     assert.ok(skill.description.length > 20)
     for (const label of ['首条任务', '目标', '验收标准', '执行纪律']) {
       assert.ok(skill.content.includes(label), `missing ${label}`)
     }
-    for (const marker of ['情况 A', '情况 B', '每轮运行时规则', '最终发送全文', '有头 UAT', '主会话不直接开发', '子会话或团队成员', '先拆任务', '不得把所有工作合成一个连续任务', '不得自己连续做多个任务', '即使我说“过程中不用确认”', '任务清单', 'T1 |', '离开这段对话也能判', '不要编造 provider/model 名称', '直接继续下一个', '不逐任务等用户批准', '用户逐任务批准', '这四种情况', '### 督导运行（可选 · 要勾选就先贴这一段）', '任务ID | 标题 | 验收（分号分隔）| scope', 'scope 必填', '不会自动合回', '不经过 shell', '没有「只看不改」的档位', '选项建议', '对话执行模型：保持默认', '独立评估模型：跟随主会话', '执行回退模型：不设置回退', '评估回退模型：不设置回退', '启用视觉取证：不勾选', '严格模式：建议勾选 / 建议不勾选', '独立 worktree：建议勾选 / 建议不勾选', '推理等级', '把子代理留在自己的 CLI', '派给 agy 子代理', '跨 provider', '确定性否决', '不设置回退」「不勾选」也是结论', '独立 worktree：建议勾选 / 建议不勾选', '必须明确给出七项选项建议与理由', '直接输出在当前聊天回复', '禁止把完整版写入外部文件', '不要为了交接卡调用', '工作区一致', '先切到', '编号不冲突', '运行目录', '探针会在这个目录里执行', '另一个仓库']) {
+    for (const marker of [
+      '情况 A',
+      '情况 B',
+      '每轮运行时规则',
+      '最终发送全文',
+      '直接输出在当前聊天回复',
+      '禁止把完整版写入外部文件',
+      '不要为了交接卡调用',
+      '工作区一致',
+      '先切到',
+      '编号不冲突',
+      '任务清单',
+      '主会话不直接开发',
+      '子会话或团队成员',
+      '先拆任务',
+      '不得把所有工作合成一个连续任务',
+      '不得自己连续做多个任务',
+      '即使我说“过程中不用确认”',
+      '有头 UAT',
+      '离开这段对话也能判',
+      '判不了就改成命令 / 文件 / 可观察结果',
+      '用户逐任务批准',
+      '不逐任务等用户批准',
+      '这四种情况',
+    ]) {
       assert.ok(skill.content.includes(marker), `missing ${marker}`)
     }
-    assert.ok(HANDOFF_SKILL_CONTENT.includes('主会话对照验收审查通过一个任务后**直接继续下一个**'))
+    // Review, not per-task user approval: passing one task continues immediately.
+    assert.ok(
+      skill.content.includes('主会话对照验收审查通过一个任务后**直接继续下一个**'),
+      'a passed task continues without asking the user again',
+    )
     assert.ok(!skill.content.includes('### 目标守卫'), 'legacy Goal Guard section is retired')
     assert.ok(!/Goal Guard/.test(skill.description), 'legacy Goal Guard removed from description')
     assert.ok(!/Goal Guard/.test(skill.whenToUse), 'legacy Goal Guard removed from whenToUse')
     assert.match(skill.description, /supervised-run/)
     assert.match(skill.whenToUse, /supervised run/)
-    assert.ok(!skill.content.includes('只在用户要启用'), 'the supervisor block is always offered, the user decides')
-    assert.ok(skill.content.includes('让用户自己决定要不要勾选'))
-    assert.ok(!skill.content.includes('用户明确“通过”后才进入下一个'), 'no per-task user approval gate')
-    assert.ok(skill.content.includes('判不了就改成命令 / 文件 / 可观察结果'))
-    assert.ok(!skill.content.includes('```text\n任务表'), 'task table header must stay outside the copyable code block')
-    assert.ok(!skill.content.includes('```text\n探针'), 'probe header must stay outside the copyable code block')
-    assert.ok(skill.content.includes('代码块内不要放标题行'))
-    assert.ok(skill.content.includes('第 5 列') || skill.content.includes('依赖'))
-    assert.ok(skill.content.includes('立刻结束本回合'))
-    assert.ok(skill.content.includes('只能由主会话审查'))
-    assert.ok(skill.content.includes('禁止让子会话代写'))
-    assert.ok(skill.content.length < 7600)
+    assert.ok(skill.content.length <= 8400, 'the governance budget is 8400 characters')
   })
 
   test('v4 documents the L0/L1/L2 guard tiers and where each one is written', () => {
-    const content = HANDOFF_SKILL_CONTENT
     for (const label of ['L0 纯净新会话', 'L1 规则 + Side-Eval 护航', 'L2 全托管督导运行']) {
       assert.ok(content.includes(label), `missing tier label ${label}`)
     }
@@ -54,29 +91,126 @@ describe('context handoff skill (0.9.4)', () => {
     assert.match(content, /L2[\s\S]{0,240}运行参数/, 'L2 must demand run parameters')
     assert.match(content, /\*\*必须给运行参数\*\*/)
     assert.ok(content.includes('正交'), 'the tier choice is orthogonal to whether context is migrated')
-    assert.ok(content.includes('默认按 L1 写'), 'the card body defaults to L1')
+    assert.ok(content.includes('正文默认按 L1 写'), 'the card body defaults to L1')
   })
 
-  test('v4 documents bounded structured claims, deterministic probe templates and guard.preflight', () => {
-    const content = HANDOFF_SKILL_CONTENT
-    assert.ok(content.includes('4 KB'), 'the declaration carries a 4 KB ceiling')
-    assert.ok(content.includes('claim.json'), 'the plugin derives claim.json from the declaration')
-    assert.ok(content.includes('attempts'), 'retired attempts live in the ledger, not notes.md')
-    assert.ok(content.includes('禁止把万字日志'), 'megabyte logs must not be pasted into notes.md')
-    assert.ok(content.includes('证据指针'), 'a claim points at evidence instead of quoting it')
+  test('v4.1 documents the single DSH worktree pool and the base branch', () => {
+    // Single pool: the host service creates the tree inside the shared pool and
+    // no `.guard/worktrees` directory is created for it.
+    for (const marker of ['worktrees.create', '.agents/worktrees', '共享', '池', 'dshHome', '零新建']) {
+      assert.ok(content.includes(marker), `missing worktree-pool marker ${marker}`)
+    }
+    assert.match(
+      content,
+      /`worktrees` 服务[\s\S]{0,80}`worktrees\.create`/,
+      'the host worktrees service is the documented creation path',
+    )
+    // Base branch: the choice comes from guard.repo.localBranches and defaults
+    // to the current branch / HEAD, so a tree cannot open from the wrong base.
+    for (const marker of ['worktreeFrom', 'guard.repo.localBranches', '基础分支', 'HEAD']) {
+      assert.ok(content.includes(marker), `missing base-branch marker ${marker}`)
+    }
+    assert.match(content, /默认当前分支/, 'the base branch defaults to the current branch')
+  })
+
+  test('v4.1 documents the human-confirmed merge and never an automatic one', () => {
+    for (const marker of [
+      '任务已完成 · 合并确认',
+      'guard.merge.preview',
+      '二次确认',
+      '仅复制合并命令',
+      'canMerge === true',
+      '取消零写入',
+      'worktreeMissing',
+      '必须人工确认',
+      '不会自动合回',
+    ]) {
+      assert.ok(content.includes(marker), `missing merge-confirmation marker ${marker}`)
+    }
+    assert.match(content, /L2 全部任务 `DONE` 且 `completed` 后/, 'the merge area is offered only after a completed run')
+    assert.ok(content.includes('L1 卡**绝不**渲染合并区'), 'L1 never renders the merge area')
+    // The declaration the confirmation dialog carries: local only, no push/tag.
+    assert.match(content, /不会 `git push`/, 'the card promises no push')
+    assert.match(content, /不会打 `tag`/, 'the card promises no tag')
+    assert.match(content, /仅本地 `--no-ff` 合并/, 'the merge is local --no-ff only')
+  })
+
+  test('the 执行纪律 template carries disk truth, behaviour cells, L0 drift self-check and index-first reading', () => {
+    const template = templateOf(content, '### 执行纪律')
+    for (const clause of ['以磁盘为准', '行为格', '矩阵', '对照 L0', '漂移自检', '先索引', '再切片']) {
+      assert.ok(template.includes(clause), `the 执行纪律 template must carry ${clause}`)
+    }
+    // Both card shapes must agree: the migration anchor carries the same bars.
+    const anchor = templateOf(content, '### 锚点（可选）')
+    for (const clause of ['以磁盘为准', '行为格', '对照 L0', '漂移自检', '先索引']) {
+      assert.ok(anchor.includes(clause), `the 情况 A anchor must carry ${clause}`)
+    }
+  })
+
+  test('the card points execution sessions at the full M1–M8 protocol instead of restating it', () => {
+    for (const marker of ['context-redline-execution', '按需加载', '执行会话', '子会话', 'M1–M8']) {
+      assert.ok(content.includes(marker), `missing execution-skill pointer ${marker}`)
+    }
+    assert.match(
+      content,
+      /按需加载 `context-redline-execution` 技能/,
+      'the pointer names the execution skill exactly and says when to load it',
+    )
+  })
+
+  test('the supervised-run package keeps its table, probes, bounded claims and preflight', () => {
+    for (const marker of [
+      '### 督导运行（可选 · 要勾选就先贴这一段）',
+      '让用户自己决定要不要勾选',
+      '没有「只看不改」的档位',
+      '选项建议',
+      '任务ID | 标题 | 验收（分号分隔）| scope',
+      'scope 必填',
+      '第 5 列',
+      '立刻结束本回合',
+      '只能由主会话审查',
+      '禁止让子会话代写',
+      '4 KB',
+      'claim.json',
+      'attempts',
+      '禁止把万字日志',
+      '证据指针',
+      '不经过 shell',
+      '逐 token',
+      'guard.preflight',
+      '红灯默认不发出',
+      '对话执行模型：保持默认',
+      '独立评估模型：跟随主会话',
+      '执行回退模型：不设置回退',
+      '评估回退模型：不设置回退',
+      '启用视觉取证：不勾选',
+      '严格模式：建议勾选 / 建议不勾选',
+      '独立 worktree：建议勾选 / 建议不勾选',
+      '推理等级',
+      '跨 provider',
+      '确定性否决',
+      '不设置回退」「不勾选」也是结论',
+      '必须明确给出七项选项建议与理由',
+      '探针会在这个目录里执行',
+      '运行目录',
+      '另一个仓库',
+    ]) {
+      assert.ok(content.includes(marker), `missing ${marker}`)
+    }
+    assert.ok(!content.includes('只在用户要启用'), 'the supervisor block is always offered, the user decides')
+    assert.ok(!content.includes('用户明确“通过”后才进入下一个'), 'no per-task user approval gate')
+    assert.ok(!content.includes('```text\n任务表'), 'task table header must stay outside the copyable code block')
+    assert.ok(!content.includes('```text\n探针'), 'probe header must stay outside the copyable code block')
+    assert.ok(content.includes('代码块内不要放标题行'))
     for (const template of ['pnpm exec tsc --noEmit', 'pnpm exec oxlint', 'pnpm exec vitest run', 'node scripts/']) {
       assert.ok(content.includes(template), `missing deterministic probe template ${template}`)
     }
-    assert.ok(content.includes('逐 token'), 'probe arguments are passed token by token')
-    assert.ok(content.includes('guard.preflight'), 'guard.preflight must be named')
     for (const check of ['探活', 'scope', '视觉']) {
       assert.ok(content.includes(check), `preflight must cover ${check}`)
     }
-    assert.ok(content.includes('红灯默认不发出'), 'a red light must not launch by default')
   })
 
   test('retired v3 failure-mode copy cannot come back and the runtime-rule boundary holds', () => {
-    const content = HANDOFF_SKILL_CONTENT
     // The matchers must catch the exact legacy copy before their absence is claimed.
     const retired: { rule: RegExp; sample: string }[] = [
       { rule: /阻塞补丁/, sample: '阻塞补丁' },
@@ -95,13 +229,87 @@ describe('context handoff skill (0.9.4)', () => {
     assert.ok(content.includes('不修改宿主系统提示词'), 'the host-prompt boundary sentence must stay')
     assert.ok(content.includes('也不修改工具定义'), 'the tool-definition boundary sentence must stay')
     assert.ok(content.includes('systemPrompt.context'), 'the runtime-rule layer is named')
-    assert.ok(!/(会|可以|将)(修改|改写)(宿主的)?(系统提示词|工具定义)/.test(content), 'no promise to edit host prompt or tool definitions')
+    assert.ok(
+      !/(会|可以|将)(修改|改写)(宿主的)?(系统提示词|工具定义)/.test(content),
+      'no promise to edit host prompt or tool definitions',
+    )
 
     // The card still carries every mandatory section.
-    for (const section of ['首条任务', '目标', '验收标准', '执行纪律', '任务表', '探针', '选项建议', '独立评估模型', '评估回退模型', '对话执行模型', '执行回退模型', '启用视觉取证', '严格模式', '独立 worktree']) {
+    for (const section of [
+      '首条任务',
+      '目标',
+      '验收标准',
+      '执行纪律',
+      '任务表',
+      '探针',
+      '选项建议',
+      '独立评估模型',
+      '评估回退模型',
+      '对话执行模型',
+      '执行回退模型',
+      '启用视觉取证',
+      '严格模式',
+      '独立 worktree',
+    ]) {
       assert.ok(content.includes(section), `missing mandatory section ${section}`)
     }
-    assert.ok(content.length < 7600, 'the skill stays bounded')
+    assert.ok(content.length <= 8400, 'the governance budget is 8400 characters')
+  })
+
+  test('no provider is named and .guard/worktrees is never presented as the default', () => {
+    // The negative matchers must first catch the copy they forbid.
+    const providerNames: { rule: RegExp; sample: string }[] = [
+      { rule: /antigravity/i, sample: 'the Antigravity CLI bridge provider' },
+      { rule: /\bagy\b/, sample: 'dispatch the shot to agy' },
+    ]
+    for (const { rule, sample } of providerNames) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `a concrete provider name is back: ${String(rule)}`)
+    }
+    // The judgement survives as a feature test, not as a vendor name.
+    assert.ok(content.includes('CLI 桥接型 provider'), 'the CLI-bridge judgement must stay, in feature form')
+    assert.ok(content.includes('多模态子代理'), 'the visual hand-off stays provider-agnostic')
+
+    // `.guard/worktrees` may only appear inside a compatibility sentence.
+    const defaultBefore = /默认[^。\n]{0,24}\.guard\/worktrees/
+    const defaultAfter = /\.guard\/worktrees[^。\n]{0,24}默认/
+    assert.ok(defaultBefore.test('默认落在 .guard/worktrees/<runId>'), 'the matcher must catch the default claim')
+    assert.ok(defaultAfter.test('.guard/worktrees 是默认目录'), 'the reverse matcher must catch it too')
+    assert.ok(!defaultBefore.test(content), 'the compatibility path is never the default')
+    assert.ok(!defaultAfter.test(content), 'the compatibility path is never the default (reverse)')
+    // …while the compatibility path itself stays documented for old hosts/runs.
+    for (const marker of ['旧宿主', '回落兼容模式', '.guard/worktrees/<runId>', '历史 run 100% 兼容']) {
+      assert.ok(content.includes(marker), `the compatibility path must stay documented: ${marker}`)
+    }
+
+    // No path may merge without the explicit human confirmation.
+    const autoMerge: { rule: RegExp; sample: string }[] = [
+      { rule: /自动合并/, sample: '通过后自动合并到 dev' },
+      { rule: /(自动|auto)\s*merge/i, sample: 'auto merge into main' },
+      { rule: /未(经)?确认(就)?合并/, sample: '未确认就合并回主干' },
+    ]
+    for (const { rule, sample } of autoMerge) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `an auto-merge promise is back: ${String(rule)}`)
+    }
+    assert.ok(content.includes('必须人工确认'), 'the merge is gated on the human')
+  })
+
+  test('the host entry arms both runtime skills before the baseline gate', async () => {
+    const source = await readFile(fileURLToPath(new URL('../../src/host/index.ts', import.meta.url)), 'utf8')
+    for (const wire of [
+      "import { registerHandoffSkill } from './handoff-skill'",
+      "import { registerExecutionSkill } from './execution-skill'",
+    ]) {
+      assert.ok(source.includes(wire), `missing import: ${wire}`)
+    }
+    const gate = source.indexOf('detectHarnessVersion(ctx)')
+    assert.ok(gate > 0, 'the baseline gate must exist')
+    for (const call of ['registerHandoffSkill(ctx)', 'registerExecutionSkill(ctx)']) {
+      const at = source.indexOf(call)
+      assert.ok(at > 0, `missing registration call: ${call}`)
+      assert.ok(at < gate, `${call} must arm before the baseline gate`)
+    }
   })
 
   test('registers on the skills service through an injected fiber and never throws when absent', () => {
@@ -111,8 +319,21 @@ describe('context handoff skill (0.9.4)', () => {
     const fake = {
       inject(_deps: string[], callback: (c: unknown) => void) {
         callback({
-          get(name: string) { return name === 'skills' ? { register(skill: unknown) { registered.push(skill); return () => { disposed = true } } } : undefined },
-          effect(fn: () => () => void) { dispose = fn() },
+          get(name: string) {
+            return name === 'skills'
+              ? {
+                  register(skill: unknown) {
+                    registered.push(skill)
+                    return () => {
+                      disposed = true
+                    }
+                  },
+                }
+              : undefined
+          },
+          effect(fn: () => () => void) {
+            dispose = fn()
+          },
         })
       },
     }
@@ -123,8 +344,59 @@ describe('context handoff skill (0.9.4)', () => {
     dispose?.()
     assert.equal(disposed, true)
 
-    assert.doesNotThrow(() => registerHandoffSkill({ inject(_deps: string[], callback: (c: unknown) => void) {
-      callback({ get() { return undefined }, effect() {} })
-    } } as never))
+    assert.doesNotThrow(() =>
+      registerHandoffSkill({
+        inject(_deps: string[], callback: (c: unknown) => void) {
+          callback({ get() { return undefined }, effect() {} })
+        },
+      } as never),
+    )
+
+    // A registry that throws on register must not take the panel down.
+    assert.doesNotThrow(() =>
+      registerHandoffSkill({
+        inject(_deps: string[], callback: (c: unknown) => void) {
+          callback({
+            get() {
+              return {
+                register() {
+                  throw new Error('duplicate skill name')
+                },
+              }
+            },
+            effect(fn: () => unknown) {
+              fn()
+            },
+          })
+        },
+      } as never),
+    )
+
+    // Registering twice stays harmless: each call owns its own disposer.
+    const second: unknown[] = []
+    let secondDisposed = false
+    const twice = {
+      inject(_deps: string[], callback: (c: unknown) => void) {
+        callback({
+          get() {
+            return {
+              register(skill: unknown) {
+                second.push(skill)
+                return () => {
+                  secondDisposed = true
+                }
+              },
+            }
+          },
+          effect(fn: () => () => void) {
+            fn()
+          },
+        })
+      },
+    }
+    assert.doesNotThrow(() => registerHandoffSkill(twice as never))
+    assert.doesNotThrow(() => registerHandoffSkill(twice as never))
+    assert.equal(second.length, 2, 'a re-registration is attempted, never silently skipped or thrown')
+    assert.equal(secondDisposed, false, 'each registration keeps its own disposer')
   })
 })
