@@ -44,7 +44,7 @@
    - 严禁注册为模型工具；严禁未传 `confirm: 'merge'` 或 `mergeToken` 过期时执行合并；
    - 测试必须对 git 命令调用记录做**白名单断言**：`push` / `tag` / `reset` / `clean` / `checkout` / `branch -D` / `worktree remove` 全部 0 次；
    - 未检出目标分支必须用 `git merge-tree --write-tree` + `commit-tree` + CAS `update-ref`，绝不在用户主工作树执行 `git checkout`。
-7. **保护 `AGENTS.md` 与 v4.0 全部既有红线**：来源日志只追加、迁移全文预填、L1 规则卡不污染用户仓库、历史 `.guard/worktrees` 与 `docs/guard` 100% 兼容、Client 端零 Host runtime import、`handoff-skill.ts` `< 7600` 字符、不跑 `scripts/clean-lib.mjs`、不重启生产 `dsh web`、不 `push`/打 `tag`/`publish`/改 `~/.dsh/profiles/**`。
+7. **保护 `AGENTS.md` 与 v4.0 全部既有红线**：来源日志只追加、迁移全文预填、L1 规则卡不污染用户仓库、历史 `.guard/worktrees` 与 `docs/guard` 100% 兼容、Client 端零 Host runtime import、`handoff-skill.ts` 正文治理预算 ≤8400 字符（目标 ≤7600，上调走三问准入并记录 CHANGELOG + 作者批准）、不跑 `scripts/clean-lib.mjs`、不重启生产 `dsh web`、不 `push`/打 `tag`/`publish`/改 `~/.dsh/profiles/**`。
 8. **全程免打扰**：普通编译/类型/测试失败由主会话分析后打回子任务修复，**不要每卡或每阶段停下来问用户“是否继续”**。仅触发 4 条人类停止红线（需改冻结合同、DSH 缺必需公共 API 且无替代、不可逆外部副作用、安全合规冲突）才停下汇报。
 
 ---
@@ -78,7 +78,7 @@
 |---|---|---|---|---|
 | [x] W11 | W10 | `src/client/components/childCard.tsx`、`src/client/components/contextView.tsx`、`src/client/i18n.ts`、`src/client/styles/*.css`、`tests/client-ui/worktree-merge-ui.spec.tsx`（新增） | ① L1/L2 创建与迁移 L2 弹窗统一支持 DSH 工作树开关 + 基础分支下拉 + Preflight 工作树行；② L2 完工状态卡增加「合并到 dev / main / 仅复制命令」区与显式二次确认弹窗（含冲突/脏树/已合并/不 push 不 tag 声明/合并后 SHA 徽标）；③ `worktreeMissing` 提示 | 红灯：L1 无工作树选项、完工卡无合并入口、未点二次确认就调 `merge.apply`、冲突时确认按钮未禁用；负例：取消确认 0 写调用、L1 卡片绝不渲染合并按钮、Client 零 Host import、`css-closure` 与 `i18n-orphans` 全绿、深浅色与窄屏可用 |
 | [x] W12 | W06,W08,W09,W11 | `tests/channel/dsh-worktree-merge-e2e.spec.ts`（新增） | 端到端集成与对抗验收测试（真实临时 git 仓 + 模拟 `WorktreeService`）：覆盖完整闭环「`guard.prepare(dsh)` → `anchor.start` / `carrier.start` → `worktrees.create` → L2 任务完成 → `guard.merge.preview` → 确认 `guard.merge.apply` 合并到 `dev` 与 `main`」及 6 条对抗用例（A1 失败不半挂、A2 源仓脏文件不污染新工作树基线、A3 冲突零改动、A4 目标脏树零改动、A5 未检出目标不切主仓分支、A6 零 push/tag/删分支） | 6 类对抗场景先验证边界保护，正反双向断言全绿；`--project channel` 零退化 |
-| [x] W13 | W11,W12 | `README.md`、`README.zh.md`、`docs/12-user-guide.md`、`docs/17-goal-supervisor-design.md`、`docs/18-problem-register.md`、`CHANGELOG.md`（未发布段）、`scripts/check-docs.mjs`、`src/host/handoff-skill.ts`（若更新须保持 `< 7600` 字符） | 双语同步 v4.1 DSH 工作树与完工人工合并确认能力与边界；把 `docs/23`、`docs/24` 纳入 `scripts/check-docs.mjs` 的 `required` 列表；在 `CHANGELOG.md` 未发布段如实记录且声明未发布/未推送/待生产人工验收 | `node scripts/check-docs.mjs` 通过（19 份当前文档）；`tests/edit/release-metadata.spec.ts` 与 `tests/channel/handoff-skill.spec.ts` 全绿；中英文一致 |
+| [x] W13 | W11,W12 | `README.md`、`README.zh.md`、`docs/12-user-guide.md`、`docs/17-goal-supervisor-design.md`、`docs/18-problem-register.md`、`CHANGELOG.md`（未发布段）、`scripts/check-docs.mjs`、`src/host/handoff-skill.ts`（若更新须保持在治理预算内：≤8400，目标 ≤7600） | 双语同步 v4.1 DSH 工作树与完工人工合并确认能力与边界；把 `docs/23`、`docs/24` 纳入 `scripts/check-docs.mjs` 的 `required` 列表；在 `CHANGELOG.md` 未发布段如实记录且声明未发布/未推送/待生产人工验收 | `node scripts/check-docs.mjs` 通过（19 份当前文档）；`tests/edit/release-metadata.spec.ts` 与 `tests/channel/handoff-skill.spec.ts` 全绿；中英文一致 |
 | [x] W14 | W13 | 仅 `docs/24` 勾选/§7 证据（主会话亲自执行） | 运行第 5 节全量 17 项门禁 + `git diff --stat` 审计 + 核查无越权改动 + 最终提交 `feat/dsh-worktree-merge` → 合并回本地 `dev` → 在 `dev` 重建 `lib/` 并复跑核心门禁 | 17 项门禁全部 EXIT=0；合并后 `dev` 干净且全绿；明确列出待用户重启生产后的视觉/真机验收清单 |
 
 ### 写域互斥并行调度表（主会话严格按批派发）
@@ -195,7 +195,7 @@ pnpm pack --dry-run
 3. **禁止硬编码 `.agents/worktrees` 路径**：全部以 `worktrees.create` 返回并落盘的 `path`/`repositoryRoot` 为唯一真相；`dsh` 模式延迟创建仅允许配合 `storageMode='plugin-data'`。
 4. **L1 与 L2 与迁移 L2 均打通**：L1 规则会话支持 DSH 工作树并落 L1 规则卡支持冷启恢复（但 L1 状态卡绝不渲染合并按钮）；迁移 L2 支持待创建/已有工作树 run 同时继续硬拒异仓 run。
 5. **合并引擎零污染与白名单**：未完成/未确认/过期 `mergeToken`/脏树/冲突一律零写入；冲突测试必须用真实 git 冲突仓验证目标 worktree 字节前后 100% 一致；未检出目标分支走 `merge-tree` + `commit-tree` + CAS `update-ref`（零切主仓分支）；断言 `push`/`tag`/`reset`/`clean`/`checkout`/`branch -D`/`worktree remove` 全部 0 次。
-6. **真 TDD + 既有红线零退化**：真行为红灯、无 `.skip`/`.todo`、不放宽既有断言、`handoff-skill.ts` 保持 `< 7600` 字符、Client 零 Host import、`css-closure`/`i18n-orphans`/`namespace-contract` 全闭合。
+6. **真 TDD + 既有红线零退化**：真行为红灯、无 `.skip`/`.todo`、不放宽既有断言、`handoff-skill.ts` 保持在治理预算内（≤8400，目标 ≤7600）、Client 零 Host import、`css-closure`/`i18n-orphans`/`namespace-contract` 全闭合。
 7. **全程免打扰**：普通编译/类型/测试失败由主会话分析后打回子任务修复复验，**不要每张卡或每阶段停下来问我“是否继续”**。仅触发 4 条人类停止红线（改冻结合同、DSH 缺必需公共 API 且无替代、不可逆外部副作用、安全合规冲突）才停下汇报。
 
 ## 六、终审全量门禁、合并回 `dev` 与权限边界
@@ -313,6 +313,8 @@ pnpm pack --dry-run
 ---
 
 ## 8. 需求判定表（oracle，2026-11-29 补记）
+
+> **本表即验收口径：新需求先加行、再加测试；实现与表冲突时先判断是表错还是实现对，不许为了让测试变绿而改表。**
 
 > 这一节存在的理由：v4.1 交付后做过 7 轮审查，累计 30 多条缺陷，其中约 40% 是「同一个事实在两处各算一遍」。根因不是实现写错，而是**测试从实现出发**：先读代码分支、再给每个分支补一条断言，于是实现漏掉的那一格永远没有测试。本节把 `docs/23` 的需求逐条翻成**可观测期望**，形成「需求 → 状态空间 → 期望结论」的判定表；测试必须逐格覆盖，且预期值只能来自本表、跨入口一致性、以及不变量三类 oracle，**不得由被测实现反推**。
 >

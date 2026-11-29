@@ -46,6 +46,19 @@ The source session log is append-only and is never rewritten or deleted. A delet
 - When implementation and documentation disagree, the repository behavior and the user's latest instruction win; update both English and Chinese README files together.
 - Stop automation while waiting for user visual/manual acceptance. Do not create continuation goals merely to poll for a user action.
 
+## Developer anti-drift protocol
+
+This section adds a working protocol on top of the hard constraints above. It removes nothing and weakens nothing already written here: when the two disagree, the older, stricter line wins until the human resolves it.
+
+1. **Requirement table first (需求判定表).** Before code, turn the requirement into an observable expectation table: one row per requirement with its input/state and its expected outcome. The table is the oracle; a test may not derive its expected value from the implementation it is meant to catch.
+2. **Name the behavior cell (行为格).** State which exact row/cell the change implements and how it is observed. If no row covers it, add the row first; never widen the implementation because the table is silent.
+3. **One single source of truth (SSOT 单一真相源).** Every number, string, path, or rule the task depends on has exactly one authoritative location. A value in two places is one fact plus a copy: derive it or delete it. Documentation obeys the same rule — the character-budget numbers live in `docs/23` §2.2-4 and `docs/24`, and both must read the same.
+4. **Positive and negative cases plus mutation evidence (正反例 + 变异证据).** Every new rule needs a passing case, a failing case that would catch the mistake, and evidence that a deliberate mutation of the implementation turns that assertion red. An assertion that survives the mutation is decoration, not a guard.
+5. **Dual-perspective review (双视角审查).** Review the finished change twice: from the requirement (does the delivered behavior match the user's words?) and from the implementation (what does the code do that the requirement never asked for?). Attach the probe that proves the second pass.
+6. **Split threshold for orchestration files.** A business-orchestration file above 1500 lines is registered as a split candidate in `docs/18-problem-register.md` and scheduled as its own batch. Registration only: do not split business code in the batch that discovers the threshold, and never mix a split with a behavior change.
+
+Read-only inspection has no call budget: `grep`, symbol search, and `node scripts/symbol-index.mjs <file>` may be run as often as needed to locate the real definitions. The symbol index is a TypeScript compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, `2` on a usage error. It never writes to the file it reads.
+
 ## Required verification
 
 ```bash
