@@ -11,9 +11,9 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SessionStore from '@deepseek-ai/dsh-session'
@@ -286,6 +286,19 @@ function prepareBody(over: Record<string, unknown> = {}): Record<string, unknown
   return { ...CARD, tasks: 'T1 | 落盘 | 文件存在 | src/**', ...over }
 }
 
+/** A real git repository with one commit: the checkout probes shell out to `git`. */
+function initGitRepo(path: string): string {
+  mkdirSync(path, { recursive: true })
+  const git = (args: string[]): void => { execFileSync('git', args, { cwd: path }) }
+  git(['init', '-q'])
+  git(['config', 'user.email', 'g@test'])
+  git(['config', 'user.name', 'g'])
+  writeFileSync(join(path, 'README.md'), 'base\n')
+  git(['add', '.'])
+  git(['commit', '-qm', 'base'])
+  return path
+}
+
 describe('guard.prepare', () => {
   test('writes the run directory and answers the run id', async () => {
     const ops = await boot()
@@ -517,6 +530,119 @@ describe('a supervisor worktree run', () => {
       const summary = value(await ops.call({ op: 'guard.supervisor', sessionId }))
       assert.equal(summary.worktreeMissing, true, 'a deleted checkout must be reported, not implied mergeable')
       assert.equal(summary.worktreeBranch, 'guard/l1-gone')
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  // P2-2 · L1 的「检出没了」不能只看目录在不在：`stat` 跟随软链，一条指向**另一个
+  // 仓库**的链接永远答「目录在」，卡片于是继续提供合并/回滚。L2 早已统一到
+  // `checkoutUsability`（异仓也算缺失），L1 必须同口径，否则同一条坏检出在两层
+  // 卡片上给出两个答案。
+  test('an L1 card whose checkout was retargeted at another repository reports worktreeMissing', async () => {
+    const ops = await boot()
+    try {
+      const source = initGitRepo(join(ops.cwd, 'l1-source-retargeted'))
+      const foreign = initGitRepo(join(ops.cwd, 'l1-foreign-retargeted'))
+      const checkout = join(ops.cwd, '.guard', 'worktrees', 'l1-retargeted')
+      mkdirSync(dirname(checkout), { recursive: true })
+      // 宿主路径现在装着**另一个仓库**的检出（现实中就是这样被重指的）。
+      symlinkSync(foreign, checkout, 'dir')
+      const sessionId = 'session-anchor-l1-retargeted'
+      ops.addAgent(sessionId)
+      const store = createRedlineAnchorStore({ get: (name: string) => (name === 'dshHomePath' ? (...segments: string[]) => join(ops.home, ...segments) : undefined) })
+      await store.write(buildAnchorRecord({
+        sessionId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: checkout,
+        worktreeBranch: 'guard/l1-retargeted',
+        repositoryRoot: source,
+        now: 1_700_000_000_000,
+      }))
+
+      const summary = value(await ops.call({ op: 'guard.supervisor', sessionId }))
+      assert.equal(summary.worktreeMissing, true, '一条指向异仓的链接不是「检出还在」')
+      assert.equal(summary.worktreeBranch, 'guard/l1-retargeted')
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  test('an L1 card whose checkout still belongs to its own repository stays usable', async () => {
+    const ops = await boot()
+    try {
+      const source = initGitRepo(join(ops.cwd, 'l1-source-ok'))
+      const checkout = join(ops.cwd, '.guard', 'worktrees', 'l1-ok')
+      mkdirSync(dirname(checkout), { recursive: true })
+      execFileSync('git', ['worktree', 'add', '-q', '-b', 'guard/l1-ok', checkout, 'HEAD'], { cwd: source })
+      const sessionId = 'session-anchor-l1-ok'
+      ops.addAgent(sessionId)
+      const store = createRedlineAnchorStore({ get: (name: string) => (name === 'dshHomePath' ? (...segments: string[]) => join(ops.home, ...segments) : undefined) })
+      await store.write(buildAnchorRecord({
+        sessionId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: checkout,
+        worktreeBranch: 'guard/l1-ok',
+        repositoryRoot: source,
+        now: 1_700_000_000_000,
+      }))
+
+      const summary = value(await ops.call({ op: 'guard.supervisor', sessionId }))
+      assert.equal(Object.hasOwn(summary, 'worktreeMissing'), false, '同一个仓库的真检出不得被报成缺失')
+      assert.equal(summary.worktreeBranch, 'guard/l1-ok')
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  // 守门 · 老卡根本没有 `repositoryRoot`：没有 owner 就证明不了同仓，只能退回
+  // 「目录在不在」这条历史判据，绝不能凭空猜一个 owner 去问 `checkoutUsability`。
+  test('an L1 card without repositoryRoot still only asks whether the directory exists', async () => {
+    const ops = await boot()
+    try {
+      const existing = join(ops.cwd, 'l1-legacy-existing')
+      mkdirSync(existing, { recursive: true })
+      const liveId = 'session-anchor-l1-legacy-live'
+      ops.addAgent(liveId)
+      const store = createRedlineAnchorStore({ get: (name: string) => (name === 'dshHomePath' ? (...segments: string[]) => join(ops.home, ...segments) : undefined) })
+      await store.write(buildAnchorRecord({
+        sessionId: liveId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: existing,
+        worktreeBranch: 'guard/l1-legacy-live',
+        now: 1_700_000_000_000,
+      }))
+      const live = value(await ops.call({ op: 'guard.supervisor', sessionId: liveId }))
+      assert.equal(Object.hasOwn(live, 'worktreeMissing'), false, '目录在就是可用：老形状行为不变')
+
+      // 同一个形状，目录被换成异仓的软链：仍然只看「目录在不在」，不猜归属。
+      const foreign = initGitRepo(join(ops.cwd, 'l1-legacy-foreign'))
+      const link = join(ops.cwd, '.guard', 'worktrees', 'l1-legacy-link')
+      mkdirSync(dirname(link), { recursive: true })
+      symlinkSync(foreign, link, 'dir')
+      const linkId = 'session-anchor-l1-legacy-link'
+      ops.addAgent(linkId)
+      await store.write(buildAnchorRecord({
+        sessionId: linkId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: link,
+        worktreeBranch: 'guard/l1-legacy-link',
+        now: 1_700_000_000_000,
+      }))
+      const linked = value(await ops.call({ op: 'guard.supervisor', sessionId: linkId }))
+      assert.equal(
+        Object.hasOwn(linked, 'worktreeMissing'),
+        false,
+        '没有 repositoryRoot 就没有 owner，判据留在 isDirectoryPath',
+      )
     } finally {
       ops.cleanup()
     }

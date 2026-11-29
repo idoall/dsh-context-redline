@@ -400,6 +400,24 @@ pnpm pack --dry-run
 | N7.5 | 合并预览的 `defaultBranch` 与目标合法性问源项目 | 异仓默认分支 `release`、源仓 `main` | `invalid-target`（不得因异仓默认分支放行）；`refs/heads/<target>` 的存在性仍问检出（合并物理上发生在那里） |
 | N7.6 | `guard.preflight` 的基础分支与此前分支状态问源项目 | 活会话 + 坏检出 + 合法 `worktreeFrom` | 报「目录已缺失 / 另一个仓库」，不得抢先报「基础分支不存在」 |
 
+### 8.8 第二轮按判定表复审的收口记录（2026-11-30）
+
+第一轮按 `N1–N6` 穷举后修掉 3 处实现偏差，随后由独立审查逐条核对「这些测试能不能被错误实现骗过」，又发现 9 项，全部修复：
+
+| 编号 | 现象 | 根因 | 处理 |
+|---|---|---|---|
+| S1 | 需求测试全表 44 格里「`guard.merge.apply` 通道成功」一次都没测；`N3.9①` 直接 mock `merge` 不落 `MERGE_HEAD`，「abort 后干净」的断言全部空转 | 测试只覆盖失败路径（例子测试的典型形状） | 加 `N3.12+` 通道合并成功全链；`N3.9①` 改真实 `pre-merge-commit` hook，先证 abort 前确有残留，并断言 `abort` 的 `cwd === 目标检出` |
+| S2 | 5 格可被错误实现骗过（N3 全表 / N2.6 / N5.1 / N5.4 / N5.5 / N6.3–N6.4） | 只测放行或只测拒绝 | 逐格补反例/正例，需求测试 89 → 109 格 |
+| S3 | `reusableDshWorktree` 用「同一个目录」判台账归属，源目录是子目录或另一棵 worktree 时判不出 → 退回会话日志分支 → 重复 finalize（R1/R2 复发） | 归属判据用目录相等而非同仓 | 升级为 `gitCommonDir` 同仓比较；新增 `W04-R3/R4/R5` |
+| S4 | `finalizeDshWorktreeRun` 按 `runId` 在共享 `plugin-data` 里找到**另一个仓库**的同名台账并改写它 | `locateRunRoot` 未传 `workspace`，无 owner 字段时 `ownedBy` 恒真 | finalize 与 `markSetupFailed` 都加归属门；新增 `W04-R6/R6b/R6c` |
+| S5 | 归属门把**非 git 项目**的 `setup-failed` 永久挡掉（非 git 目录 `gitCommonDir` 恒 null） | 用「同一个仓库」表达「同一个目录」 | 新增 `sameWorkspaceOwnerOf`：两端都非 git 时退回目录相等 |
+| S6 | `preflight` 用坏检出查 `worktreeFrom` 与 `guard/<runId>`，在「检出坏 + 基础分支正常」时抢答「基础分支不存在」，掩盖真正的诊断 | 分支是源仓的事实，却被问到运行时目录 | 三处改用 `ownerCwd`；新增 `N6.5h/i/j` |
+| S7 | 完工卡的 `worktreeMissing` 只看目录在不在（`stat` 跟随软链），`mergeTargets` 从运行时检出读 → 异仓替换时把异仓分支当合并目标 | 同 S6 的镜像 | `checkoutUsability !== 'ok'` 才算缺失；`mergeTargets` 问源项目；新增 `N6.9a/b/c`、`N7.1–N7.6` |
+| S8 | `plugin` 模式的 owner 取到检出本身 → `checkoutUsability(检出, 检出)` 自比恒等，异仓替换漏报 | `create.ts` 给 plugin run 写的 `workspace` 就是检出 | `findSupervisorRun` 增可选 `ownerCwd`，四个活会话入口传 `headerCwd`；新增 `N7.7` |
+| S9 | `guard.repo` 的 `runCheckoutMissing` 把「会话在本仓子目录」「非 git 项目两种拼写」误报为缺失 | 字面比较 + 用 `checkoutUsability`（要求 `.git`） | 改 `runCheckoutMissingOf`：先 realpath 相等判健康，非 git 项目不报，再比 `gitCommonDir`；新增 `N6.8d/e/f/g` |
+
+> 方法学结论（三条，下次直接照做）：① **预期值只能来自需求**——本轮每一格都写了「需求原文 → 可观测期望」，参考实现时只用来判断「这条会不会红」，不用来定答案；② **每格必须同时有正例与反例**——只测拒绝会被「一律拒绝」骗过，`N3.12+` 与 `N5.5f/g/h` 就是为此补的；③ **修完必须回头问「这个事实在别处还有没有第二份算法」**——S4/S7/S8/S9 全是同一个根因（拿运行时目录冒充项目目录）在不同入口的第五次复发。
+
 > 已知口径扩宽（必须记录）：`docs/23` §4.4-4 原文只说「工作树目录在磁盘已不存在 → `worktreeMissing`」。实现把**指向另一个仓库**也判为缺失（`checkoutUsability !== 'ok'`）——因为那种状态下卡片陈述的每一条事实（分支、合并目标、SHA）都来自异仓，等价于「这个 run 的检出已经没有了」。该扩宽由 N7.3 与 N6.5（preflight 红灯）双向约束，不会把正常重挂误判（同仓 `git worktree add` 的 `--git-common-dir` 相等）。
 
 ### 8.6 N6 · `guard.preflight` 第 7 项（`docs/23` §4.6-1、M3-2）

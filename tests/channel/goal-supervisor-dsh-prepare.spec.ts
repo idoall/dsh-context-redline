@@ -10,12 +10,12 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
-import { finalizeDshWorktreeRun, markSetupFailed, prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import { finalizeDshWorktreeRun, markSetupFailed, prepareGuardRun, recordActiveExecutor } from '../../src/host/goal-supervisor/create'
 import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
 import { hasGit } from '../../src/host/goal-supervisor/git'
 import { pluginDataRunRoot, pluginDataRunsRoot } from '../../src/host/goal-supervisor/run-location'
@@ -750,5 +750,106 @@ describe('markSetupFailed 归属门（同一个仓库或同一个非 git 目录�
     )
     assert.deepEqual(await readFile(metaPath), before.meta, 'its bytes are untouched')
     assert.deepEqual(await readFile(join(prepared.root, 'state.jsonl')), before.events, 'and so is its event stream')
+  })
+})
+
+/**
+ * P2-1 · `runStoreFor` 的归属门。
+ *
+ * `locateRunRoot({ workspace: cwd })` 里的归属判断是 `ownedBy` 的**目录**比较，
+ * 而 `ownedBy` 对一条没有 `workspace` 字段的台账直接答「是」（旧版本构建、手工
+ * 改写的形状）。plugin-data 是**所有仓库共用**的一个目录，于是
+ * `recordActiveExecutor` / `markFirstMessageDelivered` 会把另一仓库的同名台账
+ * 当成本仓的写进去。`markSetupFailed` 已经关掉的是同一扇门，这两个写入口还开着。
+ */
+describe('runStoreFor 归属门（plugin-data 不得命中无 owner 台账）', () => {
+  test('runStoreFor 绝不命中无 owner 的 plugin-data 台账', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-ownerless-home-')
+    const runId = '20261129-ownerless-foreign'
+    const root = pluginDataRunRoot(home, runId)
+    await mkdir(root, { recursive: true })
+    // 另一个仓库手工留下的台账：只有 runId，没有 workspace / sourceWorkspace。
+    await writeFile(join(root, 'run.json'), `${JSON.stringify({ version: 1, runId, phase: 'running' }, null, 2)}\n`, 'utf8')
+    // 故意写成紧凑格式：任何一次 `mutate` 都会把它重排成 2 空格缩进。
+    await writeFile(join(root, 'tasks.json'), `${JSON.stringify({
+      runId,
+      status: 'active',
+      goalHash: 'theirs',
+      parallel: 1,
+      enforcement: 'warn-only',
+      milestoneEvery: 0,
+      tasks: [{
+        id: 'T1',
+        title: '另一个仓库的任务',
+        status: 'TODO',
+        scope: [],
+        acceptance: [],
+        probes: [],
+        requiredProbes: [],
+        dependsOn: [],
+        evidence: [],
+        baselineDirty: {},
+      }],
+      worktree: { enabled: false },
+      updatedAt: 1,
+    })}\n`, 'utf8')
+    await writeFile(join(root, 'state.jsonl'), `${JSON.stringify({ type: 'prepared', at: 1 })}\n`, 'utf8')
+    const before = {
+      meta: await readFile(join(root, 'run.json')),
+      tasks: await readFile(join(root, 'tasks.json')),
+      events: await readFile(join(root, 'state.jsonl')),
+      entries: (await readdir(root)).sort(),
+    }
+
+    await recordActiveExecutor(cwd, runId, { provider: 'p9', model: 'm9' }, home)
+
+    assert.deepEqual(await readFile(join(root, 'run.json')), before.meta, 'run.json 一个字节都不能变')
+    assert.deepEqual(await readFile(join(root, 'tasks.json')), before.tasks, 'tasks.json 也不能被重排或写入')
+    assert.deepEqual(await readFile(join(root, 'state.jsonl')), before.events, '事件流不变')
+    assert.deepEqual((await readdir(root)).sort(), before.entries, '台账目录没有新增文件（例如 TASKS.md）')
+    // 回落的历史路径是「读不到就 no-op」，所以它也不能被创建出来。
+    assert.equal(existsSync(join(cwd, 'docs', 'guard', runId)), false, '回落路径只读，不得凭空建目录')
+  })
+
+  // 正例守门 · 归属成立时行为必须逐字节不变：本仓自己的 plugin-data 台账照写。
+  test('runStoreFor 仍能命中本仓带 owner 的 plugin-data 台账', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-owner-home-')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: false,
+      dshHome: home,
+      runId: '20261129-owner-self',
+    })
+    assert.equal(prepared.storageMode, 'plugin-data')
+    assert.equal((await metaOf(prepared.root)).workspace, cwd)
+
+    await recordActiveExecutor(cwd, prepared.runId, { provider: 'p9', model: 'm9' }, home)
+
+    const state = await stateOf(prepared.root)
+    assert.equal(state.activeExecutor?.provider, 'p9', '本仓台账真的被写到了')
+    assert.equal(state.activeExecutor?.model, 'm9')
+  })
+
+  // 正例守门 · `docs/guard` 与 `.guard/runs` 的归属证明是文件自己的位置，
+  // 它们从来没有 `workspace` 字段，不能被新门口误杀。
+  test('in-workspace 布局不受影响', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-inws-home-')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: false,
+      dshHome: home,
+      storageMode: 'legacy-docs',
+      runId: '20261129-in-workspace',
+    })
+    assert.equal(prepared.storageMode, 'legacy-docs')
+    assert.equal(prepared.root, join(cwd, 'docs', 'guard', prepared.runId))
+
+    await recordActiveExecutor(cwd, prepared.runId, { provider: 'p8', model: 'm8' }, home)
+
+    const state = await stateOf(prepared.root)
+    assert.equal(state.activeExecutor?.provider, 'p8', '文件自己的位置就是归属证明')
   })
 })

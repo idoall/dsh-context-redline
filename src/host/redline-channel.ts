@@ -4520,9 +4520,24 @@ async function l1SummaryOf(
     return null
   }
   if (card === null) return null
-  // An L1 rule card names the checkout it runs in; once that directory is gone,
-  // the card must SAY so instead of offering merge/rollback on a vanished tree.
-  const worktreeMissing = card.worktreeBranch !== undefined && !(await isDirectoryPath(card.cwd))
+  // An L1 rule card names the checkout it runs in; once that directory is no
+  // longer a usable checkout OF THIS REPOSITORY, the card must SAY so instead of
+  // offering merge/rollback on a vanished or swapped tree. `isDirectoryPath` only
+  // answers "the path exists" and `stat` follows symlinks, so a path retargeted
+  // at ANOTHER repository answered "present" forever — the same defect class L2
+  // already closed with `checkoutUsability` (`worktreeMissingOf`), and one card
+  // must not give two answers for one broken checkout.
+  //
+  // The owner has to come from the card: L1 has no `run.json`, so `repositoryRoot`
+  // is the only proof that the checkout is ours. An older card records none, and
+  // then nothing can be proven — keep the historical existence question there
+  // rather than guessing an owner (which would report every legacy card missing).
+  const owner = card.repositoryRoot
+  const worktreeMissing = card.worktreeBranch === undefined
+    ? false
+    : owner === undefined || owner === ''
+      ? !(await isDirectoryPath(card.cwd))
+      : await checkoutUsability(owner, card.cwd) !== 'ok'
   return {
     runId: `l1:${sessionId.slice(-8)}`,
     phase: 'ready',

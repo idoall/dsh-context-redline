@@ -974,10 +974,34 @@ export function checkpointRefOf(runId: string, taskId: string): string {
  * but they hold no root: resolving it here keeps a plugin-data run writable
  * after a restart. A missing ledger keeps the historical path, so the caller's
  * own read/write still answers "missing" exactly as before.
+ *
+ * The ownership gate is the same one {@link markSetupFailed} applies, and for
+ * the same reason: plugin data is ONE directory shared by every project, while
+ * `locateRunRoot({ workspace: cwd })` is a DIRECTORY comparison whose
+ * {@link ownedBy} answers "yes" for a ledger that records no workspace at all
+ * (a build before that field existed, or a hand edit). Without this gate those
+ * two shapes made `recordActiveExecutor` and `markFirstMessageDelivered` write
+ * into another repository's same-named run.
+ *
+ * Outside plugin data the ledger's own path is the ownership proof — the two
+ * in-workspace layouts live under the directory this caller named and never
+ * recorded a workspace — so only the shared layout is asked. A ledger that
+ * cannot prove it belongs here falls back to the historical path, where every
+ * subsequent read answers "missing" and the caller becomes a no-op: nothing is
+ * written, and nothing is created.
  */
 async function runStoreFor(cwd: string, runId: string, home?: string | null): Promise<GuardStore> {
   const located = await locateRunRoot({ cwd, runId, home, workspace: cwd })
-  return new GuardStore(located?.root ?? join(cwd, 'docs', 'guard', runId))
+  const historical = (): GuardStore => new GuardStore(join(cwd, 'docs', 'guard', runId))
+  if (located === null) return historical()
+  if (located.mode !== 'plugin-data') return new GuardStore(located.root)
+  const store = new GuardStore(located.root)
+  // A vanished or unreadable `run.json` (the TOCTOU window) proves nothing
+  // either, so it lands on the same read-only answer.
+  const meta = await store.readMeta()
+  const owner = meta === null ? '' : ledgerOwnerOf(meta)
+  if (owner === '' || !await sameWorkspaceOwnerOf(owner, cwd)) return historical()
+  return store
 }
 
 /**
