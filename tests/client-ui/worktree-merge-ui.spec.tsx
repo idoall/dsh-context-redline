@@ -1260,4 +1260,66 @@ describe('W11 · 仅复制命令/在途请求的代次与异常（R2 P1-A/P2-D�
       clip.restore()
     }
   })
+
+  // R4 A4 ① · ㉔ 只证明「取消**之后**才 reject 的回包被丢弃」。这里钉的是另一半：
+  // 弹窗内点「复制」→ `writeText` **先**失败 → `setSectionNote('无法写入剪贴板…')`
+  // 已经落在卡片上 → 再点「取消」。`closeDialog` 当时清了 `copied` 却没清
+  // `sectionNote`，于是被取消的卡片上永久留着一句「无法写入剪贴板」。
+  test('㉖ 弹窗内复制失败后取消：降级提示随取消一起消失', async () => {
+    const clip = controlledClipboard()
+    try {
+      const stubs = mergeHarness()
+      const m = await mountMergeArea(summaryOf(), stubs)
+      await click(targetButton(m.container, 'dev'), 60)
+      assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'the dialog really opened')
+      await click(byTestId(m.container, 'merge-copy-command'), 20)
+      assert.equal(clip.pending.length, 1, 'the dialog handed the command to the clipboard')
+
+      // The rejection lands BEFORE the cancel: the note is really on screen.
+      await act(async () => { clip.pending[0]?.reject(new Error('clipboard denied')) })
+      await settle(40)
+      const note = byTestId(m.container, 'merge-section-note')
+      assert.ok(note !== null, 'the fallback is reported first')
+      assert.ok(text(note).includes(DICT_EN['merge.copyFallback']), text(note))
+      assert.ok(byTestId(m.container, 'merge-dialog-command-selectable') !== null, 'and the command is selectable')
+
+      await click(byTestId(m.container, 'merge-cancel'), 30)
+      assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null, 'cancel closes the dialog')
+      assert.ok(byTestId(m.container, 'merge-section-note') === null, 'a cancelled dialog leaves no clipboard scar')
+      assert.ok(byTestId(m.container, 'merge-dialog-command-selectable') === null)
+      await m.unmount()
+    } finally {
+      clip.restore()
+    }
+  })
+
+  // R4 A4 ② · 取消是**清场**，不是留疤：卡片级的 `sectionError` 也一样。
+  //
+  // 说明（写在这里以免后来者误读「为什么不是 openTarget」）：`openTarget` 失败时
+  // 会 `setOpenBranch(null)`，弹窗当场关掉，人根本没有「取消」可点。所以「弹窗
+  // 开着 + sectionError 可见」的真实入口是弹窗打开后「仅复制合并命令」的失败
+  // 回包 —— 它只写 `sectionError`，不动 `openBranch`。那正是取消必须收走的诊断。
+  test('㉗ 取消是清场：sectionError 取消前必须可见，取消后不留疤', async () => {
+    let failCopyPreview = false
+    const stubs = mergeHarness({
+      preview: () => failCopyPreview
+        ? Promise.resolve({ ok: false as const, code: 'redline/internal', message: 'copy preview exploded' })
+        : Promise.resolve({ ok: true as const, value: previewSnapshot('session-merge') }),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'the dialog really opened')
+
+    failCopyPreview = true
+    await click(byTestId(m.container, 'merge-copy-command-only'), 40)
+    const error = byTestId(m.container, 'merge-section-error')
+    assert.ok(error !== null, 'the failure is visible first')
+    assert.ok(text(error).includes('copy preview exploded'), text(error))
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'and the dialog is still open to be cancelled')
+
+    await click(byTestId(m.container, 'merge-cancel'), 30)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null)
+    assert.ok(byTestId(m.container, 'merge-section-error') === null, 'cancel wipes the card-level diagnosis too')
+    await m.unmount()
+  })
 })

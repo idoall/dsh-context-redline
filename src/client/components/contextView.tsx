@@ -307,6 +307,12 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     setBusy(false)
     // 取消 = 什么都不发生：连上一轮复制的临时文本也不留在界面上。
     setCopied(null)
+    // 卡片级的诊断同样属于这一次弹窗：一条「无法写入剪贴板…」的降级提示（它是在
+    // 对话框里那次复制失败时写下的）或一条 sectionError，都不该在被取消的卡片上
+    // 变成永久留疤。**只在这里清**：`visible` 那个 effect 不能清，那是卡片自行隐藏
+    // （run 完工、工作树消失）时的路径，`openTarget` 失败刚写下的错误必须留在上面。
+    setSectionNote(null)
+    setSectionError(null)
   }, [busy])
 
   /**

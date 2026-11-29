@@ -442,6 +442,17 @@ interface SetupFailureTarget {
   readonly cwd: string | null
 }
 
+/** What one Step 4b failure achieved on disk: where, and whether the write landed. */
+interface SetupFailureRecord {
+  readonly target: SetupFailureTarget
+  /**
+   * `null` when no write was attempted (no ledger, or a phase that must not be
+   * relabelled); `true`/`false` when `markSetupFailed` really ran. `false` is the
+   * only state that means "the diagnosis is NOT on disk".
+   */
+  readonly wrote: boolean | null
+}
+
 /**
  * Locate a run's ledger for a Step 4b failure, trying the checkout and then the
  * header project.
@@ -721,43 +732,54 @@ export function createRedlineSessionControl(
           /**
            * Record the failure on a ledger that may still be relabelled, and report
            * where that ledger was found (so the caller can say when it was not).
+           *
+           * `wrote` is `null` when nothing was attempted (no ledger, or a phase that
+           * must not be rewritten) and a boolean only when a write really ran. The
+           * failure branch used to be swallowed by `.catch(() => undefined)`, which
+           * made "the ledger refused the write" indistinguishable from "there was
+           * nothing to write" — and let the caller believe the diagnosis was saved.
            */
-          const recordFailedSetup = async (message: string): Promise<SetupFailureTarget> => {
-            if (guardRunId === undefined) return { phase: null, cwd: null }
+          const recordFailedSetup = async (message: string): Promise<SetupFailureRecord> => {
+            if (guardRunId === undefined) return { target: { phase: null, cwd: null }, wrote: null }
             const target = await setupFailureTargetOf(guardRunId, reusable.path, headerCwd, home)
             if (target.cwd !== null && target.phase !== null && SETUP_FAILURE_MARKABLE.has(target.phase)) {
-              await markSetupFailedOf(target.cwd, guardRunId, 'worktree', message, home).catch(() => undefined)
+              const wrote = await markSetupFailedOf(target.cwd, guardRunId, 'worktree', message, home)
+                .then(() => true)
+                .catch(() => false)
+              return { target, wrote }
             }
-            return target
+            return { target, wrote: null }
           }
           /**
            * What the ledger said about recording this Step 4b failure.
            *
-           * Two different silences used to look identical to the human: "no ledger
-           * could be found" and "the ledger is here but its phase must not be
-           * rewritten" both produced a bare `working-directory-failed:…`, so a run
-           * that stays in "preparing" had no explanation anywhere. Both branches
-           * — the missing-service early return and a rejected move — report it the
-           * same way.
+           * Three different silences used to look identical to the human: "no ledger
+           * could be found", "the ledger is here but its phase must not be
+           * rewritten" and "the write was attempted and failed" all produced a bare
+           * `working-directory-failed:…`, so a run that stays in "preparing" had no
+           * explanation anywhere. All three — and both branches (the missing-service
+           * early return and a rejected move) — report it here, `; `-joined.
            */
-          const setupFailureNote = (target: SetupFailureTarget): string => {
+          const setupFailureNote = (record: SetupFailureRecord): string => {
             if (guardRunId === undefined) return ''
+            const notes: string[] = []
+            const { target, wrote } = record
             if (target.cwd === null) {
-              return `; ledger not located at ${reusable.path} or ${headerCwd}`
+              notes.push(`ledger not located at ${reusable.path} or ${headerCwd}`)
+            } else if (target.phase === null || !SETUP_FAILURE_MARKABLE.has(target.phase)) {
+              notes.push(`ledger phase ${String(target.phase)} is not a setup phase`)
             }
-            if (target.phase === null || !SETUP_FAILURE_MARKABLE.has(target.phase)) {
-              return `; ledger phase ${String(target.phase)} is not a setup phase`
-            }
-            return ''
+            if (wrote === false) notes.push('setup-failed write failed')
+            return notes.map(note => `; ${note}`).join('')
           }
           if (typeof ctx.workingDirectory?.set !== 'function') {
             // The move cannot even be attempted — still a failed setup, and the
             // human must be able to see why instead of reading "preparing" forever.
-            const target = await recordFailedSetup(NO_WORKING_DIRECTORY_SERVICE)
+            const record = await recordFailedSetup(NO_WORKING_DIRECTORY_SERVICE)
             return {
               ok: false,
               state: 'unknown',
-              cause: `working-directory-failed:${NO_WORKING_DIRECTORY_SERVICE}${setupFailureNote(target)}`,
+              cause: `working-directory-failed:${NO_WORKING_DIRECTORY_SERVICE}${setupFailureNote(record)}`,
             }
           }
           try {
@@ -769,8 +791,8 @@ export function createRedlineSessionControl(
             // NOT: rewriting its phase would dirty a live run over a directory
             // move that failed on a retry, and the ledger would then lie about
             // work already done.
-            const target = await recordFailedSetup(message)
-            return { ok: false, state: 'unknown', cause: `working-directory-failed:${message}${setupFailureNote(target)}` }
+            const record = await recordFailedSetup(message)
+            return { ok: false, state: 'unknown', cause: `working-directory-failed:${message}${setupFailureNote(record)}` }
           }
         }
       }

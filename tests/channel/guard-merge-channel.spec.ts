@@ -526,6 +526,50 @@ async function worktreeCheckOf(ops: Ops, runId: string): Promise<PreflightCheck>
   })), 'worktree.service')
 }
 
+/** The same check, asked from an explicit workspace spelling (a symlinked `cwd`). */
+async function worktreeCheckAt(ops: Ops, cwd: string, runId: string): Promise<PreflightCheck> {
+  return checkOf(reportOf(await ops.call({
+    op: 'guard.preflight',
+    cwd,
+    tasks: [{ id: 'T1', scope: ['src'] }],
+    acceptance: '文件存在',
+    worktree: true,
+    worktreeFrom: 'dev',
+    runId,
+  })), 'worktree.service')
+}
+
+/**
+ * One `'dsh'` run that was really finalized (ledger in plugin data, `phase: ready`,
+ * checkout on disk) but never started: the shape `anchor.start` re-opens.
+ */
+async function finalizedDshRun(
+  ops: Ops,
+  label: string,
+): Promise<{ readonly runId: string, readonly runCwd: string, readonly runRoot: string }> {
+  const runId = `20261129-${label}`
+  const prepared = await prepareGuardRun(ops.cwd, {
+    goal: '把分支占用判据修正',
+    acceptance: '所有任务 DONE',
+    discipline: '只改判据',
+    tasks: 'T1 | 落盘 | 文件存在 | src/**',
+    worktree: true,
+    worktreeMode: 'dsh',
+    worktreeFrom: 'dev',
+    dshHome: ops.home,
+    runId,
+  })
+  const runCwd = join(ops.root, `wt-${label}`)
+  await git(ops.cwd, 'worktree', 'add', '-q', '-b', `guard/${runId}`, runCwd, 'dev')
+  const baseCommit = await git(ops.cwd, 'rev-parse', 'dev')
+  await finalizeDshWorktreeRun({
+    home: ops.home,
+    runId,
+    created: { path: runCwd, branch: `guard/${runId}`, baseCommit, repositoryRoot: ops.cwd },
+  })
+  return { runId, runCwd, runRoot: prepared.root }
+}
+
 describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式）', () => {
   test('① 有 dshHome 的 plugin 检出：本仓未发车的 run 不报占用', async () => {
     const ops = await boot({ worktrees: true })
@@ -739,6 +783,182 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     const check = await worktreeCheckOf(ops, runId)
     assert.equal(check.level, 'red', JSON.stringify(check))
     assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
+  })
+
+  // R4 A1 · preflight 与 `anchor.start` 曾经用**两套不同的**「检出在哪」的真相：
+  // preflight 的 DSH 分支是 `state?.worktree.path ?? meta.workspace`，而
+  // `probeGuardRunRoot.materialize`（`anchor.start` 走的那条）**只**取
+  // `state?.worktree.path`。于是台账损坏（`tasks.json` 被删，`state === null`）时
+  // 两套真相分叉：preflight 拿 `run.json.workspace` 答绿，`anchor.start` 随后以
+  // `the run worktree directory is missing` / `supervisor run is missing` 硬拒 ——
+  // **preflight 撒谎**。损坏必须自己成为一种归属，而不是被当成「可复用」。
+  test('⑧ 已 finalize 的 DSH run 台账损坏（tasks.json 缺失）→ preflight 报红并说清台账已损坏', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'damaged-ledger')
+    // The intact run really is reusable: the damage below is the only variable.
+    const intact = await worktreeCheckOf(ops, run.runId)
+    assert.equal(intact.level, 'green', JSON.stringify(intact))
+
+    // The human (or a half-written sweep) loses the ledger's only source of truth.
+    rmSync(join(run.runRoot, 'tasks.json'))
+    assert.equal(existsSync(join(run.runRoot, 'tasks.json')), false)
+    assert.ok(existsSync(run.runCwd), 'the checkout run.json.workspace names is still there')
+
+    const check = await worktreeCheckOf(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('台账已损坏'), check.detail)
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+    assert.ok(String(check.fix ?? '').includes('guard.prepare'), String(check.fix))
+
+    // …and the repair the red light names really works with the SAME run id: the
+    // ledger is rewritten in place and the host re-attaches the same checkout.
+    await prepareGuardRun(run.runCwd, {
+      goal: '把分支占用判据修正',
+      acceptance: '所有任务 DONE',
+      discipline: '只改判据',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'dsh',
+      worktreeFrom: 'dev',
+      dshHome: ops.home,
+      runId: run.runId,
+    })
+    assert.ok(existsSync(join(run.runRoot, 'tasks.json')), 'preparing the same run id rewrites the ledger')
+    await finalizeDshWorktreeRun({
+      home: ops.home,
+      runId: run.runId,
+      created: {
+        path: run.runCwd,
+        branch: `guard/${run.runId}`,
+        baseCommit: await git(ops.cwd, 'rev-parse', 'dev'),
+        repositoryRoot: ops.cwd,
+      },
+    })
+    const healed = await worktreeCheckOf(ops, run.runId)
+    assert.equal(healed.level, 'green', JSON.stringify(healed))
+  })
+
+  // R4 A2 · 已删的 plugin 检出在「两种拼写」下被答成**别人的**分支。`anchor` 是
+  // `join(await realpath(cwd), '.guard', 'worktrees', runId)`（macOS 上是
+  // `/private/var/…`），而台账记录的是 `join(cwd, …)`（`/var/…`）：检出被删后
+  // `realpath` 抛错，旧判据只比 `anchor` 这一种拼写 → 不等 → `'no'`，红灯从
+  // 「目录已缺失（可修复）」退化成「已被别的运行占用（刷新 runId）」。两种拼写
+  // 都是本仓的同一个路径，都必须算 `'gone'`。
+  test('⑨ 已删 plugin 检出 + 两种拼写：红灯说「目录已缺失」而不是「已被别的运行占用」', async () => {
+    const ops = await boot({ worktrees: true })
+    // The session header keeps the spelling it was started with; the git/probe
+    // side resolves it. A link is how a real host ends up with two spellings.
+    const spelled = join(ops.root, 'repo-alias')
+    symlinkSync(ops.cwd, spelled, 'dir')
+    const runId = '20261129-plugin-vanish'
+    await prepareGuardRun(spelled, {
+      goal: '把分支占用判据修正',
+      acceptance: '所有任务 DONE',
+      discipline: '只改判据',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'plugin',
+      dshHome: ops.home,
+      runId,
+    })
+    const checkout = join(spelled, '.guard', 'worktrees', runId)
+    assert.ok(existsSync(checkout), 'the plugin checkout really exists')
+    // A pre-`workspace` build left a copy inside the checkout's project without the
+    // owner field, so the ledger outlives the checkout: that is the whole point.
+    const legacyRoot = join(ops.cwd, 'docs', 'guard', runId)
+    mkdirSync(join(ops.cwd, 'docs', 'guard'), { recursive: true })
+    cpSync(join(ops.home, 'dsh-context-redline', 'runs', runId), legacyRoot, { recursive: true })
+    const legacyMetaPath = join(legacyRoot, 'run.json')
+    const legacyMeta = JSON.parse(readFileSync(legacyMetaPath, 'utf8')) as Record<string, unknown>
+    delete legacyMeta.workspace
+    writeFileSync(legacyMetaPath, JSON.stringify({ ...legacyMeta, storageMode: 'legacy-docs' }, null, 2))
+
+    rmSync(checkout, { recursive: true, force: true })
+    assert.equal(existsSync(checkout), false)
+    assert.notEqual(await git(ops.cwd, 'branch', '--list', `guard/${runId}`), '', 'the branch really outlives the checkout')
+    // The fixture really is the two-spelling case: the anchored expectation is not
+    // the spelling the ledger recorded, so only the second comparison can save it.
+    const anchored = join(await realpath(spelled), '.guard', 'worktrees', runId)
+    assert.notEqual(checkout, anchored, 'the fixture must exercise two spellings of one path')
+
+    const check = await worktreeCheckAt(ops, spelled, runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('目录已缺失'), check.detail)
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+    assert.ok(String(check.fix ?? '').includes('恢复'), String(check.fix))
+  })
+
+  // R4 A3 · DSH 分支的存活检查用 `isDirectoryPath`（`stat`，**跟随软链**），于是
+  // 「台账记录的检出」被换成指向任意目录的软链后仍然判「在」。这里钉两半：
+  //   ① 指向一个**普通非 git 目录**的软链 → 必须 `'gone'`（红灯、可修复）；
+  //   ② 指向另一个**真实 git 检出**的软链 → 仍然允许 `'own'`。
+  // ② 是刻意的取舍：DSH 检出住在 `.agents/worktrees` 池里，与源仓不同根，所以
+  // 判据只能是「解析出来仍是一棵 git 检出」，不能是与某个锚定串相等 —— 宿主把
+  // 检出等价重挂（归档池搬迁、同一 commit 的另一棵 worktree）时，人应该还能发车。
+  test('⑩ DSH 检出被换成软链：指向普通目录报缺失，指向真实 git 检出仍允许', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'symlinked-checkout')
+    const intact = await worktreeCheckOf(ops, run.runId)
+    assert.equal(intact.level, 'green', JSON.stringify(intact))
+
+    // ① The checkout is replaced by a link to a directory that is NOT a checkout.
+    const scratch = join(ops.root, 'scratch-dir')
+    mkdirSync(scratch, { recursive: true })
+    rmSync(run.runCwd, { recursive: true, force: true })
+    symlinkSync(scratch, run.runCwd, 'dir')
+    assert.equal(statSync(run.runCwd).isDirectory(), true, 'stat follows the link: the old check read "alive"')
+    assert.equal(existsSync(join(run.runCwd, '.git')), false, 'and it is not a git checkout')
+
+    const linked = await worktreeCheckOf(ops, run.runId)
+    assert.equal(linked.level, 'red', JSON.stringify(linked))
+    assert.ok(linked.detail.includes('缺失'), linked.detail)
+
+    // ② …and a genuine re-mount onto another real checkout stays usable.
+    const other = await gitRepo(tempRoot('w09-remount-'))
+    rmSync(run.runCwd, { recursive: true, force: true })
+    symlinkSync(other, run.runCwd, 'dir')
+    assert.equal(statSync(join(run.runCwd, '.git')).isDirectory(), true, 'the remount really is a git checkout')
+    const remounted = await worktreeCheckOf(ops, run.runId)
+    assert.equal(remounted.level, 'green', JSON.stringify(remounted))
+    assert.ok(!remounted.detail.includes('缺失'), remounted.detail)
+  })
+
+  // R4 A2b · A2 的同一句话在**最常见的形状**里也得成立：plugin run 的台账住在
+  // plugin data（不在检出里），所以检出被删后台账还在、`run.json.workspace` 记的
+  // 却是那条已不存在的路径。`locateRunRoot` 的归属判据要求记录可解析（`ownedBy`
+  // → `realpath`），于是它根本不会返回这条台账，`ledgerOwnsPendingBranch` 的
+  // 两种拼写判据也就永远走不到 —— 红灯仍然说「已被别的运行占用」。
+  test('⑨b plugin-data 台账 + 已删检出（没有 legacy 副本）：同样说「目录已缺失」', async () => {
+    const ops = await boot({ worktrees: true })
+    const spelled = join(ops.root, 'repo-alias')
+    symlinkSync(ops.cwd, spelled, 'dir')
+    const runId = '20261129-plugin-data-vanish'
+    await prepareGuardRun(spelled, {
+      goal: '把分支占用判据修正',
+      acceptance: '所有任务 DONE',
+      discipline: '只改判据',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'plugin',
+      dshHome: ops.home,
+      runId,
+    })
+    const checkout = join(spelled, '.guard', 'worktrees', runId)
+    assert.ok(existsSync(checkout), 'the plugin checkout really exists')
+    const checkRoot = join(ops.home, 'dsh-context-redline', 'runs', runId)
+    assert.equal(
+      (JSON.parse(readFileSync(join(checkRoot, 'run.json'), 'utf8')) as { workspace?: string }).workspace,
+      checkout,
+      'the ledger really records the checkout it works in',
+    )
+    rmSync(checkout, { recursive: true, force: true })
+    assert.equal(existsSync(checkout), false)
+    assert.ok(existsSync(join(checkRoot, 'run.json')), 'and the ledger really outlives it')
+
+    const check = await worktreeCheckAt(ops, spelled, runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('目录已缺失'), check.detail)
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
   })
 })
 

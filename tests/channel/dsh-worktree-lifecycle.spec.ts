@@ -143,6 +143,11 @@ interface RigKnobs {
   readonly currentWorkingDirectory?: string
   /** `true` removes `workingDirectory.set`, as a host without the service would. */
   readonly dropWorkingDirectorySet?: boolean
+  /**
+   * Thrown by the injected `markSetupFailed`, the way a ledger write that cannot
+   * land behaves (read-only store, full disk, a rejected rename).
+   */
+  readonly markSetupFailedError?: string
 }
 
 interface Rig {
@@ -372,6 +377,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
     markSetupFailed: async (cwd, runId, step, message, homePath) => {
       calls.push(`failed:${step}`)
       failureCalls.push({ cwd, runId, step, message })
+      if (knobs.markSetupFailedError !== undefined) throw new Error(knobs.markSetupFailedError)
       await markSetupFailed(cwd, runId, step, message, homePath)
     },
   }
@@ -869,6 +875,32 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     const after = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
     assert.equal(after.phase, 'running')
     assert.equal(after.setup.failedStep, undefined)
+  })
+
+  // R4 A5 · `markSetupFailedOf(...).catch(() => undefined)` 把**写入失败**吞成了
+  // 与「已写」和「无需写」完全一样的沉默：`setupFailureNote` 返回 `''`，调用方
+  // 于是以为诊断已经落盘。三位一体的诊断必须是三句不同的话：没定位到台账、
+  // 台账的 phase 不可标记、**本可标记但写入失败**。
+  test('W04-4n setup-failed 写入抛错时，cause 明说没落盘（而不是假装已记录）', async () => {
+    const rig = await makeRig({
+      dropWorkingDirectorySet: true,
+      stubFinalize: true,
+      markSetupFailedError: 'the ledger store is read-only',
+    })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false, 'a failed setup never reports success')
+    if (second.ok) return
+    assert.equal(
+      second.cause,
+      'working-directory-failed:the host exposes no working-directory service; setup-failed write failed',
+    )
+    // The write was really attempted (and really failed): this is not "nothing to do".
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    const meta = await rig.meta()
+    assert.notEqual(meta?.phase, 'setup-failed', 'a failed write must not look like a recorded one')
   })
 
   test('W04-5 无 dshWorktree：零行为变化（零 create、一次 set、setup 内 attach、preset 在末尾）', async () => {
