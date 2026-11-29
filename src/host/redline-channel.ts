@@ -27,10 +27,10 @@
  * withdraws it), and a registry that rejects leaves the plugin otherwise intact.
  */
 
-import { access, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { currentModelSelection, type RedlineModelAgent } from './redline-model-selection'
 import { REDLINE_ERROR, REDLINE_ERROR_MESSAGE, isRedlineErrorCode } from '../shared/redline-errors'
@@ -77,11 +77,16 @@ import {
   type PrepareRunInput,
 } from './goal-supervisor/create'
 import { effectiveCwdOf } from './effective-cwd'
+import {
+  dshWorktreeServiceOf,
+  isSafeBaseBranchRef,
+  readSessionCreatedWorktrees,
+} from './dsh-worktree'
 import { repoFacts } from './goal-supervisor/git'
 import { SAFE_RUN_ID as SAFE_RUN_ID_OF_RUN } from './goal-supervisor/run-id'
 import { routeLabel } from './goal-supervisor/evaluator'
 import { findSupervisorRun, recallSupervisorRun } from './goal-supervisor/status'
-import { locateRunRoot } from './goal-supervisor/run-location'
+import { locateRunRoot, pluginDataRunRoot } from './goal-supervisor/run-location'
 import { probeEnv } from './goal-supervisor/probes'
 import { parseGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { rollbackRun } from './goal-supervisor/rollback'
@@ -92,7 +97,7 @@ import {
   attachedSupervisorFor, mountL1AnchorRuntime, resumeSupervisorGoal, type SupervisorAgent,
 } from './goal-supervisor/attach'
 import { buildAnchorRecord, createRedlineAnchorStore, reportAnchorFailure } from './redline-anchor-store'
-import type { ProbeDef } from './goal-supervisor/schema'
+import type { GuardState, ProbeDef, RunMeta } from './goal-supervisor/schema'
 import {
   diagnosticDecisionEffect,
   type DiagnosticDecisionEffect,
@@ -728,7 +733,19 @@ function wantsL1Card(tier: GuardTier | undefined, hasRun: boolean, runtimeAnchor
  */
 async function persistL1AnchorCard(
   ctx: Context,
-  input: { readonly sessionId: string; readonly draft: AnchorDraft; readonly cwd: string },
+  input: {
+    readonly sessionId: string
+    readonly draft: AnchorDraft
+    /**
+     * Where the card says the conversation works. For a DSH worktree start this
+     * is the checkout the host created (`created.path`), never the source
+     * project: a cold start mounts the runtime by reading this field, so the
+     * source spelling would silently move the session back out of its tree.
+     */
+    readonly cwd: string
+    readonly worktreeBranch?: string
+    readonly repositoryRoot?: string
+  },
 ): Promise<boolean> {
   let record
   try {
@@ -738,6 +755,8 @@ async function persistL1AnchorCard(
       acceptance: input.draft.acceptance,
       discipline: input.draft.discipline,
       cwd: input.cwd,
+      ...(input.worktreeBranch === undefined ? {} : { worktreeBranch: input.worktreeBranch }),
+      ...(input.repositoryRoot === undefined ? {} : { repositoryRoot: input.repositoryRoot }),
     })
   } catch (error) {
     // The human confirmed these bytes, so a rejection here is a plugin bug (not a
@@ -932,6 +951,17 @@ const anchorPlan: RedlineOpHandler = async ({ ctx, call }) => {
   })
 }
 
+/**
+ * The DSH checkout one start must ask the host for (`docs/23` §4.4.1/§4.4.2).
+ *
+ * `name` is omitted for L1 (the host mints one); an L2 run freezes
+ * `guard/<run-id>` in its own ledger, which is the only authority here.
+ */
+interface DshWorktreeIntent {
+  readonly name?: string
+  readonly from?: string
+}
+
 /** Create one ordinary root conversation with the frozen runtime snapshot; no return path. */
 const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
@@ -956,6 +986,36 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   const guardRunId = typeof call.guardRunId === 'string' ? call.guardRunId.trim() : ''
   if (guardRunId !== '' && !isSafeRunId(guardRunId)) {
     return fail(REDLINE_ERROR.badRequest, 'run id is invalid')
+  }
+  // ── L1 独立工作树的开关（docs/23 §4.4.1）──────────────────────────────
+  // 只接受布尔值：`worktree: 'yes'` 这种版本错位绝不能默默当成 false 开一个
+  // 源仓库会话。有 `guardRunId` 时这份开关没有意义（L2 的检出由台账决定），
+  // 直接忽略——对话框残留的值不该把一条合法 L2 启动变成错误。
+  if (call.worktree !== undefined && typeof call.worktree !== 'boolean') {
+    return fail(REDLINE_ERROR.badRequest)
+  }
+  const wantsL1Worktree = call.worktree === true && guardRunId === ''
+  if (call.worktreeFrom !== undefined && typeof call.worktreeFrom !== 'string') {
+    return fail(REDLINE_ERROR.badRequest)
+  }
+  const requestedFrom = typeof call.worktreeFrom === 'string' ? call.worktreeFrom.trim() : ''
+  // A base ref is handed to git; validate it BEFORE any session or ledger write
+  // and keep the offending text so the dialog can show what to fix.
+  if (requestedFrom !== '' && !isSafeBaseBranchRef(requestedFrom)) {
+    // The predicate narrows `requestedFrom` to `never` in this branch; the
+    // offending text comes from the un-narrowed value so the dialog can show it.
+    const shown = typeof call.worktreeFrom === 'string' ? call.worktreeFrom : ''
+    return fail(REDLINE_ERROR.badRequest, `worktree base branch is invalid: ${shown}`)
+  }
+  if (wantsL1Worktree) {
+    // L0 是一条纯净会话，没有可以承载规则卡的工作树：拒绝而不是静默降级。
+    if (tierArg.tier === 'none') {
+      return fail(REDLINE_ERROR.badRequest, 'L0 does not support a worktree: turn the option off')
+    }
+    // 没装可选宿主插件时必须明说，而不是开一个源仓库会话假装成功。
+    if (dshWorktreeServiceOf(ctx) === undefined) {
+      return fail(REDLINE_ERROR.badRequest, 'the host worktree service is unavailable; turn the option off')
+    }
   }
   // The harness home is needed BEFORE any run-existence check: a plugin-data run
   // is not under the checkout at all, so the old `docs/guard` access test would
@@ -994,10 +1054,53 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     return fail(REDLINE_ERROR.badRequest, 'permission preset is invalid')
   }
   const permissionPreset = rawPermission === 'danger-full-access' ? rawPermission : undefined
+  // 这一次 `control.start` 要交给宿主的工作树意图（`docs/23` §4.4.1/§4.4.2）：
+  //   · L1 独立会话：只带基础分支，名字由宿主自动生成；
+  //   · L2 待创建 run：名字/基础分支来自台账（`guard/<runId>`），因为台账才是
+  //     这次运行的唯一事实来源；
+  //   · 历史 plugin 工作树 / 普通 run：`undefined`，请求形状一字节不变。
+  let dshWorktree: DshWorktreeIntent | undefined
+  /**
+   * The run's own ledger, when this start located it somewhere the legacy
+   * `guardStoreFor(cwd, …)` cannot see (a DSH run that already moved into its
+   * checkout keeps its ledger in plugin data with `workspace = created.path`).
+   * Undefined keeps every historical read exactly where it was.
+   */
+  let probedStore: GuardStore | undefined
+  /** The checkout the ledger names: the directory the run really works in. */
+  let ledgerCwd: string | undefined
+  if (wantsL1Worktree) {
+    dshWorktree = { ...(requestedFrom === '' ? {} : { from: requestedFrom }) }
+  }
+  // `guardWorktreePath` is the historical plugin layout and owns its own
+  // validation below; the DSH shapes are located by their ledger instead.
+  if (guardRunId !== '' && requestedWorktree === '') {
+    const probed = await probeGuardRunRoot(ctx, sessionId, sourceCwd, guardRunId, home, { includeOwnedCheckout: true })
+    if (!probed.ok) {
+      // An unreadable record is not "missing": keep it observable instead of
+      // mislabeling a corrupt ledger as a run that never existed.
+      if (!probed.missing) return fail(REDLINE_ERROR.internal, probed.message)
+    } else if (probed.meta.worktreeMode === 'dsh') {
+      const pending = probed.meta.worktreePending === true
+      // A created checkout must still be on disk: a deleted/archived one must
+      // never let the session start in the source project instead, and must
+      // never make `control.start` create a second checkout for the same run.
+      if (pending || (probed.path !== undefined && await isDirectoryPath(probed.path))) {
+        dshWorktree = probed.worktree ?? { name: `guard/${guardRunId}` }
+        probedStore = new GuardStore(probed.root)
+        ledgerCwd = probed.path
+      }
+    }
+  }
   // A worktree run keeps its own checkout. It never gets a workspace of its own:
   // the header stays on the source project (which is what DSH groups the sidebar
   // by) and only the effective directory moves — see the `projectCwd` field.
-  if (runCwd === '' && guardRunId !== '') {
+  //
+  // Both `'dsh'` shapes are located by their ledger and skipped here: a pending
+  // run has no checkout on disk yet (the host creates it inside `control.start`),
+  // and a created one keeps no ledger under the source project at all. The
+  // probe below would refuse both for the wrong reason.
+  if (dshWorktree === undefined && runCwd === '' && guardRunId !== '') {
     // Check both checkout roots when `guardWorktreePath` is omitted: a stale
     // worktree must never silently hijack a main-workspace run, and a fallback
     // candidate must pass the same `.git` + realpath boundary check.
@@ -1083,7 +1186,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     // `activeExecutor` rewritten by a start that will then fail (or by a second
     // start reusing the id). A retry of THIS operation is allowed: its
     // deterministic carrier id is exactly what the run was bound to.
-    const { store } = await guardStoreFor(ctx, cwd, guardRunId)
+    const store = probedStore ?? (await guardStoreFor(ctx, cwd, guardRunId)).store
     let meta: Awaited<ReturnType<GuardStore['readMeta']>>
     try {
       meta = await store.readMeta()
@@ -1100,7 +1203,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     // Freeze the route BEFORE the session exists. The first turn's audit reads
     // `run.json` and writes the ledger back; recording this after `start()`
     // raced that audit, which could erase `activeExecutor` with its own snapshot.
-    await recordActiveExecutor(cwd, guardRunId, {
+    await recordActiveExecutor(ledgerCwd ?? cwd, guardRunId, {
       provider: config.provider,
       model: config.model,
       ...(config.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: config.reasoningEffort }),
@@ -1117,6 +1220,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     },
     workspaceId,
     ...(runCwd === '' ? {} : { projectCwd: sourceCwd }),
+    ...(dshWorktree === undefined ? {} : { dshWorktree }),
     title,
     promptRequestId: ids.promptRequestId,
     promptText: draft.task.trim(),
@@ -1125,12 +1229,25 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     ...(permissionPreset === undefined ? {} : { permissionPreset }),
   })
   if (!result.ok) return fail(REDLINE_ERROR.internal, `anchor start held: ${result.cause}`)
+  // The host's own four fields are the truth when it created a checkout: the
+  // card and the reply read them instead of guessing a path.
+  const created = result.createdWorktree
   // The session exists NOW, which is the only point where both facts hold: a card
   // would be truthful, and a card write failure can no longer strand a start.
   // The watcher skips sessions whose id this plugin did not mint, so an ordinary
   // conversation never reads this file.
   if (wantsL1Card(tierArg.tier, guardRunId !== '', composed.text)) {
-    if (await persistL1AnchorCard(ctx, { sessionId: ids.sessionId, draft, cwd })) {
+    // The card names where the conversation REALLY works: a host checkout that
+    // already took the session over, never the source project it was created
+    // from (a cold start mounts the runtime from this field).
+    if (await persistL1AnchorCard(ctx, {
+      sessionId: ids.sessionId,
+      draft,
+      cwd: created?.path ?? cwd,
+      ...(created === undefined
+        ? {}
+        : { worktreeBranch: created.branch, repositoryRoot: created.repositoryRoot }),
+    })) {
       // The card exists NOW, so the runtime can attach to the live session. A
       // failed write must not mount a runtime whose durable rules are missing.
       await mountL1RuntimeForFreshSession(ctx, ids.sessionId)
@@ -1139,7 +1256,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   if (guardRunId !== '') {
     // The supervisor ledger says whether the first task ever arrived; a fire-and-
     // forget write keeps the response fast while still recording it.
-    await markFirstMessageDelivered(cwd, guardRunId, home).catch(() => undefined)
+    await markFirstMessageDelivered(ledgerCwd ?? cwd, guardRunId, home).catch(() => undefined)
   }
   return redlineOk({
     sessionId: ids.sessionId,
@@ -1147,6 +1264,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     mode: result.mode,
     delivery: result.delivery,
     messageId: result.messageId,
+    ...(created === undefined ? {} : { worktreeBranch: created.branch }),
   })
 }
 
@@ -1192,6 +1310,216 @@ function guardTierArgOf(
 interface CarrierGuardSelection {
   readonly tier?: GuardTier
   readonly runId?: string
+  /**
+   * The dsh-worktree intent of the run this call selected. Frozen into the
+   * confirmation token and the execution input, so the confirmed tree is the
+   * tree the session is actually started in (`docs/23` §4.4.3).
+   */
+  readonly dshWorktree?: DshWorktreeIntent
+}
+
+/**
+ * One located run plus everything its callers need from the same ledger read.
+ *
+ * `missing` separates "there is no such run for this workspace" (a structured
+ * refusal every caller words for itself) from "the record exists but cannot be
+ * read" (an observable internal failure).
+ */
+interface GuardRunProbeValue {
+  readonly root: string
+  readonly meta: RunMeta
+  readonly state: GuardState | null
+  /** The checkout the run works in, when its ledger names one. */
+  readonly path?: string
+  /** The dsh-worktree intent frozen by this run (`undefined` for `'plugin'`). */
+  readonly worktree?: DshWorktreeIntent
+}
+
+type GuardRunProbe =
+  | ({ readonly ok: true } & GuardRunProbeValue)
+  | { readonly ok: false; readonly missing: boolean; readonly message: string }
+
+/** `realpath` comparison that never throws: an unresolvable path is not the same one. */
+async function sameRealDirectory(left: string | undefined, right: string): Promise<boolean> {
+  if (left === undefined || left === '') return false
+  if (left === right) return true
+  try {
+    return await realpath(left) === await realpath(right)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * True when `candidate` is `root` or lives inside it, both resolved.
+ *
+ * macOS resolves `/var` to `/private/var`, so the recorded spellings of one
+ * repository can differ; a path that cannot be resolved is never "inside".
+ */
+async function withinRepository(candidate: string, root: string): Promise<boolean> {
+  if (candidate === '' || root === '') return false
+  if (candidate === root) return true
+  let left = candidate
+  let right = root
+  try { left = await realpath(candidate) } catch { /* keep the recorded spelling */ }
+  try { right = await realpath(root) } catch { /* keep the recorded spelling */ }
+  if (left === right) return true
+  return left.startsWith(right.endsWith(sep) ? right : right + sep)
+}
+
+/** One run's record at a known root; a corrupt file is an error, a missing one is `null`. */
+async function metaAt(
+  root: string,
+): Promise<
+  | { readonly ok: true; readonly meta: RunMeta | null }
+  | { readonly ok: false; readonly message: string }
+> {
+  try {
+    return { ok: true, meta: await new GuardStore(root).readMeta() }
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : 'run meta is unreadable' }
+  }
+}
+
+/**
+ * Locate the run one call may mount, allowing every legal ownership shape.
+ *
+ * The three shapes of `docs/23` §4.4.3 are tried in order:
+ *
+ *   1. an ordinary run (or a not-yet-created DSH run) whose ledger is reachable
+ *      from the source project — a pending DSH run additionally has to say it
+ *      belongs to that same project, because its ledger is shared plugin data;
+ *   2. the source session's CURRENT directory already sits in a checkout that
+ *      owns the run (it was moved there when the run was created);
+ *   3. the session log records a `plugin:worktree/created` checkout whose
+ *      repository is the source project's — a run that lives in its checkout
+ *      keeps no ledger at the project root, so the log is the only evidence.
+ *
+ * A run belonging to ANOTHER repository never matches: plugin data is one
+ * directory shared by every project, and mounting a foreign run would let one
+ * session supervise another project's checkout.
+ *
+ * `includeOwnedCheckout` adds the one shape neither of the three covers: a DSH
+ * run that has ALREADY been created moves its ledger's `workspace` to the
+ * checkout (`finalizeDshWorktreeRun`), so the shared plugin-data copy is no
+ * longer owned by the source project by `workspace` — only `sourceWorkspace`
+ * still names it. `anchor.start` needs that shape (the human re-opens the same
+ * run from the source session and `control.start` reuses the checkout
+ * idempotently); `carrierGuardOf` deliberately does NOT opt in, so the
+ * migration path keeps exactly the acceptance set it shipped with.
+ */
+async function probeGuardRunRoot(
+  ctx: Context,
+  sessionId: string,
+  sourceCwd: string,
+  runId: string,
+  home: string | null,
+  options: { readonly includeOwnedCheckout?: boolean } = {},
+): Promise<GuardRunProbe> {
+  const missingWorkspace = (): GuardRunProbe => ({
+    ok: false,
+    missing: true,
+    message: 'supervisor run ' + runId + ' is missing for this workspace',
+  })
+  // A root that exists but whose record is unreadable keeps the historical
+  // wording of the single-path implementation.
+  const missingRecord = (): GuardRunProbe => ({ ok: false, missing: true, message: 'supervisor run ' + runId + ' is missing' })
+  const agents = ctx.get('agents') as {
+    get?(id: string): { readonly session?: unknown } | undefined
+  } | undefined
+  const effectiveCwd = effectiveCwdOf(ctx, agents?.get?.(sessionId)?.session, sourceCwd)
+
+  /** Read one candidate root's record and ledger; never throws. */
+  const materialize = async (root: string): Promise<GuardRunProbe> => {
+    const read = await metaAt(root)
+    if (!read.ok) return { ok: false, missing: false, message: read.message }
+    if (read.meta === null) return missingRecord()
+    let state: GuardState | null = null
+    try {
+      state = await new GuardStore(root).readState()
+    } catch {
+      state = null
+    }
+    const path = state?.worktree.path
+    const worktree = worktreeIntentOf(read.meta, state, runId)
+    return {
+      ok: true,
+      root,
+      meta: read.meta,
+      state,
+      ...(typeof path === 'string' && path !== '' ? { path } : {}),
+      ...(worktree === undefined ? {} : { worktree }),
+    }
+  }
+
+  // 1 · 常规 run / 待创建的 DSH run（台账在源项目可达的布局里）。
+  const primary = await locateRunRoot({ cwd: sourceCwd, runId, home, workspace: sourceCwd })
+  if (primary !== null) {
+    const probed = await materialize(primary.root)
+    if (!probed.ok) return probed
+    const pendingDsh = probed.meta.worktreeMode === 'dsh' && probed.meta.worktreePending === true
+    if (!pendingDsh || await sameRealDirectory(probed.meta.sourceWorkspace, sourceCwd)) return probed
+  }
+
+  // 1b · 已建树的 DSH run（仅 `anchor.start` 打开；见上面的注释）。
+  if (options.includeOwnedCheckout === true && home !== null) {
+    const probed = await materialize(pluginDataRunRoot(home, runId))
+    if (probed.ok && probed.meta.worktreeMode === 'dsh' && probed.meta.worktreePending !== true
+      && await withinRepository(sourceCwd, probed.meta.sourceWorkspace ?? '')) {
+      return probed
+    }
+  }
+
+  // 2 · 源会话当前工作目录已经在该 run 的检出里。
+  if (effectiveCwd !== sourceCwd) {
+    const moved = await locateRunRoot({ cwd: effectiveCwd, runId, home, workspace: effectiveCwd })
+    if (moved !== null) {
+      const probed = await materialize(moved.root)
+      if (probed.ok || !probed.missing) return probed
+    }
+  }
+
+  // 3 · 会话日志记录的工作树，且与源会话同仓。
+  for (const created of await readSessionCreatedWorktrees(ctx, sessionId)) {
+    const sameRepo = await withinRepository(sourceCwd, created.repositoryRoot)
+      || await withinRepository(effectiveCwd, created.repositoryRoot)
+    if (!sameRepo) continue
+    const logged = await locateRunRoot({ cwd: created.path, runId, home, workspace: created.path })
+    if (logged === null) continue
+    const probed = await materialize(logged.root)
+    if (probed.ok || !probed.missing) return probed
+  }
+
+  return missingWorkspace()
+}
+
+/**
+ * The dsh-worktree intent frozen by one run, or `undefined`.
+ *
+ * Only a `'dsh'` run has one: a historical `'plugin'` run keeps its
+ * `guardWorktreePath` + `projectCwd` shape and must never grow a host checkout.
+ */
+function worktreeIntentOf(
+  meta: RunMeta,
+  state: GuardState | null,
+  runId: string,
+): DshWorktreeIntent | undefined {
+  if (meta.worktreeMode !== 'dsh') return undefined
+  const branch = state?.worktree.branch
+  const from = state?.worktree.from
+  return {
+    name: typeof branch === 'string' && branch !== '' ? branch : `guard/${runId}`,
+    ...(typeof from === 'string' && from !== '' ? { from } : {}),
+  }
+}
+
+/** True when `path` is an existing directory (a deleted checkout is not "there"). */
+async function isDirectoryPath(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1228,21 +1556,18 @@ async function carrierGuardOf(
   const agents = ctx.get('agents') as {
     get?(id: string): { readonly session?: { readonly header?: { readonly cwd?: string } } } | undefined
   } | undefined
-  const sourceCwd = agents?.get?.(sessionId)?.session?.header?.cwd
+  const sourceAgent = agents?.get?.(sessionId)
+  const sourceCwd = sourceAgent?.session?.header?.cwd
   if (sourceCwd === undefined || sourceCwd === '') {
     return { ok: false, message: 'the source session has no workspace to mount a guard run on' }
   }
-  const located = await locateRunRoot({ cwd: sourceCwd, runId, home: dshHomeOf(ctx), workspace: sourceCwd })
-  if (located === null) {
-    return { ok: false, message: 'supervisor run ' + runId + ' is missing for this workspace' }
-  }
-  let meta: Awaited<ReturnType<GuardStore['readMeta']>>
-  try {
-    meta = await new GuardStore(located.root).readMeta()
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : 'run meta is unreadable' }
-  }
-  if (meta === null) return { ok: false, message: 'supervisor run ' + runId + ' is missing' }
+  // Three legal ownership shapes (`docs/23` §4.4.3), tried in order; anything
+  // else keeps answering the historical "missing for this workspace". The
+  // already-created checkout shape is deliberately NOT opted in here: the
+  // migration path keeps the exact acceptance set it shipped with.
+  const probed = await probeGuardRunRoot(ctx, sessionId, sourceCwd, runId, dshHomeOf(ctx))
+  if (!probed.ok) return { ok: false, message: probed.message }
+  const meta = probed.meta
   // The carrier id is deterministic from the operation id, so a retry of THIS
   // operation is the only session allowed to find the run already bound.
   const planned = fixedCarrierIds(operationId).carrierId
@@ -1252,15 +1577,20 @@ async function carrierGuardOf(
   if (meta.sessionId === undefined && meta.phase !== 'ready' && meta.phase !== 'setup-failed') {
     return { ok: false, message: 'supervisor run is not startable (phase: ' + meta.phase + ')' }
   }
-  return { ok: true, guard: { tier: 'supervised', runId } }
+  // The frozen intent comes from the SAME resolved root the ownership check
+  // used: a run that lives in its checkout has no ledger at `sourceCwd`, so a
+  // second, path-guessing read would silently drop the intent.
+  const dshWorktree = probed.worktree
+  return { ok: true, guard: { tier: 'supervised', runId, ...(dshWorktree === undefined ? {} : { dshWorktree }) } }
 }
-/** Confirmation fingerprint over the task, anchor, delivery mode, tier and run. */
+/** Confirmation fingerprint over the task, anchor, delivery mode, tier, run and checkout. */
 function carrierTaskFingerprint(
   task: string,
   anchor: string,
   mode: CarrierAnchorMode = 'message',
   guardTier?: GuardTier,
   guardRunId?: string,
+  dshWorktree?: { readonly name?: string; readonly from?: string },
 ): string {
   // The tier and the prepared run are part of what the human confirmed: flipping
   // either between the preview and the confirmation must require a fresh look,
@@ -1268,7 +1598,13 @@ function carrierTaskFingerprint(
   // different run than the one the preview described.
   const tierSuffix = guardTier === undefined ? '' : `\u0000guard-tier\u0000${guardTier}`
   const runSuffix = guardRunId === undefined ? '' : `\u0000guard-run\u0000${guardRunId}`
-  const suffix = tierSuffix + runSuffix
+  // Nor may the confirmed checkout drift: changing the base branch between the
+  // preview and the confirmation must require a fresh look. An absent intent
+  // contributes zero bytes, so every legacy ledger's token stays identical.
+  const wtSuffix = dshWorktree === undefined
+    ? ''
+    : `\u0000dsh-worktree\u0000${dshWorktree.name ?? ''}\u0000${dshWorktree.from ?? ''}`
+  const suffix = tierSuffix + runSuffix + wtSuffix
   if (mode === 'runtime') return stableFingerprint(`${task}\u0000runtime\u0000${anchor}${suffix}`)
   return stableFingerprint((anchor === '' ? task : `${task}\u0000${anchor}`) + suffix)
 }
@@ -1314,6 +1650,13 @@ async function prepareCarrierPlan(
   anchorMode: CarrierAnchorMode = 'message',
   guardTier?: GuardTier,
   guardRunId?: string,
+  /**
+   * The dsh-worktree intent resolved from the run's own ledger. Present only for
+   * a `'dsh'` run (docs/23 §4.4.3): `carrierGuardOf` read it from the SAME root
+   * it validated, so the frozen input cannot describe a different checkout than
+   * the one the ownership check approved.
+   */
+  dshWorktree?: DshWorktreeIntent,
 ): Promise<RedlineEnvelope<CarrierPlanValue & { readonly preview?: CarrierOperation }>> {
   const drafts = await readTable(ctx, sessionId)
   if (!drafts.ok) return drafts
@@ -1436,6 +1779,11 @@ async function prepareCarrierPlan(
     // Same freeze as the tier: a recovery replays the ledger alone, so dropping
     // the run id would restore an L2 session with no supervisor attached.
     ...(guardRunId === undefined ? {} : { guardRunId }),
+    // A dsh worktree run freezes BOTH: `projectCwd` keeps the session header (and
+    // its sidebar group) on the source project, `dshWorktree` names the checkout
+    // the host must create/reuse. Both keys are absent for every other run, so a
+    // historical ledger's execution input stays byte-for-byte the same.
+    ...(dshWorktree === undefined ? {} : { projectCwd: cwd, dshWorktree }),
     // 冻结"这份正文是按哪个体检决定版本预览的"；确认后改决定不能让旧确认生效（§6.4）。
     diagnosticRevision: applied.revision,
     // 冻结"逐条为什么进/没进"，事后只凭台账就能复原现场（条目级审计）。
@@ -1580,6 +1928,7 @@ const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   return await withSessionLock(sessionId, async () => {
     const prepared = await prepareCarrierPlan(
       ctx, sessionId, humanTask, operationId, anchor, anchorMode, guard.guard.tier, guard.guard.runId,
+      guard.guard.dshWorktree,
     )
     if (!prepared.ok) return prepared
     const { preview: _preview, ...wire } = prepared.value
@@ -1590,8 +1939,11 @@ const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
         draftRevision: wire.draftRevision,
         surfaceFingerprint: wire.surfaceFingerprint,
         manifestFingerprint: wire.manifestFingerprint,
+        // Same helper, same value in `startCarrier`: a different checkout
+        // between preview and confirmation must not reuse this token.
         taskFingerprint: carrierTaskFingerprint(
-          typeof call.humanTask === 'string' ? call.humanTask.trim() : '', anchor, anchorMode, guard.guard.tier, guard.guard.runId,
+          typeof call.humanTask === 'string' ? call.humanTask.trim() : '', anchor, anchorMode,
+          guard.guard.tier, guard.guard.runId, guard.guard.dshWorktree,
         ),
         diagnosticRevision: wire.diagnosticRevision,
       }),
@@ -1627,7 +1979,11 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   if (humanTask.trim() === '') return fail(REDLINE_ERROR.emptyTask)
   const guard = await carrierGuardOf(ctx, call, sessionId, operationId)
   if (!guard.ok) return fail(REDLINE_ERROR.badRequest, guard.message)
-  if (carrierTaskFingerprint(humanTask.trim(), anchor, anchorMode, guard.guard.tier, guard.guard.runId) !== expectedTask) {
+  // The SAME helper and the same arguments as the preview: a changed base branch
+  // or checkout name makes the confirmed token stale (`docs/23` §4.4.3).
+  if (carrierTaskFingerprint(
+    humanTask.trim(), anchor, anchorMode, guard.guard.tier, guard.guard.runId, guard.guard.dshWorktree,
+  ) !== expectedTask) {
     return fail(REDLINE_ERROR.draftsChanged)
   }
   const turn = await turnStateOfSession(ctx, sessionId)
@@ -1648,6 +2004,7 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
     } else {
       const prepared = await prepareCarrierPlan(
         ctx, sessionId, humanTask, operationId, anchor, anchorMode, guard.guard.tier, guard.guard.runId,
+        guard.guard.dshWorktree,
       )
       if (!prepared.ok) return prepared
       const freshPreview = prepared.value.preview
@@ -1736,6 +2093,11 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
       ...(input.runtimeAnchor === undefined ? {} : { runtimeAnchor: input.runtimeAnchor }),
       ...(input.guardTier === undefined ? {} : { guardTier: input.guardTier }),
       ...(input.guardRunId === undefined ? {} : { guardRunId: input.guardRunId }),
+      // A frozen dsh checkout is replayed verbatim: `control.start` step 4 is
+      // idempotent, so a retry reuses the ledger's checkout and never creates a
+      // second one (`docs/23` §4.4.3).
+      ...(input.projectCwd === undefined ? {} : { projectCwd: input.projectCwd }),
+      ...(input.dshWorktree === undefined ? {} : { dshWorktree: input.dshWorktree }),
     }
     if (request.cwd === '') return fail(REDLINE_ERROR.internal, 'carrier cwd is missing')
     const control = carrierControl(ctx)
@@ -1905,6 +2267,13 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
   if (executorFallback === null) return null
   const visual = visualOf(call.visual)
   if (visual === null) return null
+  // Which provider owns the checkout (`docs/23` §4.2 item 4). Only the two real
+  // values are forwarded: anything else is a version skew or a hand-written
+  // call, and silently picking one would give the run a layout nobody chose.
+  if (call.worktreeMode !== undefined && call.worktreeMode !== 'dsh' && call.worktreeMode !== 'plugin') return null
+  if (call.worktreeFrom !== undefined && typeof call.worktreeFrom !== 'string') return null
+  const worktreeMode: 'dsh' | 'plugin' | undefined = call.worktreeMode === undefined ? undefined : call.worktreeMode
+  const worktreeFrom = typeof call.worktreeFrom === 'string' ? call.worktreeFrom : undefined
   return {
     goal: draft.goal,
     acceptance: draft.acceptance,
@@ -1922,6 +2291,8 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
     ...(executorFallback === undefined ? {} : { executorFallback }),
     ...(visual === undefined ? {} : { visual }),
     ...(call.worktree === true ? { worktree: true } : {}),
+    ...(worktreeMode === undefined ? {} : { worktreeMode }),
+    ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
   }
 }
 
@@ -2121,7 +2492,14 @@ const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
   // A new run belongs to the plugin, not to the user repository: the explicit
   // harness home is what selects the plugin-data layout (U03 leftover).
   const home = dshHomeOf(ctx)
-  const prepareInput: PrepareRunInput = { ...input, ...(home === null ? {} : { dshHome: home }) }
+  const prepareInput: PrepareRunInput = {
+    ...input,
+    ...(home === null ? {} : { dshHome: home }),
+    // The host's optional capability decides the DEFAULT layout: a pending DSH
+    // checkout only has a ledger in plugin data, so `prepareGuardRun` needs to
+    // know the service exists before it picks `'dsh'` (`docs/23` §4.2 item 4).
+    dshWorktreeAvailable: dshWorktreeServiceOf(ctx) !== undefined,
+  }
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
   // The source session's own model is the witness's last fallback, so it must
@@ -2143,6 +2521,11 @@ const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
       root: prepared.root,
       files: prepared.files,
       ...(prepared.worktreePath === undefined ? {} : { worktreePath: prepared.worktreePath }),
+      // Additive: an older client ignores these, and their absence keeps
+      // "historical plugin worktree" answers exactly as they were.
+      ...(prepared.worktreeMode === undefined ? {} : { worktreeMode: prepared.worktreeMode }),
+      ...(prepared.worktreePending === undefined ? {} : { worktreePending: prepared.worktreePending }),
+      ...(prepared.worktreeBranch === undefined ? {} : { worktreeBranch: prepared.worktreeBranch }),
     })
   } catch (error) {
     return fail(REDLINE_ERROR.badRequest, error instanceof Error ? error.message : 'run creation failed')
