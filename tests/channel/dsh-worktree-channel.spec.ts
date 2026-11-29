@@ -818,6 +818,71 @@ describe('W05 · carrierGuardOf 的三种合法归属（docs/23 §4.4.3，§4 �
     assert.equal(ops.creates.length, 0, 'a foreign checkout must never open a session')
     assert.equal(ops.workingDirectorySets.length, 0, 'and the session is never moved into it')
   })
+
+  // R2 P0-A · 上一轮的用例只钉住**叶子**软链。父目录软链仍然是 100% 的跨仓逃逸：
+  // 旧实现先 `realpath(worktreesRoot)`，软链于是把「根」解析到异仓，随后
+  // `resolvedCandidate === join(resolvedRoot, runId)` 比较的是「异仓内部路径 vs 由它
+  // 自己拼出的路径」——恒真。共享 `plugin-data` 下 `owner = resolvedCandidate` 正好
+  // 命中异仓台账，`sameRealDirectory(recorded, resolvedCandidate)` 也为真，整条归属
+  // 校验被穿透，会话随后被搬进异仓。锚点必须是**源仓自己**的 realpath。
+  test('父目录软链（.guard/worktrees 指向异仓）不能冒充本仓 run', async () => {
+    const ops = await boot()
+    const otherCwd = await realpath(await gitRepo())
+    const runId = 'run-w05-symlink-parent'
+    await preparedRun(ops, otherCwd, runId, { worktree: true, worktreeMode: 'plugin' })
+    assert.ok(existsSync(join(otherCwd, '.guard', 'worktrees', runId)), 'the foreign checkout really exists')
+
+    // 源仓的 `.guard` 是真的，`worktrees` 整体指向异仓那一棵。
+    mkdirSync(join(ops.cwd, '.guard'), { recursive: true })
+    symlinkSync(join(otherCwd, '.guard', 'worktrees'), join(ops.cwd, '.guard', 'worktrees'), 'dir')
+
+    const refused = failure(await ops.call(await planBody(ops, { guardTier: 'supervised', guardRunId: runId })))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest, JSON.stringify(refused))
+    assert.match(refused.message, /run-w05-symlink-parent is missing for this workspace/)
+    assert.equal(ops.creates.length, 0, 'a foreign checkout must never open a session')
+    assert.equal(ops.workingDirectorySets.length, 0, 'and the session is never moved into it')
+  })
+
+  test('`.guard` 本身是软链时同样不能冒充本仓 run', async () => {
+    const ops = await boot()
+    const otherCwd = await realpath(await gitRepo())
+    const runId = 'run-w05-symlink-guard'
+    await preparedRun(ops, otherCwd, runId, { worktree: true, worktreeMode: 'plugin' })
+    assert.ok(existsSync(join(otherCwd, '.guard', 'worktrees', runId)), 'the foreign checkout really exists')
+
+    // 整棵 `.guard` 是异仓的软链：`.guard/worktrees/<runId>` 路径存在，但不是本仓的。
+    symlinkSync(join(otherCwd, '.guard'), join(ops.cwd, '.guard'), 'dir')
+
+    const refused = failure(await ops.call(await planBody(ops, { guardTier: 'supervised', guardRunId: runId })))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest, JSON.stringify(refused))
+    assert.match(refused.message, /run-w05-symlink-guard is missing for this workspace/)
+    assert.equal(ops.creates.length, 0, 'a foreign checkout must never open a session')
+    assert.equal(ops.workingDirectorySets.length, 0, 'and the session is never moved into it')
+  })
+
+  // 同一个洞的第二个入口：`anchor.start` 的 `guardWorktreePath` 直接拿客户端给的
+  // 路径去过归属校验，旧实现同样只比较「realpath(检出) === realpath(期望)」，软链
+  // 父目录把两边一起解析到异仓 → 通过。必须在零会话时拒绝。
+  test('父目录软链下的 guardWorktreePath 仍被拒（零建会话、零搬家）', async () => {
+    const ops = await boot()
+    const otherCwd = await realpath(await gitRepo())
+    const runId = 'run-w05-anchor-parent'
+    await preparedRun(ops, otherCwd, runId, { worktree: true, worktreeMode: 'plugin' })
+    mkdirSync(join(ops.cwd, '.guard'), { recursive: true })
+    symlinkSync(join(otherCwd, '.guard', 'worktrees'), join(ops.cwd, '.guard', 'worktrees'), 'dir')
+
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-w05-anchor-parent',
+      guardTier: 'supervised',
+      guardRunId: runId,
+      // 客户端会对着软链下的这条路径发动；解析后是异仓检出。
+      guardWorktreePath: join(ops.cwd, '.guard', 'worktrees', runId),
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest, JSON.stringify(refused))
+    assert.match(refused.message, /worktree does not belong to this run|worktree is unavailable/)
+    assert.equal(ops.creates.length, 0, 'no session may be opened for a foreign checkout')
+    assert.equal(ops.workingDirectorySets.length, 0, 'and none may be moved into it')
+  })
 })
 
 describe('W05 · 确认 token 与冻结的迁移输入（docs/23 §4.4.3/§4.4.4）', () => {

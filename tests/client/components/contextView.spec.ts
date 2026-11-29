@@ -2242,4 +2242,35 @@ describe('ContextView — supervisor host goal', () => {
     assert.equal(m.container.querySelector('[data-redline-supervisor-host-goal]'), null, 'no warning row for a healthy goal')
     await m.unmount()
   })
+
+  // R2 P1-B · L1 摘要硬塞一个 `hostGoal`（旧宿主会这么答）：卡片**不得**因此渲染
+  // L2 的「继续运行」或宿主目标行，状态芯片仍是 active。点那颗按钮会拿
+  // `runId: 'l1:…'` 发 `guard.continue`，必被 `isSafeRunId` 拒 —— 一个 100% 会失败
+  // 的按钮比没有按钮更糟。两端口径一致：宿主不再附带，客户端再兜一层。
+  test('an L1 card ignores a hostGoal that the host should never have sent', async () => {
+    const calls = { resume: 0 }
+    stubHostGoal(summary({
+      runId: 'l1:anchor02',
+      guardTier: 'side-eval',
+      status: 'active',
+      worktreeBranch: 'guard/h5b-l1-goal',
+      currentTaskId: undefined,
+      tasks: [],
+      done: 0,
+      total: 0,
+      agentLive: true,
+      hostGoal: { phase: 'paused', activation: 'disarmed', roundsStarted: 12, maxGoalRounds: 2000 },
+    }), calls)
+    const m = await mountRich('sv-host-goal-l1')
+    await until(() => m.container.querySelector('[data-redline-supervisor-card]') !== null, 'the L1 card appears')
+    const cardText = text(m.container.querySelector('[data-redline-supervisor-card]') as HTMLElement)
+    assert.ok(cardText.includes(DICT_EN['supervisor.status.active']), 'an L1 rule session stays "running"')
+    assert.ok(!cardText.includes(DICT_EN['supervisor.status.paused']), 'a host goal may not relabel an L1 card')
+    assert.equal(m.container.querySelector('[data-redline-supervisor-resume]'), null, 'L1 has no 继续运行 button')
+    assert.equal(m.container.querySelector('[data-redline-supervisor-host-goal]'), null, 'and no host-goal row')
+    assert.equal(m.container.querySelector('[data-redline-merge-section]'), null, 'L1 still has no merge area')
+    assert.equal(m.container.querySelector('[data-redline-supervisor-rollback]'), null, 'and no rollback')
+    assert.equal(calls.resume, 0)
+    await m.unmount()
+  })
 })

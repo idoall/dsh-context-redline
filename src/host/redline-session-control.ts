@@ -333,6 +333,9 @@ async function sameDirectory(recorded: string | undefined, expected: string): Pr
   }
 }
 
+/** The one wording a host without the directory service gets, on every path. */
+const NO_WORKING_DIRECTORY_SERVICE = 'the host exposes no working-directory service'
+
 /** The one failure shape every pre-message step answers. */
 type CarrierStartFailure = { readonly ok: false; readonly state: 'unknown'; readonly cause: string }
 /** A step that only had to not fail. */
@@ -419,6 +422,49 @@ async function setupPhaseOf(cwd: string, runId: string, home: string | null): Pr
   } catch {
     return null
   }
+}
+
+/**
+ * The three phases a failed setup may relabel — a WHITELIST, never a blacklist.
+ *
+ * A phase the host has not written yet (`undefined`), an `aborted` run and a
+ * `running` / `completed` one all mean the same thing here: this directory move
+ * is not the story of that run, and rewriting it would dirty a ledger that is
+ * either dead or already telling the truth about real work. Only a run that has
+ * not really begun can honestly become `setup-failed`.
+ */
+const SETUP_FAILURE_MARKABLE: ReadonlySet<RunMeta['phase']> = new Set(['creating', 'ready', 'setup-failed'])
+
+interface SetupFailureTarget {
+  /** The phase the ledger reports, or `null` when no ledger could be read at all. */
+  readonly phase: RunMeta['phase'] | null
+  /** The directory the ledger was found through, or `null` when it was not found. */
+  readonly cwd: string | null
+}
+
+/**
+ * Locate a run's ledger for a Step 4b failure, trying the checkout and then the
+ * header project.
+ *
+ * The second attempt is not a convenience: between `worktrees.create` (step 4)
+ * and `finalizeDshWorktreeRun` (step 5) the ledger still belongs to the SOURCE
+ * project (`workspace = source`, `worktreePending: true`), so a lookup inside the
+ * freshly created checkout finds nothing. A crash in exactly that window used to
+ * leave the run silently stuck in "preparing" with no recorded reason.
+ */
+async function setupFailureTargetOf(
+  runId: string,
+  checkout: string,
+  headerCwd: string,
+  home: string | null,
+): Promise<SetupFailureTarget> {
+  const phaseInCheckout = await setupPhaseOf(checkout, runId, home)
+  if (phaseInCheckout !== null) return { phase: phaseInCheckout, cwd: checkout }
+  if (headerCwd !== checkout) {
+    const phaseInHeader = await setupPhaseOf(headerCwd, runId, home)
+    if (phaseInHeader !== null) return { phase: phaseInHeader, cwd: headerCwd }
+  }
+  return { phase: null, cwd: null }
 }
 
 /** One controller owns live handles and per-carrier critical sections. */
@@ -672,28 +718,44 @@ export function createRedlineSessionControl(
         const alreadyThere = typeof current === 'string' && current !== ''
           && await sameDirectory(current, reusable.path)
         if (!alreadyThere) {
+          /**
+           * Record the failure on a ledger that may still be relabelled, and report
+           * where that ledger was found (so the caller can say when it was not).
+           */
+          const recordFailedSetup = async (message: string): Promise<SetupFailureTarget> => {
+            if (guardRunId === undefined) return { phase: null, cwd: null }
+            const target = await setupFailureTargetOf(guardRunId, reusable.path, headerCwd, home)
+            if (target.cwd !== null && target.phase !== null && SETUP_FAILURE_MARKABLE.has(target.phase)) {
+              await markSetupFailedOf(target.cwd, guardRunId, 'worktree', message, home).catch(() => undefined)
+            }
+            return target
+          }
           if (typeof ctx.workingDirectory?.set !== 'function') {
+            // The move cannot even be attempted — still a failed setup, and the
+            // human must be able to see why instead of reading "preparing" forever.
+            await recordFailedSetup(NO_WORKING_DIRECTORY_SERVICE)
             return {
               ok: false,
               state: 'unknown',
-              cause: 'working-directory-failed:the host exposes no working-directory service',
+              cause: `working-directory-failed:${NO_WORKING_DIRECTORY_SERVICE}`,
             }
           }
           try {
             await ctx.workingDirectory.set(agent, reusable.path)
           } catch (error) {
             const message = failureCause(error)
-            if (guardRunId !== undefined) {
-              // A run that has NOT started working yet is a failed setup the human
-              // must be able to see. A `running`/`completed` one is NOT: rewriting
-              // its phase would dirty a live run over a directory move that failed
-              // on a retry, and the ledger would then lie about work already done.
-              const phase = await setupPhaseOf(reusable.path, guardRunId, home)
-              if (phase !== 'running' && phase !== 'completed') {
-                await markSetupFailedOf(reusable.path, guardRunId, 'worktree', message, home).catch(() => undefined)
-              }
-            }
-            return { ok: false, state: 'unknown', cause: `working-directory-failed:${message}` }
+            // A run that has NOT started working yet is a failed setup the human
+            // must be able to see (`SETUP_FAILURE_MARKABLE`). A `running` one is
+            // NOT: rewriting its phase would dirty a live run over a directory
+            // move that failed on a retry, and the ledger would then lie about
+            // work already done.
+            const target = await recordFailedSetup(message)
+            // "We could not even find the ledger" is a diagnosis, not a silent
+            // success: keep it observable in the cause the caller reports.
+            const note = guardRunId !== undefined && target.cwd === null
+              ? `; ledger not located at ${reusable.path}`
+              : ''
+            return { ok: false, state: 'unknown', cause: `working-directory-failed:${message}${note}` }
           }
         }
       }

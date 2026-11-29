@@ -141,6 +141,8 @@ interface RigKnobs {
    * really somewhere.
    */
   readonly currentWorkingDirectory?: string
+  /** `true` removes `workingDirectory.set`, as a host without the service would. */
+  readonly dropWorkingDirectorySet?: boolean
 }
 
 interface Rig {
@@ -323,16 +325,25 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
     },
     workingDirectory: {
       get(_session: unknown): unknown { return currentWorkingDirectory },
-      async set(_agent: unknown, path: string) {
-        calls.push('wdset')
-        if (knobs.workingDirectorySetError !== undefined) throw new Error(knobs.workingDirectorySetError)
-        workingDirectorySets.push({ agent: _agent, path })
-      },
+      ...(knobs.dropWorkingDirectorySet === true
+        ? {}
+        : {
+          async set(_agent: unknown, path: string) {
+            calls.push('wdset')
+            if (knobs.workingDirectorySetError !== undefined) throw new Error(knobs.workingDirectorySetError)
+            workingDirectorySets.push({ agent: _agent, path })
+          },
+        }),
     },
     get(name: string): unknown {
       if (name === 'worktrees') return knobs.serviceAvailable === false ? undefined : worktrees
       if (name === 'permissionPresets') return knobs.presetAvailable === false ? undefined : presets
       if (name === 'goals') return goals
+      // The production host resolves `sessionQuery` through the registry, and the
+      // idempotency probe reads the session's `plugin:worktree/created` records
+      // through it. Answering `undefined` here made that whole reuse path
+      // unreachable from this rig (`hideSessionRecords()` would have been moot).
+      if (name === 'sessionQuery') return ctx.sessionQuery
       if (name === 'dshHomePath') {
         return knobs.homeService === false ? undefined : (...segments: string[]) => join(home, ...segments)
       }
@@ -702,6 +713,117 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     const after = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
     assert.equal(after.phase, 'running')
     assert.equal(after.setup.failedStep, undefined)
+  })
+
+  // R2 P2-B · Step 4b 的 `setupPhaseOf` 用黑名单判定，于是 `phase: undefined`
+  // （手工/半写台账）和 `aborted` 都会被写成 `setup-failed` —— 一次目录搬迁失败
+  // 就能改写一个已中止的 run 的人生。判据必须是**白名单**：只有
+  // creating / ready / setup-failed 这三个可开工的阶段才允许被改成失败。
+  test('W04-4g 台账 phase 为 undefined / aborted 时绝不写 setup-failed', async () => {
+    for (const phase of [undefined, 'aborted'] as const) {
+      const rig = await makeRig({ workingDirectorySetError: 'the host refused the move' })
+      const first = await rig.start(dshRequest(rig))
+      if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+      const metaPath = join(rig.ledger.root, 'run.json')
+      const raw = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+      const patched: Record<string, unknown> = { ...raw }
+      if (phase === undefined) Reflect.deleteProperty(patched, 'phase')
+      else patched.phase = phase
+      await writeFile(metaPath, JSON.stringify(patched), 'utf8')
+
+      const second = await rig.start(dshRequest(rig))
+      assert.equal(second.ok, false)
+      assert.deepEqual(rig.failureCalls, [], `phase ${String(phase)} must never be relabelled`)
+      const after = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+      assert.equal(after.phase, phase, 'the ledger keeps the phase it had')
+      assert.equal(after.setup.failedStep, undefined, 'and no failed step is invented')
+    }
+  })
+
+  // …and the whitelist must still WRITE for a run that has not really begun:
+  // `creating` is the phase a host-created checkout leaves behind.
+  test('W04-4h phase 为 creating 时仍落 setup-failed(worktree)', async () => {
+    const rig = await makeRig({ workingDirectorySetError: 'the host refused the move' })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    const metaPath = join(rig.ledger.root, 'run.json')
+    const raw = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+    await writeFile(metaPath, JSON.stringify({ ...raw, phase: 'creating' }), 'utf8')
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    assert.equal(rig.failureCalls[0]?.cwd, rig.createdPath, 'the ledger lives in the checkout')
+    const after = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+    assert.equal(after.phase, 'setup-failed')
+    assert.equal(after.setup.failedStep, 'worktree')
+  })
+
+  // R2 P2-B · Step 4 与 Step 5 之间的崩溃窗口：宿主真的建出了检出（会话日志里有
+  // `plugin:worktree.created`），但 `finalizeDshWorktreeRun` 一次都没跑，于是台账
+  // 仍属于**源项目**（`workspace = 源仓`、`worktreePending: true`），在检出里
+  // `locateRunRoot` 什么也找不到。搬迁失败仍然必须落 setup-failed(worktree)，写
+  // 到能定位它的 header 目录上 —— 否则这个 run 永远停在「准备中」而没人知道为什么。
+  test('W04-4i 台账只能在 headerCwd 定位时，Step 4b 失败仍写 setup-failed(worktree)', async () => {
+    // `stubFinalize` is exactly the crash: the checkout exists in the session log,
+    // the ledger was never moved into it.
+    const rig = await makeRig({
+      workingDirectorySetError: 'the host refused the move',
+      stubFinalize: true,
+    })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    // The ledger still says "pending and owned by the source project".
+    assert.equal((await rig.meta())?.worktreePending, true)
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false, 'a refused move must not report success')
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    assert.equal(rig.failureCalls[0]?.cwd, rig.sourceCwd, 'the write is located through the header project')
+    assert.equal((await rig.meta())?.phase, 'setup-failed')
+    assert.equal((await rig.meta())?.setup.failedStep, 'worktree')
+  })
+
+  // …and when NEITHER directory can locate the ledger, nothing is written but the
+  // cause still says so: "we could not find the ledger" is a diagnosis, not a
+  // silent success.
+  test('W04-4j 两处都定位不到台账时不写，但 cause 里写明未定位', async () => {
+    const rig = await makeRig({
+      workingDirectorySetError: 'the host refused the move',
+      stubFinalize: true,
+      homeService: false,
+    })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    if (second.ok) return
+    assert.match(second.cause, /^working-directory-failed:/)
+    assert.match(second.cause, /ledger not located at /)
+    assert.deepEqual(rig.failureCalls, [], 'no phase is invented when the ledger cannot be found')
+  })
+
+  // R2 P2-B · `typeof ctx.workingDirectory?.set !== 'function'` 的早退分支同样
+  // 是一次「开工失败」：它以前既不写台账也照样返回，run 就永远停在「准备中」。
+  // 白名单规则同样适用 —— 并且要用 headerCwd 定位（检出里通常还没有台账）。
+  test('W04-4k 宿主没有 workingDirectory.set 时也落 setup-failed(worktree)', async () => {
+    const rig = await makeRig({
+      dropWorkingDirectorySet: true,
+      stubFinalize: true,
+    })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    if (second.ok) return
+    assert.equal(second.cause, 'working-directory-failed:the host exposes no working-directory service')
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    assert.equal(rig.failureCalls[0]?.cwd, rig.sourceCwd)
+    const meta = await rig.meta()
+    assert.equal(meta?.phase, 'setup-failed')
+    assert.match(String(meta?.setup.errorMessage), /working-directory service/)
   })
 
   test('W04-5 无 dshWorktree：零行为变化（零 create、一次 set、setup 内 attach、preset 在末尾）', async () => {

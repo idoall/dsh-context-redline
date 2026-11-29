@@ -227,6 +227,14 @@ function writeClipboard(text: string, done: (ok: boolean) => void): void {
   }
 }
 
+/**
+ * The one reason a rejected transport reports. It is a fixed token, never the raw
+ * `Error.message`: the card renders it inside the localized
+ * `merge.previewFailed` / `merge.failed` templates, so an unlocalized transport
+ * string would be the only English sentence in a Chinese UI.
+ */
+const TRANSPORT_ERROR = 'transport error'
+
 export type WorktreeMergeSummary = Pick<
   SupervisorStatusSummary,
   'runId' | 'status' | 'guardTier' | 'worktreeBranch' | 'worktreeMode' | 'worktreeMissing' | 'merged' | 'mergeTargets'
@@ -267,13 +275,19 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   const dialogOpen = openBranch !== null && preview !== null
 
   const closeDialog = useCallback((): void => {
+    // `busy` is part of the close contract everywhere else (backdrop, ×, cancel):
+    // Escape must not be the one way around it. The early return lives HERE, not
+    // in `useEscapeClose(dialogOpen && !busy, …)`: deactivating the hook mid-merge
+    // would run its cleanup and yank focus back to whatever was focused before the
+    // dialog opened, while the dialog is still on screen.
+    if (busy) return
     setOpenBranch(null)
     setSnapshot(null)
     setApplyError(null)
     setBusy(false)
     // 取消 = 什么都不发生：连上一轮复制的临时文本也不留在界面上。
     setCopied(null)
-  }, [])
+  }, [busy])
   useEscapeClose(dialogOpen, closeDialog)
 
   // 换会话或换 run = 换一张卡，也是一代新的请求。
@@ -296,6 +310,10 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     setSectionError(null)
     setSectionNote(null)
     setCopied(null)
+    // Unmount (and every re-run of this effect) invalidates what is in flight:
+    // without this bump, an answer that arrives after the card is gone still
+    // writes the clipboard and calls `setState` on a dead tree.
+    return () => { requestGenRef.current += 1 }
   }, [sessionId, summary.runId])
 
   if (!mergeSectionOf(summary)) return null
@@ -312,10 +330,16 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
    */
   const copyOnlyTarget = targets.length > 1 ? targets[0] : undefined
 
-  const copyCommand = (command: string): void => {
+  /**
+   * 写剪贴板。`gen` 是发起那一代的号：`writeText` 是异步的，回包时这张卡可能已经
+   * 换到另一个会话（或已经卸载），此时 A 的命令、A 的降级提示、A 的「已复制」都必须
+   * 原样丢弃 —— 否则 B 的卡上会出现一份不属于它的 `git merge` 文本。
+   */
+  const copyCommand = (command: string, gen: number): void => {
     const text = command.trim()
     if (text === '') return
     writeClipboard(text, (ok) => {
+      if (requestGenRef.current !== gen) return
       setCopied({ command: text, ok })
       if (!ok) setSectionNote(t('merge.copyFallback'))
     })
@@ -349,7 +373,13 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
         setSectionNote(t(mergeStatusOf(value.reasonCode).key))
         return
       }
-      copyCommand(value.commandPreview)
+      copyCommand(value.commandPreview, gen)
+    }).catch(() => {
+      // A rejected transport is NOT `{ok:false}`: without this branch the card
+      // stayed on "previewing" forever with no explanation.
+      if (requestGenRef.current !== gen) return
+      setPreviewing(false)
+      setSectionError(t('merge.previewFailed', { reason: TRANSPORT_ERROR }))
     })
   }
 
@@ -378,6 +408,11 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
         return
       }
       setSnapshot(answer.value)
+    }).catch(() => {
+      if (requestGenRef.current !== gen) return
+      setPreviewing(false)
+      setOpenBranch(null)
+      setSectionError(t('merge.previewFailed', { reason: TRANSPORT_ERROR }))
     })
   }
 
@@ -413,6 +448,10 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
       setApplyError(null)
       // 状态只来自宿主的刷新，本地不伪造 `merged`（`docs/23` §4.6-2 第 3 条）。
       props.onRefresh?.()
+    }).catch(() => {
+      if (requestGenRef.current !== gen) return
+      setBusy(false)
+      setApplyError(TRANSPORT_ERROR)
     })
   }
 
@@ -548,7 +587,7 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
           className: 'redline-confirm-btn redline-confirm-btn-cancel',
           'data-testid': 'merge-copy-command',
           disabled: preview.commandPreview.trim() === '',
-          onClick: () => { copyCommand(preview.commandPreview) },
+          onClick: () => { copyCommand(preview.commandPreview, requestGenRef.current) },
         }, t(copied !== null && copied.ok ? 'merge.copied' : 'merge.copy'))),
       copied !== null && !copied.ok && copied.command !== ''
         ? h('textarea', {
@@ -903,11 +942,19 @@ export function makeContextView(
       && (supervisor.blockedReason !== undefined
         || supervisor.status === 'blocked'
         || supervisor.tasks.some(task => task.status === 'BLOCKED'))
+    // An L1 rule session (`side-eval`, `runId: 'l1:…'`) owns no run a host goal
+    // could drive. The host no longer attaches one, but the card must not trust
+    // that: a stale host (or a cached reply) would otherwise render the L2
+    // "继续运行" button, which posts `guard.continue` with `runId: 'l1:…'` — a
+    // call `isSafeRunId` is guaranteed to reject. Two independent guards, and
+    // this is the second one.
+    const l1Card = supervisor !== null
+      && (supervisor.guardTier === 'side-eval' || supervisor.runId.startsWith('l1:'))
     // The ledger and the host goal disagree when the driver stopped without a
     // supervisor block: a round-limit stop or the session-start disarm leaves
     // `tasks.json` saying `active` while nothing will run another turn. That is
     // a real state the card must show, and 继续 is how a human repairs it.
-    const hostGoal = supervisor?.hostGoal
+    const hostGoal = l1Card ? undefined : supervisor?.hostGoal
     const hostStopped = supervisor !== null && supervisor.status === 'active'
       && hostGoal !== undefined
       && (hostGoal.phase !== 'active' || hostGoal.activation !== 'armed')
@@ -1138,7 +1185,10 @@ export function makeContextView(
           ...(supervisor.suggestedAction === undefined ? {} : { suggestedAction: supervisor.suggestedAction }),
           ...(supervisor.suggestedActionId === undefined ? {} : { suggestedActionId: supervisor.suggestedActionId }),
           t,
-          disabled: supervisorBusy || supervisor.agentLive === false,
+          // L1 has no block-level action of its own: every id this row can
+          // dispatch (`guard.continue` / `guard.switch` / `guard.rollback`)
+          // addresses a real run id, and `l1:` is not one.
+          disabled: supervisorBusy || supervisor.agentLive === false || l1Card,
           onAct: actOnSupervisorBlock,
         }),
         currentTask === undefined ? null : h('div', { className: 'redline-guard-task' },

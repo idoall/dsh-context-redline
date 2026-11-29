@@ -623,10 +623,24 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
         const head = headResult.stdout.trim()
         if (statusResult.code !== 0 || residue !== ''
           || headResult.code !== 0 || head !== next.targetHeadSha) {
+          // Both diagnoses, not just the verdict: which command answered and what
+          // it said. `status exit 128` plus `fatal: unable to read index` is what
+          // tells the human which index is broken; a bare "could not be restored
+          // clean" leaves them with a checkout they cannot reason about.
+          const statusReason = statusResult.stderr.trim() === ''
+            ? ''
+            : ` (${statusResult.stderr.trim()})`
+          const headReason = headResult.stderr.trim() === ''
+            ? ''
+            : ` (${headResult.stderr.trim()})`
           return {
             ok: false,
             reasonCode: 'conflict',
-            message: `git merge failed and the checkout could not be restored clean (abort exit ${aborted.code}, HEAD ${head}): ${residue === '' ? failureText(merged) : residue}`,
+            message: 'git merge failed and the checkout could not be restored clean: '
+              + `git status exit ${statusResult.code}${statusReason}; `
+              + `HEAD exit ${headResult.code}${headReason}; `
+              + `residue ${residue === '' ? '(clean)' : residue}; `
+              + `abort exit ${aborted.code}; merge: ${failureText(merged)}`,
             conflictFiles: next.conflictFiles,
           }
         }

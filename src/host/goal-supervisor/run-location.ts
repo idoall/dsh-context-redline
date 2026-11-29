@@ -16,7 +16,7 @@
  */
 
 import type { Dirent } from 'node:fs'
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
@@ -213,11 +213,63 @@ function candidateRoot(mode: StorageMode, input: RunLocationInput): string | nul
   return legacyRunRoot(input.cwd, input.runId)
 }
 
-/** True when the ledger may belong to `workspace` (legacy ledgers never recorded one). */
-function ownedBy(meta: RunMeta, workspace: string | undefined): boolean {
+/**
+ * How many resolved spellings one process remembers.
+ *
+ * `scanRuns` walks every run of a shared plugin-data directory on every card
+ * refresh, so an unbounded cache would grow with the number of projects the
+ * human ever opened. Overflow clears the whole map rather than evicting one
+ * entry: a wrong-but-cheap cache is worse than a cold one, and clearing is the
+ * only policy that cannot leave a stale answer behind.
+ */
+const REALPATH_CACHE_LIMIT = 512
+
+/**
+ * Resolved spelling of one path, memoized per process.
+ *
+ * `null` (unresolvable) is deliberately NOT cached: a directory can appear
+ * later, and caching a failure would hide a real ledger for the rest of the
+ * process. The cost is one `fs.realpath` per missing path per call, which is
+ * the same order as the `readFile` that already failed.
+ */
+const realpathCache = new Map<string, string>()
+
+async function cachedRealpath(path: string): Promise<string | null> {
+  const hit = realpathCache.get(path)
+  if (hit !== undefined) return hit
+  let resolved: string
+  try {
+    resolved = await realpath(path)
+  } catch {
+    return null
+  }
+  if (realpathCache.size >= REALPATH_CACHE_LIMIT) realpathCache.clear()
+  realpathCache.set(path, resolved)
+  return resolved
+}
+
+/**
+ * True when the ledger may belong to `workspace` (legacy ledgers never recorded one).
+ *
+ * The recorded spelling and the caller's spelling are frequently two names for
+ * one directory: macOS answers `/var/...` from `mkdtemp` and `/private/var/...`
+ * from `git`, and a user can reach the same repository through a symlink. A
+ * literal `===` therefore split one workspace in two — which read as "this run
+ * belongs to somebody else" for the project that actually owns it. The literal
+ * comparison stays first (it is the common case and costs nothing); only a
+ * mismatch pays for two `realpath` calls, and an unresolvable side answers
+ * `false` — an ownership claim needs positive proof, never a guess.
+ */
+async function ownedBy(meta: RunMeta, workspace: string | undefined): Promise<boolean> {
   if (workspace === undefined) return true
   const recorded = meta.workspace
-  return typeof recorded !== 'string' || recorded === '' || recorded === workspace
+  if (typeof recorded !== 'string' || recorded === '') return true
+  if (recorded === workspace) return true
+  const left = await cachedRealpath(recorded)
+  if (left === null) return false
+  const right = await cachedRealpath(workspace)
+  if (right === null) return false
+  return left === right
 }
 
 /** One run's `run.json`, or `null` when it is missing or unusable. Never throws. */
@@ -243,7 +295,7 @@ export async function locateRunRoot(input: RunLocationInput): Promise<RunLocatio
     const root = candidateRoot(mode, input)
     if (root === null) continue
     const meta = await readRunMetaAt(root)
-    if (meta !== null && ownedBy(meta, input.workspace)) return { mode, root }
+    if (meta !== null && await ownedBy(meta, input.workspace)) return { mode, root }
   }
   return null
 }
@@ -282,7 +334,7 @@ export async function scanRuns(input: {
       const key = `${mode}\u0000${root}`
       if (seen.has(key)) continue
       const meta = await readRunMetaAt(root)
-      if (meta === null || !ownedBy(meta, input.workspace)) continue
+      if (meta === null || !await ownedBy(meta, input.workspace)) continue
       seen.add(key)
       found.push({ runId: entry.name, mode, root, meta })
     }

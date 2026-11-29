@@ -163,7 +163,10 @@ async function boot(): Promise<Ops> {
   // !== agent` → GOAL_AGENT_NOT_LIVE), so every fake call asserts that too: a
   // shallow copy would pass a looser fake and fail on a real host.
   const assertLive = (passed: unknown): void => {
-    if (passed !== agent) {
+    // `addAgent` registers real extra sessions; a BY-REFERENCE comparison is the
+    // contract (a shallow copy must fail), so the extra agents are compared the
+    // same way instead of being compared by id.
+    if (passed !== agent && ![...extraAgents.values()].some(extra => extra === passed)) {
       throw Object.assign(new Error('agent is not live in this registry'), { code: 'GOAL_AGENT_NOT_LIVE' })
     }
   }
@@ -452,6 +455,39 @@ describe('a supervisor worktree run', () => {
       assert.equal('mergeTargets' in summary, false)
       assert.equal('merged' in summary, false)
       assert.equal('worktreeMode' in summary, false)
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  // R2 P1-B · L1 摘要带上 `hostGoal` 会把 L2 的「继续运行」塞给一条 L1 规则会话：
+  // 宿主在 L1 会话里用过 `/goal` 之后（暂停/上限/完成），`hostStopped` 为真，卡片
+  // 于是渲染 `data-redline-supervisor-resume` + `hostGoalRow`，状态芯片被改成
+  // `paused`；点它会对 `runId: 'l1:…'` 发 `guard.continue`，必被 `isSafeRunId` 拒。
+  // L1 的摘要根本不该带宿主目标：它没有可以「继续」的运行。
+  test('an L1 summary never carries the host goal of the surrounding session', async () => {
+    const ops = await boot()
+    try {
+      const sessionId = 'session-anchor-h5b-l1-goal'
+      ops.addAgent(sessionId)
+      const store = createRedlineAnchorStore({ get: (name: string) => (name === 'dshHomePath' ? (...segments: string[]) => join(ops.home, ...segments) : undefined) })
+      await store.write(buildAnchorRecord({
+        sessionId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: ops.cwd,
+        worktreeBranch: 'guard/h5b-l1-goal',
+        now: 1_700_000_000_000,
+      }))
+      // The human used `/goal` in this L1 conversation and it is now paused: the
+      // host would report exactly this shape for an L2 run.
+      ops.setGoalView({ phase: 'paused', activation: 'disarmed', roundsStarted: 12, maxGoalRounds: 2000 })
+
+      const summary = value(await ops.call({ op: 'guard.supervisor', sessionId }))
+      assert.equal(summary.guardTier, 'side-eval')
+      assert.equal(summary.status, 'active', 'an L1 rule session is running, not paused by a host goal')
+      assert.equal(Object.hasOwn(summary, 'hostGoal'), false, 'L1 has no L2 host goal to report')
     } finally {
       ops.cleanup()
     }

@@ -24,7 +24,7 @@ import type {
   GuardPrepareInput, GuardPreflightInput, MergeAppliedSnapshot, MergePreviewSnapshot, MergePreviewValue,
   RepoFacts,
 } from '../../src/client/redlineChannel'
-import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
+import { keydown, makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 const kit = makeKit()
 const Card = makeChildCard(kit)
@@ -974,6 +974,166 @@ describe('W11 · 在途合并请求不跨会话（P1-2 代次）', () => {
     assert.ok(dialog !== null, 'B 的预览没有被 A 的回包打断')
     assert.equal(confirmButton(m.container)?.disabled, false, 'B 的确认按钮可用')
     assert.ok(byTestId(m.container, 'merge-applied-badge') === null)
+    await m.unmount()
+  })
+})
+
+// M6-5 · R2 P1-A / P2-D 的回归：`copyCommand` 的异步剪贴板回调没有代次守卫，
+// `.then()` 没有 `.catch()`，`Escape` 在 `busy` 时仍能关窗并解锁。
+//
+// 三个都是同一类错误的三种外观：一条**已经不属于这张卡**的回答仍然改了状态。
+//   · 剪贴板回包比会话切换晚一步 → A 的 `git merge` 命令长到 B 的卡片上；
+//   · 组件已经卸载、请求还在途 → 仍然写剪贴板（人已看不见回执）；
+//   · transport 直接 reject（不是 `{ok:false}`）→ `previewing`/`busy` 永远卡住；
+//   · `applyMerge` 在途时按 Escape → 弹窗关掉、`busy` 复位，同一次合并的
+//     回包随后到达，`setBusy(false)` 已无可信归属。
+describe('W11 · 仅复制命令/在途请求的代次与异常（R2 P1-A/P2-D）', () => {
+  interface ClipboardControl {
+    readonly writes: string[]
+    readonly pending: Deferred<void>[]
+    restore(): void
+  }
+
+  /** A clipboard whose every `writeText` is held until the test settles it. */
+  function controlledClipboard(): ClipboardControl {
+    const writes: string[] = []
+    const pending: Deferred<void>[] = []
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText(value: string): Promise<void> {
+          writes.push(value)
+          const gate = deferred<void>()
+          pending.push(gate)
+          return gate.promise
+        },
+      },
+    })
+    return { writes, pending, restore() { Reflect.deleteProperty(window.navigator, 'clipboard') } }
+  }
+
+  test('⑳ A 的剪贴板回包不许落到 B 的卡上（成功与失败两条分支）', async () => {
+    const clip = controlledClipboard()
+    try {
+      const stubs = mergeHarness()
+      const m = await mountMergeArea(summaryOf(), stubs)
+      const copy = byTestId<HTMLButtonElement>(m.container, 'merge-copy-command-only')
+      assert.ok(copy !== null)
+      await click(copy, 30)
+      assert.equal(clip.pending.length, 1, 'A 真的把命令交给了剪贴板')
+
+      // The human switches conversations while the write is still in flight.
+      await m.update(mergeAreaElement('session-other', summaryOf(), stubs))
+      await settle(20)
+
+      // Reject branch: "clipboard unavailable" must not become B's fallback text.
+      await act(async () => { clip.pending[0]?.reject(new Error('clipboard denied')) })
+      await settle(30)
+      assert.ok(byTestId(m.container, 'merge-section-note') === null, 'A 的降级提示不许长到 B 的卡上')
+      assert.ok(byTestId(m.container, 'merge-command-selectable') === null, 'A 的命令不许渲染成 B 的可选中文本')
+      assert.ok(byTestId(m.container, 'merge-copied') === null)
+
+      // Resolve branch on a fresh mount: no "copied" receipt for B either.
+      const ok = mergeHarness()
+      const m2 = await mountMergeArea(summaryOf(), ok)
+      await click(byTestId<HTMLButtonElement>(m2.container, 'merge-copy-command-only'), 30)
+      assert.equal(clip.pending.length, 2, 'second mount really reached the clipboard')
+      await m2.update(mergeAreaElement('session-other', summaryOf(), ok))
+      await settle(20)
+      await act(async () => { clip.pending[1]?.resolve() })
+      await settle(30)
+      assert.ok(byTestId(m2.container, 'merge-copied') === null, 'A 的「已复制」不许长到 B 的卡上')
+      assert.ok(byTestId(m2.container, 'merge-command-selectable') === null)
+      await m.unmount()
+      await m2.unmount()
+    } finally {
+      clip.restore()
+    }
+  })
+
+  test('㉑ 卸载后到达的预览不许再写剪贴板（在途请求随组件作废）', async () => {
+    const clip = controlledClipboard()
+    try {
+      const pending = deferred<unknown>()
+      const stubs = mergeHarness({ preview: () => pending.promise as never })
+      const m = await mountMergeArea(summaryOf(), stubs)
+      await click(byTestId<HTMLButtonElement>(m.container, 'merge-copy-command-only'), 30)
+      assert.equal(clip.writes.length, 0, '预览还没回包，剪贴板一次都没被写')
+
+      await m.unmount()
+      await act(async () => {
+        pending.resolve({
+          ok: true as const,
+          value: previewSnapshot('session-merge', {
+            commandPreview: 'git -C "/repo/dev" merge --no-ff guard/run-merge',
+          }),
+        })
+      })
+      await settle(30)
+      assert.deepEqual(clip.writes, [], '组件已经卸载：这条回答连剪贴板都不许碰')
+    } finally {
+      clip.restore()
+    }
+  })
+
+  test('㉒ transport 直接 reject 时复位 previewing/busy 并给出可读错误（不卡死）', async () => {
+    const previewStubs = mergeHarness({ preview: () => Promise.reject(new Error('socket closed')) })
+    const m = await mountMergeArea(summaryOf(), previewStubs)
+    await click(targetButton(m.container, 'dev'), 30)
+    assert.equal(byTestId(m.container, 'merge-previewing'), null, 'in-flight notice is cleared, not stuck')
+    const error = byTestId(m.container, 'merge-section-error')
+    assert.ok(error !== null, 'a rejected transport is reported, never swallowed')
+    assert.ok(text(error).includes(DICT_EN['merge.previewFailed'].replace('{reason}', 'transport error')), text(error))
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null, 'no dialog without a preview')
+    assert.equal(
+      (targetButton(m.container, 'dev') as HTMLButtonElement | null)?.disabled,
+      false,
+      'the target button is usable again',
+    )
+    await m.unmount()
+
+    // The same contract for the write path: a rejected apply must unlock.
+    const applyStubs = mergeHarness({ apply: () => Promise.reject(new Error('socket closed')) })
+    const m2 = await mountMergeArea(summaryOf(), applyStubs)
+    await click(targetButton(m2.container, 'dev'), 30)
+    await click(confirmButton(m2.container), 30)
+    const dialog = byTestId(m2.container, 'merge-confirm-dialog')
+    assert.ok(dialog !== null, 'the dialog stays open for a retry')
+    const applyError = byTestId(m2.container, 'merge-apply-error')
+    assert.ok(applyError !== null, 'the failed write is reported')
+    assert.equal(confirmButton(m2.container)?.disabled, false, 'the confirm button is not locked forever')
+    await m2.unmount()
+  })
+
+  test('㉓ applyMerge 在途时 Escape 不关窗、不解锁；回包后正常关闭', async () => {
+    const pending = deferred<unknown>()
+    const stubs = mergeHarness({ apply: () => pending.promise as never })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 30)
+    await click(confirmButton(m.container), 30)
+    assert.equal(stubs.applies.length, 1, 'the merge really is in flight')
+    assert.equal(confirmButton(m.container)?.disabled, true, 'busy locks the confirm button')
+
+    await keydown('Escape')
+    await settle(30)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'Escape must not close a busy dialog')
+    assert.equal(confirmButton(m.container)?.disabled, true, 'and must not unlock it either')
+
+    await act(async () => {
+      pending.resolve({
+        ok: true as const,
+        value: {
+          sessionId: 'session-merge',
+          applied: {
+            mergeSha: 'abc1234def5678', sourceBranch: 'guard/run-merge', targetBranch: 'dev',
+            preview: previewOf(),
+          },
+        },
+      })
+    })
+    await settle(30)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null, 'a successful merge closes the dialog')
+    assert.ok(byTestId(m.container, 'merge-applied-badge') !== null, 'and the receipt is shown')
     await m.unmount()
   })
 })

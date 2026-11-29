@@ -616,6 +616,13 @@ describe('goal-supervisor merge checked-out target (docs/23 §M4-3 branch A)', (
     if (applied.ok) return
     assert.equal(applied.reasonCode, 'conflict')
     assert.match(applied.message, /could not be restored clean/)
+    // R2 P2-C · The sentence has to carry the two REAL diagnoses, not just the
+    // verdict: `status exit 128` says which command failed, and the stderr text
+    // says why (`unable to read index`). Without them the human only learns that
+    // something is wrong with a checkout they cannot inspect from the card.
+    assert.match(applied.message, /unable to read index/)
+    assert.match(applied.message, /status exit 128/)
+    assert.deepEqual(applied.conflictFiles, preview.conflictFiles, 'the conflict list is still reported')
   })
 
   // M7 · 审计写入必须是「读最新快照再改」，不是拿合并前的旧快照整表覆盖：

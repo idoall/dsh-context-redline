@@ -581,6 +581,10 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.equal(check.fix, '重新生成 runId')
   })
 
+  // R2 P2-A · 这条用例原来用 `worktreeMode: 'dsh'`（`worktreePending: true`），于是
+  // 它在**模式**判据上就已经被否掉，根本没有走到 `workspace` 归属判据 —— 一条
+  // 通过了但没测到目标的断言。改成 plugin 检出（`worktreePending` 不存在、检出真的
+  // 存在）后，唯一还能把它判红的就是「这个台账不属于本仓」。
   test('⑤ 另一个仓库在同一 dshHome 的同名 run 不能为这个仓库的分支背书', async () => {
     const ops = await boot({ worktrees: true })
     const otherCwd = await gitRepo(tempRoot('w09-foreign-'))
@@ -591,17 +595,62 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
       discipline: '不碰本仓',
       tasks: 'T1 | 落盘 | 文件存在 | src/**',
       worktree: true,
-      worktreeMode: 'dsh',
-      worktreeFrom: 'dev',
-      dshHome: ops.home,
+      worktreeMode: 'plugin',
       runId,
+      dshHome: ops.home,
     })
+    // The foreign ledger really exists and really names its own checkout.
+    assert.ok(existsSync(join(otherCwd, '.guard', 'worktrees', runId)), 'the foreign checkout really exists')
     await git(ops.cwd, 'branch', `guard/${runId}`)
 
     const check = await worktreeCheckOf(ops, runId)
     assert.equal(check.level, 'red', JSON.stringify(check))
     assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
   })
+
+  // R2 P2-A · 「Step 5 已 finalize、Step 6 落 setup-failed」的 run：`run.json.workspace`
+  // 已经指着宿主建的检出，只有 `sourceWorkspace` 还写着源项目。归属判据必须跟
+  // `probeGuardRunRoot` 1b 同源（`sourceWorkspace`），否则源仓发起 preflight 时把
+  // 自己 run 的分支答成「已被别的运行占用」，人就被自己挡住了。
+  //
+  // 这条同时是 `/var` 与 `/private/var` 的拼写混用回归：台账按 realpath 拼写记下
+  // `sourceWorkspace`，而 header 仍是 `mkdtemp` 的 `/var` 拼写。
+  test('⑤b 已 finalize 的本 run 分支：源仓 preflight 判绿（含 /var 与 realpath 拼写混用）',
+    async () => {
+      const ops = await boot({ worktrees: true })
+      const spelled = await realpath(ops.cwd)
+      const runId = '20261129-finalized-own'
+      await prepareGuardRun(spelled, {
+        goal: '把分支占用判据修正',
+        acceptance: '所有任务 DONE',
+        discipline: '只改判据',
+        tasks: 'T1 | 落盘 | 文件存在 | src/**',
+        worktree: true,
+        worktreeMode: 'dsh',
+        worktreeFrom: 'dev',
+        dshHome: ops.home,
+        runId,
+      })
+      const runCwd = join(ops.root, 'wt-finalized')
+      await git(ops.cwd, 'worktree', 'add', '-q', '-b', `guard/${runId}`, runCwd, 'dev')
+      const baseCommit = await git(ops.cwd, 'rev-parse', 'dev')
+      await finalizeDshWorktreeRun({
+        home: ops.home,
+        runId,
+        created: { path: runCwd, branch: `guard/${runId}`, baseCommit, repositoryRoot: spelled },
+      })
+      // The run never started working: its phase is still startable.
+      const meta = JSON.parse(readFileSync(
+        join(ops.home, 'dsh-context-redline', 'runs', runId, 'run.json'), 'utf8',
+      )) as { workspace?: string, sourceWorkspace?: string, phase?: string }
+      assert.equal(meta.workspace, runCwd, 'finalize moved the recorded workspace to the checkout')
+      assert.equal(meta.sourceWorkspace, spelled, 'and only sourceWorkspace still names the project')
+      assert.notEqual(meta.workspace, ops.cwd, 'the preflight workspace is a different spelling, not the same string')
+
+      const check = await worktreeCheckOf(ops, runId)
+      assert.equal(check.level, 'green', JSON.stringify(check))
+      assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+    })
 })
 
 // ── 2. the confirmation gate ────────────────────────────────────────────────

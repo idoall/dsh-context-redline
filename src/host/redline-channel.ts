@@ -1026,13 +1026,18 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   let runCwd = ''
   if (requestedWorktree !== '') {
     if (guardRunId === '') return fail(REDLINE_ERROR.badRequest, 'worktree requires a supervisor run id')
-    // Only this run's own worktree, compared after `realpath`, so neither `..`
-    // nor a symlink can point the new session at an unrelated checkout.
+    // Only this run's own worktree, so neither `..` nor a symlink can point the
+    // new session at an unrelated checkout.
+    //
+    // The ANCHOR is the source repository's own `realpath`: resolving the
+    // expected path first (as this code used to) lets a symlinked `.guard` or
+    // `.guard/worktrees` move BOTH sides into another repository at once, and
+    // the comparison then proves only that a foreign checkout equals itself.
     const expected = join(sourceCwd, '.guard', 'worktrees', guardRunId)
     try {
+      const anchor = join(await realpath(sourceCwd), '.guard', 'worktrees', guardRunId)
       const resolvedWorktree = await realpath(requestedWorktree)
-      const resolvedExpected = await realpath(expected)
-      if (resolvedWorktree !== resolvedExpected) {
+      if (resolvedWorktree !== anchor) {
         return fail(REDLINE_ERROR.badRequest, 'worktree does not belong to this run')
       }
       await access(join(resolvedWorktree, '.git'))
@@ -1129,9 +1134,12 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     const candidate = join(worktreesRoot, guardRunId)
     let hasWorktreeLedger = false
     try {
-      const resolvedRoot = await realpath(worktreesRoot)
+      // Anchored on the SOURCE repository, exactly like `anchorStart` and
+      // `probeGuardRunRoot`: resolving `worktreesRoot` first would let a
+      // symlinked parent directory answer for another repository's checkout.
+      const resolvedRepo = await realpath(sourceCwd)
       const resolvedCandidate = await realpath(candidate)
-      if (resolvedCandidate === join(resolvedRoot, guardRunId)) {
+      if (resolvedCandidate === join(resolvedRepo, '.guard', 'worktrees', guardRunId)) {
         await access(join(resolvedCandidate, '.git'))
         // The recorded owner of a plugin-data run is the checkout it works in;
         // macOS resolves `/var` to `/private/var`, so both spellings are tried.
@@ -1386,10 +1394,19 @@ async function sameRealDirectory(left: string | undefined, right: string): Promi
 async function withinRepository(candidate: string, root: string): Promise<boolean> {
   if (candidate === '' || root === '') return false
   if (candidate === root) return true
-  let left = candidate
-  let right = root
-  try { left = await realpath(candidate) } catch { /* keep the recorded spelling */ }
-  try { right = await realpath(root) } catch { /* keep the recorded spelling */ }
+  let left: string
+  let right: string
+  try {
+    left = await realpath(candidate)
+    right = await realpath(root)
+  } catch {
+    // Fail CLOSED. Keeping the recorded spelling on a failed `realpath` used to
+    // fall through to a string-prefix test, which answers `true` for any two
+    // paths that merely share a prefix (`/repo` and `/repo-other`) and for a
+    // checkout that no longer exists. An unresolvable side proves nothing, so
+    // "inside this repository" must be `false` — never a guess.
+    return false
+  }
   if (left === right) return true
   return left.startsWith(right.endsWith(sep) ? right : right + sep)
 }
@@ -1519,9 +1536,16 @@ async function probeGuardRunRoot(
   const worktreesRoot = join(sourceCwd, '.guard', 'worktrees')
   const pluginCheckout = join(worktreesRoot, runId)
   try {
-    const resolvedRoot = await realpath(worktreesRoot)
+    // Anchored on the source repository itself. Resolving `worktreesRoot` first
+    // — which is what this branch used to do — resolves a symlinked `.guard` or
+    // `.guard/worktrees` into ANOTHER repository, and the boundary test then
+    // compares that foreign checkout with a path derived from it: always equal.
+    // The shared plugin-data ledger supplies the rest of the illusion
+    // (`owner = resolvedCandidate`), so the whole ownership check is bypassed
+    // and the session is moved into the foreign checkout.
+    const anchor = join(await realpath(sourceCwd), '.guard', 'worktrees', runId)
     const resolvedCandidate = await realpath(pluginCheckout)
-    if (resolvedCandidate === join(resolvedRoot, runId)) {
+    if (resolvedCandidate === anchor) {
       await access(join(resolvedCandidate, '.git'))
       // Both spellings of the same checkout are tried: macOS resolves `/var` to
       // `/private/var`, and a plugin-data ledger records whichever one `cwd` used.
@@ -3584,6 +3608,21 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
   // run of the shared plugin-data directory.
   const projectSide = await locateRunRoot({ cwd, runId, home, workspace: cwd })
   if (projectSide !== null && await ledgerOwnsPendingBranch(projectSide.root, cwd, runId)) return true
+  // ①b A run whose ledger has ALREADY been finalized lives in shared plugin data
+  // with `workspace = <the host's checkout>`, so the lookup above cannot own it
+  // from the source project — only `sourceWorkspace` still names this repository
+  // (the same field `probeGuardRunRoot` 1b reads). Without this, the crash window
+  // 「Step 5 finalized, Step 6 wrote `setup-failed`」 makes the source project
+  // answer "this branch belongs to another run" for its own run's branch.
+  if (home !== null) {
+    const pluginRoot = pluginDataRunRoot(home, runId)
+    const read = await metaAt(pluginRoot)
+    if (read.ok && read.meta !== null
+      && read.meta.worktreeMode === 'dsh'
+      && read.meta.worktreePending !== true
+      && await withinRepository(cwd, read.meta.sourceWorkspace ?? '')
+      && await ledgerOwnsPendingBranch(pluginRoot, cwd, runId)) return true
+  }
   // ② A ledger that lives INSIDE this repository's own checkout (a plugin run
   // works in `<cwd>/.guard/worktrees/<runId>`, so its ledger may sit there).
   // The boundary is the same one `anchorStart` enforces: the resolved candidate
@@ -3591,9 +3630,12 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
   const worktreesRoot = join(cwd, '.guard', 'worktrees')
   const checkout = join(worktreesRoot, runId)
   try {
-    const resolvedRoot = await realpath(worktreesRoot)
+    // Same anchor as `probeGuardRunRoot` / `anchorStart`: the SOURCE repository's
+    // own realpath. Resolving the worktrees root first is the symlinked-parent
+    // escape in its purest form — a foreign checkout that equals itself.
+    const anchor = join(await realpath(cwd), '.guard', 'worktrees', runId)
     const resolvedCheckout = await realpath(checkout)
-    if (resolvedCheckout !== join(resolvedRoot, runId)) return false
+    if (resolvedCheckout !== anchor) return false
     await access(join(resolvedCheckout, '.git'))
     for (const owner of new Set([resolvedCheckout, checkout])) {
       const located = await locateRunRoot({ cwd: owner, runId, home, workspace: owner })
@@ -3914,7 +3956,12 @@ const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
       // the contract lets an L1 card render (`docs/23` §4.6-2 item 2). Without
       // this the badge never appeared at all, because L1 has no `runs/` entry.
       const l1 = await l1SummaryOf(ctx, sessionId)
-      return redlineOk(l1 === null ? null : { ...l1, agentLive: true, ...(hostGoal === undefined ? {} : { hostGoal }) })
+      // NO `hostGoal` here, deliberately. An L1 rule session owns no run that a
+      // host goal could drive: attaching the surrounding session's goal made
+      // `hostStopped` true (a paused / round-limited / completed `/goal`), which
+      // the card reads as "继续运行" — and that button posts `guard.continue`
+      // with `runId: 'l1:…'`, which `isSafeRunId` rejects. L2 only.
+      return redlineOk(l1 === null ? null : { ...l1, agentLive: true })
     }
     return redlineOk({ ...summary, agentLive: true, ...(hostGoal === undefined ? {} : { hostGoal }) })
   }

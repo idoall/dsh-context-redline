@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, symlinkSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -14,7 +14,7 @@ import { rollbackRun } from '../../src/host/goal-supervisor/rollback'
 import { changedPaths } from '../../src/host/goal-supervisor/git'
 import { captureRollbackBackup } from '../../src/host/goal-supervisor/patch'
 import {
-  guardDirRelOf, locateRunRoot, runDirLabel, runRootFor, storageModeOf,
+  guardDirRelOf, locateRunRoot, runDirLabel, runRootFor, scanRuns, storageModeOf,
 } from '../../src/host/goal-supervisor/run-location'
 import { notesSnapshot } from '../../src/host/goal-supervisor/evidence'
 import { GUARD_SCHEMA_VERSION, type GuardState, type RunMeta } from '../../src/host/goal-supervisor/schema'
@@ -389,6 +389,40 @@ describe('goal-supervisor run location', () => {
     assert.equal(again.root, first.root, 're-preparing reuses the ledger it already found')
     assert.equal(again.storageMode, 'legacy-docs')
     assert.equal(existsSync(join(home, 'dsh-context-redline', 'runs')), false, 'no second ledger is forked')
+  })
+
+  // R2 P2-A · `ownedBy` 曾经逐字比较 `meta.workspace === workspace`：macOS 上
+  // `mkdtemp` 答 `/var/...`、`git`/宿主答 `/private/var/...`，同一棵树于是被当成
+  // 两棵树 —— 反而让「另一个仓库的同名 run」挡住了本仓自己的台账。判据必须是
+  // realpath 感知的比较，且任一侧不可解析时**判否**（fail-closed）。
+  test('two spellings of one directory are one owner (realpath-aware ownership)', async () => {
+    const cwd = await repo()
+    const home = await temp('guard-home-')
+    const aliasRoot = await temp('guard-alias-')
+    const alias = join(aliasRoot, 'same-repo')
+    symlinkSync(cwd, alias, 'dir')
+
+    const prepared = await prepareGuardRun(cwd, { ...card, runId: 'spelled-once', dshHome: home } as never)
+    assert.match(prepared.root, /dsh-context-redline/, 'the ledger really is plugin data')
+
+    // The recorded spelling is `cwd`; the caller asks with the alias spelling.
+    assert.notEqual(alias, cwd)
+    const located = await locateRunRoot({ cwd: alias, runId: 'spelled-once', home, workspace: alias })
+    assert.equal(located?.root, prepared.root, 'the same directory under another spelling is still this workspace')
+    // …and the negative direction still holds: a DIFFERENT directory is refused.
+    const other = await repo()
+    assert.equal(
+      await locateRunRoot({ cwd: alias, runId: 'spelled-once', home, workspace: other }),
+      null,
+      'a real second workspace must still be refused',
+    )
+    // `scanRuns` shares the same predicate; a stale copy there would list the
+    // run for a workspace that does not own it (or hide it from the one that does).
+    assert.deepEqual(
+      (await scanRuns({ cwd: alias, home, workspace: alias })).map(run => run.runId),
+      ['spelled-once'],
+    )
+    assert.deepEqual(await scanRuns({ cwd: alias, home, workspace: other }), [])
   })
 
   test('captureRollbackBackup writes to plugin data and reports exactly what it covered', async () => {
