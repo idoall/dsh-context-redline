@@ -294,3 +294,18 @@ pnpm pack --dry-run
 | W13 | ✅ 通过（主会话复核；含 1 次小幅同步） | 改 `README.md`（+29）、`README.zh.md`（+29）、`docs/12-user-guide.md`（+38）、`docs/17-goal-supervisor-design.md`（+45）、`docs/18-problem-register.md`（+12）、`CHANGELOG.md`（+32）、`scripts/check-docs.mjs`（+11）。`src/host/handoff-skill.ts` **未改**（改前/后均 **7591** 字符 < 7600）。同步项：迁移弹窗 worktree 收敛为 L2-only 的 5 处文档措辞 | 不适用（文档卡）；关键是**不许声明已发布**：CHANGELOG 仅 `Unreleased` 段且含「未 push / 未打 tag / 未 publish / 未装 profile / 未重启生产 `dsh web`」声明，README 双语章节各自 15 行、结构一一对应 | 主会话亲自复跑：`check-docs.mjs` **EXIT=0**（`19 份当前文档`，17→19 已把 `docs/23`/`docs/24` 纳入 `required`）；`i18n-orphans` 583 键全引用；`release-metadata.spec.ts` 3 passed；`handoff-skill.spec.ts` 5 passed；`tsc`/`oxlint` EXIT=0。docs/18 新增 `DEV-27(R2)`/`DEV-28(R1)`/`DEV-29(R6)`/`DEV-30(R7)` 四条真实缺陷；额外加固：`check-docs` 断言 README 双语 `##` 章节数相等（11 = 11） |
 | W14 | ✅ 通过（主会话亲自执行） | 最终提交 = 本轮 `feat/dsh-worktree-merge` 末提交（含 README 绝对链接收口 + 本证据表）；合并记录见 §7.3 | 不适用（收口卡）；审查中发现并打回 2 条门禁红：① `namespace-contract` 面 7 命中 `redline-session-control.ts`（W04 把 `dshHomePath` 搬到该文件）→ 打回收敛到 `run-location.harnessHomeOf`；② `check-release-ready` 因 README 新增 5 个 `docs/…` 相对链接而 `GATE15_EXIT=1`（npm `files` 不发 docs）→ 打回改绝对仓库 URL | **17 项门禁逐条实测（真实退出码，非 `tail` 的退出码）**：`01 tsc` **0**；`02 oxlint` **0**（312 files / 0 warnings 0 errors）；`03 tsdown` **0**（`lib/index.js 1.02 MB`、`lib/client.js 734.34 kB`，两个 Build complete）；`04 四 lane` **0**（91 files / **1671 tests**）；`05 全量 vitest` **0**（164 files / **2982 tests**）；`06 replay-guard` **0**（`PASS · 6/6 invariants`）；`07 check-docs` **0**（`19 份当前文档`）；`08 check-workflows` **0**；`09 namespace-contract` **0**（`共 28 项，失败 0 项`）；`10 css-closure` **0**（15 份样式 / 506 类 / 458 个 `redline-` 类）；`11 i18n-orphans` **0**（583 键全引用）；`12 check-package` **0**（`@0.10.0, 16 files`）；`13 demo/check-static` **0**（44 id / 146 class / 27 键）；`14 demo/check-runtime` **0**（261 项 0 失败）；`15 check-release-ready` **0**（`✅ 发布就绪检查通过`）；`16 release-check` **0**（`全部通过（共 15 步）`）；`17 pnpm pack --dry-run` **0**（`dsh-context-redline-0.10.0.tgz`，16 文件）。`git diff --stat` 审计：本轮相对 `72c4457` 共 34 个文件、无越过写域的改动（每卡写域已逐卡复核并记录在上表） |
 
+
+### 7.3 合并回本地 `dev` 与 `lib/` 重建记录（主会话亲自执行）
+
+| 项 | 实测值 |
+|---|---|
+| 开发分支 | `feat/dsh-worktree-merge`（自 `dev` @ `72c4457` 拉出） |
+| 合并方式 | 在 `dev` worktree（`.agents/worktrees/dsh-abdb65d0-d68b`）执行 `git merge --ff-only feat/dsh-worktree-merge`；`merge-base --is-ancestor` 预检通过，无冲突、无额外合并提交 |
+| 合并后 `dev` SHA | **`b429993`**（`docs(guard): finalize v4.1 evidence, README absolute links and W14 gates`） |
+| `dev` 相对 `origin/dev` | ahead **23**，behind 0；工作区 `git status -sb` 仅分支行（干净） |
+| 本版提交序列（8 个） | `a1486e4` → `9e77704` → `1aa042d` → `6324d29` → `73f5767` → `9bb02da` → `6907bfe` → `55a3806` → `2df1c9b` → `b429993`（共 10 个提交：基线文档 1 + 卡提交 8 + 收口 1） |
+| `lib/` 重建 | 在合并后的 `dev` worktree 执行 `./node_modules/.bin/tsdown` → **EXIT=0**：`lib/index.js 1.02 MB`、`lib/index.d.ts 40.26 kB`、`lib/client.js 734.32 kB`（`lib/` 被 `.gitignore` 忽略，未产生提交） |
+| 合并后核心门禁复验 | `tsc --noEmit` **0**；`oxlint` **0**（312 files / 0 warnings 0 errors）；四 lane **0**（**91 files / 1671 tests**）；`check-docs` **0**（19 份）；`namespace-contract` **0**（28 项 0 失败）；`css-closure` **0**；`i18n-orphans` **0**（583 键）；`check-package` **0**（`@0.10.0, 16 files`）；`pnpm pack --dry-run` **0** |
+| 临时 worktree | `.agents/worktrees/dsh-worktree-merge` 已清理（`git worktree remove`），本地分支 `feat/dsh-worktree-merge` **保留**在 `b429993` 以便追溯 |
+| 未执行（未授权） | **未** `git push`、**未**打 `tag`、**未** `npm publish`、**未**改 `~/.dsh/profiles/**`、**未**跑 `scripts/clean-lib.mjs`、**未**重启生产 `dsh web` |
+| 生产验收状态 | 自动化全绿 **≠** 生产人工视觉/真机验收；后者仍待用户重启 `dsh web` 后执行（清单见交付报告） |
