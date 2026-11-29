@@ -82,7 +82,7 @@ import {
   isSafeBaseBranchRef,
   readSessionCreatedWorktrees,
 } from './dsh-worktree'
-import { checkoutUsability, hasGit, hasRef, repoFacts, type CheckoutUsability } from './goal-supervisor/git'
+import { checkoutUsability, gitCommonDir, hasGit, hasRef, repoFacts, type CheckoutUsability } from './goal-supervisor/git'
 import { applyRunMerge, previewRunMerge } from './goal-supervisor/merge'
 import { SAFE_RUN_ID as SAFE_RUN_ID_OF_RUN } from './goal-supervisor/run-id'
 import { routeLabel } from './goal-supervisor/evaluator'
@@ -2736,7 +2736,10 @@ const guardRollback: RedlineOpHandler = async ({ ctx, call }) => {
     const goalResumed = resumable
       ? await resumeSupervisorGoal({ ctx, agent, cwd, runId }).catch(() => false)
       : undefined
-    const summary = await findSupervisorRun(cwd, sessionId, home)
+    // The owner is the session HEADER (the source project), never the checkout:
+    // a plugin-mode run records only its `.guard/worktrees/<runId>` as its
+    // workspace, and comparing the checkout with itself hid a foreign one.
+    const summary = await findSupervisorRun(cwd, sessionId, home, headerCwd)
     // The same answer `guard.continue` gives: a reopened ledger whose host goal
     // could not be re-armed must say so, or the card shows "in progress" while
     // nothing drives the next turn.
@@ -2786,8 +2789,7 @@ const readGuardRepo: RedlineOpHandler = async ({ ctx, call }) => {
     // the healthy wire shape must stay byte-identical. The verdict itself
     // belongs to `guard.supervisor` (`worktreeMissing`); this op only hands the
     // dialog the fact so it can explain itself.
-    const moved = headerCwd !== '' && cwd !== headerCwd
-    const runCheckoutMissing = moved && (await checkoutUsability(headerCwd, cwd)) !== 'ok'
+    const runCheckoutMissing = headerCwd === '' ? false : await runCheckoutMissingOf(headerCwd, cwd)
     return redlineOk({
       ...facts,
       // The dialog words its worktree checkbox from THIS field (`docs/23` §M3-1):
@@ -2803,6 +2805,44 @@ const readGuardRepo: RedlineOpHandler = async ({ ctx, call }) => {
   } catch (error) {
     return fail(REDLINE_ERROR.internal, `repository probe failed: ${error instanceof Error ? error.message : String(error)}`)
   }
+}
+
+/**
+ * Whether a live session really works in a checkout THIS project cannot use.
+ *
+ * The question `guard.repo` asks is deliberately narrow — "the session moved
+ * somewhere that is not a usable checkout of the project" — and the answer used
+ * to be `cwd !== headerCwd && checkoutUsability(headerCwd, cwd) !== 'ok'`, which
+ * called two ordinary situations damage:
+ *
+ *   · a live session sitting in a SUBDIRECTORY of the source project
+ *     (`/repo/src` has no `.git` of its own, so the probe answered `'missing'`);
+ *   · a project that is not a repository at all, reached through two spellings —
+ *     macOS hands `/var/…` to `mkdtemp` and `/private/var/…` to git, so a
+ *     literal comparison calls one directory two and no `.git` exists to find.
+ *
+ * The order below is the contract. One directory in two spellings is NOT
+ * movement. A project that is not a repository never had a checkout, so it
+ * cannot have lost one. Only then do the two `git rev-parse --git-common-dir`
+ * answers decide, because one repository is legitimately reachable from its main
+ * checkout, from any linked worktree of it, and from a subdirectory of either —
+ * all healthy — while a deleted directory and a checkout of ANOTHER repository
+ * are the two states this flag exists to report.
+ */
+async function runCheckoutMissingOf(projectCwd: string, runCwd: string): Promise<boolean> {
+  if (projectCwd === '' || runCwd === '') return false
+  // `sameRealDirectory` is literal-first and then `realpath`ing both ends; an
+  // unresolvable side answers `false` and falls through to the git questions,
+  // which is exactly right for a checkout that has been deleted.
+  if (await sameRealDirectory(projectCwd, runCwd)) return false
+  // A non-repository project (or one whose own directory is gone) has no
+  // checkout concept to begin with: nothing to warn the dialog about.
+  const projectCommon = await gitCommonDir(projectCwd)
+  if (projectCommon === null) return false
+  // Same common directory means the SAME repository — the healthy case, whether
+  // the session sits at a linked worktree root or in a nested source directory.
+  const runCommon = await gitCommonDir(runCwd)
+  return runCommon === null || runCommon !== projectCommon
 }
 
 /**
@@ -2866,7 +2906,10 @@ const resumeSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
     // Re-arming is what actually lets the next turn run; a completed goal is
     // not recreated here because completion is a different (and final) state.
     const goalResumed = await resumeSupervisorGoal({ ctx, agent, cwd, runId }).catch(() => false)
-    const summary = await findSupervisorRun(cwd, sessionId, home)
+    // The owner is the session HEADER (the source project), never the checkout:
+    // a plugin-mode run records only its `.guard/worktrees/<runId>` as its
+    // workspace, and comparing the checkout with itself hid a foreign one.
+    const summary = await findSupervisorRun(cwd, sessionId, home, headerCwd)
     const refreshedHostGoal = hostGoalOf(ctx, agent)
     // A cleared ledger whose host goal could not be re-armed must say so: the
     // card would otherwise look resumed while nothing drives the next turn.
@@ -3035,7 +3078,10 @@ const switchSupervisorModel: RedlineOpHandler = async ({ ctx, call }) => {
     // old snapshot.
     await attachedSupervisorFor(sessionId, runId)?.refresh().catch(() => undefined)
     if (failure !== undefined) return fail(REDLINE_ERROR.badRequest, failure)
-    const summary = await findSupervisorRun(cwd, sessionId, home)
+    // The owner is the session HEADER (the source project), never the checkout:
+    // a plugin-mode run records only its `.guard/worktrees/<runId>` as its
+    // workspace, and comparing the checkout with itself hid a foreign one.
+    const summary = await findSupervisorRun(cwd, sessionId, home, headerCwd)
     const hostGoal = hostGoalOf(ctx, agent)
     return redlineOk(summary === null
       ? null
@@ -4393,7 +4439,17 @@ const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   if (agent !== undefined && headerCwd !== undefined) {
     // Read the run where it actually works: a supervisor worktree run keeps its
     // header on the source project, so the header alone answers "no run".
-    const summary = await findSupervisorRun(effectiveCwdOf(ctx, agent.session, headerCwd), sessionId, dshHomeOf(ctx))
+    //
+    // The header is ALSO the run's owner: a plugin-mode run records its checkout
+    // as its workspace and proves no `sourceWorkspace`, so a summary that is not
+    // told the project asks the checkout about itself and answers `'ok'` for a
+    // checkout replaced by another repository.
+    const summary = await findSupervisorRun(
+      effectiveCwdOf(ctx, agent.session, headerCwd),
+      sessionId,
+      dshHomeOf(ctx),
+      headerCwd,
+    )
     const hostGoal = hostGoalOf(ctx, agent)
     if (summary === null) {
       // No L2 ledger, but an L1 rule session still has something to show: its
@@ -4416,7 +4472,13 @@ const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   // as "my run disappeared" even though the ledger was intact. Read the
   // remembered mount instead and mark the card read-only.
   const remembered = await recallSupervisorRun(supervisorIndexDirOf(ctx), sessionId)
-  const summary = remembered === null ? null : await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx))
+  // `remembered.cwd` is where the session worked when it was mounted, so it is
+  // also the best owner a session with no live agent can offer: it is the
+  // source project for every run and the checkout only for the plugin layout,
+  // which is exactly the answer this call had before the owner was named at all.
+  const summary = remembered === null
+    ? null
+    : await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx), remembered.cwd)
   if (summary === null) {
     // No readable L2 mount — but a plugin-minted L1 rule session keeps its card
     // in plugin data and owns no `runs/` entry, so a process restart (or a tab

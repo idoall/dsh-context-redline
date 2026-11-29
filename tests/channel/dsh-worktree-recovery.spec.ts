@@ -31,6 +31,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { apply, inject, name } from '../../src/host/index'
+import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
 import { finalizeDshWorktreeRun, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
@@ -68,6 +73,9 @@ vi.mock('../../src/host/goal-supervisor/git', async (importOriginal) => {
 })
 
 const run = promisify(execFile)
+
+/** The real entry, as the harness loads it (one route registration, no config). */
+const plugin = { name, inject, apply } as never
 
 const roots: string[] = []
 /** Every session id a test mounts, so the process-wide attachment maps stay clean. */
@@ -895,6 +903,223 @@ describe('the status card never lets a runtime checkout speak for the project (R
     const main = summary.mergeTargets.find(target => target.branch === 'main')
     assert.equal(realDir(dev!.checkedOutAt!), realDir(rig.devWorktree))
     assert.equal(realDir(main!.checkedOutAt!), realDir(rig.mainWorktree))
+  })
+})
+
+// ── N7.7：plugin 模式 worktree run 的 owner 不是检出本身 ─────────────────────
+
+/**
+ * A `'plugin'` worktree run that really completed.
+ *
+ * This is the layout the R7 P1 fix missed. `prepareGuardRun({worktreeMode:'plugin'})`
+ * creates `<repo>/.guard/worktrees/<runId>` and records it in `meta.workspace`
+ * — the checkout ITSELF — and never writes `sourceWorkspace`. The historical
+ * owner expression (`sourceWorkspace ?? workspace ?? cwd`) therefore resolved to
+ * the checkout, and `checkoutUsability(owner, path)` compared one directory with
+ * itself: an intact tree and a tree swapped for another repository both answered
+ * `'ok'`, so `worktreeMissing` never fired and the foreign `dev`/`main` reached
+ * the completion card.
+ *
+ * The fixture is real in every part: a real temporary repository, a real
+ * `git worktree add` for the run, a real `guard/<runId>` branch, and the
+ * retarget is a real symlink at another real repository.
+ */
+interface PluginRig {
+  readonly sourceCwd: string
+  readonly home: string
+  readonly checkout: string
+  readonly ledgerRoot: string
+  readonly runId: string
+  /** The worktree `dev` is checked out in — a real merge-target fact of the source project. */
+  readonly devWorktree: string
+}
+
+async function pluginRig(runId: string): Promise<PluginRig> {
+  const sourceCwd = await gitRepo(['dev'])
+  const home = await tempRoot('w06-n77-home-')
+  const prepared = await prepareGuardRun(sourceCwd, {
+    ...CARD,
+    worktree: true,
+    worktreeMode: 'plugin',
+    dshHome: home,
+    scopes: { T1: ['src/**'] },
+    enforcement: 'enforce',
+    runId,
+  })
+  const checkout = prepared.worktreePath
+  assert.ok(checkout !== undefined && existsSync(checkout), 'the plugin worktree really exists')
+  const devWorktree = join(await tempRoot('w06-n77-dev-'), 'dev-checkout')
+  await run('git', ['worktree', 'add', '-q', devWorktree, 'dev'], { cwd: sourceCwd })
+  return { sourceCwd, home, checkout, ledgerRoot: prepared.root, runId, devWorktree }
+}
+
+interface SupervisorChannel {
+  call(body: Record<string, unknown>): Promise<Record<string, unknown>>
+  readonly live: { cwd: string | undefined }
+  readonly sessionId: string
+}
+
+/** One route the real entry registered on the fake `connection` service. */
+interface CapturedSupervisorRoute {
+  readonly path: string
+  fetch(request: Request): Promise<Response>
+}
+
+/**
+ * The real entry over a live session, for `guard.supervisor` only.
+ *
+ * The one piece of live state a supervised session really has: the header keeps
+ * naming the SOURCE project forever, and `workingDirectory` names where the run
+ * actually works. `guard.supervisor` reads that pair through `effectiveCwdOf`,
+ * which is why the defect was invisible to every fixture that called
+ * `findSupervisorRun` directly.
+ */
+async function supervisorChannel(input: {
+  readonly home: string
+  readonly sourceCwd: string
+}): Promise<SupervisorChannel> {
+  const ctx = new Context()
+  const routes: CapturedSupervisorRoute[] = []
+  const live: { cwd: string | undefined } = { cwd: undefined }
+  ctx.provide('connection', {
+    fetch: {
+      register(route: CapturedSupervisorRoute) {
+        routes.push(route)
+        return () => {}
+      },
+    },
+  })
+  ctx.provide('dshHomePath', homePathOf(input.home))
+  ctx.provide('sessionQuery', { async listEvents() { return [{ type: 'turn/start' }, { type: 'turn/end' }] } })
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(SessionProjectionRegistry)
+  const session = ctx.sessions.create(undefined, { meta: { cwd: input.sourceCwd } })
+  const sessionId = session.id as unknown as string
+  const agent = { id: sessionId, session, ctx }
+  ctx.provide('agents', { get: (id: string) => (id === sessionId ? agent : undefined) })
+  ctx.provide('workingDirectory', { get: () => live.cwd, async set() { return undefined } })
+  await ctx.plugin(plugin, {} as never)
+  const route = routes.find(entry => entry.path === REDLINE_CHANNEL_ROUTE)
+  assert.ok(route !== undefined, 'the real host plugin registered its redline route')
+  return {
+    live,
+    sessionId,
+    async call(body: Record<string, unknown>) {
+      const response = await route.fetch(new Request(`http://dsh.test${REDLINE_CHANNEL_ROUTE}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }))
+      assert.equal(response.status, 200)
+      return await response.json() as Record<string, unknown>
+    },
+  }
+}
+
+function summaryValue(reply: Record<string, unknown>): Record<string, unknown> {
+  assert.equal(reply.ok, true, JSON.stringify(reply))
+  const summary = reply.value
+  assert.ok(summary !== null && typeof summary === 'object', 'the run renders a summary')
+  return summary as Record<string, unknown>
+}
+
+/** A completed plugin run, mounted on a live session whose header is the SOURCE project. */
+async function livePluginRun(runId: string): Promise<{ rig: PluginRig, channel: SupervisorChannel }> {
+  const rig = await pluginRig(runId)
+  const channel = await supervisorChannel({ home: rig.home, sourceCwd: rig.sourceCwd })
+  sessions.add(channel.sessionId)
+  await bindSession(rig.ledgerRoot, channel.sessionId)
+  await completeRun(rig.ledgerRoot)
+  channel.live.cwd = rig.checkout
+  return { rig, channel }
+}
+
+describe('a plugin worktree run is owned by its SOURCE project, not by its checkout (N7.7)', () => {
+  test('N7.7 plugin 模式完工 run 的检出被换成异仓：worktreeMissing 为真、不报异仓合并目标', async () => {
+    const { rig, channel } = await livePluginRun('20261130-n77')
+    assert.equal(await channel.call({ op: 'guard.supervisor', sessionId: channel.sessionId }).then(reply => reply.ok), true)
+
+    const foreign = await gitRepo(['dev'])
+    const alienBranches = (await run('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], { cwd: foreign }))
+      .stdout.split('\n').map(line => line.trim()).filter(line => line !== '').sort()
+    assert.deepEqual(alienBranches, ['dev', 'main'], 'the alien repository really offers the branches a naive card would take')
+    assert.notEqual(realDir(foreign), realDir(rig.sourceCwd), 'and it is a different repository')
+
+    await rm(rig.checkout, { recursive: true, force: true })
+    symlinkSync(foreign, rig.checkout)
+    assert.equal(realDir(rig.checkout), realDir(foreign), 'the runtime checkout is another repository now')
+
+    gitProbes.repoFacts = 0
+    gitProbes.cwds.length = 0
+    const summary = summaryValue(await channel.call({ op: 'guard.supervisor', sessionId: channel.sessionId }))
+    assert.equal(summary.worktreeMissing, true, 'another repository is not this run’s checkout')
+    assert.equal('mergeTargets' in summary, false, 'and the foreign dev/main must never be offered')
+    assert.equal(gitProbes.repoFacts, 0, 'an unusable checkout costs zero facts probes')
+    assert.equal(gitProbes.cwds.length, 0)
+    // The card survives the damage: this is a warning, not a wipe.
+    assert.equal(summary.status, 'completed')
+    assert.equal(summary.worktreePath, rig.checkout)
+  })
+
+  test('N7.7b 同一 run 检出正常时仍绿', async () => {
+    const { rig, channel } = await livePluginRun('20261130-n77b')
+
+    gitProbes.repoFacts = 0
+    gitProbes.cwds.length = 0
+    const summary = summaryValue(await channel.call({ op: 'guard.supervisor', sessionId: channel.sessionId }))
+    assert.equal('worktreeMissing' in summary, false, 'an intact checkout must not be flagged missing')
+    assert.equal(gitProbes.repoFacts, 1, 'a completed run probes the facts exactly once')
+    assert.equal(realDir(gitProbes.cwds[0]!), realDir(rig.sourceCwd), 'the facts were read from the SOURCE project')
+    assert.deepEqual(
+      summary.mergeTargets ? (summary.mergeTargets as { branch: string }[]).map(target => target.branch) : undefined,
+      ['dev', 'main'],
+    )
+    const targets = summary.mergeTargets as { readonly branch: string, readonly checkedOutAt?: string }[]
+    const dev = targets.find(target => target.branch === 'dev')
+    const main = targets.find(target => target.branch === 'main')
+    assert.equal(realDir(dev!.checkedOutAt!), realDir(rig.devWorktree), 'dev is checked out in its own worktree')
+    assert.equal(realDir(main!.checkedOutAt!), realDir(rig.sourceCwd), 'main is checked out in the source project')
+  })
+
+  test('N7.7c 不传 ownerCwd 的旧调用形状逐字节不变', async () => {
+    const rig = await pluginRig('20261130-n77c')
+    sessions.add('n77c-direct')
+    await bindSession(rig.ledgerRoot, 'n77c-direct')
+    await completeRun(rig.ledgerRoot)
+
+    // The shape a caller that knows the owner gets: no damage, real targets.
+    const owned = await findSupervisorRun(rig.checkout, 'n77c-direct', rig.home, rig.sourceCwd)
+    assert.ok(owned !== null)
+    assert.equal('worktreeMissing' in owned, false)
+
+    // The historical three-argument call must answer EXACTLY what it answers
+    // today: the same key set, and the owner still taken from the ledger's
+    // `workspace` (a plugin run records its checkout there). That is the defect
+    // N7.7 fixes for the channel — pinned so the new parameter is additive only.
+    const foreign = await gitRepo()
+    const alienBranches = (await run('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], { cwd: foreign }))
+      .stdout.split('\n').map(line => line.trim()).filter(line => line !== '').sort()
+    assert.deepEqual(alienBranches, ['main'], 'the replacement repository has only its own main')
+    await rm(rig.checkout, { recursive: true, force: true })
+    symlinkSync(foreign, rig.checkout)
+
+    gitProbes.repoFacts = 0
+    gitProbes.cwds.length = 0
+    const legacy = await findSupervisorRun(rig.checkout, 'n77c-direct', rig.home)
+    assert.ok(legacy !== null)
+    assert.deepEqual(
+      Object.keys(legacy).sort(),
+      Object.keys(owned).sort(),
+      'omitting ownerCwd keeps the historical summary shape',
+    )
+    assert.equal('worktreeMissing' in legacy, false, 'the legacy call keeps its old verdict')
+    assert.deepEqual(
+      legacy.mergeTargets?.map(target => target.branch),
+      ['main'],
+      'and its old owner (the ledger workspace) — unchanged, even though it is the defect the channel no longer commits',
+    )
+    assert.equal(gitProbes.repoFacts, 1)
+    assert.equal(realDir(gitProbes.cwds[0]!), realDir(rig.checkout), 'the legacy owner really is the checkout')
   })
 })
 

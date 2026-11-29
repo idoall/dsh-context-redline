@@ -503,9 +503,11 @@ export async function recallSupervisorRun(
  * already uses for this, and it answers existence, "is it a checkout at all" and
  * "is it still OUR repository" in that order — only `'ok'` is not missing.
  *
- * `owner` is the SOURCE project (`meta.sourceWorkspace ?? meta.workspace`), never
- * the runtime checkout: a live session has been moved into that checkout, and
- * `checkoutUsability(checkout, checkout)` compares one directory with itself.
+ * `owner` is the SOURCE project (`meta.sourceWorkspace ?? ownerCwd ?? meta.workspace`),
+ * never the runtime checkout: a live session has been moved into that checkout,
+ * and `checkoutUsability(checkout, checkout)` compares one directory with itself.
+ * `ownerCwd` is what makes the PLUGIN layout answerable — it records its checkout
+ * in `workspace` and has no `sourceWorkspace` at all.
  *
  * Both modes are asked, because a plugin checkout under `.guard/worktrees/<runId>`
  * can be deleted or retargeted exactly like a host one, and `docs/23` §4.4-4 puts
@@ -568,11 +570,20 @@ async function mergeTargetsOfRun(
  * a `.guard/runs` workspace copy and the historical `docs/guard` ledger. The
  * caller may pass the harness home it already holds; omitting it falls back to
  * the default home so a card read still finds the run after a restart.
+ *
+ * `ownerCwd` is the caller's own view of the run's SOURCE project (the session
+ * header), and it is OPTIONAL so every historical call keeps its exact answer.
+ * It exists because one layout cannot name its owner from the ledger at all: a
+ * `'plugin'` worktree run records `workspace: <repo>/.guard/worktrees/<runId>`
+ * — the checkout itself — and no `sourceWorkspace`, so the ledger-only fallback
+ * resolved the owner to the checkout and the two questions below compared one
+ * directory with itself. See {@link worktreeMissingOf}.
  */
 export async function findSupervisorRun(
   cwd: string,
   sessionId: string,
   home?: string | null,
+  ownerCwd?: string,
 ): Promise<SupervisorStatusSummary | null> {
   const runs = await scanRuns({ cwd, home, workspace: cwd })
   let best: SupervisorStatusSummary | null = null
@@ -595,12 +606,22 @@ export async function findSupervisorRun(
     // Both questions below need IO and belong HERE, not in `summaryOf`: that one
     // is a pure synchronous assembly the card polls.
     //
-    // The owner is the SOURCE project. `meta.workspace` is rewritten to the
-    // checkout by `finalizeDshWorktreeRun`, so it is only the fallback for a
-    // ledger that never recorded `sourceWorkspace` (a plugin run, whose workspace
-    // already IS the project). `cwd` — the caller's directory, which for a live
-    // run is the checkout — is the last resort for a hand-edited ledger.
-    const owner = textOf(run.meta.sourceWorkspace) ?? textOf(run.meta.workspace) ?? cwd
+    // The owner is the SOURCE project, in this order:
+    //
+    //  1. `meta.sourceWorkspace` — the only field a DSH run ever proves with;
+    //  2. `ownerCwd` — what the CALLER knows the project to be (the session
+    //     header). This is the one that makes a plugin run answerable:
+    //     `prepareGuardRun` records `workspace: <repo>/.guard/worktrees/<runId>`
+    //     for it (the checkout ITSELF), so without this link the fallback below
+    //     named the checkout and `checkoutUsability(owner, path)` compared one
+    //     directory with itself — an intact tree and a tree retargeted at ANOTHER
+    //     repository both answered `'ok'`, which is how a foreign `dev`/`main`
+    //     reached the completion card;
+    //  3. `meta.workspace` — the ledger's own claim, which `finalizeDshWorktreeRun`
+    //     rewrites to the checkout, so it is a fallback for a ledger that predates
+    //     `sourceWorkspace` and for a caller that has no session at all;
+    //  4. `cwd` — the caller's directory, the last resort for a hand-edited ledger.
+    const owner = textOf(run.meta.sourceWorkspace) ?? textOf(ownerCwd) ?? textOf(run.meta.workspace) ?? cwd
     const worktreeMissing = await worktreeMissingOf(state, owner)
     const marked = worktreeMissing ? { ...base, worktreeMissing: true } : base
     // A checkout that is already KNOWN to be gone costs zero git probes: the card

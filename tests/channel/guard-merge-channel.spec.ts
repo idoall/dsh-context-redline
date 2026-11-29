@@ -109,17 +109,39 @@ async function gitRepo(root: string): Promise<string> {
 }
 
 /**
+ * A project that is NOT a repository, reached through a second spelling.
+ *
+ * `plain-alias` is a symlink to `plain`, so the header and the effective
+ * directory name one directory in two ways — the macOS `/var` → `/private/var`
+ * shape of the same problem, made deterministic. There is no `.git` anywhere, so
+ * any code that asks "is this a checkout" must answer WITHOUT a repository:
+ * a project that never had checkouts cannot have lost one.
+ */
+function plainProject(root: string): string {
+  const real = join(root, 'plain')
+  mkdirSync(join(real, 'src'), { recursive: true })
+  writeFileSync(join(real, 'README.md'), 'not a repository\n')
+  const alias = join(root, 'plain-alias')
+  symlinkSync(real, alias, 'dir')
+  return alias
+}
+
+/**
  * Boot the real entry over recording fakes.
  *
  * `worktrees: true` composes the host worktree service — the ONE difference that
  * decides `guard.repo.worktreeServiceAvailable` and the preflight green/yellow
  * level, so each fixture can ask for the composition it means to test.
+ *
+ * `plain: true` swaps the fixture project for a directory that is NOT a
+ * repository, reached through a second spelling (a symlink): the one shape in
+ * which "the session moved" must be answered without any git at all.
  */
-async function boot(options: { readonly worktrees?: boolean, readonly home?: boolean } = {}): Promise<Ops> {
+async function boot(options: { readonly worktrees?: boolean, readonly home?: boolean, readonly plain?: boolean } = {}): Promise<Ops> {
   const root = tempRoot('w09-')
   const home = join(root, 'home')
   mkdirSync(home, { recursive: true })
-  const cwd = await gitRepo(root)
+  const cwd = options.plain === true ? plainProject(root) : await gitRepo(root)
 
   const ctx = new Context()
   const routes: CapturedRoute[] = []
@@ -2195,5 +2217,77 @@ describe('guard.repo · 事实属于源项目，不属于运行时检出（N6.8�
     assert.deepEqual(branches, ['main', 'dev'], 'the pinned order is unchanged')
     const targets = (facts.mergeTargets as { readonly branch: string }[] | undefined) ?? []
     assert.deepEqual(targets.map(entry => entry.branch), ['dev', 'main'])
+  })
+  // ── N6.8d–g · 只有「真的换了一个不可用的检出」才算缺失 ───────────────────
+  //
+  // `runCheckoutMissing` 曾经是 `cwd !== headerCwd && checkoutUsability(...) !== 'ok'`。
+  // 两个方向都会误报：① 活会话停在**源仓的子目录**（`/repo/src` 自己没有 `.git`）；
+  // ② 非 git 项目在 macOS 上 `/var` 与 `/private/var` 是同一目录的两种拼写。
+  // 误报的代价不是文案不精确：对话框据它把「在独立 worktree 中运行」说成修复动作，
+  // 而人真正该做的是换目录。判定的顺序因此是：先比较**两端 realpath**（同一目录就不是
+  // moved），再看源项目是不是一个仓（不是就没有检出可言），最后才比 git common dir。
+
+  test('N6.8d 会话在源仓子目录：不报 runCheckoutMissing', async () => {
+    const ops = await boot()
+    const sub = join(ops.cwd, 'src')
+    assert.equal(statSync(sub).isDirectory(), true, 'the fixture really has a subdirectory')
+    ops.live.cwd = sub
+    assert.notEqual(sub, ops.session.header.cwd, 'the two directories differ literally')
+    assert.equal(existsSync(join(sub, '.git')), false, 'and the subdirectory has no `.git` of its own')
+
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(
+      Object.hasOwn(facts, 'runCheckoutMissing'),
+      false,
+      'a subdirectory of the SOURCE project is not a broken checkout: ' + JSON.stringify(facts),
+    )
+    assert.equal(facts.isGit, true, 'the project is still a repository')
+    assert.equal(facts.branch, 'main')
+  })
+
+  test('N6.8e 非 git 项目 + 两种拼写：不报', async () => {
+    const ops = await boot({ plain: true })
+    assert.equal(ops.session.header.cwd, ops.cwd, 'the header names the project')
+    const real = realpathSync(ops.cwd)
+    assert.notEqual(real, ops.cwd, 'the fixture reaches one directory through two spellings')
+    ops.live.cwd = real
+
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(facts.isGit, false, 'the project is not a repository at all')
+    assert.equal(
+      Object.hasOwn(facts, 'runCheckoutMissing'),
+      false,
+      'a project that never had a checkout cannot have lost one: ' + JSON.stringify(facts),
+    )
+  })
+
+  test('N6.8f 检出被删：仍报 true', async () => {
+    const ops = await boot()
+    const checkout = join(ops.root, 'run-checkout')
+    await git(ops.cwd, 'worktree', 'add', '-q', checkout, 'dev')
+    ops.live.cwd = checkout
+    rmSync(checkout, { recursive: true, force: true })
+    assert.equal(existsSync(checkout), false, 'the checkout is really gone')
+
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(facts.runCheckoutMissing, true, 'a deleted checkout is a missing one: ' + JSON.stringify(facts))
+    assert.equal(facts.isGit, true, 'and the project itself is still a repository')
+    assert.equal(facts.branch, 'main')
+  })
+
+  test('N6.8g 检出换成异仓：仍报 true', async () => {
+    const ops = await boot()
+    const checkout = join(ops.root, 'run-checkout')
+    await git(ops.cwd, 'worktree', 'add', '-q', checkout, 'dev')
+    ops.live.cwd = checkout
+    const foreign = await alienRepo()
+    assert.notEqual(await commonDirOf(foreign), await commonDirOf(ops.cwd), 'the replacement is another repository')
+
+    rmSync(checkout, { recursive: true, force: true })
+    symlinkSync(foreign, checkout, 'dir')
+    assert.equal(statSync(join(checkout, '.git')).isDirectory(), true, 'the link target is a real checkout')
+
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(facts.runCheckoutMissing, true, 'another repository is not this run’s checkout: ' + JSON.stringify(facts))
   })
 })
