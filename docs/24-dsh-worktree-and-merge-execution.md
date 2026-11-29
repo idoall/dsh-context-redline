@@ -55,8 +55,8 @@
 
 | 勾选 / ID | 依赖 | 写域文件（唯一允许修改） | 合同条款与核心任务 | 必须具备的红灯、负例与验收标准 |
 |---|---|---|---|---|
-| [ ] W00 | 无 | 无（只读基线） | 在新建 `feat/dsh-worktree-merge` worktree 执行 `pnpm install`、核查 `git status`、跑 `tsc`、`oxlint`、四 lane 与 `check-docs` | 记录精确退出码、测试文件数与测试总数到 §7 |
-| [ ] W01 | W00 | 无（只读探针） | 实测本机 DSH `0.2.3-alpha.3` 安装树中 `@deepseek-ai/dsh-experimental-worktree` 的 `create` / `enter` / `WorktreeError` / `CREATED_RECORD` / `worktreeProjection` 真实 `.d.ts` 与实现行为，同时确认本机 `git --version` 支持 `merge-tree --write-tree` | 把真实路径、签名与版本号写入 §7.1；缺失必需 API 立即报 blocker |
+| [x] W00 | 无 | 无（只读基线） | 在新建 `feat/dsh-worktree-merge` worktree 执行 `pnpm install`、核查 `git status`、跑 `tsc`、`oxlint`、四 lane 与 `check-docs` | 记录精确退出码、测试文件数与测试总数到 §7 |
+| [x] W01 | W00 | 无（只读探针） | 实测本机 DSH `0.2.3-alpha.3` 安装树中 `@deepseek-ai/dsh-experimental-worktree` 的 `create` / `enter` / `WorktreeError` / `CREATED_RECORD` / `worktreeProjection` 真实 `.d.ts` 与实现行为，同时确认本机 `git --version` 支持 `merge-tree --write-tree` | 把真实路径、签名与版本号写入 §7.1；缺失必需 API 立即报 blocker |
 | [ ] W02 | W01 | `src/host/dsh-worktree.ts`（新增）、`src/host/goal-supervisor/schema.ts`、`src/host/redline-anchor-store.ts`、`tests/channel/dsh-worktree-adapter.spec.ts`（新增） | 实现无硬依赖的结构化 `dshWorktreeServiceOf`、`isSafeBaseBranchRef`、`readSessionCreatedWorktrees`（确保 observation dispose）；扩展 `GuardState.worktree`、`GuardState.merged`、`RunMeta`、`GuardEvent`（`worktree.created` / `run.merged`）与 `L1AnchorCard`（`worktreeBranch` / `repositoryRoot`） | 红灯：非法分支名（`-evil` / `a..b` / `a b` / `foo.lock`）未被拒、缺失 `worktrees` 服务抛错而非返回 `undefined`；负例：老台账与老 L1 卡缺新字段完全可读、observation 抛错仍 `dispose`、静态扫描 `src/` 零 import `dsh-experimental-worktree` |
 | [ ] W03 | W02 | `src/host/goal-supervisor/create.ts`、`src/host/goal-supervisor/run-location.ts`、`tests/channel/goal-supervisor-dsh-prepare.spec.ts`（新增） | `prepareGuardRun` 支持 `worktreeMode: 'dsh' \| 'plugin'` 与 `worktreeFrom`：`'dsh'` 模式不建 `.guard/worktrees`、要求 `storageMode='plugin-data'`、写 `worktreePending: true`；实现 `finalizeDshWorktreeRun()`（原子更新 `workspace`/`worktree` 并在 `created.path` 重算干净 `baselineDirty` + 追加 `worktree.created`） | 红灯：`dsh` 模式仍创建 `.guard/worktrees/<id>` 或源仓库脏文件污染新工作树 `baselineDirty`；负例：缺 `dshHome` 显式要求 `dsh` 模式必拒、未显式指定时优雅回落 `plugin`、重复 prepare 同 `runId` 幂等、老 `.guard/worktrees` 回归全绿 |
 | [ ] W04 | W03 | `src/host/redline-session-control.ts`、`src/shared/redline-carrier.ts`、`src/host/redline-carrier-recovery.ts`、`tests/channel/dsh-worktree-lifecycle.spec.ts`（新增） | 实现 `control.start` 7 步原子编排（`agents.create` → `permissionPresets.set` → 幂等 `worktrees.create` → `finalizeDshWorktreeRun` → `attachSupervisor(capturedAgentCtx, created.path)` → `followup` → `armSupervisorGoal`）；扩展 `CarrierExecutionInput`（`projectCwd`、`dshWorktree`）与恢复透传 | 红灯：`attachSupervisor` 绑在源仓库而非 `created.path`、`permissionPresets.set` 晚于 `worktrees.create`、`worktrees.create` 失败后仍发首条消息或激活 goal；负例：重试不重复调用 `worktrees.create`（不撞 `WORKTREE_ALREADY_EXISTS`）、`worktrees` 服务缺失零建会话、失败落 `setup-failed(step:'worktree')`、老 carrier 台账恢复零退化 |
@@ -220,7 +220,57 @@ pnpm pack --dry-run
 
 ### 7.1 W01 本机 DSH 与 Git 契约探针实测记录
 
-> 待 `W01` 实测后由主会话回填真实文件路径、版本与签名。
+> 状态：**已实测**（2026-11-29，主会话只读探针，全部为真实执行输出）。
+
+**A. DSH 安装与工作树包定位**
+
+| 项 | 实测值 |
+|---|---|
+| DSH 版本 | `0.2.3-alpha.3`（`/Users/lionm4/.nvm/versions/node/v26.13.1/lib/node_modules/@deepseek-ai/dsh/package.json`） |
+| 包路径 | `<DSH>/node_modules/@deepseek-ai/dsh-experimental-worktree` |
+| 包版本 | `0.2.3-alpha.3`（`package.json`），`type: module`，入口 `lib/index.js`，类型 `lib/types/index.d.ts` |
+| 服务名 | `Context.worktrees`（`declare module '@deepseek-ai/cordis' { interface Context { worktrees: WorktreeService } }`） |
+| 服务依赖 | `static inject = ['workingDirectory','fs','subprocess','sandbox','sandboxPolicy','sessionProjections']` |
+| 默认配置 | `directory='.agents/worktrees'`、`namePrefix='dsh-'`、`timeoutMs=300000`、`maxOutputBytes=65536`、`retainOnArchive=false` |
+
+**B. 真实签名（`lib/types/types.d.ts` / `lib/types/index.d.ts`）**
+
+- `create(agent: Agent, request?: CreateWorktreeRequest, signal?: AbortSignal, onPhase?: (phase: CreateWorktreePhase) => void): Promise<CreatedWorktree>`
+  —— 比合同 §4.1 声明的结构化 face 多一个可选第 4 参 `onPhase`；只传前 2 参的结构化调用完全兼容，**合同 face 不需要改**。
+- `CreateWorktreeRequest { name?: string; from?: string; fetch?: boolean }` —— 与合同 §4.1 逐字段一致。
+- `CreatedWorktree { path; branch; baseCommit; repositoryRoot }` —— 四字段，`createdWorktreeSchema` 为 `z.object({...}).strict()` 且每字段 `.min(1)`，即四者均为非空字符串 ✅。
+- `enter(agent, request: EnterWorktreeRequest { name: string }, signal?): Promise<EnteredWorktree { path; branch?; repositoryRoot }>`。
+- 包内另有 `restore` / `exit` / `cleanupOf` / `generatedWorktreeName`；**本插件一律不调用**（合同 §4.1 只使用 `create` 与可选 `enter`）。
+
+**C. 会话记录与投影（`lib/types/projection.d.ts` + `lib/types/projection.js`）**
+
+- `CREATED_RECORD = 'plugin:worktree/created'`，载荷即 `CreatedWorktree`；`ENTERED_RECORD = 'plugin:worktree/entered'`。
+- `createdWorktreeSchema` = `z.object({ path, branch, baseCommit, repositoryRoot }).strict()`，四字段 `.min(1)`。
+- `worktreeProjection = { key: 'worktree', stateVersion: 2, stateSchema, wire: { view: state => state.created } }`。
+- ⚠️ **投影视图是 `readonly WorktreeCreation[]`，每项形如 `{ worktree: CreatedWorktree, owned: boolean }`，不是裸 `CreatedWorktree`**；`readSessionCreatedWorktrees` 必须解包 `.worktree` 并重校验四字段，否则会把 `{worktree, owned}` 当成四条字段读而静默丢弃。
+
+**D. 错误码（`lib/types/error.d.ts`）**
+
+`WorktreeError extends HarnessError`，`code` 取值集合（9 个）：
+`WORKTREE_INVALID_ARGUMENT` / `WORKTREE_ALREADY_EXISTS` / `WORKTREE_LOCKED` / `WORKTREE_NOT_FOUND` / `WORKTREE_NOT_ENTERED` / `WORKTREE_COMMAND_FAILED` / `WORKTREE_OUTPUT_TOO_LARGE` / `WORKTREE_TIMEOUT` / `WORKTREE_UNAVAILABLE`。
+→ `control.start` 的失败隔离文案必须按这 9 个码（或原样透传 `message`）记录，不得只写「创建失败」。
+
+**E. 分支名与 `from` 校验（`lib/index.js` 实测行）**
+
+- `if (!relativePath(branch) || branch.startsWith("-")) throw new WorktreeError("worktree name must be a relative Git branch name", "WORKTREE_INVALID_ARGUMENT")`（行 1041/1162）
+- 另以 `git check-ref-format refs/heads/<branch>` 二次校验（行 1288），因此 `guard/<runId>` 合法、`-evil` 立即被拒。
+- `from` 为空则 `WORKTREE_INVALID_ARGUMENT`；`fetch=true` 时 `from` 必须是 `refs/remotes/<remote>/<branch>`（本插件永不传 `fetch`）。
+
+**F. Git 能力实测（`git version 2.50.1 (Apple Git-155)`，≥ 2.38 满足 `merge-tree --write-tree`）**
+
+| 场景 | 命令 | 实测结果 |
+|---|---|---|
+| 冲突预检 | `git merge-tree --write-tree --name-only <target> <source>`（两分支同文件同行冲突） | **exit 1**；stdout 第 1 行为 toplevel tree OID，随后为冲突文件清单（`f.txt`），空行后为 informational messages；**磁盘工作区零改动**（只写对象库） |
+| 干净预检 | 同上，两分支改不同文件 | **exit 0**；stdout 仅 1 行 toplevel tree OID |
+| CAS 失败 | `git update-ref refs/heads/<b> <new> <wrong-old>` | **exit 128**，`fatal: cannot lock ref ... is at <sha> but expected <wrong-old>`，ref 保持原值（零破坏） |
+| worktree 枚举 | `git worktree list --porcelain -z` | NUL 分隔记录：`worktree <path>` / `HEAD <sha>` / `branch refs/heads/<name>` |
+
+→ 结论：`merge-tree --write-tree` 的输出解析必须**只取 stdout 第 1 行**为 tree OID，其余行一律视为冲突清单/提示，不得把 informational messages 当文件名。
 
 ### 7.2 逐卡执行与审查证据表
 
@@ -228,6 +278,6 @@ pnpm pack --dry-run
 
 | 卡号 | 状态 | 关键提交/改动文件 | 红灯证据 | 绿灯与门禁证据（命令 / 退出码 / 关键测试名） |
 |---|---|---|---|---|
-| W00 | 待执行 | — | — | — |
-| W01 | 待执行 | — | — | — |
+| W00 | ✅ 通过 | 无（只读基线）；worktree `feat/dsh-worktree-merge` @ `72c4457` | 不适用（基线卡无行为红灯） | `pnpm install` EXIT=0（1.8s，pnpm 10.33.1）；`git status -sb` 干净（仅分支行）；`./node_modules/.bin/tsc --noEmit` EXIT=0；`./node_modules/.bin/oxlint` EXIT=0（`Found 0 warnings and 0 errors`，299 files / 88 rules）；`vitest run --project edit --project channel --project client-logic --project client-ui` EXIT=0（**80 test files / 1485 tests passed**，41.26s）；`node scripts/check-docs.mjs` EXIT=0（`✅ 文档一致性检查通过（17 份当前文档…）`） |
+| W01 | ✅ 通过 | 无（只读探针）；证据见 §7.1 | 不适用（探针卡）；必需 API 全部存在，无 blocker | 见 §7.1 A–F：`WorktreeService.create/enter` 真实签名、`CREATED_RECORD`/`worktreeProjection`/`createdWorktreeSchema`/9 个 `WorktreeError` 码、默认 `.agents/worktrees` 池、`git version 2.50.1` 与 `merge-tree --write-tree` 冲突 exit 1 / 干净 exit 0 / CAS 失败 exit 128 全部实测记录 |
 | W02–W14 | 待执行 | — | — | — |
