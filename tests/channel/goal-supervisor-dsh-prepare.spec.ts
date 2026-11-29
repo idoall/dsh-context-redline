@@ -10,13 +10,14 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { finalizeDshWorktreeRun, markSetupFailed, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
+import { hasGit } from '../../src/host/goal-supervisor/git'
 import { pluginDataRunRoot, pluginDataRunsRoot } from '../../src/host/goal-supervisor/run-location'
 import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
 
@@ -637,5 +638,117 @@ describe('dsh worktree prepare (W03)', () => {
     // No `setup.failed` event may be invented for a write that never landed.
     const events = await eventsOf(prepared.root)
     assert.equal(events.filter(event => event.type === 'setup.failed').length, 0)
+  })
+})
+
+/**
+ * P1-1 · `markSetupFailed` 的归属门：**同一个仓库或同一个非 git 目录**。
+ *
+ * `prepareGuardRun` 允许非 git 目录建 plugin-data 台账（`worktree` 需要 git，
+ * `storageMode:'plugin-data'` 只需要 `dshHome`），此时 `meta.workspace` 就是那个
+ * 非 git 目录 —— 那是这条台账唯一能提供的归属证明。归属门当时只问
+ * `sameRepositoryOf`，而它靠 `git rev-parse --git-common-dir`：非 git 目录恒
+ * `null` → 门恒 `false`。于是非 git 项目的 `setup-failed` 诊断**永远写不进去**，
+ * `run.json.phase` 停在 `ready`，调用方（`control.start` 的 catch）也就无从报告
+ * 「诊断已落盘」。
+ *
+ * 判据仍是 fail-closed：`owner === ''` 一律拒；两端都能证明「不是 git 仓」时才
+ * 退回目录相等；一端 git 一端非 git 一律拒（跨仓/跨布局绝不因放宽而放行）。
+ */
+describe('markSetupFailed 归属门（同一个仓库或同一个非 git 目录）', () => {
+  test('非 git 目录上 prepare 出来的 plugin-data 台账仍能写入 setup-failed', async () => {
+    const cwd = await tempRoot('dsh-plain-')
+    const home = await tempRoot('dsh-plain-home-')
+    assert.equal(existsSync(join(cwd, '.git')), false, 'the fixture really is not a git checkout')
+    assert.equal(await hasGit(cwd), false, 'and git agrees')
+
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: false,
+      dshHome: home,
+      runId: '20261129-plain-dir',
+    })
+    assert.equal(prepared.storageMode, 'plugin-data', 'a plain directory still gets the shared layout')
+    const before = await metaOf(prepared.root)
+    assert.equal(before.phase, 'ready')
+    assert.equal(before.workspace, cwd, 'the ledger records the non-git directory as its only owner')
+
+    assert.equal(
+      await markSetupFailed(cwd, prepared.runId, 'anchors', 'boom', home),
+      true,
+      'a non-git ledger that proves it is THIS directory is written',
+    )
+    const after = await metaOf(prepared.root)
+    assert.equal(after.phase, 'setup-failed', 'so the diagnosis reaches run.json instead of stalling at ready')
+    assert.equal(after.setup.failedStep, 'anchors')
+    assert.equal(after.setup.errorMessage, 'boom')
+    const last = (await eventsOf(prepared.root)).at(-1) ?? {}
+    assert.equal(last.type, 'setup.failed')
+    assert.equal(last.step, 'anchors')
+  })
+
+  /**
+   * 守门一 · 收紧过头会放行跨仓：release 后 `workspace` = 宿主建的检出，
+   * `sourceWorkspace` = 源仓。检出被换成**另一个仓库**的检出时，调用方传进来的
+   * `cwd` 正是那条记录里的路径（`locateRunRoot` 按字符串就认它），所以归属门是
+   * 唯一还在拦的东西 —— 它必须仍然答 `false`，并且一个字节都不写。
+   */
+  test('检出被换成异仓（真 git）时仍拒绝写入，且台账字节不变', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-foreign-home-')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-foreign-checkout',
+    })
+    const created = await createHostWorktree(cwd, prepared.runId)
+    await finalizeDshWorktreeRun({ home, runId: prepared.runId, created })
+    const foreign = await gitRepo()
+    // The host path now holds ANOTHER repository's checkout (a retargeted link is
+    // how this happens in practice). The record still spells the same path.
+    await rm(created.path, { recursive: true, force: true })
+    await symlink(foreign, created.path, 'dir')
+    const metaPath = join(prepared.root, 'run.json')
+    const eventsPath = join(prepared.root, 'state.jsonl')
+    const before = { meta: await readFile(metaPath), events: await readFile(eventsPath) }
+
+    assert.equal(
+      await markSetupFailed(created.path, prepared.runId, 'worktree', 'worktrees.create failed', home),
+      false,
+      'one git end and one foreign git end is a different repository, never "mine"',
+    )
+    assert.deepEqual(await readFile(metaPath), before.meta, 'the refusal wrote no byte of run.json')
+    assert.deepEqual(await readFile(eventsPath), before.events, 'and nothing was appended to the event stream')
+    const after = await metaOf(prepared.root)
+    assert.equal(after.phase, 'ready', 'the run is never relabelled behind the refusal')
+    assert.equal(after.setup.failedStep, undefined)
+  })
+
+  // 守门二 · `owner === ''` 的 plugin-data 台账（旧版本或手工改写的形状）在
+  // `ownedBy` 眼里对任何目录都成立，所以它只能停在「未证明」上：写入口必须拒。
+  test('owner === \'\' 的 plugin-data 台账仍拒绝写入', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-ownerless-home-')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: false,
+      dshHome: home,
+      runId: '20261129-ownerless',
+    })
+    const metaPath = join(prepared.root, 'run.json')
+    const meta = JSON.parse(await readFile(metaPath, 'utf8')) as Record<string, unknown>
+    delete meta.workspace
+    await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, 'utf8')
+    const before = { meta: await readFile(metaPath), events: await readFile(join(prepared.root, 'state.jsonl')) }
+
+    assert.equal(
+      await markSetupFailed(cwd, prepared.runId, 'anchors', 'boom', home),
+      false,
+      'a plugin-data ledger that records no owner is never written',
+    )
+    assert.deepEqual(await readFile(metaPath), before.meta, 'its bytes are untouched')
+    assert.deepEqual(await readFile(join(prepared.root, 'state.jsonl')), before.events, 'and so is its event stream')
   })
 })

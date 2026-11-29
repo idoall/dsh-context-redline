@@ -1442,6 +1442,96 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.equal(retargeted.level, 'red', JSON.stringify(retargeted))
     assert.ok(retargeted.detail.includes(`guard/${runId}`), retargeted.detail)
   })
+
+  // N6.5h · P1-2 · `preflightWorktreeCheck` 拿**坏检出**去查分支。
+  //
+  // 活会话形态是 `header.cwd = ownerCwd`（源项目，从没被搬动过）+
+  // `workingDirectory.get = cwd`（`control.start` 已经把会话搬进检出）。
+  // 检出被换成空目录软链后，`baseRefExists(cwd, from)` 在空目录里必然失败，于是
+  // 函数**抢先**报「基础分支 dev 不存在」——把真正该报的「本 run 的工作树目录已
+  // 缺失」整个掩盖掉，人拿着错误的修复指引（重选基础分支）去修一棵已经不在的检出。
+  // 分支事实属于**源仓**，必须问 `ownerCwd`。
+  test('N6.5h 活会话 + 检出被换成空目录：红灯说「目录已缺失」而不是「基础分支」', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'n65h-empty')
+    ops.live.cwd = run.runCwd
+    assert.equal(ops.session.header.cwd, ops.cwd, 'the header still names the SOURCE project')
+    // 正例守门：同一夹具、检出正常、`worktreeFrom:'dev'` → 仍绿。下面把检出换掉
+    // 是唯一的变量，否则红灯可能来自夹具本身。
+    const intact = await worktreeCheckOfSession(ops, run.runId)
+    assert.equal(intact.level, 'green', JSON.stringify(intact))
+
+    const scratch = join(ops.root, 'n65h-scratch')
+    mkdirSync(scratch, { recursive: true })
+    assert.equal(existsSync(join(scratch, '.git')), false, 'the replacement is not a checkout at all')
+    rmSync(run.runCwd, { recursive: true, force: true })
+    symlinkSync(scratch, run.runCwd, 'dir')
+    assert.equal(await branchExists(ops.cwd, 'dev'), true, 'the base branch really lives in the SOURCE repository')
+
+    const check = await worktreeCheckOfSession(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('目录已缺失'), check.detail)
+    assert.ok(!check.detail.includes('基础分支'), 'the base branch is not the diagnosis here: ' + check.detail)
+  })
+
+  // N6.5i · the same damage one step further: the checkout is replaced by a REAL
+  // checkout of ANOTHER repository — one that has no `dev` (the ordinary freshly
+  // initialized project). The old probe asked the foreign checkout for the base
+  // branch, so it answered "基础分支 dev 不存在" and hid "已被替换成另一个仓库".
+  test('N6.5i 活会话 + 检出被换成异仓检出（异仓没有 dev）：红灯说「另一个仓库」', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'n65i-foreign')
+    ops.live.cwd = run.runCwd
+
+    const foreign = join(tempRoot('w09-n65i-'), 'repo')
+    mkdirSync(foreign, { recursive: true })
+    await git(foreign, 'init', '-q', '-b', 'main')
+    await git(foreign, 'config', 'user.email', 'n65@test')
+    await git(foreign, 'config', 'user.name', 'n65')
+    await git(foreign, 'config', 'commit.gpgsign', 'false')
+    writeFileSync(join(foreign, 'README.md'), 'foreign\n')
+    await git(foreign, 'add', '.')
+    await git(foreign, 'commit', '-qm', 'foreign base')
+    assert.equal(await branchExists(foreign, 'dev'), false, 'the foreign checkout has no dev: the old probe only failed here')
+    assert.equal(await branchExists(foreign, `guard/${run.runId}`), false)
+    assert.notEqual(await commonDirOf(foreign), await commonDirOf(ops.cwd), 'different repositories')
+
+    rmSync(run.runCwd, { recursive: true, force: true })
+    symlinkSync(foreign, run.runCwd, 'dir')
+    assert.equal(statSync(join(run.runCwd, '.git')).isDirectory(), true, 'the link target is a real checkout')
+
+    const check = await worktreeCheckOfSession(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('另一个仓库'), check.detail)
+    assert.ok(!check.detail.includes('基础分支'), 'the base branch is not the diagnosis here: ' + check.detail)
+  })
+
+  // N6.5j · the third lie of the same probe: the checkout is gone but the branch
+  // survived in the source repository. `baseRefExists(cwd, runBranch)` asked the
+  // DELETED directory, so the detail claimed「分支 … 也已不在本仓」 — the human then
+  // goes looking for a branch that is right there. The branch is a fact of the
+  // source repository, so it has to be asked there.
+  test('N6.5j 检出被删但源仓仍保留 guard/<runId>：detail 如实说分支仍在', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'n65j-deleted')
+    ops.live.cwd = run.runCwd
+    rmSync(run.runCwd, { recursive: true, force: true })
+    assert.equal(existsSync(run.runCwd), false, 'the checkout really is gone')
+    assert.equal(
+      await branchExists(ops.cwd, `guard/${run.runId}`),
+      true,
+      'the branch really outlives the checkout in the SOURCE repository',
+    )
+
+    const check = await worktreeCheckOfSession(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('目录已缺失'), check.detail)
+    assert.ok(check.detail.includes('仍在'), 'the surviving branch must be reported as surviving: ' + check.detail)
+    assert.ok(
+      !check.detail.includes('也已不在本仓'),
+      'and the detail must not claim a branch that is still there is gone: ' + check.detail,
+    )
+  })
 })
 
 // ── 2. the confirmation gate ────────────────────────────────────────────────

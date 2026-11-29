@@ -12,7 +12,7 @@
  * (`phase: running`, or `sessionId` present) refuses to be overwritten.
  */
 
-import { access, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { carrierContentFingerprint } from '../../shared/redline-carrier'
 import { parseGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
@@ -780,6 +780,59 @@ async function sameRepositoryOf(owner: string, checkout: string): Promise<boolea
 }
 
 /**
+ * True when two spellings are the same directory.
+ *
+ * A ledger records what the caller's `cwd` was; macOS answers `/var/…` from
+ * `mkdtemp` and `/private/var/…` from git, and either side may be reached through
+ * a symlink, so a literal comparison would call one directory two. Anything that
+ * cannot be resolved is "not the same", never a thrown error.
+ */
+async function sameDirectory(recorded: string, expected: string): Promise<boolean> {
+  if (recorded === '' || expected === '') return false
+  if (recorded === expected) return true
+  try {
+    return await realpath(recorded) === await realpath(expected)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * True only when the plugin-data ledger's recorded owner is this workspace:
+ * **the same repository, or the same NON-GIT directory**.
+ *
+ * Plugin data is one directory shared by every workspace, so the write gate has
+ * to answer "does this record belong to the caller". {@link sameRepositoryOf} is
+ * the positive proof for a git project — but it is not the only legal shape:
+ * `prepareGuardRun` happily prepares a run for a PLAIN directory (`worktree:false`
+ * needs no git, and `storageMode:'plugin-data'` needs only a `dshHome`), and that
+ * layout is the historical `docs/guard`'s own wording: a run in a project that is
+ * not a repository at all. There `meta.workspace` IS the directory, and it is the
+ * only ownership proof the record can offer.
+ *
+ * `git rev-parse --git-common-dir` answers `null` for any non-git directory, so
+ * asking {@link sameRepositoryOf} alone answered `false` for BOTH ends being
+ * plain directories and made `markSetupFailed` refuse every non-git project: the
+ * `setup-failed` diagnosis could never be written and `run.json.phase` stalled at
+ * `ready` while the caller reported a lost error. So the fallback is exactly one
+ * step wide, and it stays fail-closed:
+ *
+ *   · `owner === ''` or `cwd === ''`      → `false` (no proof at all)
+ *   · both ends are NOT git checkouts     → the same directory
+ *   · one end git, the other not          → `false` (a mixed pair proves nothing,
+ *                                            and it is how a cross-layout write
+ *                                            would slip through a looser rule)
+ *   · otherwise                           → {@link sameRepositoryOf}
+ */
+async function sameWorkspaceOwnerOf(owner: string, cwd: string): Promise<boolean> {
+  if (owner === '' || cwd === '') return false
+  const own = await gitCommonDir(owner)
+  const other = await gitCommonDir(cwd)
+  if (own === null && other === null) return await sameDirectory(owner, cwd)
+  return own !== null && other !== null && own === other
+}
+
+/**
  * Point a prepared `'dsh'` run at the checkout the host really created.
  *
  * This is the ONLY place the four host fields are trusted, and the only place a
@@ -969,15 +1022,19 @@ export async function markFirstMessageDelivered(cwd: string, runId: string, home
  * effect can ignore the value; a caller that REPORTS what happened cannot.
  *
  * `false` also answers the OTHER way this write must not land: the located
- * ledger belongs to another repository (see {@link sameRepositoryOf}). That is
+ * ledger belongs to another workspace (see {@link sameWorkspaceOwnerOf}). That is
  * the same defect class `finalizeDshWorktreeRun` refuses before writing — a
  * same-named run in the shared plugin-data directory — and closing only the
- * finalize path would leave this write as the way in: `runStoreFor` asks
- * `locateRunRoot` with `workspace: cwd`, which is a DIRECTORY comparison, and it
- * answers "yes" for a ledger that records no workspace at all (the two
- * in-workspace layouts never do, and neither does a `run.json` from a build
- * before that field existed). Somebody else's run would then be relabelled
- * `setup-failed` with an appended `setup.failed` event.
+ * finalize path would leave this write as the way in: `locateRunRoot` with
+ * `workspace: cwd` is a DIRECTORY comparison, and it answers "yes" for a ledger
+ * that records no workspace at all (the two in-workspace layouts never do, and
+ * neither does a `run.json` from a build before that field existed). Somebody
+ * else's run would then be relabelled `setup-failed` with an appended
+ * `setup.failed` event.
+ *
+ * "Another workspace" is one repository OR one non-git directory, never anything
+ * looser: a run may legitimately be prepared for a plain directory (no git, no
+ * worktree), and {@link sameRepositoryOf} alone made that shape unwritable.
  */
 export async function markSetupFailed(
   cwd: string,
@@ -994,7 +1051,7 @@ export async function markSetupFailed(
   if (meta === null) return false
   const owner = ledgerOwnerOf(meta)
   if (located?.mode === 'plugin-data'
-    && (owner === '' || !await sameRepositoryOf(owner, cwd))) {
+    && (owner === '' || !await sameWorkspaceOwnerOf(owner, cwd))) {
     return false
   }
   // Outside plugin data the ledger's own path is the ownership proof (it lives

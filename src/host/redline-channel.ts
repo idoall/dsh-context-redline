@@ -3909,6 +3909,19 @@ async function ownPendingBranchOf(
  * belongs to. They differ exactly for a live worktree run (`control.start` moved
  * the session into its own checkout), and the ownership question has to be asked
  * with `ownerCwd` — see `ledgerOwnsPendingBranch`.
+ *
+ * The BRANCH questions below are ownership questions too, and they are asked with
+ * `ownerCwd` for the same reason (P1-2): `guard/<runId>` and the chosen base branch
+ * are refs of the SOURCE repository. Probing them in `cwd` made a damaged checkout
+ * answer for git: when the live session's directory had been replaced by an empty
+ * directory (or by a checkout of another repository, which has no `dev`), the base
+ * branch was reported missing BEFORE the run's own checkout was looked at, so the
+ * diagnosis that matters — "this run's worktree directory is missing" / "replaced
+ * by another repository" — was never shown; and with the checkout simply deleted,
+ * `baseRefExists(cwd, runBranch)` failed and the detail claimed the branch was gone
+ * as well, sending the human after a branch that is still there. Only the
+ * ledger-LOCATION question keeps asking `cwd` (the record lives where the run
+ * works), which is why `ownPendingBranchOf` still receives both.
  */
 async function preflightWorktreeCheck(
   ctx: Context,
@@ -3925,9 +3938,10 @@ async function preflightWorktreeCheck(
   }
   if (request.worktreeFrom !== undefined) {
     const from = request.worktreeFrom
-    const usable = isSafeBaseBranchRef(from) && await baseRefExists(cwd, from)
+    // The base branch is a ref of the SOURCE repository (see the doc comment).
+    const usable = isSafeBaseBranchRef(from) && await baseRefExists(ownerCwd, from)
     if (!usable) {
-      const facts = await repoFacts(cwd)
+      const facts = await repoFacts(ownerCwd)
       const names = (facts.localBranches ?? []).slice(0, 5)
       return {
         id,
@@ -3943,7 +3957,8 @@ async function preflightWorktreeCheck(
     // An id with no legal branch shape cannot collide with one; probing it would
     // only feed git a ref nobody could have created.
     if (isSafeBaseBranchRef(runBranch)) {
-      const branchExists = await baseRefExists(cwd, runBranch)
+      // Also a ref of the SOURCE repository, never of the (possibly damaged) cwd.
+      const branchExists = await baseRefExists(ownerCwd, runBranch)
       // The ownership probe is NOT gated on the branch (R6 P2-A). "Somebody deleted
       // `guard/<runId>`" says nothing about the checkout this run promised: after
       // `git worktree remove <checkout> && git branch -D guard/<runId>` the branch
