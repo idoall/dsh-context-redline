@@ -3789,9 +3789,10 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
       && (recorded === join(cwd, '.guard', 'worktrees', runId) || recorded === anchoredCheckout)) {
       // Only `'gone'` can come back from here: this branch is the PLUGIN layout
       // (`state.worktree.enabled === true` with a recorded path), and that path
-      // has four possible answers — `own`, `gone`, `no` and, since P1-2,
-      // `foreign`. `'damaged'` needs a DSH ledger whose `tasks.json` is missing,
-      // so handling it here was dead code that read like a live repair.
+      // has exactly three possible answers — `own`, `gone` and `no`. `'foreign'`
+      // and `'damaged'` are DSH-ledger answers (they need a `tasks.json`-backed
+      // `state`), so handling them here would be dead code that reads like a live
+      // repair.
       const repair = await ledgerOwnsPendingBranch(pluginRoot, cwd, runId)
       if (repair === 'gone') handle(repair)
     }
@@ -3861,7 +3862,23 @@ async function preflightWorktreeCheck(
     const runBranch = 'guard/' + request.runId
     // An id with no legal branch shape cannot collide with one; probing it would
     // only feed git a ref nobody could have created.
-    if (isSafeBaseBranchRef(runBranch) && await baseRefExists(cwd, runBranch)) {
+    if (isSafeBaseBranchRef(runBranch)) {
+      const branchExists = await baseRefExists(cwd, runBranch)
+      // The ownership probe is NOT gated on the branch (R6 P2-A). "Somebody deleted
+      // `guard/<runId>`" says nothing about the checkout this run promised: after
+      // `git worktree remove <checkout> && git branch -D guard/<runId>` the branch
+      // gate used to skip this whole block and answer the native-pool GREEN, which
+      // `anchor.start` then refused with "the run worktree directory is missing" /
+      // "belongs to another repository". The question "does a ledger of THIS
+      // repository own this id" has to be asked either way; only the collision
+      // wording depends on whether the branch is still there.
+      //
+      // Cost is unchanged for the common answer: `ownPendingBranchOf` returns `'no'`
+      // for an unknown id or another repository's ledger by reading files only — it
+      // reaches `checkoutUsability` (the one `rev-parse --git-common-dir` spawner
+      // here) exclusively for a DSH ledger that really names this repository. `⑪c`
+      // asserts that zero identity probes happen for a fresh runId.
+      //
       // A branch that belongs to THIS run is not a collision: `guard.prepare`
       // already created `guard/<runId>` (a plugin-mode run ALWAYS has it), so
       // reporting "already exists" red would block the human for doing exactly
@@ -3878,7 +3895,13 @@ async function preflightWorktreeCheck(
           id,
           level: 'red',
           title,
-          detail: '本 run 的工作树目录已缺失，但分支 ' + runBranch + ' 仍在',
+          // Both losses are named. "The directory is missing" is still the repair,
+          // but when the branch went with it the human must not go looking for a
+          // branch that no longer exists — and `worktrees.create` is not blocked by
+          // it either, so saying it "仍在" would be a second small lie.
+          detail: branchExists
+            ? '本 run 的工作树目录已缺失，但分支 ' + runBranch + ' 仍在'
+            : '本 run 的工作树目录已缺失（分支 ' + runBranch + ' 也已不在本仓）',
           fix: '恢复该工作树目录后重试，或归档/删除这个运行后重新生成 runId',
         }
       }
@@ -3917,7 +3940,11 @@ async function preflightWorktreeCheck(
           fix: '恢复该运行的 tasks.json（从备份/state.jsonl 重建），或归档/删除这个运行后用新的 runId 重新准备',
         }
       }
-      if (ownership !== 'own') {
+      // Only a branch that is really there can be "occupied by another run". With
+      // no branch at all the normal new-run path continues below (green with the
+      // native service, yellow without it) — `'no'` means "no ledger here", not
+      // "somebody else has it".
+      if (ownership !== 'own' && branchExists) {
         return {
           id,
           level: 'red',
@@ -4042,8 +4069,31 @@ async function mergeRunTargetOf(ctx: Context, sessionId: string, runId: string):
   const runCwd = typeof recorded === 'string' && recorded !== ''
     ? recorded
     : probed.path ?? sourceCwd
-  if (!(await isDirectoryPath(runCwd))) {
+  // A merge rewrites the TARGET branch of the repository this checkout belongs to,
+  // so "the directory is there" is not the question — "is it still a checkout of
+  // THIS run's repository" is (R6 P2-B). `stat` follows symlinks, so a run checkout
+  // retargeted at another repository that happens to carry the same `guard/<runId>`
+  // and the same target branch passed the old test and the preview/applied merge
+  // then resolved its refs in the FOREIGN repository.
+  //
+  // The owner is the run's own repository: `sourceWorkspace` is the field
+  // `finalizeDshWorktreeRun` froze (the source project is the fallback for a ledger
+  // that never recorded one), and a plugin run always works in the source project.
+  const ownerCwd = probed.meta.worktreeMode === 'dsh'
+    ? (probed.meta.sourceWorkspace ?? sourceCwd)
+    : sourceCwd
+  const usability = await checkoutUsability(ownerCwd, runCwd)
+  if (usability === 'missing') {
     return { ok: false, envelope: fail(REDLINE_ERROR.badRequest, 'the run worktree is missing; nothing can be merged') }
+  }
+  // A real checkout of another repository: the repair is to put the run's own
+  // checkout back, and until then NO merge may touch either repository. Decided
+  // before the first write of the merge engine (the recorder spec asserts zero).
+  if (usability === 'foreign') {
+    return {
+      ok: false,
+      envelope: fail(REDLINE_ERROR.badRequest, 'the run worktree belongs to another repository; nothing can be merged'),
+    }
   }
   return { ok: true, value: { runRoot: probed.root, runCwd } }
 }

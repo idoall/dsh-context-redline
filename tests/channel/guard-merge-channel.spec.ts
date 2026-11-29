@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, cpSync, realpathSync, symlinkSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, cpSync, realpathSync, symlinkSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
@@ -525,6 +525,80 @@ async function commonDirOf(cwd: string): Promise<string> {
   return await realpath(resolve(cwd, await git(cwd, 'rev-parse', '--git-common-dir')))
 }
 
+/**
+ * Whether `guard/<runId>` exists as a local branch, asked the way the host asks.
+ *
+ * `baseRefExists` probes `rev-parse --verify --quiet` with a non-zero exit for
+ * "no such ref", so a rejected `execFile` is the fixture's proof — not a `branch
+ * --list` substring, which would answer for a tag or a remote ref as well.
+ */
+async function branchExists(cwd: string, ref: string): Promise<boolean> {
+  try {
+    await git(cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${ref}`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** One string, safe to paste into a `#!/bin/sh` script. */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`
+}
+
+/**
+ * The subcommands that may move a ref, a branch, an index or a checkout: exactly
+ * the merge engine's write surface (`docs/23` §M4-3). Reads stay readable.
+ */
+const GIT_WRITE_SUBCOMMANDS = new Set([
+  'add', 'branch', 'checkout', 'commit', 'commit-tree', 'fetch', 'merge', 'push',
+  'rebase', 'reset', 'restore', 'switch', 'tag', 'update-index', 'update-ref', 'worktree',
+])
+
+/** The recorded calls whose first argv element may write, verbatim. */
+function writesOf(calls: readonly string[]): string[] {
+  return calls.filter(line => {
+    const argv = line.split('\t')[1] ?? ''
+    return GIT_WRITE_SUBCOMMANDS.has(argv.trim().split(' ')[0] ?? '')
+  })
+}
+
+/**
+ * Run `body` with a recording `git` in front of `PATH`.
+ *
+ * The channel spawns the real binary (`execFile('git', …)`), so a channel-level
+ * spec can only prove "zero git writes" / "zero repository-identity probes" by
+ * intercepting the binary itself. Every spawn appends `<cwd>\t<argv…>` to the
+ * log and then execs the real git, so behaviour is unchanged.
+ */
+async function withGitRecorder<T>(
+  root: string,
+  body: (calls: () => Promise<string[]>) => Promise<T>,
+): Promise<T> {
+  const bin = join(root, 'git-shim')
+  const log = join(root, 'git-shim.log')
+  mkdirSync(bin, { recursive: true })
+  const { stdout } = await runGit('/bin/sh', ['-c', 'command -v git'], { cwd: root })
+  const real = stdout.trim()
+  assert.notEqual(real, '', 'the real git is on PATH')
+  writeFileSync(log, '')
+  writeFileSync(join(bin, 'git'), [
+    '#!/bin/sh',
+    'cwd=$(pwd)',
+    `printf '%s\\t%s\\n' "$cwd" "$*" >> ${shellQuote(log)}`,
+    `exec ${shellQuote(real)} "$@"`,
+    '',
+  ].join('\n'))
+  chmodSync(join(bin, 'git'), 0o755)
+  const previous = process.env.PATH
+  process.env.PATH = `${bin}:${previous ?? ''}`
+  try {
+    return await body(async () => readFileSync(log, 'utf8').split('\n').filter(line => line !== ''))
+  } finally {
+    process.env.PATH = previous
+  }
+}
+
 async function worktreeCheckOf(ops: Ops, runId: string): Promise<PreflightCheck> {
   return checkOf(reportOf(await ops.call({
     op: 'guard.preflight',
@@ -1007,6 +1081,87 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.ok(check.detail.includes('另一个仓库'), check.detail)
   })
 
+  // R6 P2-A · 归属探测被 `baseRefExists(cwd, 'guard/'+runId)` 门控：分支一旦被删，
+  // 整段判断就被跳过，preflight 直接落到「将使用 DSH 原生工作树池」的**绿灯**，而
+  // `anchor.start` 随后以 `the run worktree directory is missing` 硬拒 —— 发车前的
+  // 绿灯是谎话。
+  //
+  // 真实路径：Step 5 finalize 之后 Step 6 落 `setup-failed`，对话框仍持有 runId；人在
+  // 终端 `git worktree remove <checkout> && git branch -D guard/<runId>` 清理；回来点
+  // 「重新体检」→ 绿 → 发车即炸。分支在不在与「这个 run 的检出还在不在」无关，所以
+  // 探测不能再挂在分支存活上。
+  test('⑪ 已 finalize 的 run：检出与分支都被清理 → 仍报红，并说清分支也已不在本仓', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'branch-and-checkout-gone')
+    // The intact shape really is startable: the cleanup below is the only variable.
+    const intact = await worktreeCheckOf(ops, run.runId)
+    assert.equal(intact.level, 'green', JSON.stringify(intact))
+
+    // The human's cleanup, in the order the terminal really does it.
+    await git(ops.cwd, 'worktree', 'remove', '--force', run.runCwd)
+    await git(ops.cwd, 'branch', '-D', `guard/${run.runId}`)
+    assert.equal(existsSync(run.runCwd), false, 'the checkout really is gone')
+    // Proved the way the host proves it, not by grepping `branch --list`.
+    assert.equal(await branchExists(ops.cwd, `guard/${run.runId}`), false, 'the branch really is gone too')
+
+    const check = await worktreeCheckOf(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('目录已缺失'), check.detail)
+    // The wording has to say BOTH losses: "restore the directory" is still the
+    // repair, but the human must not go looking for a branch that no longer exists.
+    assert.ok(check.detail.includes(`guard/${run.runId}`), check.detail)
+    assert.ok(check.detail.includes('已不在本仓'), check.detail)
+    assert.ok((check.fix ?? '').includes('归档'), String(check.fix))
+  })
+
+  // The same deletion with the checkout replaced by a link into ANOTHER repository:
+  // the answer must stay `'foreign'` (a present, foreign checkout), never "missing"
+  // and never the green pool promise — `anchor.start` refuses this shape too.
+  test('⑪b 同上但检出换成指向异仓的软链、分支已删 → 仍报红并说清「另一个仓库」', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'foreign-link-no-branch')
+    const foreign = await gitRepo(tempRoot('w09-foreign-nobranch-'))
+
+    await git(ops.cwd, 'worktree', 'remove', '--force', run.runCwd)
+    await git(ops.cwd, 'branch', '-D', `guard/${run.runId}`)
+    symlinkSync(foreign, run.runCwd, 'dir')
+    assert.equal(await branchExists(ops.cwd, `guard/${run.runId}`), false, 'the branch really is gone')
+    assert.equal(statSync(join(run.runCwd, '.git')).isDirectory(), true, 'the link target is a real checkout')
+    assert.notEqual(await commonDirOf(foreign), await commonDirOf(ops.cwd), 'and it is a DIFFERENT repository')
+
+    const check = await worktreeCheckOf(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('另一个仓库'), check.detail)
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+  })
+
+  // …and asking about a run nobody has ever heard of must stay FREE. `'no'` is the
+  // common path (a fresh id, `worktreePending: true`), so the unconditional probe
+  // may not buy a repository-identity check for it: `checkoutUsability` is the only
+  // spawner of `rev-parse --git-common-dir` in the pre-flight, and it must run 0 times.
+  test('⑪c 全新 runId（无台账、无分支）仍按服务可用性判绿，且零次仓库身份探测', async () => {
+    const ops = await boot({ worktrees: true })
+    const runId = '20261129-brand-new-run'
+    assert.equal(await branchExists(ops.cwd, `guard/${runId}`), false)
+    assert.equal(existsSync(join(ops.home, 'dsh-context-redline', 'runs', runId)), false, 'no ledger either')
+
+    const { check, calls } = await withGitRecorder(ops.root, async recorded => {
+      const check = await worktreeCheckOf(ops, runId)
+      return { check, calls: await recorded() }
+    })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    // Printed on purpose (this repo's evidence style): the hand-off quotes the exact
+    // argv a fresh id costs, so "zero identity probes" is a readable fact and not a
+    // claim about the implementation.
+    console.log('[R6 P2-A 11c] git calls for a fresh runId:', JSON.stringify(calls))
+    const identityProbes = calls.filter(line => line.includes('--git-common-dir'))
+    assert.deepEqual(
+      identityProbes,
+      [],
+      `a fresh runId must not cost a repository identity probe:\n${calls.join('\n')}`,
+    )
+  })
+
   // R4 A2b · A2 的同一句话在**最常见的形状**里也得成立：plugin run 的台账住在
   // plugin data（不在检出里），所以检出被删后台账还在、`run.json.workspace` 记的
   // 却是那条已不存在的路径。`locateRunRoot` 的归属判据要求记录可解析（`ownedBy`
@@ -1043,6 +1198,18 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.equal(check.level, 'red', JSON.stringify(check))
     assert.ok(check.detail.includes('目录已缺失'), check.detail)
     assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+
+    // R6 P2-A · the same run with its BRANCH deleted too: the plugin layout keeps
+    // the identical diagnosis, and the wording now names both losses (the matrix in
+    // P2-A: `'gone'` × `branchExists === false`), instead of silently turning green
+    // the way the gated probe used to.
+    await git(ops.cwd, 'worktree', 'prune')
+    await git(ops.cwd, 'branch', '-D', `guard/${runId}`)
+    assert.equal(await branchExists(ops.cwd, `guard/${runId}`), false)
+    const both = await worktreeCheckAt(ops, spelled, runId)
+    assert.equal(both.level, 'red', JSON.stringify(both))
+    assert.ok(both.detail.includes('目录已缺失'), both.detail)
+    assert.ok(both.detail.includes('已不在本仓'), both.detail)
   })
 })
 
@@ -1230,6 +1397,65 @@ describe('guard.merge.* · illegal targets (docs/23 §5 item 4)', () => {
     assert.equal(await git(fixture.ops.cwd, 'rev-parse', 'dev'), devBefore)
     assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
   })
+})
+
+// ── 4b. the run checkout must still BE this repository ──────────────────────
+
+// R6 P2-B · `mergeRunTargetOf` 只判「目录还在」（`isDirectoryPath` → `stat`，**跟随
+// 软链**）。完工后若有人把检出软链改指到**恰好也有同名 `guard/<runId>` 和目标分支**
+// 的异仓，合并预览/应用就会落到异仓：`docs/23` §M4 的「只合并本 run 的检出」失守，
+// 而 `docs/23` §M4-1 的归属校验只看台账，看不见检出已经被换掉。
+describe('guard.merge.* · the run checkout must still belong to this repository (P2-B)', () => {
+  test('a run checkout retargeted at another repository refuses preview and apply with zero git writes',
+    async () => {
+      const fixture = await mergeFixture('foreign-checkout')
+      const foreign = await gitRepo(tempRoot('w09-merge-foreign-'))
+      // The foreign repository really carries the same branch name AND the merge
+      // target, so neither "the branch exists" nor "the directory exists" decides.
+      await git(foreign, 'branch', `guard/${fixture.runId}`)
+      assert.notEqual(await git(foreign, 'branch', '--list', `guard/${fixture.runId}`), '')
+      assert.notEqual(await git(foreign, 'branch', '--list', 'dev'), '')
+      assert.notEqual(
+        await commonDirOf(foreign),
+        await commonDirOf(fixture.ops.cwd),
+        'the link target really is a DIFFERENT repository',
+      )
+      const foreignDevBefore = await git(foreign, 'rev-parse', 'dev')
+
+      // Somebody retargets the run's checkout at that repository.
+      rmSync(fixture.runCwd, { recursive: true, force: true })
+      symlinkSync(foreign, fixture.runCwd, 'dir')
+      assert.equal(statSync(fixture.runCwd).isDirectory(), true, 'stat follows the link: the old check read "alive"')
+
+      const { preview, applied, writes } = await withGitRecorder(fixture.ops.root, async recorded => {
+        const preview = failure(await fixture.ops.call({
+          op: 'guard.merge.preview',
+          sessionId: fixture.ops.sessionId,
+          runId: fixture.runId,
+          targetBranch: 'dev',
+        }))
+        const applied = failure(await fixture.ops.call({
+          op: 'guard.merge.apply',
+          sessionId: fixture.ops.sessionId,
+          runId: fixture.runId,
+          targetBranch: 'dev',
+          mergeToken: 'stale-token',
+          confirm: 'merge',
+        }))
+        return { preview, applied, writes: writesOf(await recorded()) }
+      })
+
+      const message = 'the run worktree belongs to another repository; nothing can be merged'
+      assert.equal(preview.code, REDLINE_ERROR.badRequest)
+      assert.equal(preview.message, message)
+      assert.equal(applied.code, REDLINE_ERROR.badRequest)
+      assert.equal(applied.message, message)
+      // The refusal is decided BEFORE the first write of the merge engine.
+      console.log('[R6 P2-B] git write calls on the refusal path:', JSON.stringify(writes))
+      assert.deepEqual(writes, [], `the refusal must not write:\n${writes.join('\n')}`)
+      assert.equal(await git(foreign, 'rev-parse', 'dev'), foreignDevBefore, 'the foreign target must not move')
+      assert.deepEqual(eventsOf(fixture.runRoot).filter(event => event.type === 'run.merged'), [])
+    })
 })
 
 // ── 5. preview and preflight are read-only ──────────────────────────────────
