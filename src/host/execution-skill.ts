@@ -1,0 +1,124 @@
+/**
+ * Runtime skill: the execution-stage anti-drift protocol (M1–M8). The handoff
+ * skill turns a conversation into a frozen card; this skill is what the
+ * execution session and its children load while doing the work. It is
+ * optional — a harness without the `skills` registry simply never mounts it.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+
+export const EXECUTION_SKILL_NAME = 'context-redline-execution'
+
+export const EXECUTION_SKILL_DESCRIPTION =
+  'Apply the execution-stage anti-drift protocol (M1–M8) whenever a long-running task, milestone fan-out, or subagent delegation must keep its goal and evidence intact across turns; load the full rules before dispatching or reviewing work.'
+
+export const EXECUTION_SKILL_WHEN_TO_USE =
+  'Use when a task runs long or spans multiple milestones, when the main session fans out subagents, or when the user asks how to keep execution from drifting away from the frozen goal.'
+
+export const EXECUTION_SKILL_CONTENT = `# 执行期防偏移规程（context-redline-execution）
+
+本技能是**运行时规则**：只写入 \`systemPrompt.context\` 运行时上下文；不修改宿主系统提示词，也不修改工具定义（平台层归 preset 所有）。执行会话与其派出的子会话都可按需加载本完整规程；派发任务时必须随任务交付本规程的硬条款，尤其是 6 项不可变 Brief。
+
+适用：长跑、多里程碑、主会话扇出子会话、需要跨轮次不漂移的执行期。一次性问答或纯搬运不加载本规程。
+
+## M1 大文件索引与闭合切片
+
+文件 >800 行，先运行 \`node scripts/symbol-index.mjs <file>\` 定位符号、顶层共享状态与嵌套 handler，再结合全仓调用点按闭合切片（定义 + 共享状态 + 直接调用点）精读；禁止无目的通读无关代码。
+
+## M2 有界写域（不限制只读搜索）
+
+按行为格划分写域：单格只聚焦 1 个可观察行为，写域尽量控制在 1–3 个文件，避免单次塞入 >400 行无关正文。**不限制只读** \`grep\` / 符号搜索次数（不限制次数），查证越充分越好。发现一格过大或跨多职责，必须上报拆格，不得在格内硬塞。
+
+## M3 固定 4 问未覆盖反查
+
+每格交付必须逐条作答；答「无」需附核查依据（命令、grep 输出或路径）：
+1. 非法 / 边界 / 非零退出路径是否覆盖？
+2. 全仓是否存在同类逻辑的**第二处实现**（SSOT 核查）？
+3. 重试 / 并发 / 冷启是否**幂等**？
+4. **兼容路径**：旧数据、无可选服务、其他档位是否仍成立？
+
+## M4 证据审查，禁用总结验收
+
+审查必须核对「格 ID + 红灯失败原文 + 绿灯命令与真实退出码 + diff」四项；禁止只看子会话的文字总结就放行。退出码必须亲跑取得，禁止用管道或 \`tee\` 掩盖 \`$?\`。
+
+## M5 多级派发防失真（主→子→孙）
+
+扁平优先：能由主会话并行扇出互斥子任务，就不要套子→孙。**嵌套深度**上限 2（主→子→孙即到顶，孙任务不得再派发）。**审查永不转包**：格由谁持有就由谁亲自验收，不得把验收交给下一级。
+
+任何派发必须使用 6 项不可变 Brief：
+1. 逐字透传 L0 原始目标与硬红线（**禁止二次改写**）；
+2. 本格 ID + **输入 / 输出 / 正反例**；
+3. 唯一写域（孙任务必须是子任务写域的**真子集**，且**兄弟互斥**）+ **禁止触碰清单**；
+4. **关联 SSOT** 函数与调用点；
+5. **必跑机械探针**（命令 + 真实退出码）；
+6. **固定 4 问反查回报**。
+
+## M6 磁盘真相、里程碑漂移探针与换气
+
+状态以**磁盘**为准：冻结目标 / 机写台账 / 只追加决策；绝不以压缩后的对话记忆复述验收。每个里程碑结束写清「对应格 ID / 是否仍与 L0 一致 / 是否有表外新行为」。单会话上下文超过 **60%**，或每完成 1 个里程碑，主动交接并开干净**新会话**；换气不是换目标。
+
+## M7 大文件治理 + SSOT 先行
+
+业务编排文件 >1500 行（纯测试 / 纯类型 / 静态字典豁免）必须登记**拆分**任务。拆分顺序固定：**先抽 SSOT** 共享领域层 → **再拆薄路由** → 拆分批零行为变化；拆分批内禁止顺手改行为。
+
+## M8 双视角审查（含合同盲审）
+
+关键交付必须过两遍审：
+1. **实现视角**：看 diff、调用点、错误路径与非零退出；
+2. **合同盲审**视角：不先看实现，只按需求判定表逐格反问代码落点、正反例是否成立、是否存在第二套同类实现。
+两遍都过才叫过审；任一视角发现问题，打回重做，不在审查里代改。
+
+## provider 与边界
+
+- 判据用特征不用点名：对无工具 JSON 请求易返回空文本的 CLI 桥接型 provider，不要用于评审；需要另选时按特征描述（如「另一个 provider 的文本模型」），不写死厂商名。
+- 本规程不限制只读搜索次数：需要就继续查，不设次数门。
+- 汇总只引用磁盘证据；子会话的「已完成」不是证据。
+`
+
+export interface ExecutionSkillRegistration {
+  readonly name: string
+  readonly description: string
+  readonly whenToUse: string
+  /** Runtime-layer source; the registry fills invocation and provider itself. */
+  readonly source: 'runtime'
+  readonly content: string
+}
+
+/** The exact runtime registration; exported so the gate can pin the copy. */
+export function executionSkillRegistration(): ExecutionSkillRegistration {
+  return {
+    name: EXECUTION_SKILL_NAME,
+    description: EXECUTION_SKILL_DESCRIPTION,
+    whenToUse: EXECUTION_SKILL_WHEN_TO_USE,
+    source: 'runtime',
+    content: EXECUTION_SKILL_CONTENT,
+  }
+}
+
+interface SkillsFace {
+  register?(skill: ExecutionSkillRegistration): () => void
+}
+
+/**
+ * Arm the execution skill whenever the harness composes a skills registry. The
+ * injected fiber owns the disposer: unloading the registry withdraws the skill.
+ * Every failure mode (absent service, absent register, duplicate name, hostile
+ * registry, missing fiber) is swallowed so the redline panel still loads.
+ */
+export function registerExecutionSkill(ctx: Context): void {
+  try {
+    ctx.inject(['skills'], (c) => {
+      try {
+        const skills = c.get('skills') as SkillsFace | undefined
+        const register = skills?.register?.bind(skills)
+        if (register === undefined) return
+        c.effect(() => register(executionSkillRegistration()), 'dsh-context-redline: execution skill')
+      } catch {
+        // Skill registration is optional; a hostile registry must never take
+        // the redline panel down with it.
+      }
+    })
+  } catch {
+    // A harness without an injectable fiber simply never mounts the skill.
+  }
+}
