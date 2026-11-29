@@ -1041,6 +1041,33 @@ describe('ContextView — supervisor card', () => {
     await m.unmount()
   })
 
+  // H5a · L1（`side-eval`）规则会话没有 L2 台账，宿主的 `guard.supervisor` 现在会
+  // 答一份只读摘要。卡片必须显示分支徽标，并且**不出现**任何合并/回滚入口
+  // （`docs/23` §4.6-2 第 2 条）。
+  test('an L1 rule summary shows its branch badge and offers no merge or rollback action', async () => {
+    const calls: Calls = { supervisor: 0, rollback: [], resume: [] }
+    stubSupervisor(summaryOf({
+      runId: 'l1:anchor01',
+      guardTier: 'side-eval',
+      status: 'completed',
+      worktreeBranch: 'guard/h5a-l1',
+      tasks: [],
+      done: 0,
+      total: 0,
+      agentLive: true,
+    }), calls)
+    const m = await mountRich('sv-supervisor-l1')
+    await until(() => card(m.container) !== null, 'the L1 card appears instead of vanishing')
+    const badge = m.container.querySelector<HTMLElement>('[data-redline-supervisor-branch]')
+    assert.ok(badge !== null, 'the branch badge is what an L1 card is allowed to show')
+    assert.ok(text(badge).includes(DICT_EN['supervisor.worktreeBranch'].replace('{branch}', 'guard/h5a-l1')))
+    assert.equal(m.container.querySelector('[data-redline-merge-section]'), null, 'L1 has no merge area')
+    const actionRow = m.container.querySelector<HTMLElement>('[data-redline-supervisor-resume], [data-redline-supervisor-rollback]')
+    assert.equal(actionRow, null, 'no recovery/rollback action is offered on an L1 card')
+    assert.equal(calls.rollback.length, 0)
+    await m.unmount()
+  })
+
   test('a run read from disk while the session is unloaded says so and blocks rollback', async () => {
     const calls: Calls = { supervisor: 0, rollback: [], resume: [] }
     stubSupervisor(summaryOf({ agentLive: false }), calls)

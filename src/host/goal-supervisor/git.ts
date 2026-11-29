@@ -37,9 +37,15 @@ function run(cwd: string, args: readonly string[], env?: NodeJS.ProcessEnv): Pro
   })
 }
 
-/** True when `cwd` is inside a git work tree. */
-export async function hasGit(cwd: string): Promise<boolean> {
-  const result = await run(cwd, ['rev-parse', '--is-inside-work-tree'])
+/**
+ * True when `cwd` is inside a git work tree.
+ *
+ * `runner` lets a caller route the probe through its own recorder; the default
+ * stays this module's `run`, so every existing call is unchanged.
+ */
+export async function hasGit(cwd: string, runner?: GitRunner): Promise<boolean> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['rev-parse', '--is-inside-work-tree'])
   return result.code === 0 && result.stdout.trim() === 'true'
 }
 
@@ -243,8 +249,13 @@ function linesOf(text: string): string[] {
  * `master`. A plain refname sort buries `dev` in the middle of a repository with
  * many `feat/…` branches, which is exactly the branch the dialog is opened for.
  */
-async function localBranchNames(cwd: string, current: string | undefined): Promise<readonly string[]> {
-  const refs = await run(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'])
+async function localBranchNames(
+  cwd: string,
+  current: string | undefined,
+  runner?: GitRunner,
+): Promise<readonly string[]> {
+  const exec = runner ?? run
+  const refs = await exec(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'])
   if (refs.code !== 0) return []
   const all = linesOf(refs.stdout)
   const seen = new Set<string>()
@@ -266,15 +277,17 @@ async function localBranchNames(cwd: string, current: string | undefined): Promi
 async function mergeTargetsOf(
   cwd: string,
   defaultBranch: string | undefined,
+  runner?: GitRunner,
 ): Promise<readonly { readonly branch: string; readonly checkedOutAt?: string }[]> {
+  const exec = runner ?? run
   const candidates = [...MERGE_TARGET_CANDIDATES]
   if (defaultBranch !== undefined && !candidates.includes(defaultBranch)) candidates.push(defaultBranch)
-  const entries = await worktreeList(cwd)
+  const entries = await worktreeList(cwd, exec)
   const targets: { branch: string; checkedOutAt?: string }[] = []
   for (const branch of candidates) {
     // Advertising `master` in a repository that only has `main` offers a button
     // whose merge is guaranteed to fail, so existence is probed, not assumed.
-    const exists = await run(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
+    const exists = await exec(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
     if (exists.code !== 0) continue
     const checkedOut = entries.find(entry => entry.branch === `refs/heads/${branch}`)
     targets.push({
@@ -332,27 +345,28 @@ function remoteHostOf(url: string): string | undefined {
   }
 }
 
-export async function repoFacts(cwd: string): Promise<RepoFacts> {
-  if (!(await hasGit(cwd))) return { isGit: false }
+export async function repoFacts(cwd: string, runner?: GitRunner): Promise<RepoFacts> {
+  const exec = runner ?? run
+  if (!(await hasGit(cwd, exec))) return { isGit: false }
   const facts: MutableRepoFacts = { isGit: true }
 
-  const branch = await run(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  const branch = await exec(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
   const branchName = branch.code === 0 ? branch.stdout.trim() : ''
   // A detached HEAD prints the literal `HEAD`; it names no branch to warn about.
   if (branchName !== '' && branchName !== 'HEAD') facts.branch = branchName
 
-  const remoteHead = await run(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
+  const remoteHead = await exec(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
   if (remoteHead.code === 0) {
     const name = remoteHead.stdout.trim().replace(/^origin\//, '')
     if (name !== '') facts.defaultBranch = name
   } else {
-    const locals = await run(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/main', 'refs/heads/master'])
+    const locals = await exec(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/main', 'refs/heads/master'])
     const names = locals.code === 0 ? locals.stdout.split('\n').map(line => line.trim()).filter(line => line !== '') : []
     if (names.includes('main')) facts.defaultBranch = 'main'
     else if (names.includes('master')) facts.defaultBranch = 'master'
   }
 
-  const remote = await run(cwd, ['config', '--get', 'remote.origin.url'])
+  const remote = await exec(cwd, ['config', '--get', 'remote.origin.url'])
   const url = remote.code === 0 ? remote.stdout.trim() : ''
   if (url !== '') {
     const host = remoteHostOf(url) ?? ''
@@ -365,8 +379,8 @@ export async function repoFacts(cwd: string): Promise<RepoFacts> {
       ? 'github'
       : /gitlab/i.test(host) ? 'gitlab' : 'other'
   }
-  facts.localBranches = await localBranchNames(cwd, facts.branch)
-  facts.mergeTargets = await mergeTargetsOf(cwd, facts.defaultBranch)
+  facts.localBranches = await localBranchNames(cwd, facts.branch, exec)
+  facts.mergeTargets = await mergeTargetsOf(cwd, facts.defaultBranch, exec)
   return facts
 }
 
@@ -1342,8 +1356,14 @@ export async function refCommit(cwd: string, ref: string): Promise<string | null
 }
 
 /** True when `ancestor` is reachable from `descendant` (equal commits count). */
-export async function isAncestor(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
-  const result = await run(cwd, ['merge-base', '--is-ancestor', ancestor, descendant])
+export async function isAncestor(
+  cwd: string,
+  ancestor: string,
+  descendant: string,
+  runner?: GitRunner,
+): Promise<boolean> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['merge-base', '--is-ancestor', ancestor, descendant])
   return result.code === 0
 }
 

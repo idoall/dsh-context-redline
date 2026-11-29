@@ -564,6 +564,17 @@ export interface WorktreeOptionsProps {
   readonly onBase: (next: string) => void
   /** Namespace for the data attributes: two dialogs coexist in one card. */
   readonly name: string
+  /**
+   * True when this tier cannot honour the checkbox on this host.
+   *
+   * An L1 rule session has no ledger of its own, so it can only be isolated
+   * through the host's native worktree service; without that service the
+   * `.guard/worktrees` fallback has nothing to attach to (the host refuses the
+   * start). Showing an enabled box there promises a run that cannot exist.
+   */
+  readonly disabled?: boolean
+  /** The sentence that says WHY the box is unusable (shown only when disabled). */
+  readonly reason?: string
 }
 
 /**
@@ -587,11 +598,22 @@ export function WorktreeOptions(props: WorktreeOptionsProps): ReactElement {
       'data-redline-anchor-supervisor-worktree': '1',
       'data-redline-worktree-checkbox': props.name,
       checked: props.checked,
+      disabled: props.disabled === true,
       onChange: (event: ChangeEvent<HTMLInputElement>) => { props.onChecked(event.target.checked) },
     }),
     h('div', { className: 'redline-guard-check-text' },
       h('div', { className: 'redline-guard-row-title' }, t(dsh ? 'worktree.dsh' : 'worktree.plugin')),
       h('div', { className: 'redline-guard-row-hint' }, t(dsh ? 'worktree.dshHint' : 'worktree.pluginHint')))),
+  // The explanation is its own row, not a title attribute: a disabled control
+  // with no visible reason is indistinguishable from a broken one.
+  props.disabled === true && props.reason !== undefined
+    ? h('div', {
+      className: 'redline-guard-row-hint redline-worktree-disabled',
+      role: 'status',
+      'data-testid': 'anchor-worktree-disabled',
+      'data-redline-worktree-disabled': props.name,
+    }, props.reason)
+    : null,
   props.checked
     ? h('div', {
       className: 'redline-guard-row redline-worktree-base',
@@ -962,6 +984,23 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
    */
   const worktreeMode = worktreeModeOf(repo)
   const worktreeFrom = worktreeFromOf(worktreeBase, repo)
+  /**
+   * L1 + a host without the native worktree service = an unusable checkbox.
+   *
+   * An L1 rule session owns no ledger, so nothing can be mounted in a
+   * `.guard/worktrees/<runId>` checkout; the host refuses the start outright
+   * (`the host worktree service is unavailable; turn the option off`). L2 keeps
+   * the compatibility layout — its `.guard/worktrees` checkout is real.
+   */
+  const worktreeUnavailable = repo !== null && repo.isGit
+    && repo.worktreeServiceAvailable !== true
+    && guardTier === 'side-eval'
+  // A dead option must not stay ticked: the host would refuse the very start this
+  // row just explained, and the human would read the refusal as a bug.
+  useEffect(() => {
+    if (!props.open || !worktreeUnavailable) return
+    setSupervisorWorktree(false)
+  }, [props.open, worktreeUnavailable])
   /** 判官路由：显式评估模型优先，否则跟随执行模型（与真发车时的选择同一套）。 */
   const evaluatorForPreflight = selectedEvalModel !== undefined
     ? {
@@ -993,6 +1032,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       ...(supervisorWorktree ? { worktree: true } : {}),
       ...(supervisorWorktree && worktreeFrom !== undefined ? { worktreeFrom } : {}),
       ...(preparedRunId.current === null ? {} : { runId: preparedRunId.current }),
+      // 档位也是体检输入：L1 没有台账，缺原生工作树服务时只能是红灯（U18）。
+      guardTier,
     }
   }
   const runPreflight = async (override?: Partial<GuardPreflightInput>): Promise<PreflightReport | null> => {
@@ -1327,6 +1368,9 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
             setWorktreeBase(next)
           },
           name: 'anchor',
+          // The host reads the same fact: a red light, not a promise.
+          disabled: worktreeUnavailable,
+          ...(worktreeUnavailable ? { reason: t('worktree.l1NeedsService') } : {}),
         }),
         // 仓库读数与「在默认分支上原地跑」的告警跟着工作树行走，不再只藏在 L2 面板里。
         repo !== null && repo.isGit

@@ -21,6 +21,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
 import { rememberSupervisorRun } from '../../src/host/goal-supervisor/status'
+import { buildAnchorRecord, createRedlineAnchorStore } from '../../src/host/redline-anchor-store'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
 import type { RunMeta } from '../../src/host/goal-supervisor/schema'
@@ -414,6 +415,57 @@ describe('guard.supervisor', () => {
 })
 
 describe('a supervisor worktree run', () => {
+  // H5a · L1（`side-eval`）规则会话没有 L2 台账，`guard.supervisor` 恒答 null，于是
+  // 状态卡上永远没有合同 §4.6-2 要求的「工作树分支徽标」。卡片就在插件数据目录里，
+  // 读到它就只展示规则状态 + 分支徽标，绝不伪造 L2 字段，也不喂任何合并/回滚入口。
+  test('an L1 rule session answers a read-only summary with its branch badge', async () => {
+    const ops = await boot()
+    try {
+      const sessionId = 'session-anchor-h5a-l1'
+      ops.addAgent(sessionId)
+      const store = createRedlineAnchorStore({ get: (name: string) => (name === 'dshHomePath' ? (...segments: string[]) => join(ops.home, ...segments) : undefined) })
+      await store.write(buildAnchorRecord({
+        sessionId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: ops.cwd,
+        worktreeBranch: 'guard/h5a-l1',
+        now: 1_700_000_000_000,
+      }))
+
+      const summary = value(await ops.call({ op: 'guard.supervisor', sessionId }))
+      assert.equal(summary.guardTier, 'side-eval')
+      assert.equal(summary.worktreeBranch, 'guard/h5a-l1')
+      assert.equal(summary.goal, '把深色模式改完')
+      assert.equal(summary.status, 'completed')
+      assert.equal(summary.done, 0)
+      assert.equal(summary.total, 0)
+      assert.deepEqual(summary.tasks, [])
+      assert.equal(summary.agentLive, true)
+      assert.equal(typeof summary.runId, 'string')
+      assert.equal(String(summary.runId).startsWith('l1:'), true, 'the id names the tier, never a fabricated run')
+      assert.equal(summary.runId, `l1:${sessionId.slice(-8)}`)
+      // No L2 field may be invented, and no merge/rollback entry may be offered.
+      assert.equal('mergeTargets' in summary, false)
+      assert.equal('merged' in summary, false)
+      assert.equal('worktreeMode' in summary, false)
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  test('a session this plugin did not mint keeps answering null', async () => {
+    const ops = await boot()
+    try {
+      const summary = await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId })
+      assert.equal(summary.ok, true)
+      assert.equal(summary.value, null)
+    } finally {
+      ops.cleanup()
+    }
+  })
+
   test('reads its ledger through the effective directory, not the header project', async () => {
     const ops = await boot()
     try {

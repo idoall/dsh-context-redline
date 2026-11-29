@@ -276,6 +276,19 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   }, [])
   useEscapeClose(dialogOpen, closeDialog)
 
+  // 换会话或换 run = 换一张卡：上一轮的预览、报错和复制回执一律清空。
+  // `mergePreviewFor` / `mergeAppliedFor` 只挡"渲染时仍在状态里的那份快照"，
+  // 而这些 state 本身不跟着会话走 —— 不清就会把上一个会话的报错挂到新卡片上。
+  useEffect(() => {
+    setOpenBranch(null)
+    setPreviewing(false)
+    setSnapshot(null)
+    setApplyError(null)
+    setSectionError(null)
+    setSectionNote(null)
+    setCopied(null)
+  }, [sessionId, summary.runId])
+
   if (!mergeSectionOf(summary)) return null
 
   const mergedBadge = summary.merged !== undefined
@@ -283,6 +296,12 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     : shownApplied === null
       ? null
       : { branch: shownApplied.targetBranch, sha: shownApplied.mergeSha }
+
+  /**
+   * 多目标时的「仅复制」必须点名分支：这条路径只复制**第一个**目标的命令，
+   * 不写明就等于让人对着两个按钮猜自己复制了哪一个。单项时保持原文案。
+   */
+  const copyOnlyTarget = targets.length > 1 ? targets[0] : undefined
 
   const copyCommand = (command: string): void => {
     const text = command.trim()
@@ -300,16 +319,19 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   const copyOnly = (): void => {
     const first = targets.length === 0 ? undefined : targets[0]
     if (first === undefined || previewing || busy) return
+    // The session the human asked this for: a callback must compare against the
+    // session it was ISSUED for, never against a later render's prop.
+    const asked = sessionId
     setSectionError(null)
     setSectionNote(null)
     setPreviewing(true)
-    void props.previewMerge(sessionId, { runId: summary.runId, targetBranch: first.branch }).then((answer) => {
+    void props.previewMerge(asked, { runId: summary.runId, targetBranch: first.branch }).then((answer) => {
       setPreviewing(false)
       if (!answer.ok) {
         setSectionError(t('merge.previewFailed', { reason: answer.message.trim() === '' ? answer.code : answer.message }))
         return
       }
-      const value = mergePreviewFor(sessionId, answer.value)
+      const value = mergePreviewFor(asked, answer.value)
       if (value === null) { setSectionError(t('merge.stale')); return }
       if (value.commandPreview.trim() === '') {
         // 没有命令 = 前置条件没满足：说明原因，绝不拿一份空命令冒充可合并。
@@ -328,14 +350,15 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     setSnapshot(null)
     setOpenBranch(branch)
     setPreviewing(true)
-    void props.previewMerge(sessionId, { runId: summary.runId, targetBranch: branch }).then((answer) => {
+    const asked = sessionId
+    void props.previewMerge(asked, { runId: summary.runId, targetBranch: branch }).then((answer) => {
       setPreviewing(false)
       if (!answer.ok) {
         setOpenBranch(null)
         setSectionError(t('merge.previewFailed', { reason: answer.message.trim() === '' ? answer.code : answer.message }))
         return
       }
-      if (mergePreviewFor(sessionId, answer.value) === null) {
+      if (mergePreviewFor(asked, answer.value) === null) {
         // 回答属于另一个会话：丢弃，并让「丢弃」这件事可观测。
         setOpenBranch(null)
         setSectionError(t('merge.stale'))
@@ -349,9 +372,10 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   const confirmMerge = (): void => {
     const value = preview
     if (value === null || busy || !value.canMerge) return
+    const asked = sessionId
     setBusy(true)
     setApplyError(null)
-    void props.applyMerge(sessionId, {
+    void props.applyMerge(asked, {
       runId: summary.runId,
       targetBranch: value.targetBranch,
       mergeToken: value.mergeToken,
@@ -362,7 +386,7 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
         setApplyError(answer.message.trim() === '' ? answer.code : answer.message)
         return
       }
-      if (mergeAppliedFor(sessionId, answer.value) === null) {
+      if (mergeAppliedFor(asked, answer.value) === null) {
         setApplyError(t('merge.stale'))
         return
       }
@@ -401,7 +425,8 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
         'data-redline-merge-copy-only': '1',
         disabled: targets.length === 0 || previewing || busy,
         onClick: copyOnly,
-      }, t('merge.copyOnly')))
+      }, t(copyOnlyTarget === undefined ? 'merge.copyOnly' : 'merge.copyOnlyNamed',
+        copyOnlyTarget === undefined ? undefined : { branch: copyOnlyTarget.branch })))
     : h('div', {
       className: 'redline-merge-applied',
       'data-testid': 'merge-applied-badge',
@@ -437,7 +462,9 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   // 对话框只从「有预览、且预览属于当前会话」派生：迟到回答连弹窗都开不出来。
   if (openBranch === null || preview === null) return section
   const tone = status === null ? 'muted' : status.tone
-  return h('div', { className: 'redline-merge-section' },
+  // 不要复用 `.redline-merge-section`：那等于把同一块区域套两层，样式叠加、
+  // 选择器也不再唯一。弹窗外壳有自己的标记类。
+  return h('div', { className: 'redline-merge-section-dialog-shell' },
     section,
     h('div', {
       className: 'redline-modal-backdrop',
@@ -484,12 +511,17 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
         ? null
         : h('span', { className: 'redline-merge-reason', 'data-testid': 'merge-reason' },
           ' · ' + t('merge.reasonDetail', { reason: preview.reason }))),
-      h('div', { className: 'redline-merge-files', 'data-testid': 'merge-conflict-files' },
-        h('div', { className: 'redline-merge-files-title' }, t('merge.conflictFiles')),
-        h('ul', null, preview.conflictFiles.map(file => h('li', { key: file, 'data-redline-merge-conflict': file }, file)))),
-      h('div', { className: 'redline-merge-files', 'data-testid': 'merge-dirty-files' },
-        h('div', { className: 'redline-merge-files-title' }, t('merge.dirtyFiles')),
-        h('ul', null, preview.dirtyFiles.map(file => h('li', { key: file, 'data-redline-merge-dirty': file }, file)))),
+      // 空列表不渲染：一个"冲突文件"标题下面挂空 <ul>，读起来像是渲染坏了。
+      preview.conflictFiles.length === 0
+        ? null
+        : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-conflict-files' },
+          h('div', { className: 'redline-merge-files-title' }, t('merge.conflictFiles')),
+          h('ul', null, preview.conflictFiles.map(file => h('li', { key: file, 'data-redline-merge-conflict': file }, file)))),
+      preview.dirtyFiles.length === 0
+        ? null
+        : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-dirty-files' },
+          h('div', { className: 'redline-merge-files-title' }, t('merge.dirtyFiles')),
+          h('ul', null, preview.dirtyFiles.map(file => h('li', { key: file, 'data-redline-merge-dirty': file }, file)))),
       h('div', { className: 'redline-merge-command-row' },
         h('span', { className: 'redline-merge-command-label' }, t('merge.command')),
         h('code', { className: 'redline-merge-command', 'data-testid': 'merge-command' },

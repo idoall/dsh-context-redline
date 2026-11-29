@@ -634,6 +634,40 @@ export function createRedlineSessionControl(
       createdWorktree = created
       effectiveCwd = created.path
 
+      // ── Step 4b · a REUSED checkout still has to be entered ────────────────
+      // `worktrees.create` moves the session itself, so a freshly created
+      // checkout needs nothing here. A reused one is the opposite: the host did
+      // nothing this time, so a live session can still sit in the source project
+      // — the supervisor would then bind the checkout while every model tool ran
+      // in the source repository. The move is idempotent, so it is only issued
+      // when the session is really somewhere else, and a failure is reported
+      // instead of silently continuing in the wrong directory.
+      if (reusable !== undefined) {
+        let current: unknown
+        try {
+          current = ctx.workingDirectory?.get?.(agent.session)
+        } catch {
+          // A throwing reader is "not known to be there": the move below decides.
+          current = undefined
+        }
+        const alreadyThere = typeof current === 'string' && current !== ''
+          && await sameDirectory(current, reusable.path)
+        if (!alreadyThere) {
+          if (typeof ctx.workingDirectory?.set !== 'function') {
+            return {
+              ok: false,
+              state: 'unknown',
+              cause: 'working-directory-failed:the host exposes no working-directory service',
+            }
+          }
+          try {
+            await ctx.workingDirectory.set(agent, reusable.path)
+          } catch (error) {
+            return { ok: false, state: 'unknown', cause: `working-directory-failed:${failureCause(error)}` }
+          }
+        }
+      }
+
       // ── Step 5 · ledger + clean baseline, in the checkout ─────────────────
       if (guardRunId !== undefined) {
         try {

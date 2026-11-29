@@ -357,6 +357,35 @@ describe('W11 · 工作树选项（L1 与 L2 共用）', () => {
     await compat.unmount()
   })
 
+  // H5b · 没有原生工作树服务时，L1 的勾选框是一句**假的**承诺：宿主会硬拒
+  // 「L1 + 缺服务 + worktree」。对话框必须禁用并说明原因；L2 保留可用（它的
+  // `.guard/worktrees` 是真的）。
+  test('⑨b 缺原生工作树服务时 L1 的勾选框禁用并说明原因，L2 仍可选', async () => {
+    const noService = { isGit: true, branch: 'dev', localBranches: ['main', 'dev'] }
+
+    const l1 = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: noService }) })
+    const l1Dialog = await openAnchorDialog(l1)
+    await settle(60)
+    const l1Box = query<HTMLInputElement>(l1Dialog, '[data-redline-anchor-supervisor-worktree]')
+    assert.equal(l1Box.disabled, true, 'L1 without the native service cannot promise a worktree')
+    const reason = byTestId(l1Dialog, 'anchor-worktree-disabled')
+    assert.ok(reason !== null, 'a disabled control must say why')
+    assert.equal(text(reason), DICT_EN['worktree.l1NeedsService'])
+    // And the row is really dead: clicking it changes nothing.
+    await click(l1Box)
+    assert.equal(l1Box.checked, false)
+    await l1.unmount()
+
+    const l2 = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: noService }) })
+    const l2Dialog = await openAnchorDialog(l2)
+    await click(query<HTMLInputElement>(l2Dialog, '[data-redline-anchor-supervisor]'), 60)
+    await settle(60)
+    const l2Box = query<HTMLInputElement>(l2Dialog, '[data-redline-anchor-supervisor-worktree]')
+    assert.equal(l2Box.disabled, false, 'L2 keeps the real .guard/worktrees fallback')
+    assert.equal(byTestId(l2Dialog, 'anchor-worktree-disabled'), null)
+    await l2.unmount()
+  })
+
   test('⑩ 基础分支选择器来自 localBranches 并默认当前分支；缺省只有一个占位选项', async () => {
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
     const dialog = await openAnchorDialog(m)
@@ -606,6 +635,24 @@ describe('W11 · 完工合并确认区', () => {
     assert.equal(stubs.applies.length, 0)
     await m.unmount()
 
+    // H5a · `guard.supervisor` 现在会对 L1 规则会话答一份只读摘要（`l1:` 前缀的
+    // 伪 runId + 工作树分支徽标）。徽标归状态卡，这一块**仍然**必须一个入口都不给：
+    // 合同的 §4.6-2 第 2 条就是「L1 只展示规则状态与分支徽标，绝不渲染合并区」。
+    const hostShaped = await mountMergeArea(summaryOf({
+      runId: 'l1:anchor01',
+      guardTier: 'side-eval',
+      worktreeMode: undefined,
+      worktreeBranch: 'guard/h5a-l1',
+      mergeTargets: undefined,
+      merged: undefined,
+    }), stubs)
+    assert.equal(byTestId(hostShaped.container, 'merge-section'), null, 'the real L1 summary renders no merge area')
+    assert.equal(byTestId(hostShaped.container, 'merge-copy-command-only'), null)
+    assert.equal(queryAll(hostShaped.container, 'button').length, 0)
+    assert.equal(stubs.previews.length, 0)
+    assert.equal(stubs.applies.length, 0)
+    await hostShaped.unmount()
+
     // 同一条负例必须能区分「L1 被规则挡住」与「组件永远不渲染」：L2 完工要渲染出来。
     const l2 = await mountMergeArea(summaryOf(), mergeHarness())
     assert.ok(byTestId(l2.container, 'merge-section') !== null, 'L2 完工时合并区必须存在（否则这条负例只是空转）')
@@ -673,5 +720,103 @@ describe('W11 · 完工合并确认区', () => {
     assert.ok(text(m.container).includes('冲突：a.txt'), '宿主的细节必须原样显示')
     assert.equal(confirmButton(m.container)?.disabled, false, '允许重试')
     await m.unmount()
+  })
+
+  // M6-1 · 切换会话时必须把上一轮的预览残留清干净：`mergePreviewFor` 只过滤"渲染时
+  // 仍在状态里的那份快照"，`sectionError`/`applyError` 这些字段属于组件状态，不跟着
+  // 会话走，旧会话的报错会挂在新会话的卡片上。
+  test('⑬ 切换 sessionId 后旧报错与弹窗都不残留', async () => {
+    const stubs = mergeHarness({
+      preview: () => Promise.resolve({ ok: false as const, code: 'redline/internal', message: 'boom' }),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    assert.ok(byTestId(m.container, 'merge-section-error') !== null, 'the failure is visible first')
+
+    // A different conversation is selected in the same panel.
+    await m.update(h(WorktreeMergeArea, {
+      sessionId: 'session-other',
+      summary: summaryOf(),
+      t,
+      previewMerge: stubs.props.previewMerge,
+      applyMerge: stubs.props.applyMerge,
+      onRefresh: stubs.props.onRefresh,
+    }))
+    await settle(60)
+    // Boolean comparisons on purpose: `assert.equal(<element>, null)` would make a
+    // FAILING assertion serialise a whole jsdom node into the reporter, which the
+    // worker cannot marshal (it dies instead of printing the failure).
+    const leaked = byTestId(m.container, 'merge-section-error')
+    assert.ok(leaked === null, `the old session failure must not survive: ${leaked === null ? '' : text(leaked)}`)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null, 'and no dialog is left open')
+    await m.unmount()
+  })
+
+  // M6-2 · 就绪预览上没有冲突/脏文件，却照样渲染两个空区块（标题 + 空 ul）。
+  test('⑭ 无冲突、无脏文件时就绪预览不渲染那两个空区块', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    const dialog = byTestId(m.container, 'merge-confirm-dialog')
+    assert.ok(dialog !== null)
+    // Boolean on purpose: a failing `assert.equal(<element>, null)` serialises a
+    // jsdom node into the reporter, which kills the worker instead of reporting.
+    assert.ok(byTestId(dialog, 'merge-conflict-files') === null, 'a ready preview has no conflict block')
+    assert.ok(byTestId(dialog, 'merge-dirty-files') === null, 'and no dirty-file block')
+    await m.unmount()
+
+    // …and they DO appear when there really is something to list.
+    const conflicted = mergeHarness({
+      preview: sessionId => Promise.resolve({
+        ok: true as const,
+        value: previewSnapshot(sessionId, {
+          canMerge: false, reasonCode: 'conflict', conflictFiles: ['a.txt'], dirtyFiles: ['b.txt'],
+          mergeToken: '', commandPreview: '',
+        }),
+      }),
+    })
+    const m2 = await mountMergeArea(summaryOf(), conflicted)
+    await click(targetButton(m2.container, 'dev'), 60)
+    const dialog2 = byTestId(m2.container, 'merge-confirm-dialog')
+    assert.ok(dialog2 !== null)
+    assert.ok(byTestId(dialog2, 'merge-conflict-files') !== null)
+    assert.ok(byTestId(dialog2, 'merge-dirty-files') !== null)
+    await m2.unmount()
+  })
+
+  // M6-3 · 弹窗用的是同一张 `.redline-merge-section` 外层容器，等于把同一块区域
+  // 套了两层（样式叠加、选择器不再唯一）。
+  test('⑮ 弹窗打开时只有一层 redline-merge-section', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf(), stubs)
+    assert.equal(queryAll(m.container, '.redline-merge-section').length, 1, 'the closed card has exactly one section')
+    await click(targetButton(m.container, 'dev'), 60)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null)
+    assert.equal(queryAll(m.container, '.redline-merge-section').length, 1, 'the dialog shell is not a second section')
+    await m.unmount()
+  })
+
+  // L4 · 「仅复制合并命令」固定复制第一个目标：多目标时按钮必须说明复制到哪个分支，
+  // 而且这条路径永远只预览 + 剪贴板，绝不 apply。
+  test('⑯ 多目标时的「仅复制命令」写明目标分支，且零 apply', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf(), stubs)
+    const copy = byTestId<HTMLButtonElement>(m.container, 'merge-copy-command-only')
+    assert.ok(copy !== null)
+    assert.ok(text(copy).includes(DICT_EN['merge.copyOnlyNamed'].replace('{branch}', 'dev')), text(copy))
+
+    await click(copy, 60)
+    assert.equal(stubs.previews.length, 1, 'the command still needs one read-only preview')
+    assert.deepEqual(stubs.previews[0]?.input, { runId: 'run-merge', targetBranch: 'dev' })
+    assert.equal(stubs.applies.length, 0, 'copy-only must never apply')
+    assert.equal(byTestId(m.container, 'merge-confirm-dialog'), null, 'and never open the confirmation dialog')
+    await m.unmount()
+
+    // A single target keeps the plain wording (nothing to disambiguate).
+    const single = await mountMergeArea(summaryOf({ mergeTargets: [{ branch: 'dev' }] }), mergeHarness())
+    const plain = byTestId<HTMLButtonElement>(single.container, 'merge-copy-command-only')
+    assert.ok(plain !== null)
+    assert.equal(text(plain), DICT_EN['merge.copyOnly'])
+    await single.unmount()
   })
 })

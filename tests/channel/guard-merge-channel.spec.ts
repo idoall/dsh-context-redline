@@ -418,11 +418,12 @@ describe('guard.preflight · worktree.service (docs/23 §M3-2)', () => {
     const unsafeBase = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: '--force' })), 'worktree.service')
     assert.equal(unsafeBase.level, 'red', JSON.stringify(unsafeBase))
 
-    // 4 · the run branch already exists → red, refresh the run id.
-    const taken = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'dev', runId: fixture.runId })), 'worktree.service')
-    assert.equal(taken.level, 'red', JSON.stringify(taken))
-    assert.ok(taken.detail.includes(`guard/${fixture.runId}`), taken.detail)
-    assert.equal(taken.fix, '重新生成 runId')
+    // 4 · 本 run 自己的分支存在时**不是**红灯（H4b）：`guard.prepare` 已经为本次 run
+    //     建好了 `guard/<runId>`（plugin 模式尤其必然），旧断言「已存在 → 红」是在
+    //     惩罚人按正常顺序操作，等于自我阻塞。台账能定位到，就说明这条分支是自己的。
+    const own = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'dev', runId: fixture.runId })), 'worktree.service')
+    assert.equal(own.level, 'green', JSON.stringify(own))
+    assert.ok(!own.detail.includes('已存在'), own.detail)
 
     // 5 · service + home → green (the native pool).
     const green = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'dev', runId: '20261129-fresh' })), 'worktree.service')
@@ -458,7 +459,71 @@ describe('guard.preflight · worktree.service (docs/23 §M3-2)', () => {
   })
 })
 
+// H4b 的另一半：把「本 run 自己的分支」排除掉之后，审计不能因此瘫掉 ——
+// 同名分支存在但台账不存在，仍然是「已被别的运行占用」的红灯。
+test('a same-named guard branch that belongs to no run is still red', async () => {
+  const fixture = await mergeFixture('orphanbranch', { worktrees: true })
+  const orphanRunId = '20261129-orphan-branch'
+  await git(fixture.ops.cwd, 'branch', `guard/${orphanRunId}`)
+
+  const check = checkOf(reportOf(await fixture.ops.call({
+    op: 'guard.preflight',
+    cwd: fixture.ops.cwd,
+    worktree: true,
+    worktreeFrom: 'dev',
+    runId: orphanRunId,
+    tasks: [{ id: 'T1', scope: ['src'] }],
+    acceptance: '文件存在',
+  })), 'worktree.service')
+
+  assert.equal(check.level, 'red', JSON.stringify(check))
+  assert.ok(check.detail.includes(`guard/${orphanRunId}`), check.detail)
+  assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
+  assert.equal(check.fix, '重新生成 runId')
+})
+
 // ── 2. the confirmation gate ────────────────────────────────────────────────
+
+// H5b · 对话框在 L1 上仍然展示「兼容模式 .guard/worktrees」复选框，而宿主对
+// L1 + 缺服务是硬拒的：体检必须把这条承诺变成红灯，而不是一句黄色"将回落"。
+describe('guard.preflight · the tier decides the worktree verdict (H5b)', () => {
+  test('L1 without the native service is red, an untiered caller keeps the yellow answer', async () => {
+    // No `worktrees` service: the compatibility host.
+    const fixture = await mergeFixture('tierl1')
+    const base = {
+      op: 'guard.preflight',
+      cwd: fixture.ops.cwd,
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '文件存在',
+      worktree: true,
+    }
+
+    const l1 = checkOf(reportOf(await fixture.ops.call({
+      ...base, guardTier: 'side-eval', runId: '20261129-tier-l1',
+    })), 'worktree.service')
+    assert.equal(l1.level, 'red', JSON.stringify(l1))
+    assert.equal(l1.detail, 'L1 规则会话需要 DSH 原生工作树服务；当前宿主不可用')
+    assert.ok((l1.fix ?? '').includes('dsh-experimental-worktree'), String(l1.fix))
+
+    // An L2 run really does fall back to `.guard/worktrees`, so yellow stays right.
+    const l2 = checkOf(reportOf(await fixture.ops.call({
+      ...base, guardTier: 'supervised', runId: '20261129-tier-l2',
+    })), 'worktree.service')
+    assert.equal(l2.level, 'yellow', JSON.stringify(l2))
+    assert.ok(l2.detail.includes('.guard/worktrees'), l2.detail)
+
+    // …and an older caller that sends no tier keeps exactly today's behaviour.
+    const legacy = checkOf(reportOf(await fixture.ops.call({
+      ...base, runId: '20261129-tier-none',
+    })), 'worktree.service')
+    assert.equal(legacy.level, 'yellow', JSON.stringify(legacy))
+
+    // An illegal tier is a structured refusal, never a silent skip.
+    const refused = failure(await fixture.ops.call({ ...base, guardTier: 'L1' }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.match(refused.message, /档位|guard.?tier/i)
+  })
+})
 
 describe('guard.merge.apply · the explicit confirmation (docs/23 §M4-3, docs/24 §4 row 8)', () => {
   // 红灯 C：天真实现会「缺 confirm 也照合并」。

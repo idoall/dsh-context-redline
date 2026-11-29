@@ -568,10 +568,16 @@ export async function findSupervisorRun(
     const base = summaryOf(run.runId, state, run.meta, pendingRequests, events)
     // Both questions below need IO and belong HERE, not in `summaryOf`: that one
     // is a pure synchronous assembly the card polls.
-    const marked = (await worktreeMissingOf(state)) ? { ...base, worktreeMissing: true } : base
+    const worktreeMissing = await worktreeMissingOf(state)
+    const marked = worktreeMissing ? { ...base, worktreeMissing: true } : base
     // Probe the run's own checkout when the ledger names one; a plugin-data ledger
     // lives outside the tree, so the caller's resolved directory is the fallback.
-    const targets = await mergeTargetsOfRun(state, textOf(state.worktree.path) ?? cwd)
+    // A checkout that is already KNOWN to be gone costs zero git probes: the card
+    // polls this read every 3 seconds, and nothing can be merged out of a directory
+    // nobody can see.
+    const targets = worktreeMissing
+      ? undefined
+      : await mergeTargetsOfRun(state, textOf(state.worktree.path) ?? cwd)
     const summary = targets === undefined ? marked : { ...marked, mergeTargets: targets }
     if (best === null || summary.updatedAt > best.updatedAt) best = summary
   }

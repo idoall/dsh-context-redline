@@ -494,6 +494,15 @@ describe('goal-supervisor merge checked-out target (docs/23 §M4-3 branch A)', (
     assert.equal(parents[1], targetHeadBefore)
     assert.equal(parents[2], sourceHeadBefore)
 
+    // H3a · 合并对象必须是**锁定的 commit id**，绝不是一条会移动的分支名：
+    // `refs/heads/guard/<runId>` 在预览之后被外部推进时，用名字合并会把一个谁都没
+    // 复核过的 commit 并进目标。
+    const mergeArgv = fixture.recording.calls.filter(argv => argv[0] === 'merge' && argv.includes('--no-ff'))
+    assert.equal(mergeArgv.length, 1, JSON.stringify(fixture.recording.calls.filter(argv => argv[0] === 'merge')))
+    const mergedObject = mergeArgv[0]?.at(-1) ?? ''
+    assert.match(mergedObject, /^[0-9a-f]{40}$/, `the merge must name the locked commit, not a branch: ${JSON.stringify(mergeArgv[0])}`)
+    assert.equal(mergedObject, sourceHeadBefore)
+
     const subject = (await git(fixture.worktree, 'log', '-1', '--format=%s', mergeSha)).trim()
     assert.equal(subject, `merge(guard): ${fixture.sourceBranch} into dev (run ${fixture.runId})`)
 
@@ -539,6 +548,78 @@ describe('goal-supervisor merge checked-out target (docs/23 §M4-3 branch A)', (
     assert.equal((await git(fixture.worktree, 'status', '--porcelain')).trim(), '')
     assert.equal((await git(fixture.worktree, 'rev-parse', 'dev')).trim(), (await git(fixture.worktree, 'rev-parse', 'HEAD')).trim())
     assert.deepEqual(fixture.recording.calls.filter(argv => argv[0] === 'merge'), [], 'no merge may run once the target moved')
+  })
+
+  test('a source branch advanced between the re-preview and the merge is refused, target byte-identical', async () => {
+    const fixture = await checkedOutTargetFixture('sourcerace')
+    const canonicalWorktree = await realpath(fixture.worktree)
+    const before = await snapshot(fixture.worktree)
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+
+    // Another terminal commits on the GUARD branch itself, exactly after the
+    // lock-internal re-preview and before the merge runs.
+    let raced = false
+    const racing: GitRunner = async (cwd, args) => {
+      if (!raced && cwd === canonicalWorktree && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        raced = true
+        await writeFile(join(fixture.runCwd, 'sneaked.txt'), 'sneaked\n')
+        await git(fixture.runCwd, 'add', '.')
+        await git(fixture.runCwd, 'commit', '-qm', 'unreviewed commit')
+      }
+      return await fixture.recording.runner(cwd, args)
+    }
+
+    const applied = await applyRunMerge({
+      ...previewInputOf(fixture), gitRun: racing, mergeToken: preview.mergeToken, confirm: 'merge',
+    })
+    assert.equal(applied.ok, false)
+    assert.equal(applied.ok ? '' : applied.reasonCode, 'token-mismatch')
+    assert.equal(raced, true, 'the race must really have happened')
+    assert.deepEqual(
+      fixture.recording.calls.filter(argv => argv[0] === 'merge' && !argv.includes('--abort')),
+      [],
+      'no merge may run once the source branch moved',
+    )
+
+    const after = await snapshot(fixture.worktree)
+    assert.equal(after.status, before.status, 'the target checkout must keep the exact same git status')
+    assert.deepEqual(after.files, before.files, 'every byte of the target checkout must stay identical')
+  })
+
+  // M7 · 审计写入必须是「读最新快照再改」，不是拿合并前的旧快照整表覆盖：
+  // 合并期间的并发写（例如驱动器记下的 goalBlocked）不能被这次审计抹掉。
+  test('a concurrent ledger write during the merge is preserved by the audit', async () => {
+    const fixture = await checkedOutTargetFixture('concurrentledger')
+    const canonicalWorktree = await realpath(fixture.worktree)
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+
+    let patched = false
+    const racing: GitRunner = async (cwd, args) => {
+      const answer = await fixture.recording.runner(cwd, args)
+      // The post-merge `HEAD` read is the last git call before the audit write.
+      if (!patched && cwd === canonicalWorktree && args[0] === 'rev-parse' && args[1] === 'HEAD'
+        && answer.stdout.trim() !== preview.targetHeadSha) {
+        patched = true
+        const store = new GuardStore(fixture.runRoot)
+        const current = await store.readState()
+        assert.ok(current !== null)
+        await store.update({ ...current, goalBlocked: '写台账的另一个进程', updatedAt: Date.now() })
+      }
+      return answer
+    }
+
+    const applied = await applyRunMerge({
+      ...previewInputOf(fixture), gitRun: racing, mergeToken: preview.mergeToken, confirm: 'merge',
+    })
+    assert.equal(applied.ok, true, applied.ok ? '' : applied.message)
+    assert.equal(patched, true, 'the concurrent write must really have happened')
+
+    const state = await readState(fixture.runRoot)
+    assert.equal(state.goalBlocked, '写台账的另一个进程', 'the audit must not overwrite a newer ledger')
+    assert.equal(state.merged?.to, 'dev')
+    assert.equal(state.merged?.mergeSha, applied.ok ? applied.mergeSha : '')
   })
 })
 
@@ -656,6 +737,39 @@ describe('goal-supervisor merge dirty checkouts (docs/24 §4 rows 9/10)', () => 
     assert.ok(preview.dirtyFiles.includes('notes.txt'), `dirtyFiles must name notes.txt: ${JSON.stringify(preview.dirtyFiles)}`)
     assert.deepEqual(writeCalls(fixture.recording.calls), [])
   })
+
+  // H3b · `git status` 读不到时**不能**当成干净：index.lock 占用、索引损坏、权限不足
+  // 都会让一次本该被拒的合并直接放行。
+  test('a failing git status on the run checkout is refused as source-dirty, never read as clean', async () => {
+    const fixture = await checkedOutTargetFixture('statussourcefail')
+    const failing: GitRunner = async (cwd, args) => (args[0] === 'status' && cwd === fixture.runCwd
+      ? { code: 128, stdout: '', stderr: 'index.lock exists' }
+      : await fixture.recording.runner(cwd, args))
+
+    const preview = await previewRunMerge({ ...previewInputOf(fixture), gitRun: failing })
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'source-dirty')
+    assert.match(preview.reason ?? '', /git status failed \(exit 128\): index\.lock exists/)
+
+    const applied = await applyRunMerge({
+      ...previewInputOf(fixture), gitRun: failing, mergeToken: 'stale-token', confirm: 'merge',
+    })
+    assert.equal(applied.ok, false)
+    assert.deepEqual(writeCalls(fixture.recording.calls), [], 'an unreadable checkout is never a mergeable one')
+  })
+
+  test('a failing git status on the target checkout is refused as target-dirty', async () => {
+    const fixture = await checkedOutTargetFixture('statustargetfail')
+    const failing: GitRunner = async (cwd, args) => (args[0] === 'status' && cwd !== fixture.runCwd
+      ? { code: 128, stdout: '', stderr: 'fatal: unable to read index' }
+      : await fixture.recording.runner(cwd, args))
+
+    const preview = await previewRunMerge({ ...previewInputOf(fixture), gitRun: failing })
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'target-dirty')
+    assert.match(preview.reason ?? '', /git status failed \(exit 128\): fatal: unable to read index/)
+    assert.deepEqual(writeCalls(fixture.recording.calls), [])
+  })
 })
 
 // ── 7. already merged and invalid targets ───────────────────────────────────
@@ -737,10 +851,29 @@ describe('goal-supervisor merge failure rollback (docs/23 §M4-3 branch A)', () 
 // ── 9. command whitelist ────────────────────────────────────────────────────
 
 describe('goal-supervisor merge command whitelist (docs/24 §2-6)', () => {
+  test('a preview records every git read it performs, so the whitelist cannot hide a call', async () => {
+    const fixture = await checkedOutTargetFixture('audit')
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+
+    // The recorder only sees calls that go through the injected runner. A read
+    // that escapes it (`repoFacts` / `changedPaths` / `isAncestor` used to run on
+    // their own) is invisible to the whitelist below, so its absence is what this
+    // assertion is about: every preview-stage read must be recorded.
+    const commands = new Set(fixture.recording.calls.map(argv => (
+      argv[0] === 'worktree' ? 'worktree list' : argv[0] ?? ''
+    )))
+    for (const expected of ['worktree list', 'for-each-ref', 'merge-tree', 'status']) {
+      assert.ok(commands.has(expected), `the preview must record '${expected}': ${[...commands].sort().join(', ')}`)
+    }
+  })
+
   test('no recorded call ever leaves the whitelist, and nothing pushes, tags or checks out', () => {
     const allowed = new Set([
       'rev-parse', 'rev-list', 'merge-base', 'status', 'worktree', 'merge-tree', 'for-each-ref', 'symbolic-ref',
-      'commit-tree', 'update-ref', 'merge',
+      // `config --get` is a READ: `repoFacts` asks git for `remote.origin.url`
+      // only, and the assertion below pins that it stays a read.
+      'config', 'commit-tree', 'update-ref', 'merge',
     ])
     assert.ok(RECORDED.length > 0, 'the whitelist must inspect real recorded calls')
 
@@ -749,6 +882,9 @@ describe('goal-supervisor merge command whitelist (docs/24 §2-6)', () => {
       assert.ok(allowed.has(command), `git subcommand '${command}' is outside the merge whitelist (${call.scope})`)
       if (command === 'worktree') {
         assert.equal(call.argv[1], 'list', 'the engine may only list worktrees')
+      }
+      if (command === 'config') {
+        assert.equal(call.argv[1], '--get', 'git config is only allowed as a read')
       }
       if (command === 'merge') {
         assert.ok(

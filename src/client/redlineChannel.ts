@@ -1119,6 +1119,13 @@ export interface GuardPreflightInput {
   readonly worktreeFrom?: string
   /** Prepared run id, so the row can also flag an already existing `guard/<runId>`. */
   readonly runId?: string
+  /**
+   * The tier this dialog is about to start (`U18`): an L1 rule session has no
+   * ledger of its own, so "no native worktree service" is a RED light there while
+   * an L2 run keeps the usable `.guard/worktrees` fallback. Absent keeps the
+   * historical (yellow) answer.
+   */
+  readonly guardTier?: 'none' | 'side-eval' | 'supervised'
 }
 
 function levelOf(raw: unknown): PreflightLevel | null {
@@ -1196,6 +1203,7 @@ export async function preflight(
     ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
     ...(worktreeFrom === '' ? {} : { worktreeFrom }),
     ...(input.runId === undefined ? {} : { runId: input.runId }),
+    ...(input.guardTier === undefined ? {} : { guardTier: input.guardTier }),
     acceptance: input.acceptance,
   })
   if (!answer.ok) return answer

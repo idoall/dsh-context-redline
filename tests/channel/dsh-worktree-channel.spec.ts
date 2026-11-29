@@ -511,6 +511,70 @@ describe('W05 · L2 待创建 DSH run 的 anchor.start（docs/23 §4.4.2）', ()
     assert.equal(ops.workingDirectorySets.length, 0, 'dsh 链路绝不自己搬家')
   })
 
+  // H1：`control.start` 内部已经把 `run.json.workspace` 改成 `created.path`，所以
+  // 绑定首消息标记时必须用**同一个**目录；用源项目回写会让归属比对失败、被静默吞掉，
+  // 于是新的 DSH L2 run 的 `setup.firstMessage` 永远不置位。
+  test('the first-message marker lands in the finalized checkout ledger, not the source project', async () => {
+    const ops = await boot({ worktrees: true })
+    const prepared = await preparedRun(ops, ops.cwd, 'run-w05-firstmessage', {
+      worktree: true, worktreeMode: 'dsh', worktreeFrom: 'dev',
+    })
+    const metaBefore = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(metaBefore.setup.firstMessage, false, 'a prepared run has not delivered its first message')
+
+    const worktreePath = await linkedWorktree(ops.cwd, 'firstmessage', 'guard/run-w05-firstmessage')
+    ops.setCreatedWorktree({
+      path: worktreePath,
+      branch: 'guard/run-w05-firstmessage',
+      baseCommit: await headSha(ops.cwd),
+      repositoryRoot: ops.cwd,
+    })
+
+    value(await startAnchor(ops, {
+      operationId: 'op-w05-firstmessage',
+      guardTier: 'supervised',
+      guardRunId: 'run-w05-firstmessage',
+    }))
+
+    const metaAfter = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(metaAfter.workspace, worktreePath, 'the ledger followed the host checkout')
+    assert.equal(metaAfter.setup.firstMessage, true, 'the first message really arrived, so the marker must be set')
+  })
+
+  // L3：已建树但目录被删的 run 必须**直接**给出可诊断的原因，而不是落到下面的
+  // 历史 plugin 探测里去答一句"run is missing"（run 明明在，丢的是检出）。
+  test('a finalized run whose checkout was deleted is refused with an actionable message', async () => {
+    const ops = await boot({ worktrees: true })
+    const prepared = await preparedRun(ops, ops.cwd, 'run-w05-deleted', {
+      worktree: true, worktreeMode: 'dsh',
+    })
+    const checkout = await linkedWorktree(ops.cwd, 'deleted', 'guard/run-w05-deleted')
+    await finalizeDshWorktreeRun({
+      home: ops.home,
+      runId: 'run-w05-deleted',
+      created: {
+        path: checkout,
+        branch: 'guard/run-w05-deleted',
+        baseCommit: await headSha(ops.cwd),
+        repositoryRoot: ops.cwd,
+      },
+    })
+    rmSync(checkout, { recursive: true, force: true })
+
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-w05-deleted', guardTier: 'supervised', guardRunId: 'run-w05-deleted',
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.equal(
+      refused.message,
+      'the run worktree directory is missing; restore or archive this run before starting it again',
+    )
+    assert.equal(ops.worktreeRequests.length, 0, 'never create a second checkout for a live run id')
+    assert.equal(ops.creates.length, 0, 'never open the session in the source project instead')
+    const meta = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(meta.workspace, checkout, 'the ledger was not rewritten by the refusal')
+  })
+
   test('历史 plugin worktree run 仍走 .guard/worktrees + projectCwd，且绝不调用宿主建树', async () => {
     const ops = await boot()
     await preparedRun(ops, ops.cwd, 'run-w05-plugin', { worktree: true, worktreeMode: 'plugin' })
@@ -560,7 +624,11 @@ describe('W05 · 已建树的 DSH run 可从源会话幂等重开（docs/23 §4.
     // 幂等：复用台账里的检出，既不再建树，也不换目录。
     assert.equal(ops.worktreeRequests.length, 0, '复用台账检出，绝不第二次建树')
     assert.equal(createdEventCount(prepared.root), 2, 'finalize 被再次调用（append-only，幂等结果）')
-    assert.equal(ops.workingDirectorySets.length, 0, 'dsh 链路绝不自己搬家')
+    // H2 · 旧断言「dsh 链路绝不自己搬家」只对**新建**检出成立：那是宿主
+    // `worktrees.create` 搬的。复用检出时宿主什么都不做，而这次 `start` 开出的会话
+    // 还在源项目（header），所以复用分支必须自己搬一次 —— 否则督导绑在检出、模型
+    // 工具却跑在源仓库。搬一次、搬到同一个检出，才是幂等的正确形状。
+    assert.deepEqual(ops.workingDirectorySets.map(entry => entry.path), [checkout], '复用检出时恰好搬进该检出一次')
 
     const meta = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as RunMeta
     assert.equal(meta.workspace, checkout, '台账仍指向同一个检出，没有回落源仓库')
@@ -599,7 +667,13 @@ describe('W05 · 已建树的 DSH run 可从源会话幂等重开（docs/23 §4.
       operationId: 'op-w05-built-gone', guardTier: 'supervised', guardRunId: 'run-w05-built-gone',
     }))
     assert.equal(refused.code, REDLINE_ERROR.badRequest)
-    assert.match(refused.message, /supervisor run is missing/)
+    // L3 · 旧断言读的是「supervisor run is missing」，而那句话是**错的**：台账就在
+    // 插件数据目录里、run 也活着，丢的是它记录的那棵检出。缺陷修成按检出报告原因，
+    // 所以这里跟着改成新文案（拒绝本身与零副作用断言一条没动）。
+    assert.equal(
+      refused.message,
+      'the run worktree directory is missing; restore or archive this run before starting it again',
+    )
     assert.equal(ops.worktreeRequests.length, 0, '绝不为一个已消失的检出再建一棵树')
     assert.equal(ops.creates.length, 0, '绝不把会话开进源仓库')
     assert.equal(existsSync(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor')), false, 'attachSupervisor 0 次')
@@ -686,6 +760,38 @@ describe('W05 · carrierGuardOf 的三种合法归属（docs/23 §4.4.3，§4 �
     })))
     assert.equal(refused.code, REDLINE_ERROR.badRequest)
     assert.match(refused.message, /already mounted by another session/)
+  })
+
+  // H4a · 历史 plugin 检出（`<源仓>/.guard/worktrees/<runId>`）的 run 也是这个工作区的
+  // run：它的 `run.json.workspace` 指着那棵检出，所以"按源仓找台账"永远找不到，迁移
+  // 弹窗会答一句 `missing for this workspace`。命中的分支还必须把检出目录冻结进
+  // 执行输入（`cwd`），否则会话会在源仓库里开起来。
+  test('历史 plugin 检出的 run 在迁移弹窗命中，并冻结 cwd=检出 / projectCwd=源仓', async () => {
+    // No `worktrees` service: this is the compatibility mode the old host has.
+    const ops = await boot()
+    const runId = 'run-w05-plugin-plan'
+    await preparedRun(ops, ops.cwd, runId, { worktree: true, worktreeMode: 'plugin' })
+    const checkout = join(ops.cwd, '.guard', 'worktrees', runId)
+    assert.ok(existsSync(checkout), 'plugin 模式必须真的在源仓库里建出检出')
+
+    // The dialog's first step: `carrier.plan` must accept the run it was given.
+    const planned = value(await ops.call(await planBody(ops, { guardTier: 'supervised', guardRunId: runId })))
+    assert.equal(typeof planned.operationId, 'string')
+
+    // …and the confirmation freezes the checkout as `cwd`, the source as header.
+    const started = value(await ops.call({
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: HUMAN_TASK,
+      guardTier: 'supervised',
+      guardRunId: runId,
+      confirmationToken: planned.draftRevision,
+    }))
+    const frozen = carrierOperationOf(ops, String(started.operationId)).executionInput ?? {}
+    assert.equal(frozen.cwd, checkout, 'the frozen execution input works in the checkout')
+    assert.equal(frozen.projectCwd, ops.cwd, 'and keeps the header on the source project')
+    assert.equal(Object.hasOwn(frozen, 'dshWorktree'), false, 'a plugin run never grows a host checkout')
+    assert.deepEqual(ops.workingDirectorySets.map(entry => entry.path), [checkout], 'the session really moved into the checkout')
   })
 })
 

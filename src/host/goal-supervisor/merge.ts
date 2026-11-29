@@ -22,9 +22,14 @@
  *     its branch and its bytes.
  *   - The command surface is deliberately tiny: `rev-parse`, `rev-list`,
  *     `merge-base`, `status`, `worktree list`, `merge-tree`, `for-each-ref`,
- *     `symbolic-ref`, `commit-tree`, `update-ref`, `merge --no-ff` and
- *     `merge --abort`. No `push`, no `tag`, no `reset`, no `clean`, no
- *     `checkout`, no `branch`, no `worktree remove` — ever.
+ *     `symbolic-ref`, `config --get` (the remote hint `repoFacts` reads),
+ *     `commit-tree`, `update-ref`, `merge --no-ff` and `merge --abort`. No
+ *     `push`, no `tag`, no `reset`, no `clean`, no `checkout`, no `branch`, no
+ *     `worktree remove` — ever. Every one of them goes through the injectable
+ *     runner, so the whitelist spec really sees the whole surface.
+ *   - A branch is re-read immediately before a write and every write names the
+ *     lock commit id, never the branch name: a moving ref must never merge
+ *     commits the human did not review.
  */
 
 import { execFile } from 'node:child_process'
@@ -34,7 +39,6 @@ import { isAbsolute, resolve } from 'node:path'
 import { stableFingerprint } from '../../redline/manifest'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
 import {
-  changedPaths,
   isAncestor,
   mergeTreeCheck,
   repoFacts,
@@ -212,10 +216,40 @@ function statusPaths(stdout: string): string[] {
   return [...new Set(paths)]
 }
 
-/** The dirty paths of one checkout, through the injectable runner. */
-async function dirtyPaths(exec: GitRunner, cwd: string): Promise<string[]> {
+/** One strict dirty scan: a failed `git status` is a FAILURE, not "clean". */
+interface DirtyScan {
+  readonly ok: boolean
+  readonly paths: readonly string[]
+  readonly stderr: string
+  readonly code: number
+}
+
+/**
+ * The dirty paths of one checkout, fail-CLOSED.
+ *
+ * `changedPaths()` (git.ts) answers `[]` when `git status` fails, which is right
+ * for its callers ("could not read" must not fail a turn) and catastrophic here:
+ * a held `index.lock`, an unreadable index or a permission error would read as a
+ * clean tree and let the merge through. The merge engine therefore keeps its own
+ * strict scan and refuses on exit != 0. `guardDir` is the run's own ledger
+ * directory, which is never the task's work.
+ */
+async function dirtyPathsStrict(exec: GitRunner, cwd: string, guardDir = ''): Promise<DirtyScan> {
   const result = await exec(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
-  return result.code === 0 ? statusPaths(result.stdout) : []
+  if (result.code !== 0) {
+    return { ok: false, paths: [], stderr: result.stderr.trim(), code: result.code }
+  }
+  const all = statusPaths(result.stdout)
+  const paths = guardDir === ''
+    ? all
+    : all.filter(path => path !== guardDir && !path.startsWith(`${guardDir}/`))
+  return { ok: true, paths, stderr: '', code: 0 }
+}
+
+/** The sentence a failed strict scan reports; it must carry git's own words. */
+function dirtyFailureText(label: string, scan: DirtyScan): string {
+  const detail = scan.stderr === '' ? 'git printed nothing on stderr' : scan.stderr
+  return `${label} git status failed (exit ${scan.code}): ${detail}`
 }
 
 /** In-progress operations that make a checkout an unsafe merge target. */
@@ -304,7 +338,7 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
   // 4. The target must be a real, safe, different LOCAL branch of THIS repo.
   const targetBranch = input.targetBranch
   const exec = input.gitRun ?? realGit
-  const facts = await repoFacts(input.runCwd)
+  const facts = await repoFacts(input.runCwd, exec)
   const allowed = new Set<string>([
     ...BASE_MERGE_TARGETS,
     ...(facts.defaultBranch === undefined ? [] : [facts.defaultBranch]),
@@ -328,10 +362,13 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
 
   // 5. The run checkout must hold no uncommitted work, or the merge would leave
   //    it behind and the branch would silently miss part of the task.
-  const sourceDirty = await changedPaths(input.runCwd, guardDirRelOf(storageModeOf(meta), input.runId))
-  if (sourceDirty.length > 0) {
-    return stop('source-dirty', `the run checkout has uncommitted changes: ${sourceDirty.join(', ')}`, {
-      dirtyFiles: sourceDirty,
+  const sourceScan = await dirtyPathsStrict(exec, input.runCwd, guardDirRelOf(storageModeOf(meta), input.runId))
+  if (!sourceScan.ok) {
+    return stop('source-dirty', dirtyFailureText('the run checkout cannot be inspected:', sourceScan))
+  }
+  if (sourceScan.paths.length > 0) {
+    return stop('source-dirty', `the run checkout has uncommitted changes: ${sourceScan.paths.join(', ')}`, {
+      dirtyFiles: [...sourceScan.paths],
     })
   }
 
@@ -360,7 +397,7 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
   // 7. Nothing to merge when the source is already contained in the target.
   const counted = await exec(input.runCwd, ['rev-list', '--count', `${targetHeadSha}..${sourceHeadSha}`])
   draft.aheadCount = counted.code === 0 ? Number.parseInt(counted.stdout.trim(), 10) || 0 : 0
-  if (draft.aheadCount === 0 || await isAncestor(input.runCwd, sourceHeadSha, targetHeadSha)) {
+  if (draft.aheadCount === 0 || await isAncestor(input.runCwd, sourceHeadSha, targetHeadSha, exec)) {
     return stop('already-merged', `${sourceBranch} has no commit that ${targetBranch} does not already have`)
   }
 
@@ -369,10 +406,14 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
   if (checkout !== null) {
     const path = await canonicalPath(checkout.path)
     draft.targetWorktreePath = path
-    const dirty = await dirtyPaths(exec, checkout.path)
-    if (dirty.length > 0) {
-      return stop('target-dirty', `the checkout of ${targetBranch} has uncommitted changes: ${dirty.join(', ')}`, {
-        dirtyFiles: dirty,
+    const dirty = await dirtyPathsStrict(exec, checkout.path)
+    if (!dirty.ok) {
+      return stop('target-dirty', dirtyFailureText(`the checkout of ${targetBranch} cannot be inspected:`, dirty),
+        { dirtyFiles: [] })
+    }
+    if (dirty.paths.length > 0) {
+      return stop('target-dirty', `the checkout of ${targetBranch} has uncommitted changes: ${dirty.paths.join(', ')}`, {
+        dirtyFiles: [...dirty.paths],
       })
     }
     const operation = await inProgressAt(exec, checkout.path)
@@ -498,14 +539,34 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
     }
 
     const store = new GuardStore(input.runRoot)
-    const state = await store.readState()
-    if (state === null) {
+    // The ledger is only VERIFIED here; it is not the snapshot the audit writes
+    // back. Merging takes seconds, and a driver can record a `goalBlocked` (or a
+    // runtime model switch) meanwhile — writing a stale copy would erase it.
+    if (await store.readState() === null) {
       return { ok: false, reasonCode: 'not-completed', message: 'the run ledger disappeared; nothing was merged' }
     }
 
     const at = input.now ?? Date.now()
     const message = `merge(guard): ${next.sourceBranch} into ${next.targetBranch} (run ${next.runId})`
     const targetWorktreePath = next.targetWorktreePath
+
+    /**
+     * Refuse when the run branch no longer points at the reviewed commit.
+     *
+     * A branch NAME is a moving reference. `next.sourceHeadSha` is the commit the
+     * human reviewed, so it is re-read THE LAST THING before a write and every
+     * write below names that commit id, never the branch: a commit pushed onto
+     * `guard/<runId>` in the meantime is refused instead of merged unreviewed.
+     */
+    const sourceMoved = async (): Promise<{ ok: false; reasonCode: MergeReasonCode; message: string } | null> => {
+      const sourceRef = await exec(input.runCwd, ['rev-parse', `refs/heads/${next.sourceBranch}`])
+      if (sourceRef.code === 0 && sourceRef.stdout.trim() === next.sourceHeadSha) return null
+      return {
+        ok: false,
+        reasonCode: 'token-mismatch',
+        message: `refs/heads/${next.sourceBranch} moved since the preview; preview again`,
+      }
+    }
 
     let mergeSha: string
     if (targetWorktreePath === undefined) {
@@ -521,6 +582,8 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
           conflictFiles: check.conflictFiles,
         }
       }
+      const movedSource = await sourceMoved()
+      if (movedSource !== null) return movedSource
       const commit = await exec(input.runCwd, ['commit-tree', check.treeSha, '-p', next.targetHeadSha, '-p', next.sourceHeadSha, '-m', message])
       mergeSha = commit.stdout.trim()
       if (commit.code !== 0 || mergeSha === '') {
@@ -540,9 +603,13 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
       if (headBefore.code !== 0 || headBefore.stdout.trim() !== next.targetHeadSha) {
         return { ok: false, reasonCode: 'token-mismatch', message: 'the target checkout moved since the preview; preview again' }
       }
+      // …and the source is re-read here too: the two readings above are the last
+      // moments a caller can still walk away with zero writes.
+      const movedSource = await sourceMoved()
+      if (movedSource !== null) return movedSource
       // Merge there and, on ANY failure (a hook, a race), abort and prove the
       // bytes came back.
-      const merged = await exec(targetWorktreePath, ['merge', '--no-ff', '--no-edit', '-m', message, next.sourceBranch])
+      const merged = await exec(targetWorktreePath, ['merge', '--no-ff', '--no-edit', '-m', message, next.sourceHeadSha])
       if (merged.code !== 0) {
         const aborted = await exec(targetWorktreePath, ['merge', '--abort'])
         const residue = (await exec(targetWorktreePath, ['status', '--porcelain'])).stdout.trim()
@@ -590,7 +657,18 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
       mergeSha,
       ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
     }
-    await store.update({ ...state, merged, updatedAt: at }, [event])
+    // Read-modify-write under the store's own lock: `merged` is built from the
+    // CURRENT ledger, so a concurrent write survives this audit instead of being
+    // overwritten by a snapshot taken before the merge.
+    const written = await store.mutate(current => ({
+      state: { ...current, merged, updatedAt: at },
+      events: [event],
+    }))
+    if (written === null) {
+      // The merge really happened, but its ledger is gone: report the honest
+      // "not completed" instead of an unaudited success.
+      return { ok: false, reasonCode: 'not-completed', message: 'the merge succeeded but the run ledger disappeared; the merge is not audited' }
+    }
 
     return {
       ok: true,

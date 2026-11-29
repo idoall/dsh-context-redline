@@ -49,6 +49,23 @@ const CONTROL_OR_WHITESPACE = /[\u0000-\u0020\u007f]/
 /** Fragments Git forbids in a ref name; each is checked literally. */
 const UNSAFE_REF_FRAGMENTS: readonly string[] = ['..', '~', '^', ':', '\\', '@{', '//']
 
+/**
+ * Characters `git check-ref-format` rejects outright.
+ *
+ * `?` `*` `[` are glob characters: a ref containing one is not just illegal, it
+ * is INTERPRETED by git as a pattern (`git rev-parse 'a?b'` can match `axb`), so
+ * handing one to `worktree add` addresses a branch the human never picked.
+ */
+const GLOB_OR_ILLEGAL_REF_CHARS = /[?*[]/
+
+/** `git` refuses any path segment that ends in a dot or in `.lock`. */
+function unsafeRefSegment(segment: string): boolean {
+  return segment === ''
+    || segment.startsWith('.')
+    || segment.endsWith('.')
+    || segment.endsWith('.lock')
+}
+
 function recordOf(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -93,20 +110,24 @@ export function dshWorktreeServiceOf(ctx: unknown): DshWorktreeServiceFace | und
  *
  * This mirrors the rules `git check-ref-format` enforces for a branch name: no
  * leading `-`, no whitespace/control characters, no `..` / `~` / `^` / `:` /
- * `\` / `@{` / `//`, no leading or trailing `/`, no `.lock` suffix, no bare
- * `@`, and no `.`-prefixed path segment. Rejection is deliberate: a base ref is
- * passed to git, so an unvalidated value would become argument injection.
+ * `\` / `@{` / `//`, no glob characters (`?` `*` `[`), no leading or trailing
+ * `/`, no bare `@`, and no path segment that starts with `.`, ends with `.` or
+ * ends with `.lock`. Rejection is deliberate: a base ref is passed to git, so an
+ * unvalidated value would become argument injection (or a glob).
  */
 export function isSafeBaseBranchRef(ref: unknown): ref is string {
   if (typeof ref !== 'string' || ref === '') return false
   if (Array.from(ref).length > MAX_BRANCH_REF_LENGTH) return false
   if (ref.startsWith('-')) return false
   if (CONTROL_OR_WHITESPACE.test(ref) || /\s/.test(ref)) return false
+  if (GLOB_OR_ILLEGAL_REF_CHARS.test(ref)) return false
   if (ref === '@') return false
   if (ref.startsWith('/') || ref.endsWith('/')) return false
-  if (ref.endsWith('.lock')) return false
   if (UNSAFE_REF_FRAGMENTS.some(fragment => ref.includes(fragment))) return false
-  return ref.split('/').every(segment => segment !== '' && !segment.startsWith('.'))
+  // Every segment, not just the whole string: `x.lock/y` and `a./b` are exactly
+  // as illegal as `x.lock` and `a.`, and `git worktree add` would refuse them
+  // AFTER the dialog already promised a checkout.
+  return ref.split('/').every(segment => !unsafeRefSegment(segment))
 }
 
 /** True when `value` carries the four non-empty string fields of a created worktree. */
@@ -156,6 +177,51 @@ function createdWorktreesOf(observation: unknown): DshCreatedWorktree[] {
 }
 
 /**
+ * The same records, read from the session's `worktree` projection.
+ *
+ * `observeSession({ projectionMode: 'all' })` already computed them, so walking
+ * the raw event list again is wasted work — and an observation that only exposes
+ * projections would answer "no checkout" for a session that has one, which turns
+ * the idempotency probe into "create another worktree".
+ *
+ * `undefined` means "this observation carries no projection at all": the caller
+ * then falls back to the event list rather than reporting an empty answer.
+ */
+function projectedWorktreesOf(observation: unknown): DshCreatedWorktree[] | undefined {
+  const face = recordOf(observation)
+  if (face === null) return undefined
+  let projectionsRaw: unknown
+  try {
+    projectionsRaw = face.projections
+  } catch {
+    return undefined
+  }
+  const projections = recordOf(projectionsRaw)
+  if (projections === null) return undefined
+  let listRaw: unknown
+  try {
+    listRaw = projections.worktree
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(listRaw)) return undefined
+  const found: DshCreatedWorktree[] = []
+  for (const entry of listRaw) {
+    const record = recordOf(entry)
+    if (record === null) continue
+    const created = recordOf(record.worktree)
+    if (created === null || !isDshCreatedWorktree(created)) continue
+    found.push({
+      path: created.path,
+      branch: created.branch,
+      baseCommit: created.baseCommit,
+      repositoryRoot: created.repositoryRoot,
+    })
+  }
+  return found
+}
+
+/**
  * Worktrees this session created, read from its `plugin:worktree/created` records.
  *
  * Any failure degrades to `[]`: the caller uses this as an idempotency probe,
@@ -179,7 +245,9 @@ export async function readSessionCreatedWorktrees(ctx: unknown, sessionId: strin
   }
 
   try {
-    return createdWorktreesOf(observation)
+    // The projection is the cheaper and more complete answer; the event list is
+    // the fallback for a composition that exposes projections only by name.
+    return projectedWorktreesOf(observation) ?? createdWorktreesOf(observation)
   } catch {
     // A payload getter that throws is still a readable-log failure: no records.
     return []

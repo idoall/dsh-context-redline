@@ -221,6 +221,8 @@
 .redline-guard-row-meta { display: flex; flex-direction: column; gap: 2px; flex: 1 1 200px; min-width: 0; }
 .redline-guard-row-title { display: block; font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); }
 .redline-guard-row-hint { display: block; font-size: 11px; line-height: 1.45; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+/* 不可用的工作树选项：解释行必须是告警色，而不是普通灰提示（灰=可选说明）。 */
+.redline-worktree-disabled { margin-top: 5px; color: var(--ds-color-amber, #b7791f); }
 .redline-guard-checks { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; padding-top: 10px; border-top: 1px dashed var(--dsw-alias-border-l1); }
 .redline-guard-check { display: flex; width: 100%; align-items: flex-start; gap: 8px; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-primary); cursor: pointer; }
 .redline-guard-check input[type='checkbox'] { margin: 2px 0 0; flex: 0 0 auto; cursor: pointer; }
@@ -298,6 +300,8 @@
 
 /* 完工合并区：在「隔离分支」提示下面，自带边框，不抢状态卡的头。 */
 .redline-merge-section { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; padding: 11px 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 9px; background: var(--dsw-alias-bg-layer-1); }
+/* 弹窗外壳：只是定位/布局容器，语义与样式都属于里面那一层 `.redline-merge-section`。 */
+.redline-merge-section-dialog-shell { display: block; }
 .redline-merge-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
 .redline-merge-title { font-size: 12px; font-weight: 650; line-height: 1.4; color: var(--dsw-alias-label-primary); }
 .redline-merge-actions { display: flex; flex-wrap: wrap; gap: 7px; }

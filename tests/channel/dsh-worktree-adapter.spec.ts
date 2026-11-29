@@ -100,6 +100,20 @@ describe('isSafeBaseBranchRef (docs/23 §4.1)', () => {
     }
   })
 
+  // L1 收紧：`git check-ref-format` 还禁 `?` `*` `[`、段尾 `.` 与**任意段**的 `.lock` 后缀。
+  // 放行它们等于把一个 git 会拒绝（或按 glob 解释）的 ref 交给 `worktree add`。
+  test('rejects glob characters, a trailing dot segment and any .lock segment', () => {
+    const invalid = ['a?b', 'a*b', 'a[b', 'a.', 'x.lock/y', 'a/b.lock', 'feature/.', 'a./b']
+    for (const ref of invalid) {
+      assert.equal(isSafeBaseBranchRef(ref), false, 'expected ' + JSON.stringify(ref) + ' to be rejected')
+    }
+    // …while an ordinary version-ish name stays accepted: the dot rule is about the
+    // SEGMENT ending in `.`, not about dots appearing in the name at all.
+    for (const ref of ['release-1.2', 'feature/x', 'v1.2.3']) {
+      assert.equal(isSafeBaseBranchRef(ref), true, 'expected ' + JSON.stringify(ref) + ' to be accepted')
+    }
+  })
+
   test('accepts exactly 120 characters and rejects 121', () => {
     assert.equal(isSafeBaseBranchRef('a'.repeat(120)), true)
     assert.equal(isSafeBaseBranchRef('a'.repeat(121)), false)
@@ -215,6 +229,21 @@ describe('readSessionCreatedWorktrees', () => {
     assert.deepEqual(result[0], created)
     assert.equal(result[1]?.path, '/inherited')
     assert.equal(counter.disposed, 1)
+  })
+
+  // L2：投影已经把同一批记录算好了（`projectionMode: 'all'`），再扫一遍原始事件是
+  // 白算一次；更糟的是，只读事件的实现对"只有投影"的观测恒返回 `[]`，让幂等探测
+  // 退化成"再建一棵树"。
+  test('reads the worktree projection when the observation carries no events at all', async () => {
+    const counter: DisposeCounter = { disposed: 0 }
+    const created = createdWorktree()
+    const ctx = ctxWithObserve(async () => ({
+      projections: { worktree: [{ worktree: created, owned: true }] },
+      [Symbol.dispose]() { counter.disposed += 1 },
+    }))
+
+    assert.deepEqual(await readSessionCreatedWorktrees(ctx, 'session-only-projection'), [created])
+    assert.equal(counter.disposed, 1, 'the lease is still released exactly once')
   })
 
   test('skips malformed payloads instead of returning partial records', async () => {

@@ -131,6 +131,16 @@ interface RigKnobs {
   readonly attachError?: string
   /** First `sessions.flush` answers false, exactly like an unconfirmed write. */
   readonly flushFailsOnce?: boolean
+  /** Thrown by the injected `workingDirectory.set`, like a host that refuses the move. */
+  readonly workingDirectorySetError?: string
+  /**
+   * The directory the Host's `workingDirectory.get` reports.
+   *
+   * `undefined` is the shape of a freshly created / cold-resumed session whose
+   * directory the host has not (yet) committed; a string is a session that is
+   * really somewhere.
+   */
+  readonly currentWorkingDirectory?: string
 }
 
 interface Rig {
@@ -147,6 +157,8 @@ interface Rig {
   readonly finalizeCalls: { readonly home: string | null; readonly runId: string; readonly created: DshCreatedWorktree }[]
   readonly failureCalls: { readonly cwd: string; readonly runId: string; readonly step: string; readonly message: string }[]
   readonly workspaceAttaches: string[]
+  /** Every `workingDirectory.set` the orchestration issued, with its argument. */
+  readonly workingDirectorySets: { readonly agent: unknown; readonly path: string }[]
   /** Exactly the `agentCtx` the host handed to `setup` — what `attachSupervisor` must receive. */
   readonly setupCtx: unknown
   createCount: number
@@ -155,6 +167,8 @@ interface Rig {
   request(patch?: Partial<CarrierSessionRequest>): CarrierSessionRequest
   start(patch?: Partial<CarrierSessionRequest>): Promise<CarrierStartResult>
   setLive(value: boolean): void
+  /** The directory a later `workingDirectory.get` answers (a host that moved the session). */
+  setCurrentWorkingDirectory(value: string | undefined): void
   hideSessionRecords(): void
   meta(): Promise<RunMeta | null>
   state(): Promise<GuardState | null>
@@ -182,6 +196,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
   const finalizeCalls: Rig['finalizeCalls'] = []
   const failureCalls: Rig['failureCalls'] = []
   const workspaceAttaches: string[] = []
+  const workingDirectorySets: { agent: unknown; path: string }[] = []
   const records: DshCreatedWorktree[] = []
   const persistedEvents: unknown[] = []
 
@@ -191,6 +206,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
   let live = false
   let sessionExists = false
   let recordsHidden = false
+  let currentWorkingDirectory = knobs.currentWorkingDirectory
   let flushFails = knobs.flushFailsOnce === true
 
   const agent = {
@@ -306,8 +322,12 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       },
     },
     workingDirectory: {
-      get(_session: unknown): unknown { return undefined },
-      async set(_agent: unknown, _path: string) { calls.push('wdset') },
+      get(_session: unknown): unknown { return currentWorkingDirectory },
+      async set(_agent: unknown, path: string) {
+        calls.push('wdset')
+        if (knobs.workingDirectorySetError !== undefined) throw new Error(knobs.workingDirectorySetError)
+        workingDirectorySets.push({ agent: _agent, path })
+      },
     },
     get(name: string): unknown {
       if (name === 'worktrees') return knobs.serviceAvailable === false ? undefined : worktrees
@@ -370,6 +390,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
     finalizeCalls,
     failureCalls,
     workspaceAttaches,
+    workingDirectorySets,
     setupCtx: agentCtx,
     get createCount() { return createCount },
     get goalCount() { return goalCount },
@@ -381,6 +402,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       return await control.start(request(patch))
     },
     setLive(value: boolean) { live = value },
+    setCurrentWorkingDirectory(value: string | undefined) { currentWorkingDirectory = value },
     hideSessionRecords() { recordsHidden = true },
     async meta() {
       return await readJson<RunMeta>(join(prepared.root, 'run.json'))
@@ -589,6 +611,51 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     }))
     if (!second.ok) assert.fail(`start failed: ${second.cause}`)
     assert.equal(moved.calls.includes('wdset'), false, 'a dsh checkout is entered by the host, never twice')
+  })
+
+  // H2 · 复用已有检出时，宿主**不会**再搬一次会话：如果活会话还在源仓库，就会出现
+  // 「督导绑在检出、模型工具在源仓库」的分裂。复用分支必须自己把会话搬进检出。
+  test('W04-4b 复用已有检出时把活会话搬进该目录（恰好一次，参数是检出路径）', async () => {
+    const rig = await makeRig()
+    // The first start CREATES the checkout: the host moved the session itself.
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.deepEqual(rig.calls.filter(call => call === 'wdset'), [], 'a freshly created checkout is entered by the host')
+
+    // A retry / cold recovery REUSES it — the host does nothing this time.
+    const second = await rig.start(dshRequest(rig))
+    if (!second.ok) assert.fail(`retry failed: ${second.cause}`)
+    assert.equal(rig.calls.filter(call => call === 'wdset').length, 1, 'the reused checkout is entered exactly once')
+    assert.deepEqual(rig.workingDirectorySets.map(entry => entry.path), [rig.createdPath])
+  })
+
+  test('W04-4c 活会话已在检出里时复用不再搬一次（只读判断，不重复写盘）', async () => {
+    const rig = await makeRig()
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    // The host remembered the move: the session already works in the checkout.
+    rig.setCurrentWorkingDirectory(rig.createdPath)
+
+    const second = await rig.start(dshRequest(rig))
+    if (!second.ok) assert.fail(`retry failed: ${second.cause}`)
+    assert.equal(rig.calls.filter(call => call === 'wdset').length, 0, 'an already-moved session is not moved again')
+  })
+
+  test('W04-4d 复用时的目录搬迁失败：working-directory-failed 且零首消息', async () => {
+    const rig = await makeRig({ workingDirectorySetError: 'the host refused the move' })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(rig.calls.includes('followup'), true, 'the first start really delivered its prompt')
+
+    // Second start (reuse) must fail LOUDLY instead of leaving the model in the
+    // source repository while the supervisor is bound to the checkout.
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    if (second.ok) assert.fail('a refused move must not report success')
+    assert.match(second.cause, /^working-directory-failed:/)
+    assert.match(second.cause, /the host refused the move/)
+    assert.equal(rig.calls.filter(call => call === 'followup').length, 1, 'no second first-message after a failed move')
+    assert.equal(rig.goalCount, 1, 'and no second goal')
   })
 
   test('W04-5 无 dshWorktree：零行为变化（零 create、一次 set、setup 内 attach、preset 在末尾）', async () => {

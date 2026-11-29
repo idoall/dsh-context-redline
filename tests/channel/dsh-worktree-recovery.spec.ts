@@ -745,6 +745,27 @@ describe('the completion card\'s merge targets (docs/23 §4.6-2)', () => {
     assert.equal('worktreeMissing' in summary, false)
   })
 
+  // M8：状态卡每 3 秒轮询一次。已建树 run 的目录被删掉后，`worktreeMissing` 已经是
+  // 结论，再为"合并目标"跑一遍 `repoFacts`（一串 git 子进程）纯属白烧；而且那棵树上
+  // 也不可能再合并任何东西。
+  test('a completed run whose checkout is gone pays for zero git probes', async () => {
+    const rig = await dshMergeRig('20261129-w06-targets-gone')
+    const sessionId = 'w06-targets-gone'
+    sessions.add(sessionId)
+    await bindSession(rig.ledgerRoot, sessionId)
+    await completeRun(rig.ledgerRoot)
+
+    // The checkout was archived/removed behind our back.
+    await rm(rig.created.path, { recursive: true, force: true })
+
+    gitProbes.repoFacts = 0
+    const summary = await findSupervisorRun(rig.created.path, sessionId, rig.home)
+    assert.ok(summary !== null, 'a missing checkout must still render its card')
+    assert.equal(summary.worktreeMissing, true)
+    assert.equal(gitProbes.repoFacts, 0, 'a missing checkout must not shell out to git for merge targets')
+    assert.equal('mergeTargets' in summary, false, 'and it must not advertise a target it cannot merge')
+  })
+
   test('a target that is checked out nowhere omits the key instead of writing undefined', async () => {
     const rig = await dshMergeRig('20261129-w06-targets-unchecked', { devCheckedOut: false })
     const sessionId = 'w06-targets-unchecked'
