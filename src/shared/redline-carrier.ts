@@ -65,6 +65,16 @@ export interface CarrierExecutionInput {
    */
   readonly guardRunId?: string
   /**
+   * 会话 header 记录的项目根（工作树 run 的源项目，`docs/23` §4.4.3）。
+   * ⚠️ 可选：没有 DSH 工作树之前落盘的旧台账不带这个字段，必须原样可读。
+   */
+  readonly projectCwd?: string
+  /**
+   * 冻结的 DSH 工作树意图（存在时恢复路径也要重放它，`docs/23` §4.4.3）。
+   * 幂等地重放：`control.start` 先查台账/会话日志，绝不二次建树。
+   */
+  readonly dshWorktree?: { readonly name?: string; readonly from?: string }
+  /**
    * 本次授权所审的**体检决定**版本（`docs/19` §6.4）。
    * ⚠️ 可选：没有这项功能之前落盘的旧 ledger 不带这个字段，必须原样可读、原样恢复。
    * 恢复只重放这份 `executionInput`，**绝不重跑诊断**。

@@ -41,6 +41,11 @@ export function requestOf(operation: CarrierOperation): CarrierSessionRequest | 
     // Without this the recovered session is an ordinary migration: no supervisor,
     // no sections, and the ledger's L2 selection would be lost silently.
     ...(input.guardRunId === undefined ? {} : { guardRunId: input.guardRunId }),
+    // A DSH worktree migration freezes its header project and its checkout intent;
+    // step 4 of `control.start` is idempotent, so replaying them never re-creates
+    // a checkout that already exists (`docs/23` §4.4.3).
+    ...(input.projectCwd === undefined ? {} : { projectCwd: input.projectCwd }),
+    ...(input.dshWorktree === undefined ? {} : { dshWorktree: input.dshWorktree }),
   }
 }
 

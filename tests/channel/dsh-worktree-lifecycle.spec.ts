@@ -1,0 +1,707 @@
+/**
+ * W04 · `control.start` 的 DSH 工作树 7 步原子编排（`docs/23` §4.3，`docs/24` §4 第 2/4/5 行）。
+ *
+ * 为什么这些断言值得写：宿主 `worktrees.create` 会把会话真正搬进新检出，所以
+ *
+ *   1. 能力探测必须发生在**任何**会话副作用之前（缺 `worktrees` 时零建会话）；
+ *   2. 顺序必须是 `permissionPresets.set` → `worktrees.create` →
+ *      `finalizeDshWorktreeRun` → `attachSupervisor(created.path)` → `followup`
+ *      → `armSupervisorGoal`：早一步绑定督导就会让 Turn 1 跑在源仓库，晚一步
+ *      设权限就会让第一条消息撞上旧沙箱策略；
+ *   3. `worktrees.create` 失败必须落 `setup-failed(step:'worktree')` 并**绝不**
+ *      发首条消息/激活 goal，否则留下半挂僵尸会话；
+ *   4. 重试与冷恢复只能复用已落盘的工作树（幂等），绝不二次 create 撞
+ *      `WORKTREE_ALREADY_EXISTS`。
+ *
+ * 台账部分用**真实临时 git 仓库 + 真实 plugin-data 台账**（`prepareGuardRun`），
+ * 工作树用真实 `git worktree add` 造在仓库之外的池里（宿主也是这样，R4 禁止硬编码
+ * `.agents/worktrees`）。编排本身用注入接缝记录顺序，注入的 `finalizeWorktree` /
+ * `markSetupFailed` 会**再委托真实实现**，所以落盘断言仍然是真判据。
+ */
+
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, test } from 'vitest'
+import {
+  authorizeCarrier,
+  carrierConfigFingerprint,
+  carrierContentFingerprint,
+  createCarrierPreview,
+  type CarrierConfirmedConfig,
+  type CarrierExecutionInput,
+  type CarrierOperation,
+} from '../../src/shared/redline-carrier'
+import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
+import { finalizeDshWorktreeRun, markSetupFailed, prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
+import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
+import {
+  createRedlineSessionControl,
+  type CarrierSessionControlContext,
+  type CarrierSessionControlOptions,
+  type CarrierSessionRequest,
+  type CarrierStartResult,
+} from '../../src/host/redline-session-control'
+import { requestOf } from '../../src/host/redline-carrier-recovery'
+
+const run = promisify(execFile)
+
+const roots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+})
+
+async function tempRoot(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix))
+  roots.push(root)
+  return root
+}
+
+/** 真实仓库：`worktree add` / `dirtyHashes` 都需要真的 HEAD 与真的干净树。 */
+async function gitRepo(): Promise<string> {
+  const cwd = await tempRoot('w04-repo-')
+  await run('git', ['init', '-q'], { cwd })
+  await run('git', ['config', 'user.email', 'w04@test'], { cwd })
+  await run('git', ['config', 'user.name', 'w04'], { cwd })
+  await writeFile(join(cwd, 'README.md'), 'base\n')
+  await run('git', ['add', '.'], { cwd })
+  await run('git', ['commit', '-qm', 'base'], { cwd })
+  // A real base branch, so `dshWorktree.from` can be passed through verbatim.
+  await run('git', ['branch', '-q', 'dev'], { cwd })
+  return cwd
+}
+
+async function headSha(cwd: string): Promise<string> {
+  return (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+}
+
+async function readJson<T>(path: string): Promise<T> {
+  return JSON.parse(await readFile(path, 'utf8')) as T
+}
+
+const CARD = {
+  goal: '把 DSH 工作树接通',
+  acceptance: '所有任务 DONE',
+  discipline: '主会话只规划/分派/审查',
+  tasks: 'T1 | 登记台账 | 文件存在',
+} as const
+
+/** 宿主风格的创建工作树：池在仓库之外，绝不落 `.agents/worktrees`（R4）。 */
+async function createHostWorktree(
+  repositoryRoot: string,
+  pool: string,
+  branch: string,
+  from: string | undefined,
+): Promise<DshCreatedWorktree> {
+  const path = join(pool, branch.replace(/\//g, '-'))
+  await run('git', ['worktree', 'add', '-q', '-b', branch, path, from ?? 'HEAD'], { cwd: repositoryRoot })
+  return { path, branch, baseCommit: await headSha(repositoryRoot), repositoryRoot }
+}
+
+function notFound(): Error & { code: string } {
+  return Object.assign(new Error('missing'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+}
+
+interface RigKnobs {
+  /** `false` must behave like a host that never mounted the experimental plugin. */
+  readonly serviceAvailable?: boolean
+  /** `false` behaves like a host without the sandbox-policy service. */
+  readonly presetAvailable?: boolean
+  /** Error code the fake `worktrees.create` rejects with. */
+  readonly createError?: string
+  /** Makes the injected supervisor mount reject. */
+  readonly attachError?: string
+  /** First `sessions.flush` answers false, exactly like an unconfirmed write. */
+  readonly flushFailsOnce?: boolean
+}
+
+interface Rig {
+  readonly sourceCwd: string
+  readonly home: string
+  readonly runWorktree: string
+  readonly ledger: { readonly runId: string; readonly root: string; readonly branch: string }
+  /** Orchestration events only, in the order production code produced them. */
+  readonly calls: string[]
+  readonly agentCreates: Record<string, unknown>[]
+  readonly agentResumes: Record<string, unknown>[]
+  readonly worktreeRequests: Record<string, unknown>[]
+  readonly attachCalls: { readonly cwd: string; readonly runId: string; readonly agentCtx: unknown }[]
+  readonly finalizeCalls: { readonly home: string | null; readonly runId: string; readonly created: DshCreatedWorktree }[]
+  readonly failureCalls: { readonly cwd: string; readonly runId: string; readonly step: string; readonly message: string }[]
+  readonly workspaceAttaches: string[]
+  /** Exactly the `agentCtx` the host handed to `setup` — what `attachSupervisor` must receive. */
+  readonly setupCtx: unknown
+  createCount: number
+  goalCount: number
+  createdPath: string
+  request(patch?: Partial<CarrierSessionRequest>): CarrierSessionRequest
+  start(patch?: Partial<CarrierSessionRequest>): Promise<CarrierStartResult>
+  setLive(value: boolean): void
+  hideSessionRecords(): void
+  meta(): Promise<RunMeta | null>
+  state(): Promise<GuardState | null>
+}
+
+async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
+  const sourceCwd = await gitRepo()
+  const home = await tempRoot('w04-home-')
+  const pool = await tempRoot('w04-pool-')
+  const runWorktree = await tempRoot('w04-run-')
+  const prepared = await prepareGuardRun(sourceCwd, {
+    ...CARD,
+    worktree: true,
+    worktreeMode: 'dsh',
+    dshHome: home,
+  })
+  const branch = prepared.worktreeBranch ?? `guard/${prepared.runId}`
+  const carrierId = 'carrier-w04'
+
+  const calls: string[] = []
+  const agentCreates: Record<string, unknown>[] = []
+  const agentResumes: Record<string, unknown>[] = []
+  const worktreeRequests: Record<string, unknown>[] = []
+  const attachCalls: Rig['attachCalls'] = []
+  const finalizeCalls: Rig['finalizeCalls'] = []
+  const failureCalls: Rig['failureCalls'] = []
+  const workspaceAttaches: string[] = []
+  const records: DshCreatedWorktree[] = []
+  const persistedEvents: unknown[] = []
+
+  let createCount = 0
+  let goalCount = 0
+  let createdPath = ''
+  let live = false
+  let sessionExists = false
+  let recordsHidden = false
+  let flushFails = knobs.flushFailsOnce === true
+
+  const agent = {
+    id: carrierId,
+    session: { id: carrierId },
+    options: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' },
+    ctx: { preset: 'coding' },
+    inbox: { nextTurn: [] as unknown[], nextStep: [] as unknown[] },
+    followup(message: unknown): void {
+      calls.push('followup')
+      agent.inbox.nextTurn.push(message)
+    },
+  }
+  const handle = { agent, async dispose(): Promise<void> {} }
+
+  const systemPrompt = {
+    context(_contribution: Record<string, unknown>): unknown { return () => {} },
+    section(_contribution: Record<string, unknown>): unknown { return () => {} },
+  }
+  const agentCtx = {
+    get(name: string): unknown { return name === 'systemPrompt' ? systemPrompt : undefined },
+    systemPrompt,
+  }
+
+  const worktrees = {
+    async create(_agent: unknown, request?: { readonly name?: string; readonly from?: string }): Promise<DshCreatedWorktree> {
+      calls.push('create')
+      createCount += 1
+      worktreeRequests.push({ ...(request ?? {}) })
+      if (knobs.createError !== undefined) {
+        throw Object.assign(new Error('worktree already exists'), { code: knobs.createError })
+      }
+      const created = await createHostWorktree(sourceCwd, pool, request?.name ?? 'dsh-generated-1', request?.from)
+      createdPath = created.path
+      records.push(created)
+      return created
+    },
+  }
+
+  const presets = {
+    set(_session: unknown, _preset: string): void { calls.push('preset') },
+  }
+
+  const goals = {
+    get(_agent: unknown): undefined { return undefined },
+    create(_agent: unknown, _options: Record<string, unknown>): Record<string, unknown> {
+      calls.push('goal')
+      goalCount += 1
+      return { id: 'goal-w04', phase: 'active', activation: 'armed', revision: 1 }
+    },
+  }
+
+  const setupOf = (options: Record<string, unknown>): ((ctx: unknown, child: unknown) => Promise<void>) =>
+    options.setup as (ctx: unknown, child: unknown) => Promise<void>
+
+  const ctx: CarrierSessionControlContext = {
+    systemPrompt,
+    agents: {
+      get(id: string) { return live && id === carrierId ? agent : undefined },
+      async create(options: Record<string, unknown>) {
+        agentCreates.push(options)
+        await setupOf(options)(agentCtx, agent)
+        live = true
+        sessionExists = true
+        return handle
+      },
+      async resume(options: Record<string, unknown>) {
+        agentResumes.push(options)
+        await setupOf(options)(agentCtx, agent)
+        live = true
+        sessionExists = true
+        return handle
+      },
+    },
+    agentPresets: {
+      async mount(_agentCtx: unknown, preset: string) { return { id: preset } },
+      composedPreset(_agentCtx: unknown): string { return 'coding' },
+    },
+    sessionQuery: {
+      async readSession(_id: string) {
+        if (!sessionExists) throw notFound()
+        return { events: persistedEvents }
+      },
+      async observeSession(_id: string) {
+        if (recordsHidden || !sessionExists || records.length === 0) throw notFound()
+        return {
+          events: records.map(worktree => ({ ignorable: true, type: 'plugin:worktree/created', data: { worktree } })),
+        }
+      },
+    },
+    workspaceRegistry: {
+      get(_id: string) {
+        return {
+          path: sourceCwd,
+          async attachSession(id: string) { workspaceAttaches.push(id) },
+        }
+      },
+    },
+    sessionTitle: {
+      rename(_session: unknown, _title: string): undefined { return undefined },
+    },
+    sessions: {
+      async flush(_session: unknown): Promise<boolean> {
+        if (flushFails) { flushFails = false; return false }
+        for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
+          const seen = persistedEvents.some((event) => {
+            const data = (event as { data?: { message?: unknown } }).data
+            return rpcIdOf(data?.message) === rpcIdOf(message)
+          })
+          if (!seen) persistedEvents.push({ type: 'user/message', data: { message } })
+        }
+        return true
+      },
+    },
+    workingDirectory: {
+      get(_session: unknown): unknown { return undefined },
+      async set(_agent: unknown, _path: string) { calls.push('wdset') },
+    },
+    get(name: string): unknown {
+      if (name === 'worktrees') return knobs.serviceAvailable === false ? undefined : worktrees
+      if (name === 'permissionPresets') return knobs.presetAvailable === false ? undefined : presets
+      if (name === 'goals') return goals
+      if (name === 'dshHomePath') return (...segments: string[]) => join(home, ...segments)
+      return undefined
+    },
+  }
+
+  const attach: typeof attachSupervisor = async (deps) => {
+    calls.push(`attach:${deps.cwd}`)
+    attachCalls.push({ cwd: deps.cwd, runId: deps.runId, agentCtx: deps.agentCtx })
+    if (knobs.attachError !== undefined) throw new Error(knobs.attachError)
+    return {} as never
+  }
+
+  const options: CarrierSessionControlOptions = {
+    sleep: async () => {},
+    coldReadDelays: [],
+    attachSupervisor: attach,
+    // Record, then delegate: the ledger assertions below stay on real files.
+    finalizeWorktree: async (input) => {
+      calls.push('finalize')
+      finalizeCalls.push({ home: input.home, runId: input.runId, created: input.created })
+      return await finalizeDshWorktreeRun(input)
+    },
+    markSetupFailed: async (cwd, runId, step, message, homePath) => {
+      calls.push(`failed:${step}`)
+      failureCalls.push({ cwd, runId, step, message })
+      await markSetupFailed(cwd, runId, step, message, homePath)
+    },
+  }
+
+  const request = (patch: Partial<CarrierSessionRequest> = {}): CarrierSessionRequest => ({
+    carrierId,
+    cwd: sourceCwd,
+    agentPreset: 'coding',
+    agentOptions: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' },
+    workspaceId: 'workspace-w04',
+    title: '↳ w04 · dsh worktree',
+    promptRequestId: 'prompt-w04-lifecycle',
+    promptText: 'VERBATIM migrated context',
+    ...patch,
+  })
+
+  return {
+    sourceCwd,
+    home,
+    runWorktree,
+    ledger: { runId: prepared.runId, root: prepared.root, branch },
+    calls,
+    agentCreates,
+    agentResumes,
+    worktreeRequests,
+    attachCalls,
+    finalizeCalls,
+    failureCalls,
+    workspaceAttaches,
+    setupCtx: agentCtx,
+    get createCount() { return createCount },
+    get goalCount() { return goalCount },
+    get createdPath() { return createdPath },
+    request,
+    /** A FRESH controller per call: a retry/recovery is a new process. */
+    async start(patch = {}) {
+      const control = createRedlineSessionControl(ctx, options)
+      return await control.start(request(patch))
+    },
+    setLive(value: boolean) { live = value },
+    hideSessionRecords() { recordsHidden = true },
+    async meta() {
+      return await readJson<RunMeta>(join(prepared.root, 'run.json'))
+    },
+    async state() {
+      return await readJson<GuardState>(join(prepared.root, 'tasks.json'))
+    },
+  }
+}
+
+function rpcIdOf(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return undefined
+  const source = (value as { source?: unknown }).source
+  return source !== null && typeof source === 'object' ? (source as { rpcId?: unknown }).rpcId : undefined
+}
+
+/** The ledger fixture `requestOf` is given: a frozen carrier execution input. */
+function operation(execution: Partial<CarrierExecutionInput> = {}): CarrierOperation {
+  const config: CarrierConfirmedConfig = {
+    agentPreset: 'coding',
+    provider: 'test-provider',
+    model: 'test-model',
+    reasoningEffort: 'high',
+    inheritedFrom: 'confirmation',
+  }
+  // Same bytes and same request id as the rig's request, so a recovery finds the
+  // already-delivered message instead of resending it (`prompt-request-id-…`).
+  const content = 'VERBATIM migrated context'
+  const preview = createCarrierPreview({
+    opId: 'op-w04-lifecycle',
+    carrierId: 'carrier-w04',
+    mainSessionId: 'session-w04-source',
+    plannedTitle: 'w04',
+    surfaceAsOfSeq: 12,
+    surfaceFingerprint: 'surface-w04',
+    manifestFingerprint: 'manifest-w04',
+    promptRequestId: 'prompt-w04-lifecycle',
+    returnRequestId: 'return-w04',
+  })
+  return authorizeCarrier(preview, {
+    userConfirmedAt: '2026-01-01T00:00:00.000Z',
+    manifestFingerprint: 'manifest-w04',
+    configFingerprint: carrierConfigFingerprint(config),
+    sourceSessionId: 'session-w04-source',
+    returnSessionId: 'session-w04-source',
+  }, {
+    deliveryContent: content,
+    contentFingerprint: carrierContentFingerprint(content),
+    workspaceId: 'workspace-w04',
+    cwd: '/workspace/w04-source',
+    confirmedConfig: config,
+    attachments: [],
+    ...execution,
+  })
+}
+
+const dshRequest = (rig: Rig, patch: Partial<CarrierSessionRequest> = {}): Partial<CarrierSessionRequest> => ({
+  guardRunId: rig.ledger.runId,
+  permissionPreset: 'danger-full-access',
+  dshWorktree: { name: rig.ledger.branch },
+  ...patch,
+})
+
+describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
+  test('W04-A 成功路径严格按 preset → create → finalize → attach(created.path) → followup → goal 排序', async () => {
+    const rig = await makeRig()
+    const result = await rig.start(dshRequest(rig, { dshWorktree: { name: rig.ledger.branch, from: 'dev' } }))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    // The 7-step order, captured verbatim: this is the R1/R2 red line. `attach`
+    // is normalized so the shape is readable on its own; the cwd binding is
+    // asserted separately below.
+    const ordered = rig.calls.filter(call => call === 'preset' || call === 'create'
+      || call === 'finalize' || call === 'followup' || call.startsWith('attach:'))
+    assert.deepEqual(
+      ordered.map(call => (call.startsWith('attach:') ? 'attach' : call)),
+      ['preset', 'create', 'finalize', 'attach', 'followup'],
+    )
+
+    // …and the whole orchestration, path included, with nothing extra.
+    assert.deepEqual(rig.calls, [
+      'preset',
+      'create',
+      'finalize',
+      `attach:${rig.createdPath}`,
+      'followup',
+      'goal',
+    ])
+
+    assert.equal(rig.createCount, 1)
+    assert.equal(rig.worktreeRequests.length, 1)
+    assert.equal(rig.worktreeRequests[0].name, rig.ledger.branch, 'the frozen run branch reaches the host verbatim')
+    assert.equal(rig.worktreeRequests[0].from, 'dev', 'the chosen base branch reaches the host verbatim')
+    assert.equal(rig.createdPath, result.createdWorktree?.path, 'the created checkout is reported back')
+    assert.ok(existsSync(result.createdWorktree?.path ?? ''), 'the host checkout exists on disk')
+    assert.equal(result.createdWorktree?.branch, rig.ledger.branch)
+
+    assert.equal(rig.attachCalls.length, 1)
+    assert.equal(rig.attachCalls[0].cwd, rig.createdPath, 'the supervisor binds the HOST checkout')
+    assert.notEqual(rig.attachCalls[0].cwd, rig.sourceCwd, 'the supervisor never binds the source project')
+    assert.equal(rig.attachCalls[0].runId, rig.ledger.runId)
+    assert.equal(rig.attachCalls[0].agentCtx, rig.setupCtx, 'the captured setup context, not agent.ctx')
+  })
+
+  test('W04-B worktrees.create 失败：零挂载、零首消息、零 goal，并落 setup-failed(worktree)', async () => {
+    const rig = await makeRig({ createError: 'WORKTREE_ALREADY_EXISTS' })
+    const result = await rig.start(dshRequest(rig))
+
+    assert.deepEqual(rig.calls.filter(call => call.startsWith('attach:')), [], 'never half-attached')
+    assert.equal(rig.calls.includes('followup'), false, 'never sends the first message')
+    assert.equal(rig.goalCount, 0, 'never arms a goal')
+    assert.equal(rig.finalizeCalls.length, 0, 'nothing to finalize')
+
+    assert.equal(result.ok, false)
+    if (result.ok) assert.fail('a failed checkout must not report success')
+    assert.match(result.cause, /^worktree-create-failed:/)
+    assert.match(result.cause, /WORKTREE_ALREADY_EXISTS/, 'the host error code must survive verbatim')
+
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    assert.equal(rig.failureCalls[0].cwd, rig.sourceCwd, 'the failure is recorded on the source project')
+
+    const meta = await rig.meta()
+    assert.equal(meta?.phase, 'setup-failed')
+    assert.equal(meta?.setup.failedStep, 'worktree')
+    assert.match(meta?.setup.errorMessage ?? '', /WORKTREE_ALREADY_EXISTS/)
+  })
+
+  test('W04-C worktrees 服务缺失：零建会话、零恢复、零副作用', async () => {
+    const rig = await makeRig({ serviceAvailable: false })
+    const result = await rig.start(dshRequest(rig))
+
+    assert.equal(rig.agentCreates.length, 0, 'agents.create must never run')
+    assert.equal(rig.agentResumes.length, 0, 'agents.resume must never run')
+    assert.equal(rig.createCount, 0, 'not even a checkout is attempted')
+    assert.deepEqual(rig.calls, [])
+
+    assert.equal(result.ok, false)
+    if (result.ok) assert.fail('a missing service must not start a session')
+    assert.equal(result.cause, 'worktree-service-unavailable')
+  })
+
+  test('W04-1 重试不重复建树：第二次 start 复用已有工作树，create 总数仍为 1', async () => {
+    const rig = await makeRig({ flushFailsOnce: true })
+    const patch = dshRequest(rig)
+
+    const first = await rig.start(patch)
+    assert.equal(first.ok, false)
+    if (!first.ok) assert.equal(first.cause, 'prompt-flush-unconfirmed')
+    assert.equal(rig.createCount, 1)
+
+    const second = await rig.start(patch)
+    if (!second.ok) assert.fail(`retry failed: ${second.cause}`)
+    assert.equal(rig.createCount, 1, 'a retry must never create a second checkout')
+    assert.equal(rig.worktreeRequests.length, 1)
+    assert.equal(second.mode, 'live')
+    assert.deepEqual(rig.finalizeCalls.map(call => call.created.path), [rig.createdPath, rig.createdPath])
+  })
+
+  test('W04-2 finalize 恰好一次，且透传 home / runId / created', async () => {
+    const rig = await makeRig()
+    const result = await rig.start(dshRequest(rig))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.finalizeCalls.length, 1)
+    assert.equal(rig.finalizeCalls[0].runId, rig.ledger.runId)
+    assert.equal(rig.finalizeCalls[0].home, rig.home, 'the harness home is resolved for the ledger write')
+    assert.equal(rig.finalizeCalls[0].created.path, rig.createdPath)
+
+    const state = await rig.state()
+    assert.equal(state?.worktree.pending, false)
+    assert.equal(state?.worktree.path, rig.createdPath)
+    assert.equal(state?.worktree.branch, rig.ledger.branch)
+    const meta = await rig.meta()
+    assert.equal(meta?.workspace, rig.createdPath)
+    assert.equal(meta?.worktreePending, false)
+  })
+
+  test('W04-3 attach 失败：不发首条消息，cause 前缀 supervisor-attach-failed，落 step=anchors', async () => {
+    const rig = await makeRig({ attachError: 'supervisor run is missing' })
+    const result = await rig.start(dshRequest(rig))
+
+    assert.equal(result.ok, false)
+    if (result.ok) assert.fail('a failed mount must not report success')
+    assert.match(result.cause, /^supervisor-attach-failed:/)
+    assert.equal(rig.calls.includes('followup'), false, 'no first message after a failed mount')
+    assert.equal(rig.goalCount, 0)
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['anchors'])
+    assert.equal(rig.failureCalls[0].cwd, rig.createdPath, 'the anchors failure is recorded in the checkout')
+
+    const meta = await rig.meta()
+    assert.equal(meta?.phase, 'setup-failed')
+    assert.equal(meta?.setup.failedStep, 'anchors')
+  })
+
+  test('W04-4 dsh 路径零 workingDirectory.set（含 cwd≠projectCwd 的请求形状）', async () => {
+    const samePath = await makeRig()
+    const first = await samePath.start(dshRequest(samePath))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(samePath.calls.includes('wdset'), false, 'the host already moved the session')
+
+    const moved = await makeRig()
+    const second = await moved.start(dshRequest(moved, {
+      // A caller that names both the header project and an intended directory.
+      cwd: join(moved.runWorktree, 'not-created-yet'),
+      projectCwd: moved.sourceCwd,
+    }))
+    if (!second.ok) assert.fail(`start failed: ${second.cause}`)
+    assert.equal(moved.calls.includes('wdset'), false, 'a dsh checkout is entered by the host, never twice')
+  })
+
+  test('W04-5 无 dshWorktree：零行为变化（零 create、一次 set、setup 内 attach、preset 在末尾）', async () => {
+    const rig = await makeRig()
+    const result = await rig.start({
+      cwd: rig.runWorktree,
+      projectCwd: rig.sourceCwd,
+      guardRunId: rig.ledger.runId,
+      permissionPreset: 'danger-full-access',
+    })
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(Object.hasOwn(result, 'createdWorktree'), false, 'an ordinary worktree run has no host result')
+    assert.equal(rig.createCount, 0)
+    assert.deepEqual(rig.calls.filter(call => call === 'wdset'), ['wdset'])
+    assert.equal(rig.finalizeCalls.length, 0)
+    assert.equal(rig.attachCalls.length, 1, 'the historical attach still runs inside setup')
+    assert.equal(rig.attachCalls[0].cwd, rig.runWorktree, 'and still binds the run checkout it was given')
+
+    const attachIndex = rig.calls.indexOf(`attach:${rig.runWorktree}`)
+    const presetIndex = rig.calls.indexOf('preset')
+    assert.ok(attachIndex >= 0 && presetIndex > attachIndex, `historical order kept: ${rig.calls.join(',')}`)
+    assert.equal(rig.calls.includes('create'), false)
+  })
+
+  test('W04-6 header 保持源项目，attach 指向 created.path', async () => {
+    const rig = await makeRig()
+    const result = await rig.start(dshRequest(rig))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    const meta = rig.agentCreates[0].meta as { cwd?: string }
+    assert.equal(meta.cwd, rig.sourceCwd, 'the sidebar group stays on the source project')
+    assert.equal(rig.attachCalls[0].cwd, rig.createdPath)
+    assert.notEqual(rig.createdPath, rig.sourceCwd, 'the checkout is somewhere else entirely')
+    assert.deepEqual(rig.workspaceAttaches, [rig.request().carrierId])
+  })
+
+  test('W04-7 requestOf 完整透传 projectCwd/dshWorktree，旧台账两键都不存在', () => {
+    const frozen = operation({
+      projectCwd: '/workspace/source',
+      dshWorktree: { name: 'guard/20260101-a', from: 'dev' },
+    })
+    const request = requestOf(frozen)
+    if (request === null) assert.fail('a complete execution input must yield a request')
+    assert.equal(request.projectCwd, '/workspace/source')
+    assert.deepEqual(request.dshWorktree, { name: 'guard/20260101-a', from: 'dev' })
+
+    const legacy = requestOf(operation())
+    if (legacy === null) assert.fail('an old ledger must still yield a request')
+    assert.equal(Object.hasOwn(legacy, 'projectCwd'), false)
+    assert.equal(Object.hasOwn(legacy, 'dshWorktree'), false)
+  })
+
+  test('W04-8 冷恢复不重复建树：台账 pending:false + 目录存在即复用', async () => {
+    const rig = await makeRig()
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(rig.createCount, 1)
+    const state = await rig.state()
+    assert.equal(state?.worktree.pending, false)
+    assert.equal(state?.worktree.path, rig.createdPath)
+
+    // Cold start: no live agent, and the session log cannot answer (only the ledger can).
+    rig.setLive(false)
+    rig.hideSessionRecords()
+
+    const recoveredRequest = requestOf(operation({
+      cwd: rig.sourceCwd,
+      projectCwd: rig.sourceCwd,
+      guardRunId: rig.ledger.runId,
+      dshWorktree: { name: rig.ledger.branch },
+    }))
+    if (recoveredRequest === null) assert.fail('the ledger must yield a recovery request')
+    const recovered = await rig.start(recoveredRequest)
+    if (!recovered.ok) assert.fail(`cold recovery failed: ${recovered.cause}`)
+
+    assert.equal(rig.createCount, 1, 'the finalized ledger must be reused, never re-created')
+    assert.equal(recovered.mode, 'resumed')
+    assert.equal(recovered.delivery, 'already-present')
+    assert.equal(rig.attachCalls.at(-1)?.cwd, rig.createdPath, 'the recovered mount still binds the checkout')
+  })
+
+  test('W04-9 L1 形状：省略 name 交给宿主生成，createdWorktree 回传，且不挂督导', async () => {
+    const rig = await makeRig()
+    const result = await rig.start({ dshWorktree: { from: 'dev' } })
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.createCount, 1)
+    assert.equal(Object.hasOwn(rig.worktreeRequests[0], 'name'), false, 'an omitted name is the host\'s to mint')
+    assert.equal(rig.worktreeRequests[0].from, 'dev')
+    assert.equal(result.createdWorktree?.branch, 'dsh-generated-1')
+    assert.equal(rig.finalizeCalls.length, 0, 'no ledger to finalize')
+    assert.equal(rig.attachCalls.length, 0, 'no supervisor on an L1 request')
+    assert.equal(rig.goalCount, 0)
+  })
+
+  test('W04-10 权限预设服务缺失：在 create 之前失败，零检出、零首消息', async () => {
+    const rig = await makeRig({ presetAvailable: false })
+    const result = await rig.start(dshRequest(rig))
+
+    // Step 3 must really precede step 4: a missing sandbox service stops the run
+    // BEFORE a checkout is created, so no half-built tree is left behind.
+    assert.equal(rig.createCount, 0, 'no checkout may be created without the sandbox policy')
+    assert.equal(rig.calls.includes('followup'), false)
+
+    assert.equal(result.ok, false)
+    if (result.ok) assert.fail('a missing preset service must not report success')
+    assert.equal(result.cause, 'permission-preset-unavailable')
+  })
+
+  test('W04-11 台账指向的目录已消失：绝不静默复用，也不静默在源仓库开工', async () => {
+    const rig = await makeRig()
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(rig.createCount, 1)
+
+    // The checkout was archived/removed behind our back.
+    await rm(rig.createdPath, { recursive: true, force: true })
+    rig.setLive(false)
+    rig.hideSessionRecords()
+
+    const recovered = await rig.start(dshRequest(rig))
+    assert.equal(recovered.ok, false)
+    if (recovered.ok) assert.fail('a vanished checkout must never be silently adopted')
+    // It tried to create a fresh one (never "reuse" a path that is gone) and the
+    // run is reported as failed — the session is never pointed at the source repo.
+    assert.equal(rig.createCount, 2)
+    assert.match(recovered.cause, /^worktree-create-failed:/)
+    assert.equal(rig.calls.filter(call => call === 'followup').length, 1, 'no second first-message')
+  })
+})

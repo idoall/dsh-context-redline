@@ -1,9 +1,18 @@
 /** Public-service bridge for ordinary zero-history root carrier sessions. */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { realpath, stat } from 'node:fs/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { attachSupervisor, armSupervisorGoal } from './goal-supervisor/attach'
-import { markSetupFailed } from './goal-supervisor/create'
+import { finalizeDshWorktreeRun, markSetupFailed } from './goal-supervisor/create'
+import { locateRunRoot } from './goal-supervisor/run-location'
+import { GuardStore } from './goal-supervisor/store'
+import {
+  dshWorktreeServiceOf,
+  isDshCreatedWorktree,
+  readSessionCreatedWorktrees,
+  type DshCreatedWorktree,
+} from './dsh-worktree'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { currentModelSelection, type RedlineModelAgent } from './redline-model-selection'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../shared/redline-carrier'
@@ -46,7 +55,15 @@ export interface CarrierSessionControlContext {
     resolve?(preset: string): Promise<{ readonly broken?: string }>
     composedPreset?(agentCtx: unknown): string | undefined
   }
-  readonly sessionQuery: { readSession(id: string): Promise<unknown> }
+  readonly sessionQuery: {
+    readSession(id: string): Promise<unknown>
+    /**
+     * Observation lease over one session log, used to read the host's
+     * `plugin:worktree/created` records. Optional: the adapter degrades to "no
+     * records" when a composition exposes none.
+     */
+    observeSession?(id: string, options: { readonly projectionMode: 'all' }): Promise<unknown>
+  }
   readonly workspaceRegistry: { get(id: string): { readonly path?: string; attachSession(id: string): Promise<void> } | undefined }
   readonly sessionTitle: { rename(session: unknown, title: string): unknown }
   readonly sessions: { flush(session: unknown): Promise<boolean> }
@@ -118,6 +135,19 @@ export interface CarrierSessionRequest {
   readonly guardRunId?: string
   /** Optional explicit permission preset applied to the newly created session. */
   readonly permissionPreset?: 'danger-full-access'
+  /**
+   * 只在宿主提供了 `worktrees` 服务时由调用方带上（`docs/23` §4.3）。
+   *
+   * 一旦出现，这次 `start` 就改走「延迟 DSH 工作树」链路：7 步原子编排、由宿主
+   * 把会话搬进新检出、header 仍留源项目。缺省（`undefined`）保持历史行为一字节不
+   * 变：插件自建 `.guard/worktrees` 的 run 仍走 `projectCwd` + `workingDirectory.set`。
+   */
+  readonly dshWorktree?: {
+    /** L2 固定 `guard/<runId>`；省略则交给宿主自动生成。 */
+    readonly name?: string
+    /** 基础分支（如 `dev` / `main`），省略即当前 HEAD。 */
+    readonly from?: string
+  }
 }
 
 export interface CarrierReturnRequest {
@@ -140,6 +170,11 @@ export type CarrierStartResult =
     readonly messageId: string
     readonly flushed: boolean
     readonly titleStatus: 'succeeded' | 'failed'
+    /**
+     * 宿主真正创建的工作树（四字段真相，`docs/23` §4.3）。只有 `dshWorktree`
+     * 请求会带回它：`anchor.start` 用它把 L1 规则卡落到 `created.path`。
+     */
+    readonly createdWorktree?: DshCreatedWorktree
   }
   | { readonly ok: false; readonly state: 'unknown'; readonly cause: string }
 
@@ -254,6 +289,12 @@ export const DEFAULT_COLD_READ_DELAYS: readonly number[] = [200, 500, 1000]
 export interface CarrierSessionControlOptions {
   readonly sleep?: (ms: number) => Promise<void>
   readonly coldReadDelays?: readonly number[]
+  /** 测试注入用；默认即真实 attachSupervisor。 */
+  readonly attachSupervisor?: typeof attachSupervisor
+  /** 测试注入用；默认即真实 finalizeDshWorktreeRun。 */
+  readonly finalizeWorktree?: typeof finalizeDshWorktreeRun
+  /** 测试注入用；默认即真实 markSetupFailed。 */
+  readonly markSetupFailed?: typeof markSetupFailed
 }
 
 function inboxMatch(agent: CarrierAgent, requestId: string, expectedText: string): MessageMatch {
@@ -262,6 +303,117 @@ function inboxMatch(agent: CarrierAgent, requestId: string, expectedText: string
 
 function failureCause(error: unknown): string {
   return codeOf(error) ?? (error instanceof Error ? error.message : String(error))
+}
+
+/**
+ * The harness home itself (`~/.dsh`), or `null` when the host exposes none.
+ *
+ * `dshHomePath(...)` is the host's own joiner; calling it with no segments asks
+ * for the home. A plugin-data run can only be located with it, and `null` is
+ * meaningful: it keeps a bare composition from adopting a ledger in the real
+ * user home.
+ */
+function dshHomeOf(ctx: CarrierSessionControlContext): string | null {
+  const homePath = ctx.get?.('dshHomePath')
+  if (typeof homePath !== 'function') return null
+  try {
+    const value = (homePath as () => unknown)()
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+  } catch {
+    return null
+  }
+}
+
+/** True when `path` is an existing directory (a checkout, not a stray file). */
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * True when two spellings name the same directory.
+ *
+ * A ledger records what `git` answered (`/private/var/...` on macOS) while a
+ * session header may carry the symlinked spelling (`/var/...`); comparing the
+ * literal strings would call one project two. A path that cannot be resolved is
+ * simply "not the same", never a thrown error.
+ */
+async function sameDirectory(recorded: string | undefined, expected: string): Promise<boolean> {
+  if (recorded === undefined || recorded === '') return false
+  if (recorded === expected) return true
+  try {
+    return await realpath(recorded) === await realpath(expected)
+  } catch {
+    return false
+  }
+}
+
+/** The one failure shape every pre-message step answers. */
+type CarrierStartFailure = { readonly ok: false; readonly state: 'unknown'; readonly cause: string }
+/** A step that only had to not fail. */
+type StepOutcome = { readonly ok: true } | CarrierStartFailure
+
+interface ReusableWorktreeInput {
+  readonly ctx: unknown
+  readonly carrierId: string
+  readonly runId: string | undefined
+  readonly sourceCwd: string
+  readonly home: string | null
+  readonly name: string | undefined
+}
+
+/**
+ * A checkout this run already owns, or `undefined` when one must be created.
+ *
+ * Two independent proofs, both required to be on disk (`docs/23` §4.3 step 4):
+ *
+ *   1. the run's own ledger says `pending: false` and names a live directory —
+ *      this is what makes a cold recovery idempotent even without a session log;
+ *   2. the session log carries the host's `plugin:worktree/created` record — this
+ *      is what makes a plain retry idempotent after `finalize` moved `workspace`.
+ *
+ * A directory that no longer exists is never "reuse": the run would then work in
+ * a path nobody can see, so the caller must create a fresh checkout instead.
+ */
+async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<DshCreatedWorktree | undefined> {
+  if (input.runId !== undefined) {
+    const located = await locateRunRoot({ cwd: input.sourceCwd, runId: input.runId, home: input.home })
+    if (located !== null) {
+      const store = new GuardStore(located.root)
+      const meta = await store.readMeta()
+      const state = await store.readState()
+      const path = state?.worktree.path
+      const branch = state?.worktree.branch
+      const baseCommit = state?.worktree.baseCommit
+      const repositoryRoot = state?.worktree.repositoryRoot
+      // Ownership is part of the answer: plugin data is shared by every project,
+      // so a same-named run of ANOTHER checkout is not this run.
+      const owned = meta !== null && state !== null
+        && meta.runId === input.runId && state.runId === input.runId
+        && (await sameDirectory(meta.workspace, input.sourceCwd)
+          || await sameDirectory(meta.sourceWorkspace, input.sourceCwd))
+      const named = input.name === undefined || input.name === ''
+        || (typeof branch === 'string' && branch === input.name)
+      if (owned && named && state.worktree.pending === false
+        && typeof path === 'string' && path !== ''
+        && typeof branch === 'string' && branch !== ''
+        && typeof baseCommit === 'string' && baseCommit !== ''
+        && typeof repositoryRoot === 'string' && repositoryRoot !== ''
+        && await isDirectory(path)) {
+        return { path, branch, baseCommit, repositoryRoot }
+      }
+    }
+  }
+  const wanted = input.name
+  for (const record of await readSessionCreatedWorktrees(input.ctx, input.carrierId)) {
+    if (wanted !== undefined && wanted !== '' && record.branch !== wanted) continue
+    if (!await isDirectory(record.path)) continue
+    return record
+  }
+  return undefined
 }
 
 /** Narrow an optional service face without asserting on an already-typed union. */
@@ -276,6 +428,11 @@ export function createRedlineSessionControl(
 ) {
   const coldDelays = options.coldReadDelays ?? DEFAULT_COLD_READ_DELAYS
   const coldSleep = options.sleep ?? realSleep
+  // Production always uses the real collaborators; the seam exists so a test can
+  // watch the ORDER of the seven steps without a live host.
+  const attachSupervisorOf = options.attachSupervisor ?? attachSupervisor
+  const finalizeWorktreeOf = options.finalizeWorktree ?? finalizeDshWorktreeRun
+  const markSetupFailedOf = options.markSetupFailed ?? markSetupFailed
   const handles = new Map<string, CarrierAgentHandle>()
   const locks = new Map<string, Promise<void>>()
 
@@ -293,9 +450,29 @@ export function createRedlineSessionControl(
   }
 
   const start = async (request: CarrierSessionRequest): Promise<CarrierStartResult> => await locked(request.carrierId, async () => {
+    // ── Step 1 · capability probe, ZERO side effects (`docs/23` §4.3) ────────
+    // A `dsh` request is a promise to the host service; without it, creating a
+    // session would leave an ungrouped orphan whose checkout nobody can make.
+    // Refuse BEFORE `agents.get/create`, so a test can assert 0 sessions.
+    const dshWorktree = request.dshWorktree
+    const wantsDshWorktree = dshWorktree !== undefined
+    const worktrees = wantsDshWorktree ? dshWorktreeServiceOf(ctx) : undefined
+    if (wantsDshWorktree && worktrees === undefined) {
+      return { ok: false, state: 'unknown', cause: 'worktree-service-unavailable' }
+    }
+    const guardRunId = request.guardRunId !== undefined && request.guardRunId !== '' ? request.guardRunId : undefined
+    // The header directory — and the workspace owner of a worktree run — is the
+    // SOURCE project: that is what DSH groups the sidebar by, and what the host's
+    // own `worktrees.create` leaves in place while it moves the effective cwd.
+    // An empty string is not a directory: fall back exactly like before.
+    const headerCwd = typeof request.projectCwd === 'string' && request.projectCwd !== ''
+      ? request.projectCwd
+      : request.cwd
+    const home = dshHomeOf(ctx)
     let agent = ctx.agents.get(SessionId(request.carrierId))
     let mode: 'live' | 'created' | 'resumed' = 'live'
     let presenceSnapshot: unknown
+    let capturedAgentCtx: unknown
     const hostSystemPrompt = systemPromptFace(ctx.get?.('systemPrompt') ?? ctx.systemPrompt)
     // L0 is a clean new session: an explicitly tier-none request never grows a
     // rule card, even if a client echoed an anchor. An ABSENT tier keeps the
@@ -307,7 +484,7 @@ export function createRedlineSessionControl(
     // the carrier copy as a CONTEXT of the same name would show the model two
     // frozen cards after a cold start, so the supervised path prefers `section`
     // and only falls back to `context` when the host has no section face.
-    const supervised = request.guardRunId !== undefined && request.guardRunId !== ''
+    const supervised = guardRunId !== undefined
     if (wantsRuntimeAnchor
       && !(supervised && typeof hostSystemPrompt?.section === 'function')
       && typeof hostSystemPrompt?.context !== 'function') {
@@ -317,9 +494,14 @@ export function createRedlineSessionControl(
     // the header (and therefore the sidebar group) point at the checkout. Refuse
     // BEFORE creating anything when that service is missing: an ungrouped orphan
     // session is worse than an actionable failure.
-    const projectCwd = typeof request.projectCwd === 'string' && request.projectCwd !== '' && request.projectCwd !== request.cwd
-      ? request.projectCwd
-      : undefined
+    //
+    // A DSH checkout is the exception: `worktrees.create` moves the session itself,
+    // so a second move would fight the host. That branch never touches it.
+    const projectCwd = wantsDshWorktree
+      ? undefined
+      : (typeof request.projectCwd === 'string' && request.projectCwd !== '' && request.projectCwd !== request.cwd
+        ? request.projectCwd
+        : undefined)
     if (projectCwd !== undefined && typeof ctx.workingDirectory?.set !== 'function') {
       return { ok: false, state: 'unknown', cause: 'working-directory-unavailable' }
     }
@@ -340,6 +522,11 @@ export function createRedlineSessionControl(
         if (preset.broken !== undefined) return { ok: false, state: 'unknown', cause: `preset-broken:${preset.broken}` }
       }
       const setup = async (agentCtx: unknown, agent: unknown): Promise<void> => {
+        // ── Step 2 · preset + frozen card only ───────────────────────────────
+        // A `dsh` checkout does not exist yet at this point, so the supervisor
+        // cannot be mounted here: binding it to `request.cwd` is exactly the R1
+        // defect (Turn 1 would run in the source repository).
+        capturedAgentCtx = agentCtx
         await ctx.agentPresets.mount(agentCtx, request.agentPreset)
         if (wantsRuntimeAnchor) {
           const systemPrompt = systemPromptFace((agentCtx as { get?: (name: string) => unknown }).get?.('systemPrompt')
@@ -359,20 +546,20 @@ export function createRedlineSessionControl(
             throw new Error('runtime-context-unavailable')
           }
         }
-        if (request.guardRunId !== undefined && request.guardRunId !== '') {
+        if (!wantsDshWorktree && guardRunId !== undefined) {
           try {
-            await attachSupervisor({
+            await attachSupervisorOf({
               ctx: ctx as never,
               agentCtx: agentCtx as never,
               agent: agent as never,
-              runId: request.guardRunId,
+              runId: guardRunId,
               cwd: request.cwd,
             })
           } catch (error) {
             // The run directory exists but cannot be mounted: record it before the
             // session is created so the card can explain the failure.
             const message = error instanceof Error ? error.message : 'supervisor attach failed'
-            await markSetupFailed(request.cwd, request.guardRunId, 'anchors', message).catch(() => undefined)
+            await markSetupFailedOf(request.cwd, guardRunId, 'anchors', message).catch(() => undefined)
             throw error
           }
         }
@@ -384,7 +571,7 @@ export function createRedlineSessionControl(
             sessionId: SessionId(request.carrierId),
             // The header names the project the run belongs to; the run worktree
             // is entered right below, once the agent is live.
-            meta: { cwd: projectCwd ?? request.cwd, agentPreset: request.agentPreset },
+            meta: { cwd: headerCwd, agentPreset: request.agentPreset },
             agentOptions: request.agentOptions,
             setup,
           })
@@ -398,6 +585,101 @@ export function createRedlineSessionControl(
       }
       handles.set(request.carrierId, handle)
       agent = handle.agent
+    }
+
+    /** Apply the confirmed permission preset exactly once, wherever the order puts it. */
+    const applyPermissionPreset = (target: CarrierAgent): StepOutcome => {
+      if (request.permissionPreset === undefined) return { ok: true }
+      const presets = ctx.get?.('permissionPresets') as { set?(session: unknown, preset: string): void } | undefined
+      if (typeof presets?.set !== 'function') {
+        return { ok: false, state: 'unknown', cause: 'permission-preset-unavailable' }
+      }
+      try {
+        presets.set(target.session, request.permissionPreset)
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, state: 'unknown', cause: `permission-preset-failed:${failureCause(error)}` }
+      }
+    }
+
+    // Where the session actually works from here on: the host checkout for a
+    // `dsh` request, the requested cwd (a plugin-owned worktree or the project)
+    // for every historical shape.
+    let effectiveCwd = request.cwd
+    let createdWorktree: DshCreatedWorktree | undefined
+
+    if (wantsDshWorktree && worktrees !== undefined) {
+      // ── Step 3 · permission preset BEFORE the checkout exists ──────────────
+      // The run's first turn is audited in the checkout; a session still on the
+      // old sandbox policy would have its very first tool call refused.
+      const presetResult = applyPermissionPreset(agent)
+      if (!presetResult.ok) return presetResult
+
+      // ── Step 4 · idempotent checkout ───────────────────────────────────────
+      // A retry (or a cold recovery) must reuse what already exists: creating a
+      // second checkout for one run id answers WORKTREE_ALREADY_EXISTS, and the
+      // operator is left with a zombie run.
+      const reusable = await reusableDshWorktree({
+        ctx,
+        carrierId: request.carrierId,
+        runId: guardRunId,
+        sourceCwd: headerCwd,
+        home,
+        name: dshWorktree.name,
+      })
+      let created = reusable
+      if (created === undefined) {
+        try {
+          created = await worktrees.create(agent, {
+            ...(dshWorktree.name === undefined || dshWorktree.name === '' ? {} : { name: dshWorktree.name }),
+            ...(dshWorktree.from === undefined || dshWorktree.from === '' ? {} : { from: dshWorktree.from }),
+          })
+        } catch (error) {
+          // Failure isolation: nothing is mounted, no first message, no goal.
+          const message = failureCause(error)
+          if (guardRunId !== undefined) {
+            await markSetupFailedOf(headerCwd, guardRunId, 'worktree', message, home).catch(() => undefined)
+          }
+          return { ok: false, state: 'unknown', cause: `worktree-create-failed:${message}` }
+        }
+        if (!isDshCreatedWorktree(created)) {
+          const message = 'the host returned an invalid worktree'
+          if (guardRunId !== undefined) {
+            await markSetupFailedOf(headerCwd, guardRunId, 'worktree', message, home).catch(() => undefined)
+          }
+          return { ok: false, state: 'unknown', cause: `worktree-create-failed:${message}` }
+        }
+      }
+      createdWorktree = created
+      effectiveCwd = created.path
+
+      // ── Step 5 · ledger + clean baseline, in the checkout ─────────────────
+      if (guardRunId !== undefined) {
+        try {
+          await finalizeWorktreeOf({ home, runId: guardRunId, created })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'worktree finalize failed'
+          await markSetupFailedOf(headerCwd, guardRunId, 'worktree', message, home).catch(() => undefined)
+          return { ok: false, state: 'unknown', cause: `worktree-finalize-failed:${message}` }
+        }
+      }
+
+      // ── Step 6 · mount the supervisor in the checkout ──────────────────────
+      if (guardRunId !== undefined) {
+        try {
+          await attachSupervisorOf({
+            ctx: ctx as never,
+            agentCtx: (capturedAgentCtx ?? agent.ctx) as never,
+            agent,
+            runId: guardRunId,
+            cwd: effectiveCwd,
+          })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'supervisor attach failed'
+          await markSetupFailedOf(effectiveCwd, guardRunId, 'anchors', message, home).catch(() => undefined)
+          return { ok: false, state: 'unknown', cause: `supervisor-attach-failed:${message}` }
+        }
+      }
     }
 
     // Move the live session into its run worktree. The committed change is
@@ -416,14 +698,16 @@ export function createRedlineSessionControl(
     // queued/confirmed so `goals.create` does not open turn 1 ahead of the
     // first message and strand it in `next-turn`.
     const armIfSupervised = async (): Promise<void> => {
-      if (request.guardRunId === undefined || request.guardRunId === '') return
+      if (guardRunId === undefined) return
       await armSupervisorGoal({
         ctx: ctx as never,
         agent,
-        cwd: request.cwd,
-        runId: request.guardRunId,
+        cwd: effectiveCwd,
+        runId: guardRunId,
       })
     }
+    const withWorktree = (result: Extract<CarrierStartResult, { ok: true }>): CarrierStartResult =>
+      createdWorktree === undefined ? result : { ...result, createdWorktree }
 
     const actual = currentModelSelection(agent)
     if (actual === undefined || actual.provider !== request.agentOptions.provider || actual.model !== request.agentOptions.model
@@ -441,7 +725,7 @@ export function createRedlineSessionControl(
       if (workspace === undefined) return { ok: false, state: 'unknown', cause: 'workspace-not-found' }
       // Membership is validated against the HEADER directory: the account is
       // recorded by project, not by the checkout the run currently works in.
-      if (workspace.path !== undefined && workspace.path !== (projectCwd ?? request.cwd)) {
+      if (workspace.path !== undefined && workspace.path !== headerCwd) {
         return { ok: false, state: 'unknown', cause: 'workspace-path-mismatch' }
       }
       try { await workspace.attachSession(SessionId(request.carrierId)) } catch (error) {
@@ -449,16 +733,11 @@ export function createRedlineSessionControl(
       }
     }
 
-    if (request.permissionPreset !== undefined) {
-      const presets = ctx.get?.('permissionPresets') as { set?(session: unknown, preset: string): void } | undefined
-      if (typeof presets?.set !== 'function') {
-        return { ok: false, state: 'unknown', cause: 'permission-preset-unavailable' }
-      }
-      try {
-        presets.set(agent.session, request.permissionPreset)
-      } catch (error) {
-        return { ok: false, state: 'unknown', cause: `permission-preset-failed:${failureCause(error)}` }
-      }
+    // The historical order keeps the preset here; a `dsh` request already applied
+    // it as step 3, before the checkout existed.
+    if (!wantsDshWorktree && request.permissionPreset !== undefined) {
+      const presetResult = applyPermissionPreset(agent)
+      if (!presetResult.ok) return presetResult
     }
 
     let titleStatus: 'succeeded' | 'failed' = 'succeeded'
@@ -473,7 +752,7 @@ export function createRedlineSessionControl(
     if (persisted.kind === 'conflict') return { ok: false, state: 'unknown', cause: 'prompt-request-id-content-conflict' }
     if (persisted.kind === 'exact') {
       await armIfSupervised()
-      return { ok: true, mode, delivery: 'already-present', messageId: persisted.id, flushed: false, titleStatus }
+      return withWorktree({ ok: true, mode, delivery: 'already-present', messageId: persisted.id, flushed: false, titleStatus })
     }
     const queued = inboxMatch(agent, request.promptRequestId, request.promptText)
     if (queued.kind === 'conflict') return { ok: false, state: 'unknown', cause: 'prompt-request-id-content-conflict' }
@@ -483,7 +762,7 @@ export function createRedlineSessionControl(
       const cold = await coldMatchWithRetry(ctx, request.carrierId, request.promptRequestId, request.promptText, coldDelays, coldSleep)
       if (cold.kind !== 'exact') return { ok: false, state: 'unknown', cause: cold.kind === 'conflict' ? 'prompt-request-id-content-conflict' : 'prompt-not-persisted' }
       await armIfSupervised()
-      return { ok: true, mode, delivery: 'already-present', messageId: cold.id, flushed: true, titleStatus }
+      return withWorktree({ ok: true, mode, delivery: 'already-present', messageId: cold.id, flushed: true, titleStatus })
     }
 
     const message = createUserMessage({
@@ -496,7 +775,7 @@ export function createRedlineSessionControl(
     const cold = await coldMatchWithRetry(ctx, request.carrierId, request.promptRequestId, request.promptText, coldDelays, coldSleep)
     if (cold.kind !== 'exact') return { ok: false, state: 'unknown', cause: cold.kind === 'conflict' ? 'prompt-request-id-content-conflict' : 'prompt-not-persisted' }
     await armIfSupervised()
-    return { ok: true, mode, delivery: 'sent', messageId: cold.id, flushed, titleStatus }
+    return withWorktree({ ok: true, mode, delivery: 'sent', messageId: cold.id, flushed, titleStatus })
   })
 
   const deliverToSession = async (request: CarrierReturnRequest): Promise<CarrierDeliveryResult> =>
