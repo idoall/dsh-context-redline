@@ -17,6 +17,7 @@
  */
 
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GuardState, GuardTask, ModelRoute, RunMeta } from './schema'
@@ -2051,6 +2052,32 @@ export async function resumeSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> 
 export interface SupervisorWatcherContext {
   on?(name: string, handler: (payload: { readonly agent: unknown }) => void | Promise<void>): unknown
   get?(name: string): unknown
+  /** Advisory diagnostics sink; a broken logger must never fail a cold start. */
+  readonly logger?: { warn?(message: string): unknown }
+}
+
+/**
+ * True when `path` is not a directory on disk right now.
+ *
+ * Every failure counts as missing: a checkout the restore cannot SEE is not a
+ * checkout to mount into. The caller turns that into "skip", never into "run in
+ * the source project instead".
+ */
+async function directoryMissing(path: string): Promise<boolean> {
+  try {
+    return !(await stat(path)).isDirectory()
+  } catch {
+    return true
+  }
+}
+
+/** One advisory warning that can never throw into the session-created dispatch. */
+function warnOf(ctx: SupervisorWatcherContext, message: string): void {
+  try {
+    ctx.logger?.warn?.(message)
+  } catch {
+    /* the warning is advisory: its own failure must not break the caller */
+  }
 }
 
 /** Session-id families this plugin mints; only they can own an L1 rule card. */
@@ -2121,6 +2148,16 @@ export function watchSessionGuards(ctx: SupervisorWatcherContext): void {
     // checkout as a working-directory change; the ledger lives in the checkout.
     const cwd = effectiveCwdOf(ctx, face.session, headerCwd)
     try {
+      // The checkout may be GONE: deleted by hand, archived, or collected by the
+      // host's worktree pool. Falling back to `headerCwd` here would mount the run
+      // (or its inherited boundary) in the source project — silently executing in
+      // a checkout this session never agreed to work in, which the contract
+      // forbids. Skip the whole restore instead: the status card still renders
+      // from the ledger and marks `worktreeMissing`.
+      if (cwd !== headerCwd && await directoryMissing(cwd)) {
+        warnOf(ctx, `dsh-context-redline: guard restore skipped for ${face.id}: worktree ${cwd} is missing`)
+        return
+      }
       const found = await findRunForSession(cwd, face.id, dshHomeOf(ctx))
       if (found === null) {
         // L2 owns this session first; only then may an L1 card mount. A card left
@@ -2129,6 +2166,14 @@ export function watchSessionGuards(ctx: SupervisorWatcherContext): void {
         if (isPluginMintedSessionId(face.id)) {
           const anchor = await readL1AnchorCard(ctx, face.id)
           if (anchor !== null) {
+            // The card records the CHECKOUT it was created in. If that directory
+            // is gone, mounting the card re-declares rules for a checkout that no
+            // longer exists, and scanning `headerCwd` would attach them to the
+            // source project — the exact fallback the L2 branch above refuses.
+            if (anchor.cwd !== headerCwd && await directoryMissing(anchor.cwd)) {
+              warnOf(ctx, `dsh-context-redline: guard restore skipped for ${face.id}: L1 card worktree ${anchor.cwd} is missing`)
+              return
+            }
             const known = ATTACHED_L1.get(face.id)
             if (known !== undefined && known.agent === face) return
             attachL1Anchor({
@@ -2143,6 +2188,8 @@ export function watchSessionGuards(ctx: SupervisorWatcherContext): void {
         }
         // U14: 不是主督导会话时，沿 parentSession 继承所属 L2 主会话的边界护栏
         // （resolve 返回 null 时零开销、零注册，普通会话完全不受影响）。
+        // 工作树缺失的返回发生在这一句之前，所以子会话不会被错误地装上
+        // 「源仓库里那个 run」的边界护栏。
         const ancestor = await resolveSupervisedAncestor(ctx, face as never, cwd)
         if (ancestor !== null) await installSubagentGuard(ctx, face.ctx as never, face as never, ancestor)
         return
@@ -2178,11 +2225,7 @@ export function watchSessionGuards(ctx: SupervisorWatcherContext): void {
     } catch (error) {
       // A run or card that cannot be restored must not break the session itself;
       // the reason still belongs somewhere a human can find it.
-      try {
-        (ctx as { logger?: { warn?(message: string): unknown } }).logger?.warn?.(
-          `dsh-context-redline: guard restore failed for ${face.id}: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      } catch { /* the warning is advisory */ }
+      warnOf(ctx, `dsh-context-redline: guard restore failed for ${face.id}: ${error instanceof Error ? error.message : String(error)}`)
     }
   })
   // A disposed session frees its slot; the next open re-attaches from run.json.

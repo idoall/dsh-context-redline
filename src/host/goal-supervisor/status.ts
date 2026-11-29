@@ -1,11 +1,12 @@
 /** Locate and summarize the supervisor run attached to one session. */
 
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { GuardState, RunMeta, ScopeChangeRequest } from './schema'
+import type { GuardState, RunMeta, ScopeChangeRequest, WorktreeMode } from './schema'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
 import { isGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
 import { scanRuns } from './run-location'
+import { repoFacts } from './git'
 import { runningTasks } from './loop'
 
 async function readJson<T>(path: string): Promise<T | null> {
@@ -301,6 +302,51 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   readonly suggestedActionId?: SuggestedActionId
   /** 最近的 Side-Eval 护航轨迹（最多 5 条，最新在前）；老台账是空数组。 */
   readonly trajectory: readonly SupervisorSideEvalTrace[]
+  /**
+   * 这段运行用的隔离检出由谁准备（`docs/23` §4.1/§4.2）。
+   *
+   * `'dsh'` = 宿主 `worktrees` 服务在它自己的池里建的；`'plugin'` = 插件自己建的
+   * `.guard/worktrees/<runId>`（历史行为，也是老台账的默认含义）。没有工作树的
+   * 运行不出现这个键。
+   */
+  readonly worktreeMode?: WorktreeMode
+  /** 工作树分支（`guard/<runId>`）；没有工作时缺省。 */
+  readonly worktreeBranch?: string
+  /** 工作树目录的绝对路径；没有工作时缺省。 */
+  readonly worktreePath?: string
+  /**
+   * 工作树目录已经在磁盘上不存在（被外部删除或归档回收）。
+   *
+   * 只由**有 IO** 的 {@link findSupervisorRun} 判定：`summaryOf` 是纯读的同步
+   * 组装，不 stat、不调 git，否则每 3 秒一次的状态卡轮询就会开始碰磁盘。
+   */
+  readonly worktreeMissing?: boolean
+  /** 人工确认过的本地合并记录（`docs/23` §4.5；由合并引擎写入台账）。 */
+  readonly merged?: {
+    readonly from: string
+    readonly fromSha: string
+    readonly to: string
+    readonly toSha: string
+    readonly mergeSha: string
+    readonly at: number
+    readonly targetWorktreePath?: string
+  }
+  /**
+   * 完工卡片可以直接提供的合并目标（`docs/23` §4.6-2）。
+   *
+   * 只在一轮**已完成**且有工作树的运行上探测：进行中的 run 每 3 秒轮询一次
+   * 状态卡，不能为此反复跑 git。`checkedOutAt` 是该分支真正检出所在的 worktree
+   * 路径；没有检出的目标只有 `branch`，绝不会出现 `checkedOutAt: undefined`。
+   *
+   * 这里故意用结构化内联类型而不是共享协议类型：`src/shared/redline-supervisor.ts`
+   * 的 `SupervisorSummary` 由另一张卡扩展，宿主侧先按结构兼容落地。
+   */
+  readonly mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
+}
+
+/** One non-empty string, or `undefined` — the shape the optional summary keys use. */
+function textOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
 }
 
 function summaryOf(
@@ -319,6 +365,14 @@ function summaryOf(
   const guardTier = isGuardTier(meta.guardTier) ? meta.guardTier : undefined
   const block = blockClassificationOf(state, events)
   const trajectory = sideEvalTrajectoryOf(events)
+  // Worktree facts, in this order: what the ledger declares, then what the host
+  // recorded at prepare time, then the historical meaning of "enabled". A run
+  // without a worktree has none of these keys — a legacy card keeps its keys.
+  const worktreeMode = state.worktree.mode
+    ?? (meta.worktreeMode === 'dsh' ? 'dsh' : state.worktree.enabled ? 'plugin' : undefined)
+  const worktreeBranch = textOf(state.worktree.branch)
+  const worktreePath = textOf(state.worktree.path)
+  const merged = state.merged
   return {
     runId,
     phase: meta.phase,
@@ -347,9 +401,24 @@ function summaryOf(
     pendingRequests,
     ...(state.goalBlocked === undefined ? {} : { blockedReason: state.goalBlocked }),
     ...(meta.setup.errorMessage === undefined ? {} : { setupError: `${meta.setup.failedStep ?? 'setup'}: ${meta.setup.errorMessage}` }),
-    ...(state.worktree.enabled && state.worktree.branch !== undefined
-      ? { worktreeBranch: state.worktree.branch }
-      : {}),
+    ...(worktreeMode === undefined ? {} : { worktreeMode }),
+    ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
+    ...(worktreePath === undefined ? {} : { worktreePath }),
+    // Copied field by field: the card is a wire shape, so an unknown future key
+    // must not ride along, and `targetWorktreePath` only appears when it exists.
+    ...(merged === undefined
+      ? {}
+      : {
+        merged: {
+          from: merged.from,
+          fromSha: merged.fromSha,
+          to: merged.to,
+          toSha: merged.toSha,
+          mergeSha: merged.mergeSha,
+          at: merged.at,
+          ...(merged.targetWorktreePath === undefined ? {} : { targetWorktreePath: merged.targetWorktreePath }),
+        },
+      }),
     ...(state.evaluator === undefined ? {} : { evaluatorModel: routeLabel(state.evaluator) }),
     // The fallback exists independently of the primary: a run that follows the
     // session model can still have a configured fallback, and hiding it would
@@ -418,6 +487,55 @@ export async function recallSupervisorRun(
 }
 
 /**
+ * True when this run declares a DSH checkout that is no longer on disk.
+ *
+ * Only a FINALIZED `'dsh'` run has a path worth asking about: while
+ * `worktreePending` is still true the checkout does not exist by design, and a
+ * plugin worktree is never collected by the host's pool. Any `stat` failure is
+ * "missing" (the card must not claim a checkout it cannot see), but it is never
+ * a reason to drop the summary itself.
+ */
+async function worktreeMissingOf(state: GuardState): Promise<boolean> {
+  if (state.worktree.mode !== 'dsh' || state.worktree.pending !== false) return false
+  const path = textOf(state.worktree.path)
+  if (path === undefined) return false
+  try {
+    return !(await stat(path)).isDirectory()
+  } catch {
+    return true
+  }
+}
+
+/**
+ * The merge targets the completion card may offer, or `undefined` when there are none.
+ *
+ * Gated hard on "a finished run that really has a worktree": this is the only
+ * shape that has a merge decision to make, and an in-flight run must not pay for
+ * git probes on a card that polls every few seconds.
+ *
+ * Every failure — not a repository, no commits, git missing, git throwing — is
+ * "no targets", and NEVER a reason to drop the summary: an empty button row is
+ * recoverable, a vanished status card is not.
+ */
+async function mergeTargetsOfRun(
+  state: GuardState,
+  probeCwd: string,
+): Promise<SupervisorStatusSummary['mergeTargets']> {
+  if (state.status !== 'completed') return undefined
+  if (!state.worktree.enabled) return undefined
+  if (textOf(state.worktree.branch) === undefined) return undefined
+  const facts = await repoFacts(probeCwd).catch(() => null)
+  const targets = facts?.mergeTargets
+  if (targets === undefined || targets.length === 0) return undefined
+  // Field by field: the card is a wire shape, so a future key in the facts must
+  // not ride along, and an absent checkout must stay absent (never `undefined`).
+  return targets.map(target => ({
+    branch: target.branch,
+    ...(target.checkedOutAt === undefined ? {} : { checkedOutAt: target.checkedOutAt }),
+  }))
+}
+
+/**
  * Summarize the newest run mounted for one session.
  *
  * All three layouts are scanned: a plugin-data run (the default for a new run),
@@ -429,9 +547,9 @@ export async function findSupervisorRun(
   cwd: string,
   sessionId: string,
   home?: string | null,
-): Promise<SupervisorSummary | null> {
+): Promise<SupervisorStatusSummary | null> {
   const runs = await scanRuns({ cwd, home, workspace: cwd })
-  let best: SupervisorSummary | null = null
+  let best: SupervisorStatusSummary | null = null
   for (const run of runs) {
     if (run.meta.sessionId !== sessionId) continue
     const state = await readJson<GuardState>(join(run.root, 'tasks.json'))
@@ -447,7 +565,14 @@ export async function findSupervisorRun(
         if (request?.status === 'pending') pendingRequests += 1
       }
     } catch { /* no requests directory */ }
-    const summary = summaryOf(run.runId, state, run.meta, pendingRequests, events)
+    const base = summaryOf(run.runId, state, run.meta, pendingRequests, events)
+    // Both questions below need IO and belong HERE, not in `summaryOf`: that one
+    // is a pure synchronous assembly the card polls.
+    const marked = (await worktreeMissingOf(state)) ? { ...base, worktreeMissing: true } : base
+    // Probe the run's own checkout when the ledger names one; a plugin-data ledger
+    // lives outside the tree, so the caller's resolved directory is the fallback.
+    const targets = await mergeTargetsOfRun(state, textOf(state.worktree.path) ?? cwd)
+    const summary = targets === undefined ? marked : { ...marked, mergeTargets: targets }
     if (best === null || summary.updatedAt > best.updatedAt) best = summary
   }
   return best
