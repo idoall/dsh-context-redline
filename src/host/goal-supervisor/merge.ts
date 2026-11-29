@@ -66,6 +66,18 @@ export interface MergePreviewInput {
   readonly runRoot: string
   /** The checkout this run works in (`created.path` of the DSH worktree, or the source project). */
   readonly runCwd: string
+  /**
+   * The SOURCE project that owns this run — the only directory allowed to answer
+   * "which repository is this, and which branches may be merged into".
+   *
+   * The run's checkout is a RUNTIME directory: a live session is moved into it, it
+   * can be retargeted at another repository, and asking it which branches exist
+   * made the engine accept the FOREIGN repository's default branch as a legal
+   * merge target (R7 P1). Omitted means `runCwd`, so every historical call keeps
+   * its exact shape and answer; `guard.merge.preview` / `guard.merge.apply` pass
+   * the owner they already resolved.
+   */
+  readonly ownerCwd?: string
   readonly runId: string
   readonly targetBranch: string
   /** Injected for tests and for a host that owns its own process runner. */
@@ -338,7 +350,13 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
   // 4. The target must be a real, safe, different LOCAL branch of THIS repo.
   const targetBranch = input.targetBranch
   const exec = input.gitRun ?? realGit
-  const facts = await repoFacts(input.runCwd, exec)
+  // Which repository this is, and which branch plays "default", is a question for
+  // the OWNER project. The checkout below may only answer about commits it holds
+  // (the run branch, the target ref, the merge tree) — those are facts of the
+  // directory the merge physically happens in. Reading them the other way round
+  // let a run whose checkout had been swapped for another repository offer that
+  // repository's branches as merge targets (R7 P1).
+  const facts = await repoFacts(input.ownerCwd ?? input.runCwd, exec)
   const allowed = new Set<string>([
     ...BASE_MERGE_TARGETS,
     ...(facts.defaultBranch === undefined ? [] : [facts.defaultBranch]),

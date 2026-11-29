@@ -413,6 +413,17 @@ export interface RepoFacts {
    * with no checkout omits `checkedOutAt`; it is never present as `undefined`.
    */
   readonly mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
+  /**
+   * Set by the `guard.repo` channel — never by {@link repoFacts} itself — when
+   * the session's RUNTIME directory is no longer a usable checkout of this
+   * project: deleted, not a checkout any more, or a checkout of another
+   * repository. It is deliberately not a `RepoFacts` question, because it
+   * describes the session, not the repository; it rides along so the dialog can
+   * say "the run directory is gone" without asking `guard.supervisor`.
+   * Absent when the session has not moved or its checkout is healthy: only the
+   * literal `true` is ever written.
+   */
+  readonly runCheckoutMissing?: true
 }
 
 /** Host part of a git remote URL (`ssh://git@host:port/path` or `git@host:path`). */

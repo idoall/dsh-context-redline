@@ -387,6 +387,21 @@ pnpm pack --dry-run
 | N5.8 | `worktreeMissing` → 只读提示 + 无合并/回滚 | 摘要置真 | 提示存在；合并区与回滚按钮均不存在 |
 | N5.9 | L1 卡片只显示分支徽标，绝不渲染合并区 | L1 摘要（`runId:'l1:…'`） | 徽标存在；合并区/合并按钮 0 |
 
+### 8.5b N7 · 「项目的事实」与「运行时目录」必须分开（2026-11-29 补记）
+
+> 这一组不是新功能需求，而是同一类缺陷在四个入口上的四次复发：**拿运行时检出当项目问事实**。检出被删除或被换成另一个仓库时，`stat`、`repoFacts`、`baseRefExists` 都会给出「看起来正常」的答案。判定原则只有一句：**项目的事实问源项目（header / `sourceWorkspace`），运行目录的状态问 `checkoutUsability`**。
+
+| 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |
+|---|---|---|---|
+| N7.1 | `guard.repo` 报的是**源项目**的分支事实 | 活会话已搬进检出 | `branch`/`localBranches`/`mergeTargets` 来自源项目；异仓分支不得出现 |
+| N7.2 | 运行目录不可用时，`guard.repo` 如实标记 | 检出被删/换成异仓 | `runCheckoutMissing === true`；健康时不出现该键 |
+| N7.3 | 完工卡的 `worktreeMissing` 不能只看目录在不在 | 检出被换成异仓（有 `.git`、有同名分支） | `worktreeMissing === true` |
+| N7.4 | 完工卡的 `mergeTargets` 来自源项目，且 `worktreeMissing` 时为零探测 | 检出被换成异仓 / 被删 | 前者不报异仓分支；后者 `repoFacts` 调用 0 次 |
+| N7.5 | 合并预览的 `defaultBranch` 与目标合法性问源项目 | 异仓默认分支 `release`、源仓 `main` | `invalid-target`（不得因异仓默认分支放行）；`refs/heads/<target>` 的存在性仍问检出（合并物理上发生在那里） |
+| N7.6 | `guard.preflight` 的基础分支与此前分支状态问源项目 | 活会话 + 坏检出 + 合法 `worktreeFrom` | 报「目录已缺失 / 另一个仓库」，不得抢先报「基础分支不存在」 |
+
+> 已知口径扩宽（必须记录）：`docs/23` §4.4-4 原文只说「工作树目录在磁盘已不存在 → `worktreeMissing`」。实现把**指向另一个仓库**也判为缺失（`checkoutUsability !== 'ok'`）——因为那种状态下卡片陈述的每一条事实（分支、合并目标、SHA）都来自异仓，等价于「这个 run 的检出已经没有了」。该扩宽由 N7.3 与 N6.5（preflight 红灯）双向约束，不会把正常重挂误判（同仓 `git worktree add` 的 `--git-common-dir` 相等）。
+
 ### 8.6 N6 · `guard.preflight` 第 7 项（`docs/23` §4.6-1、M3-2）
 
 | 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |

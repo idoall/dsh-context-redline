@@ -2766,7 +2766,28 @@ const readGuardRepo: RedlineOpHandler = async ({ ctx, call }) => {
   if (agent === undefined || headerCwd === undefined) return fail(REDLINE_ERROR.notLive)
   const cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
   try {
-    const facts = await repoFacts(cwd)
+    // The question this op answers is about the PROJECT, not about the directory
+    // the session happens to run in (`docs/23` §M3-1): "can this project take an
+    // isolated worktree, and on which of ITS local branches". `cwd` is where the
+    // session works — for a live run that is the checkout, and a checkout that
+    // was deleted or retargeted at ANOTHER repository then answered the whole
+    // question with that repository's branches. The human picks one and
+    // `guard.prepare` only finds out while creating the tree in the source repo.
+    // The header is the project (it is what the sidebar groups by), so the facts
+    // are read there; the header is a string and can only be "unavailable" when
+    // it is empty, in which case the historical `cwd` stays the fallback.
+    const projectCwd = headerCwd === '' ? cwd : headerCwd
+    const facts = await repoFacts(projectCwd)
+    // One read-only extra, and only when the session has actually moved: is the
+    // directory it runs in still THIS project's usable checkout? A deleted
+    // directory and a checkout of another repository are both "not usable", and
+    // both are exactly the situations in which a `git` answer from there is a
+    // lie. Absent (not `false`) when nothing moved or the checkout is healthy —
+    // the healthy wire shape must stay byte-identical. The verdict itself
+    // belongs to `guard.supervisor` (`worktreeMissing`); this op only hands the
+    // dialog the fact so it can explain itself.
+    const moved = headerCwd !== '' && cwd !== headerCwd
+    const runCheckoutMissing = moved && (await checkoutUsability(headerCwd, cwd)) !== 'ok'
     return redlineOk({
       ...facts,
       // The dialog words its worktree checkbox from THIS field (`docs/23` §M3-1):
@@ -2777,6 +2798,7 @@ const readGuardRepo: RedlineOpHandler = async ({ ctx, call }) => {
       // the key visible to an older reader that only knows the historical shape.
       ...(facts.localBranches === undefined ? {} : { localBranches: facts.localBranches }),
       ...(facts.mergeTargets === undefined ? {} : { mergeTargets: facts.mergeTargets }),
+      ...(runCheckoutMissing ? { runCheckoutMissing: true } : {}),
     })
   } catch (error) {
     return fail(REDLINE_ERROR.internal, `repository probe failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -4168,6 +4190,16 @@ const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
 interface MergeRunTarget {
   readonly runRoot: string
   readonly runCwd: string
+  /**
+   * The SOURCE project that owns the run, resolved once by
+   * {@link mergeRunTargetOf} and handed to the engine.
+   *
+   * The engine used to derive every repository fact from `runCwd`, which for a
+   * live run is the checkout the session was moved into. That answer is not the
+   * project (R7 P1): a checkout retargeted at another repository made the preview
+   * describe THAT repository while the card claimed to describe this run's.
+   */
+  readonly ownerCwd: string
 }
 
 type MergeTargetProbe =
@@ -4233,7 +4265,7 @@ async function mergeRunTargetOf(ctx: Context, sessionId: string, runId: string):
       envelope: fail(REDLINE_ERROR.badRequest, 'the run worktree belongs to another repository; nothing can be merged'),
     }
   }
-  return { ok: true, value: { runRoot: probed.root, runCwd } }
+  return { ok: true, value: { runRoot: probed.root, runCwd, ownerCwd } }
 }
 
 /** `targetBranch` of one merge call, or a structured refusal. */
@@ -4257,6 +4289,7 @@ const previewMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
   return redlineOk(await previewRunMerge({
     runRoot: target.value.runRoot,
     runCwd: target.value.runCwd,
+    ownerCwd: target.value.ownerCwd,
     runId,
     targetBranch,
   }))
@@ -4325,6 +4358,7 @@ const applyMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
     const outcome = await applyRunMerge({
       runRoot: target.value.runRoot,
       runCwd: target.value.runCwd,
+      ownerCwd: target.value.ownerCwd,
       runId,
       targetBranch,
       mergeToken,

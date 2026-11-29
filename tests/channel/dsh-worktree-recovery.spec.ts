@@ -25,7 +25,7 @@
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, symlinkSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -42,21 +42,26 @@ import { buildAnchorRecord, createRedlineAnchorStore } from '../../src/host/redl
 import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
 
 /**
- * Every `repoFacts` probe, counted.
+ * Every `repoFacts` probe, counted, with the directory it was asked about.
  *
  * The merge-target question is the one status read that shells out to git, so
  * "an in-flight run costs zero git calls" has to be MEASURED, not inferred from
  * a missing field: a naive implementation that probed unconditionally would
- * still return the same summary for an active run. The wrapper delegates to the
- * real implementation, so every fixture stays real.
+ * still return the same summary for an active run. The recorded directory is the
+ * second half of the same question (R7 P1): the facts of a run belong to the
+ * SOURCE project, never to the runtime checkout a session was moved into, and
+ * `cwd` is the only place that difference is visible. The wrapper delegates to
+ * the real implementation, so every fixture stays real.
  */
-const gitProbes = vi.hoisted(() => ({ repoFacts: 0 }))
+const gitProbes = vi.hoisted(() => ({ repoFacts: 0, cwds: [] as string[], fail: false }))
 vi.mock('../../src/host/goal-supervisor/git', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/host/goal-supervisor/git')>()
   return {
     ...actual,
     repoFacts: async (cwd: string) => {
       gitProbes.repoFacts += 1
+      gitProbes.cwds.push(cwd)
+      if (gitProbes.fail) throw new Error('the facts probe is broken')
       return await actual.repoFacts(cwd)
     },
   }
@@ -630,8 +635,14 @@ describe('the status card carries the DSH worktree facts', () => {
     assert.equal(plugin.worktreePath, pluginPath)
     assert.equal(plugin.worktreeBranch, `guard/${runId}`)
     assert.equal('merged' in plugin, false)
-    // Only a `'dsh'` ledger is probed for a missing checkout.
-    assert.equal('worktreeMissing' in plugin, false)
+    // The declared plugin checkout was never created in this fixture, and the card
+    // says so. Both modes are asked (`docs/23` §4.4-4 does not restrict the rule
+    // to `'dsh'`): a plugin checkout can be archived or retargeted exactly like a
+    // host one, and "the directory is not there" is the same read-only warning
+    // either way. What stays unchanged is the MODE: inferred from the ledger,
+    // never invented (R7 P1 widened this probe, it did not soften it).
+    assert.equal(plugin.worktreeMissing, true)
+    assert.equal(plugin.worktreeMode, 'plugin', 'the warning must not rewrite the mode')
   })
 })
 
@@ -732,8 +743,13 @@ describe('the completion card\'s merge targets (docs/23 §4.6-2)', () => {
 
     gitProbes.repoFacts = 0
     const summary = await findSupervisorRun(cwd, sessionId, home)
-    assert.ok(summary !== null, 'a git failure never drops the summary')
-    assert.equal(gitProbes.repoFacts, 1, 'the probe really ran; it simply found no repository')
+    assert.ok(summary !== null, 'an unusable checkout never drops the summary')
+    // The declared checkout is a plain directory: it is not a checkout at all, so
+    // it is decided by `checkoutUsability` (a realpath + a `.git` access) BEFORE
+    // any facts probe. Asking git about facts of a directory that is not even a
+    // checkout is the expense this gate removes — and, since R7 P1, it is also the
+    // only way a foreign repository could ever reach the card.
+    assert.equal(gitProbes.repoFacts, 0, 'a checkout that is not a checkout is decided without asking for facts')
     assert.equal('mergeTargets' in summary, false)
     // Everything else on the card is still there.
     assert.equal(summary.runId, runId)
@@ -742,13 +758,35 @@ describe('the completion card\'s merge targets (docs/23 §4.6-2)', () => {
     assert.equal(summary.total, 1)
     assert.equal(summary.worktreeMode, 'dsh')
     assert.equal(summary.worktreePath, cwd)
-    assert.equal('worktreeMissing' in summary, false)
+    assert.equal(summary.worktreeMissing, true, 'and the card says why there is nothing to merge')
+  })
+
+  test('a throwing facts probe never drops the card (the read must degrade, not vanish)', async () => {
+    const rig = await dshMergeRig('20261129-w06-targets-boom')
+    const sessionId = 'w06-targets-boom'
+    sessions.add(sessionId)
+    await bindSession(rig.ledgerRoot, sessionId)
+    await completeRun(rig.ledgerRoot)
+
+    gitProbes.repoFacts = 0
+    gitProbes.fail = true
+    try {
+      const summary = await findSupervisorRun(rig.created.path, sessionId, rig.home)
+      assert.ok(summary !== null, 'a probe that throws is "no targets", never "no card"')
+      assert.equal(gitProbes.repoFacts, 1, 'the probe really ran and really threw')
+      assert.equal('mergeTargets' in summary, false)
+      assert.equal('worktreeMissing' in summary, false, 'a healthy checkout stays healthy')
+      assert.equal(summary.status, 'completed')
+      assert.equal(summary.runId, rig.runId)
+    } finally {
+      gitProbes.fail = false
+    }
   })
 
   // M8：状态卡每 3 秒轮询一次。已建树 run 的目录被删掉后，`worktreeMissing` 已经是
   // 结论，再为"合并目标"跑一遍 `repoFacts`（一串 git 子进程）纯属白烧；而且那棵树上
   // 也不可能再合并任何东西。
-  test('a completed run whose checkout is gone pays for zero git probes', async () => {
+  test('N6.9b a completed run whose checkout is gone pays for zero git probes', async () => {
     const rig = await dshMergeRig('20261129-w06-targets-gone')
     const sessionId = 'w06-targets-gone'
     sessions.add(sessionId)
@@ -784,6 +822,78 @@ describe('the completion card\'s merge targets (docs/23 §4.6-2)', () => {
     assert.equal('checkedOutAt' in dev, false)
     assert.equal(dev.checkedOutAt, undefined)
     const main = summary.mergeTargets.find(target => target.branch === 'main')
+    assert.equal(realDir(main!.checkedOutAt!), realDir(rig.mainWorktree))
+  })
+})
+
+// ── R7 P1：状态卡的事实必须来自源项目，而不是运行时检出 ──────────────────────
+
+describe('the status card never lets a runtime checkout speak for the project (R7 P1)', () => {
+  /**
+   * A run whose checkout path now points at ANOTHER repository.
+   *
+   * This is the exact shape of the defect: `stat` follows a symlink, so a
+   * retargeted checkout looked "present", and the completion card then read the
+   * FOREIGN repository's `dev`/`main` and offered them as merge targets — a card
+   * stating facts about a repository this run has nothing to do with. The foreign
+   * fixture deliberately carries the same two branch names, so "no merge target"
+   * cannot pass because the other repository happened to be empty.
+   */
+  test('N6.9a a completed run whose checkout was retargeted at another repository reports worktreeMissing and no merge target', async () => {
+    const rig = await dshMergeRig('20261129-n69a')
+    const sessionId = 'n69a'
+    sessions.add(sessionId)
+    await bindSession(rig.ledgerRoot, sessionId)
+    await completeRun(rig.ledgerRoot)
+
+    const foreign = await gitRepo(['dev'])
+    const foreignBranches = (await run('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], { cwd: foreign }))
+      .stdout.split('\n').map(line => line.trim()).filter(line => line !== '').sort()
+    assert.deepEqual(foreignBranches, ['dev', 'main'], 'the foreign repository really has the branches a naive card would offer')
+    assert.notEqual(realDir(foreign), realDir(rig.sourceCwd), 'and it is a different repository')
+
+    await rm(rig.created.path, { recursive: true, force: true })
+    symlinkSync(foreign, rig.created.path)
+    assert.equal(realDir(rig.created.path), realDir(foreign), 'the runtime checkout is another repository now')
+
+    gitProbes.repoFacts = 0
+    gitProbes.cwds.length = 0
+    const summary = await findSupervisorRun(rig.created.path, sessionId, rig.home)
+    assert.ok(summary !== null, 'a retargeted checkout must still render its card')
+    // The run promised a checkout of ITS OWN repository; a checkout of a foreign
+    // one is not "present", it is unusable, and the card must say so.
+    assert.equal(summary.worktreeMissing, true, 'another repository is not this run\'s checkout')
+    assert.equal('mergeTargets' in summary, false, 'and the foreign dev/main must never be offered')
+    assert.equal(gitProbes.repoFacts, 0, 'an unusable checkout costs zero facts probes')
+    assert.equal(gitProbes.cwds.length, 0)
+    // The rest of the card survives: a broken checkout is a warning, not a wipe.
+    assert.equal(summary.worktreeMode, 'dsh')
+    assert.equal(summary.worktreeBranch, `guard/${rig.runId}`)
+    assert.equal(summary.worktreePath, rig.created.path)
+    assert.equal(summary.status, 'completed')
+  })
+
+  test('N6.9c an intact checkout reports no worktreeMissing and takes its merge targets from the SOURCE project', async () => {
+    const rig = await dshMergeRig('20261129-n69c')
+    const sessionId = 'n69c'
+    sessions.add(sessionId)
+    await bindSession(rig.ledgerRoot, sessionId)
+    await completeRun(rig.ledgerRoot)
+
+    gitProbes.repoFacts = 0
+    gitProbes.cwds.length = 0
+    const summary = await findSupervisorRun(rig.created.path, sessionId, rig.home)
+    assert.ok(summary !== null)
+    assert.equal('worktreeMissing' in summary, false, 'an intact checkout must not be flagged missing')
+    assert.equal(gitProbes.repoFacts, 1, 'a completed run probes the facts exactly once')
+    // The question is about the PROJECT. Answering it by looking at the checkout
+    // is what let a retargeted symlink write a foreign repository's branches onto
+    // this card; the recorded directory is where that difference shows up.
+    assert.equal(realDir(gitProbes.cwds[0]!), realDir(rig.sourceCwd), 'the facts were read from the source project')
+    assert.deepEqual(summary.mergeTargets?.map(target => target.branch), ['dev', 'main'])
+    const dev = summary.mergeTargets.find(target => target.branch === 'dev')
+    const main = summary.mergeTargets.find(target => target.branch === 'main')
+    assert.equal(realDir(dev!.checkedOutAt!), realDir(rig.devWorktree))
     assert.equal(realDir(main!.checkedOutAt!), realDir(rig.mainWorktree))
   })
 })

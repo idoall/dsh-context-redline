@@ -363,6 +363,23 @@ describe('W10 · guard.repo 严格解析', () => {
     assert.equal(value.worktreeServiceAvailable, true)
   })
 
+  test('runCheckoutMissing 只认布尔 true，其余一律当没给', () => {
+    // 这个字段是**只读事实**「运行目录已经不可用」，界面只把它透出来，不改任何
+    // 选择。所以解析要严：字符串 `'true'`、数字 `1`、对象、布尔 `false` 都不是
+    // 「不可用」——把 `false` 读成"有问题"或把 `'true'` 读成"没问题"都会让界面
+    // 说错话，而缺省（键不存在）才是健康唯一的形状。
+    const damaged = repoFactsOf({ isGit: true, branch: 'main', runCheckoutMissing: true })
+    assert.equal((damaged as { runCheckoutMissing?: unknown }).runCheckoutMissing, true)
+    for (const raw of ['true', 1, {}, [], false, null, undefined]) {
+      const facts = repoFactsOf({ isGit: true, branch: 'main', runCheckoutMissing: raw })
+      assert.equal(
+        'runCheckoutMissing' in (facts as object),
+        false,
+        `only a boolean true is a fact; ${JSON.stringify(raw) ?? String(raw)} must be dropped`,
+      )
+    }
+  })
+
   test('readRepo 对不可读回答返回 ok:false，message 带原因', async () => {
     stubFetch(() => Response.json({ ok: true, value: { isGit: 'yes', branch: 'dev' } }))
     const answer = await readRepo('session-a')

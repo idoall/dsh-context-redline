@@ -1,12 +1,12 @@
 /** Locate and summarize the supervisor run attached to one session. */
 
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GuardState, RunMeta, ScopeChangeRequest, WorktreeMode } from './schema'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
 import { isGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
 import { scanRuns } from './run-location'
-import { repoFacts } from './git'
+import { checkoutUsability, repoFacts } from './git'
 import { runningTasks } from './loop'
 
 async function readJson<T>(path: string): Promise<T | null> {
@@ -315,10 +315,17 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   /** 工作树目录的绝对路径；没有工作时缺省。 */
   readonly worktreePath?: string
   /**
-   * 工作树目录已经在磁盘上不存在（被外部删除或归档回收）。
+   * 这一轮声明的工作树已不再**属于本轮自己的可用检出**（被外部删除、归档回收，
+   * 或者被换成另一个仓库的检出）。
    *
    * 只由**有 IO** 的 {@link findSupervisorRun} 判定：`summaryOf` 是纯读的同步
    * 组装，不 stat、不调 git，否则每 3 秒一次的状态卡轮询就会开始碰磁盘。
+   *
+   * 「目录还在」不是这个问题（R7 P1）：`stat` 跟随软链，一个被改指向**异仓**的
+   * 检出既存在、又有 `.git`、还带着同名的 `dev`/`main`，于是卡片一边说「一切正常」
+   * 一边把异仓的分支当成这一轮的合并目标报出来。所以判据是既有的
+   * `checkoutUsability`：只有 `'ok'`（真目录 + 真检出 + 与本轮源项目同仓）才算不
+   * 缺失，`'missing'` 与 `'foreign'` 都置真。
    */
   readonly worktreeMissing?: boolean
   /** 人工确认过的本地合并记录（`docs/23` §4.5；由合并引擎写入台账）。 */
@@ -487,23 +494,37 @@ export async function recallSupervisorRun(
 }
 
 /**
- * True when this run declares a DSH checkout that is no longer on disk.
+ * True when the checkout this run declares is no longer a usable checkout of it.
  *
- * Only a FINALIZED `'dsh'` run has a path worth asking about: while
- * `worktreePending` is still true the checkout does not exist by design, and a
- * plugin worktree is never collected by the host's pool. Any `stat` failure is
- * "missing" (the card must not claim a checkout it cannot see), but it is never
- * a reason to drop the summary itself.
+ * The question is never "does the directory exist": `stat` follows symlinks, so a
+ * run path retargeted at ANOTHER repository answered "present" forever and the
+ * completion card then told its human about that repository's branches (R7 P1).
+ * `checkoutUsability(owner, checkout)` is the one predicate the rest of the plugin
+ * already uses for this, and it answers existence, "is it a checkout at all" and
+ * "is it still OUR repository" in that order — only `'ok'` is not missing.
+ *
+ * `owner` is the SOURCE project (`meta.sourceWorkspace ?? meta.workspace`), never
+ * the runtime checkout: a live session has been moved into that checkout, and
+ * `checkoutUsability(checkout, checkout)` compares one directory with itself.
+ *
+ * Both modes are asked, because a plugin checkout under `.guard/worktrees/<runId>`
+ * can be deleted or retargeted exactly like a host one, and `docs/23` §4.4-4 puts
+ * no mode on the rule. What the mode still decides is WHEN the question applies: a
+ * `'dsh'` run whose checkout does not exist YET (`worktreePending`) is answered
+ * without spawning git at all, and a run that declares no worktree is not asked.
+ * `checkoutUsability` itself spawns nothing for a path that is not there.
  */
-async function worktreeMissingOf(state: GuardState): Promise<boolean> {
-  if (state.worktree.mode !== 'dsh' || state.worktree.pending !== false) return false
+async function worktreeMissingOf(state: GuardState, owner: string): Promise<boolean> {
+  if (!state.worktree.enabled) return false
   const path = textOf(state.worktree.path)
   if (path === undefined) return false
-  try {
-    return !(await stat(path)).isDirectory()
-  } catch {
-    return true
-  }
+  // A pending DSH checkout is absent BY DESIGN until `finalizeDshWorktreeRun`
+  // writes the host's result; warning about it would fire on the normal path.
+  if (state.worktree.mode === 'dsh' && state.worktree.pending !== false) return false
+  // An owner that cannot be named (a hand-edited ledger) can never prove the two
+  // repositories equal, and the whole probe is a proof: not provable is missing.
+  if (owner === '') return true
+  return await checkoutUsability(owner, path) !== 'ok'
 }
 
 /**
@@ -513,18 +534,23 @@ async function worktreeMissingOf(state: GuardState): Promise<boolean> {
  * shape that has a merge decision to make, and an in-flight run must not pay for
  * git probes on a card that polls every few seconds.
  *
+ * `owner` is the run's SOURCE project — the same repository question `docs/23`
+ * §4.6-2 asks. Asking the runtime checkout instead (R7 P1) handed a run whose
+ * checkout had been swapped for another repository that repository's `dev`/`main`
+ * as "the branches you can merge into".
+ *
  * Every failure — not a repository, no commits, git missing, git throwing — is
  * "no targets", and NEVER a reason to drop the summary: an empty button row is
  * recoverable, a vanished status card is not.
  */
 async function mergeTargetsOfRun(
   state: GuardState,
-  probeCwd: string,
+  owner: string,
 ): Promise<SupervisorStatusSummary['mergeTargets']> {
   if (state.status !== 'completed') return undefined
   if (!state.worktree.enabled) return undefined
   if (textOf(state.worktree.branch) === undefined) return undefined
-  const facts = await repoFacts(probeCwd).catch(() => null)
+  const facts = await repoFacts(owner).catch(() => null)
   const targets = facts?.mergeTargets
   if (targets === undefined || targets.length === 0) return undefined
   // Field by field: the card is a wire shape, so a future key in the facts must
@@ -568,16 +594,22 @@ export async function findSupervisorRun(
     const base = summaryOf(run.runId, state, run.meta, pendingRequests, events)
     // Both questions below need IO and belong HERE, not in `summaryOf`: that one
     // is a pure synchronous assembly the card polls.
-    const worktreeMissing = await worktreeMissingOf(state)
+    //
+    // The owner is the SOURCE project. `meta.workspace` is rewritten to the
+    // checkout by `finalizeDshWorktreeRun`, so it is only the fallback for a
+    // ledger that never recorded `sourceWorkspace` (a plugin run, whose workspace
+    // already IS the project). `cwd` — the caller's directory, which for a live
+    // run is the checkout — is the last resort for a hand-edited ledger.
+    const owner = textOf(run.meta.sourceWorkspace) ?? textOf(run.meta.workspace) ?? cwd
+    const worktreeMissing = await worktreeMissingOf(state, owner)
     const marked = worktreeMissing ? { ...base, worktreeMissing: true } : base
-    // Probe the run's own checkout when the ledger names one; a plugin-data ledger
-    // lives outside the tree, so the caller's resolved directory is the fallback.
     // A checkout that is already KNOWN to be gone costs zero git probes: the card
     // polls this read every 3 seconds, and nothing can be merged out of a directory
-    // nobody can see.
+    // nobody can see. The same short-circuit covers the retargeted checkout: its
+    // `dev`/`main` belong to another repository and must never reach the card.
     const targets = worktreeMissing
       ? undefined
-      : await mergeTargetsOfRun(state, textOf(state.worktree.path) ?? cwd)
+      : await mergeTargetsOfRun(state, owner)
     const summary = targets === undefined ? marked : { ...marked, mergeTargets: targets }
     if (best === null || summary.updatedAt > best.updatedAt) best = summary
   }

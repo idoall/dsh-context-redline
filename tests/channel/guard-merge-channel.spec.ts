@@ -2082,3 +2082,118 @@ describe('guard.repo · the read-only facts the dialog needs (docs/23 §M3-1)', 
     assert.equal(withService.worktreeServiceAvailable, true)
   })
 })
+
+// ── 8b. guard.repo 的「项目」是源项目，不是运行时检出 ───────────────────────
+//
+// 同一处的镜像问题（`docs/23` §M3-1）。`guard.repo` 是**创建/迁移对话框**的事实源：
+// 它回答的是「这个项目能不能开工作树、基于哪个本地分支」。旧实现拿
+// `effectiveCwdOf(...)` 的 `cwd` 去 `repoFacts`，而活会话的 `cwd` 已经是检出目录；
+// 检出被外部删掉、或被换成一个**异仓**软链之后，对话框就开始把异仓的分支清单当成
+// 源项目的事实展示，人据此选一个只存在于异仓的「基础分支」，`guard.prepare` 直到
+// 在源仓里建树那一刻才发现分支不存在。检出的存活状态由 `guard.supervisor` 的
+// `worktreeMissing` 表达，`guard.repo` 只需要把「运行目录已不可用」这个只读事实
+// 透出来（`runCheckoutMissing`），不需要也不应该替它下结论。
+describe('guard.repo · 事实属于源项目，不属于运行时检出（N6.8）', () => {
+  /**
+   * A REAL checkout of ANOTHER repository, with only its own branches.
+   *
+   * `trunk` instead of `main` on purpose: then every source-project fact
+   * (`dev`, `main`) is absent here, so an answer read from this directory is
+   * distinguishable by content, not only by count.
+   */
+  async function alienRepo(): Promise<string> {
+    const foreign = join(tempRoot('w09-n68-alien-'), 'repo')
+    mkdirSync(foreign, { recursive: true })
+    await git(foreign, 'init', '-q', '-b', 'trunk')
+    await git(foreign, 'config', 'user.email', 'n68@test')
+    await git(foreign, 'config', 'user.name', 'n68')
+    await git(foreign, 'config', 'commit.gpgsign', 'false')
+    writeFileSync(join(foreign, 'README.md'), 'alien\n')
+    await git(foreign, 'add', '.')
+    await git(foreign, 'commit', '-qm', 'alien base')
+    await git(foreign, 'branch', 'feature-x')
+    return foreign
+  }
+
+  test('N6.8a 活会话检出被换成异仓：guard.repo 报源项目的分支，并标记 runCheckoutMissing', async () => {
+    const ops = await boot()
+    const checkout = join(ops.root, 'run-checkout')
+    await git(ops.cwd, 'worktree', 'add', '-q', checkout, 'dev')
+    ops.live.cwd = checkout
+    assert.equal(ops.session.header.cwd, ops.cwd, 'the header still names the SOURCE project')
+
+    const foreign = await alienRepo()
+    assert.equal(await branchExists(foreign, 'feature-x'), true, 'the alien branch really exists')
+    assert.equal(await branchExists(foreign, 'dev'), false, 'the alien repository has no dev')
+    assert.equal(await branchExists(ops.cwd, 'feature-x'), false, 'and the source project has no feature-x')
+    assert.notEqual(await commonDirOf(foreign), await commonDirOf(ops.cwd), 'these are two different repositories')
+
+    rmSync(checkout, { recursive: true, force: true })
+    symlinkSync(foreign, checkout, 'dir')
+    assert.equal(statSync(join(checkout, '.git')).isDirectory(), true, 'the link target is a real checkout')
+
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(facts.isGit, true, 'the SOURCE project is a repository')
+    // The source project has `main` checked out and the alien one `trunk`: the
+    // answer must be the source project's HEAD, never the directory we run in.
+    assert.equal(facts.branch, 'main', 'the branch is the SOURCE project’s HEAD')
+    const branches = (facts.localBranches as string[] | undefined) ?? []
+    assert.ok(branches.includes('dev'), JSON.stringify(branches))
+    assert.ok(branches.includes('main'), JSON.stringify(branches))
+    assert.ok(
+      !branches.includes('feature-x'),
+      'an alien branch must never reach the base picker: ' + JSON.stringify(branches),
+    )
+    const targets = (facts.mergeTargets as { readonly branch: string }[] | undefined) ?? []
+    assert.deepEqual(targets.map(entry => entry.branch), ['dev', 'main'], 'the merge targets are the source project’s too')
+    // …and the runtime damage is still reportable, as a fact rather than a verdict.
+    assert.equal(facts.runCheckoutMissing, true)
+  })
+
+  test('N6.8b 检出正常时 runCheckoutMissing 不出现', async () => {
+    const ops = await boot()
+    const checkout = join(ops.root, 'run-checkout')
+    await git(ops.cwd, 'worktree', 'add', '-q', checkout, 'dev')
+    ops.live.cwd = checkout
+    assert.equal(await commonDirOf(checkout), await commonDirOf(ops.cwd), 'the checkout belongs to the source project')
+
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(
+      Object.hasOwn(facts, 'runCheckoutMissing'),
+      false,
+      'a healthy checkout must not carry a damage flag: ' + JSON.stringify(facts),
+    )
+    // The checkout has `dev` checked out, the source project `main` — the answer
+    // is still the project's HEAD, which is what the dialog words its checkbox on.
+    assert.equal(facts.branch, 'main', 'a healthy checkout still answers the SOURCE project')
+    const branches = (facts.localBranches as string[] | undefined) ?? []
+    assert.ok(branches.includes('dev'), JSON.stringify(branches))
+    assert.ok(branches.includes('main'), JSON.stringify(branches))
+    const targets = (facts.mergeTargets as { readonly branch: string, readonly checkedOutAt?: string }[] | undefined) ?? []
+    assert.deepEqual(targets.map(entry => entry.branch), ['dev', 'main'])
+    // `dev` is checked out in the checkout: that path is a genuine merge-target fact.
+    assert.equal(targets.find(entry => entry.branch === 'dev')?.checkedOutAt, await realpath(checkout))
+  })
+
+  test('N6.8c 普通会话（header === 当前目录）行为逐字不变', async () => {
+    const ops = await boot()
+    assert.equal(ops.live.cwd, undefined, 'no working-directory answer: the header IS the current directory')
+
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    // The key set is the historical one, exactly — plus nothing.
+    assert.deepEqual(
+      Object.keys(facts).sort(),
+      ['branch', 'defaultBranch', 'isGit', 'localBranches', 'mergeTargets', 'worktreeServiceAvailable'],
+      JSON.stringify(facts),
+    )
+    assert.equal(facts.isGit, true)
+    assert.equal(facts.branch, 'main')
+    assert.equal(facts.defaultBranch, 'main')
+    assert.equal(facts.worktreeServiceAvailable, false, 'no worktrees service composed in this boot')
+    assert.equal(Object.hasOwn(facts, 'runCheckoutMissing'), false)
+    const branches = (facts.localBranches as string[] | undefined) ?? []
+    assert.deepEqual(branches, ['main', 'dev'], 'the pinned order is unchanged')
+    const targets = (facts.mergeTargets as { readonly branch: string }[] | undefined) ?? []
+    assert.deepEqual(targets.map(entry => entry.branch), ['dev', 'main'])
+  })
+})

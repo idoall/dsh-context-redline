@@ -680,6 +680,14 @@ export interface RepoFacts {
    * dialog must offer the historical `plugin` mode, never a DSH checkout.
    */
   readonly worktreeServiceAvailable?: boolean
+  /**
+   * The read-only damage fact: the session's runtime directory is no longer a
+   * usable checkout of THIS project (deleted, not a checkout, or a checkout of
+   * another repository). Every other field describes the source project; this
+   * one describes the checkout. Absent — never `false` — when nothing is wrong,
+   * because the healthy wire shape carries no key at all.
+   */
+  readonly runCheckoutMissing?: true
 }
 
 const REPO_UNREADABLE = 'guard.repo answer is not readable'
@@ -771,6 +779,10 @@ export function repoFactsOf(raw: unknown): RepoFacts | null {
   const worktreeServiceAvailable = typeof bag.worktreeServiceAvailable === 'boolean'
     ? bag.worktreeServiceAvailable
     : undefined
+  // Strict, and one-sided on purpose: only a boolean `true` is the fact. A
+  // `'true'` string, a `1`, or a `false` is a host that does not speak this
+  // field, and "the checkout is fine" is spelled by the key being ABSENT.
+  const runCheckoutMissing = bag.runCheckoutMissing === true ? true as const : undefined
   return {
     isGit: bag.isGit,
     ...(branch === undefined ? {} : { branch }),
@@ -780,6 +792,7 @@ export function repoFactsOf(raw: unknown): RepoFacts | null {
     ...(localBranches === undefined ? {} : { localBranches }),
     ...(mergeTargets === undefined ? {} : { mergeTargets }),
     ...(worktreeServiceAvailable === undefined ? {} : { worktreeServiceAvailable }),
+    ...(runCheckoutMissing === undefined ? {} : { runCheckoutMissing }),
   }
 }
 

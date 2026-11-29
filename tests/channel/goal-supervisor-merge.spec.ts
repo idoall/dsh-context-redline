@@ -990,3 +990,97 @@ describe('goal-supervisor merge command whitelist (docs/24 §2-6)', () => {
     }
   })
 })
+
+// ── 10. the facts belong to the owner project (R7 P1) ───────────────────────
+
+/**
+ * A look-alike repository: its own `main`, `dev`, `release` and a `guard/<runId>`
+ * branch checked out in its own worktree.
+ *
+ * The engine used to ask `runCwd` —— the run's *runtime checkout* —— which
+ * repository this is. When that checkout is retargeted at somebody else's
+ * repository, every fact the card states (the default branch, the allowed target
+ * set) came from that other repository while the card claimed to describe this
+ * run's project. Branch names alone cannot tell the two apart, so the foreign
+ * fixture deliberately carries the same names; the difference that matters is
+ * `origin/HEAD`, which makes ITS default branch `release` while the owner's is
+ * `main`.
+ */
+async function lookAlikeRepo(root: string, runId: string): Promise<{ readonly repo: string; readonly runCwd: string }> {
+  const repo = join(root, 'foreign')
+  await mkdir(repo, { recursive: true })
+  await git(repo, 'init', '-q', '-b', 'main', '.')
+  await git(repo, 'config', 'user.email', 'guard@test')
+  await git(repo, 'config', 'user.name', 'guard')
+  await git(repo, 'config', 'commit.gpgsign', 'false')
+  await writeFile(join(repo, 'f.txt'), 'foreign base\n')
+  await git(repo, 'add', '.')
+  await git(repo, 'commit', '-qm', 'foreign base')
+  await git(repo, 'branch', 'dev')
+  await git(repo, 'branch', 'release')
+  await git(repo, 'remote', 'add', 'origin', 'https://example.com/foreign/repo.git')
+  await git(repo, 'update-ref', 'refs/remotes/origin/release', 'HEAD')
+  await git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/release')
+  const runCwd = join(root, 'wt-foreign-guard')
+  await git(repo, 'worktree', 'add', '-q', '-b', `guard/${runId}`, runCwd, 'main')
+  await writeFile(join(runCwd, 'feature.txt'), 'feature\n')
+  await git(runCwd, 'add', '.')
+  await git(runCwd, 'commit', '-qm', 'feature commit')
+  return { repo, runCwd }
+}
+
+describe('goal-supervisor merge facts come from the owner project (R7 P1)', () => {
+  test('a target only the foreign checkout knows is refused because the owner does not have it', async () => {
+    const fixture = await checkedOutTargetFixture('owner-facts')
+    const foreign = await lookAlikeRepo(fixture.root, fixture.runId)
+    const rec = recording('owner-facts-foreign')
+
+    const preview = await previewRunMerge({
+      runRoot: fixture.runRoot,
+      // The runtime checkout is somebody else's repository …
+      runCwd: foreign.runCwd,
+      // … and the run's own project is still named, which is the only truth the
+      // card is allowed to state.
+      ownerCwd: fixture.repo,
+      runId: fixture.runId,
+      targetBranch: 'release',
+      gitRun: rec.runner,
+    })
+    // `release` is the FOREIGN repository's default branch. Reading the facts from
+    // the checkout made it a legal merge target here — a card stating facts about
+    // a repository this run never worked in.
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'invalid-target', preview.reason ?? '')
+    assert.match(preview.reason ?? '', /not one of/, 'the refusal names the OWNER project\'s target set')
+    assert.deepEqual(writeCalls(rec.calls), [], 'a refused preview must not run one write command')
+  })
+
+  test('without ownerCwd the old call shape answers byte for byte the same', async () => {
+    const fixture = await checkedOutTargetFixture('owner-default')
+    const plain = await previewRunMerge(previewInputOf(fixture))
+    // No `ownerCwd` and an explicit owner equal to the checkout must agree: the
+    // fallback is `runCwd`, so every historical caller is unchanged.
+    const explicit = await previewRunMerge({ ...previewInputOf(fixture), ownerCwd: fixture.runCwd })
+    assert.equal(plain.reasonCode, 'ready')
+    assert.deepEqual(explicit, plain)
+  })
+
+  test('the facts probe names the owner project, not the checkout the session was moved into', async () => {
+    const fixture = await checkedOutTargetFixture('owner-probe')
+    const rec = recording('owner-probe')
+    const preview = await previewRunMerge({ ...previewInputOf(fixture), gitRun: rec.runner, ownerCwd: fixture.repo })
+    assert.equal(preview.reasonCode, 'ready')
+
+    // `symbolic-ref refs/remotes/origin/HEAD` is a `repoFacts`-only read: the
+    // directory it was run in is where "who owns this run" gets answered.
+    const factsProbes = RECORDED.filter(call => (
+      call.scope === 'owner-probe'
+      && call.argv[0] === 'symbolic-ref'
+      && call.argv.includes('refs/remotes/origin/HEAD')
+    ))
+    assert.equal(factsProbes.length, 1, 'exactly one default-branch probe')
+    assert.equal(await realpath(factsProbes[0]!.cwd), await realpath(fixture.repo), 'the probe ran in the source project')
+    // The run's own checkout is a different directory, so this cannot pass by luck.
+    assert.notEqual(await realpath(fixture.repo), await realpath(fixture.runCwd))
+  })
+})
