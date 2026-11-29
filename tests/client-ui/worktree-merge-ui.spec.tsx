@@ -10,7 +10,7 @@
 // `mergeToken`/`commandPreview` 为空不等于「可合并」（只看 `canMerge`）、
 // 迟到回答必须经 `mergePreviewFor` 过滤、apply 失败原文可见且可重试。
 
-import { act, createElement as h } from 'react'
+import { act, createElement as h, type ReactElement } from 'react'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
@@ -209,15 +209,37 @@ function mergeHarness(options: {
   }
 }
 
-async function mountMergeArea(summary: WorktreeMergeSummary, stubs: ReturnType<typeof mergeHarness>): Promise<Mounted> {
-  return await mount(h(WorktreeMergeArea, {
-    sessionId: 'session-merge',
+function mergeAreaElement(
+  sessionId: string,
+  summary: WorktreeMergeSummary,
+  stubs: ReturnType<typeof mergeHarness>,
+): ReactElement {
+  return h(WorktreeMergeArea, {
+    sessionId,
     summary,
     t,
     previewMerge: stubs.props.previewMerge,
     applyMerge: stubs.props.applyMerge,
     onRefresh: stubs.props.onRefresh,
-  }))
+  })
+}
+
+async function mountMergeArea(summary: WorktreeMergeSummary, stubs: ReturnType<typeof mergeHarness>): Promise<Mounted> {
+  return await mount(mergeAreaElement('session-merge', summary, stubs))
+}
+
+interface Deferred<T> {
+  readonly promise: Promise<T>
+  resolve(value: T): void
+  reject(reason: unknown): void
+}
+
+/** A promise the test resolves by hand: the only way to hold an RPC in flight. */
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
 }
 
 function targetButton(root: ParentNode, branch: string): HTMLElement | null {
@@ -818,5 +840,140 @@ describe('W11 · 完工合并确认区', () => {
     assert.ok(plain !== null)
     assert.equal(text(plain), DICT_EN['merge.copyOnly'])
     await single.unmount()
+  })
+})
+
+// M6-4 · P1-2 的回归：`asked = sessionId` 只是把渲染时常量改了个名，`.then()` 里
+// 比较 `asked === asked` 恒真。真正的判据必须是「代次」：会话/run 一变就 +1，
+// 在途回答的代次对不上就必须原样丢弃 —— 连剪贴板、busy 和「已合并」都不许越界。
+describe('W11 · 在途合并请求不跨会话（P1-2 代次）', () => {
+  test('⑰ 挂起的预览在切到新会话后才回包：弹窗与快照不受影响，且零报错', async () => {
+    const pending = deferred<unknown>()
+    const stubs = mergeHarness({
+      preview: sessionId => (sessionId === 'session-merge'
+        ? pending.promise as never
+        : Promise.resolve({
+          ok: true as const,
+          value: previewSnapshot(sessionId, {
+            commandPreview: 'git -C "/repo/other" merge --no-ff guard/run-merge',
+            targetWorktreePath: '/repo/other',
+          }),
+        })),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 30)
+    assert.ok(byTestId(m.container, 'merge-previewing') !== null, 'A 的预览真的在途')
+
+    // The human selects another conversation while A's preview is still running,
+    // and B opens its own dialog with its own snapshot.
+    await m.update(mergeAreaElement('session-other', summaryOf(), stubs))
+    await settle(20)
+    await click(targetButton(m.container, 'dev'), 30)
+    const dialog = byTestId(m.container, 'merge-confirm-dialog')
+    assert.ok(dialog !== null, 'B 自己的预览照常打开弹窗')
+    assert.ok(text(dialog as HTMLElement).includes('/repo/other'), 'B 的预览数据已经渲染')
+
+    // A's late SUCCESS must not touch B's card.
+    await act(async () => { pending.resolve({ ok: true as const, value: previewSnapshot('session-merge') }) })
+    await settle(20)
+    assert.ok(byTestId(m.container, 'merge-section-error') === null, 'A 的迟到成功不许变成 B 的报错')
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'A 的快照不许覆盖 B 的预览（弹窗会被 preview===null 关掉）')
+    assert.ok(text(byTestId(m.container, 'merge-confirm-dialog') as HTMLElement).includes('/repo/other'), 'B 的快照仍然是 B 的')
+    await m.unmount()
+  })
+
+  test('⑰b 挂起的预览以失败回包：新会话零 merge-section-error，弹窗不被关掉', async () => {
+    const pending = deferred<unknown>()
+    const stubs = mergeHarness({
+      preview: sessionId => (sessionId === 'session-merge'
+        ? pending.promise as never
+        : Promise.resolve({ ok: true as const, value: previewSnapshot(sessionId) })),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 30)
+
+    await m.update(mergeAreaElement('session-other', summaryOf(), stubs))
+    await settle(20)
+    await click(targetButton(m.container, 'dev'), 30)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'B 的弹窗开着')
+
+    await act(async () => {
+      pending.resolve({ ok: false as const, code: 'redline/internal', message: 'A 的旧失败' })
+    })
+    await settle(20)
+    assert.ok(byTestId(m.container, 'merge-section-error') === null, 'A 的失败回包不许挂到 B 身上')
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'A 的失败回包不许关掉 B 的弹窗')
+    await m.unmount()
+  })
+
+  test('⑱ 挂起的「仅复制命令」在切换后才回包：零剪贴板写入、零已复制回执', async () => {
+    const writes: string[] = []
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (value: string) => { writes.push(value) } },
+    })
+    try {
+      const pending = deferred<unknown>()
+      const stubs = mergeHarness({ preview: () => pending.promise as never })
+      const m = await mountMergeArea(summaryOf(), stubs)
+      const copy = byTestId<HTMLButtonElement>(m.container, 'merge-copy-command-only')
+      assert.ok(copy !== null)
+      await click(copy, 30)
+
+      await m.update(mergeAreaElement('session-other', summaryOf(), stubs))
+      await settle(20)
+      await act(async () => {
+        pending.resolve({ ok: true as const, value: previewSnapshot('session-merge', {
+          commandPreview: 'git -C "/repo/dev" merge --no-ff guard/run-merge',
+        }) })
+      })
+      await settle(30)
+
+      assert.deepEqual(writes, [], 'A 的合并命令绝不许写进剪贴板')
+      assert.ok(byTestId(m.container, 'merge-copied') === null, 'B 上不许出现「已复制」')
+      assert.ok(byTestId(m.container, 'merge-section-error') === null)
+      await m.unmount()
+    } finally {
+      Reflect.deleteProperty(window.navigator, 'clipboard')
+    }
+  })
+
+  test('⑲ 挂起的 apply 在切换后才回包：新会话的按钮不被锁死，零「已合并」徽标', async () => {
+    const pending = deferred<unknown>()
+    const stubs = mergeHarness({ apply: () => pending.promise as never })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 30)
+    await click(confirmButton(m.container), 30)
+    assert.equal(stubs.applies.length, 1, 'A 的 apply 真的在途')
+
+    await m.update(mergeAreaElement('session-other', summaryOf(), stubs))
+    await settle(20)
+    // 旧实现在会话切换时没有复位 `busy`，B 的合并按钮会被 A 的在途请求锁死。
+    const nextTarget = targetButton(m.container, 'dev') as HTMLButtonElement | null
+    assert.ok(nextTarget !== null)
+    assert.equal(nextTarget.disabled, false, 'B 的合并按钮不许被 A 的在途 apply 锁死')
+
+    await act(async () => {
+      pending.resolve({
+        ok: true as const,
+        value: {
+          sessionId: 'session-merge',
+          applied: {
+            mergeSha: 'abc1234def5678', sourceBranch: 'guard/run-merge', targetBranch: 'dev',
+            preview: previewOf(),
+          },
+        },
+      })
+    })
+    await settle(20)
+    assert.ok(byTestId(m.container, 'merge-applied-badge') === null, 'A 的「已合并」不许长到 B 的卡上')
+
+    // B can still preview and confirm on its own.
+    await click(nextTarget, 30)
+    const dialog = byTestId(m.container, 'merge-confirm-dialog')
+    assert.ok(dialog !== null, 'B 的预览没有被 A 的回包打断')
+    assert.equal(confirmButton(m.container)?.disabled, false, 'B 的确认按钮可用')
+    assert.ok(byTestId(m.container, 'merge-applied-badge') === null)
+    await m.unmount()
   })
 })

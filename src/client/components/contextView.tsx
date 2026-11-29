@@ -276,13 +276,22 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   }, [])
   useEscapeClose(dialogOpen, closeDialog)
 
-  // 换会话或换 run = 换一张卡：上一轮的预览、报错和复制回执一律清空。
-  // `mergePreviewFor` / `mergeAppliedFor` 只挡"渲染时仍在状态里的那份快照"，
-  // 而这些 state 本身不跟着会话走 —— 不清就会把上一个会话的报错挂到新卡片上。
+  // 换会话或换 run = 换一张卡，也是一代新的请求。
+  //
+  // 只把回调里的会话常量改个名（`const asked = sessionId`）挡不住任何东西：
+  // `.then()` 里比较的仍是发起时的闭包常量，而它和它自己恒等。真正的判据是
+  // **代次**：任何在途回答都要先问「现在还是我发船的那一代吗」，不是就整份丢弃
+  // —— 报错、弹窗、预览、剪贴板、busy 和「已合并」一个都不许落到新会话的卡上。
+  const requestGenRef = useRef(0)
   useEffect(() => {
+    requestGenRef.current += 1
     setOpenBranch(null)
     setPreviewing(false)
     setSnapshot(null)
+    // `busy` / `applied` 也必须跟着会话走：否则 A 的在途 apply 会把 B 的合并
+    // 按钮锁死，而 A 的成功回包会把「已合并」挂到 B 上。
+    setBusy(false)
+    setApplied(null)
     setApplyError(null)
     setSectionError(null)
     setSectionNote(null)
@@ -319,13 +328,15 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   const copyOnly = (): void => {
     const first = targets.length === 0 ? undefined : targets[0]
     if (first === undefined || previewing || busy) return
-    // The session the human asked this for: a callback must compare against the
-    // session it was ISSUED for, never against a later render's prop.
     const asked = sessionId
+    const gen = requestGenRef.current
     setSectionError(null)
     setSectionNote(null)
     setPreviewing(true)
     void props.previewMerge(asked, { runId: summary.runId, targetBranch: first.branch }).then((answer) => {
+      // Stale generation = another session/run owns the card now: the answer is
+      // not ours to render, to report, or to copy to the clipboard.
+      if (requestGenRef.current !== gen) return
       setPreviewing(false)
       if (!answer.ok) {
         setSectionError(t('merge.previewFailed', { reason: answer.message.trim() === '' ? answer.code : answer.message }))
@@ -351,7 +362,9 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     setOpenBranch(branch)
     setPreviewing(true)
     const asked = sessionId
+    const gen = requestGenRef.current
     void props.previewMerge(asked, { runId: summary.runId, targetBranch: branch }).then((answer) => {
+      if (requestGenRef.current !== gen) return
       setPreviewing(false)
       if (!answer.ok) {
         setOpenBranch(null)
@@ -373,6 +386,7 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     const value = preview
     if (value === null || busy || !value.canMerge) return
     const asked = sessionId
+    const gen = requestGenRef.current
     setBusy(true)
     setApplyError(null)
     void props.applyMerge(asked, {
@@ -380,6 +394,9 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
       targetBranch: value.targetBranch,
       mergeToken: value.mergeToken,
     }).then((answer) => {
+      // The session/run changed while the merge was running: this card no longer
+      // owns the answer, so it must not unlock, badge or close anything here.
+      if (requestGenRef.current !== gen) return
       setBusy(false)
       if (!answer.ok) {
         // 宿主拼好的冲突/脏文件细节是唯一能修的东西：原样显示，弹窗保持打开。

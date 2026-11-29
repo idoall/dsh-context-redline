@@ -438,7 +438,9 @@ describe('a supervisor worktree run', () => {
       assert.equal(summary.guardTier, 'side-eval')
       assert.equal(summary.worktreeBranch, 'guard/h5a-l1')
       assert.equal(summary.goal, '把深色模式改完')
-      assert.equal(summary.status, 'completed')
+      // P1-3 · 一条活着的 L1 规则会话不是「已完成 0/0」：写死 `completed` 会让卡片
+      // 顶着「已完成」却显示 0/0 个任务。它此刻正在运行，状态只能是 active。
+      assert.equal(summary.status, 'active')
       assert.equal(summary.done, 0)
       assert.equal(summary.total, 0)
       assert.deepEqual(summary.tasks, [])
@@ -450,6 +452,62 @@ describe('a supervisor worktree run', () => {
       assert.equal('mergeTargets' in summary, false)
       assert.equal('merged' in summary, false)
       assert.equal('worktreeMode' in summary, false)
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  // P2-3 · 工作树被删掉之后，L1 卡不能还假装「可以合并/回滚」：卡片只说得出
+  // 「检出没了」。这条判据属于修好的 L1 摘要本身，客户端才有东西可渲染。
+  test('an L1 card whose worktree directory was removed reports worktreeMissing', async () => {
+    const ops = await boot()
+    try {
+      const sessionId = 'session-anchor-gone-worktree'
+      ops.addAgent(sessionId)
+      const checkout = join(ops.cwd, '.guard', 'worktrees', 'l1-gone')
+      mkdirSync(checkout, { recursive: true })
+      const store = createRedlineAnchorStore({ get: (name: string) => (name === 'dshHomePath' ? (...segments: string[]) => join(ops.home, ...segments) : undefined) })
+      await store.write(buildAnchorRecord({
+        sessionId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: checkout,
+        worktreeBranch: 'guard/l1-gone',
+        now: 1_700_000_000_000,
+      }))
+      rmSync(checkout, { recursive: true, force: true })
+
+      const summary = value(await ops.call({ op: 'guard.supervisor', sessionId }))
+      assert.equal(summary.worktreeMissing, true, 'a deleted checkout must be reported, not implied mergeable')
+      assert.equal(summary.worktreeBranch, 'guard/l1-gone')
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  // P2-3 · 进程重启后会话还没重新挂上（`agents.get` 答 undefined）时，L1 卡的台账
+  // 仍在插件数据目录里。旧实现只回落「记住的 L2 挂载」，于是整张卡变成 notLive。
+  test('a cold plugin-minted L1 session still answers its read-only card', async () => {
+    const ops = await boot()
+    try {
+      const sessionId = 'session-anchor-cold-l1'
+      const store = createRedlineAnchorStore({ get: (name: string) => (name === 'dshHomePath' ? (...segments: string[]) => join(ops.home, ...segments) : undefined) })
+      await store.write(buildAnchorRecord({
+        sessionId,
+        goal: '把深色模式改完',
+        acceptance: '375/430 无横向溢出',
+        discipline: '出错先修正并复验',
+        cwd: ops.cwd,
+        worktreeBranch: 'guard/l1-cold',
+        now: 1_700_000_000_000,
+      }))
+      // No agent was registered for this id: exactly the state after a restart.
+
+      const summary = value(await ops.call({ op: 'guard.supervisor', sessionId }))
+      assert.equal(summary.agentLive, false, 'a cold card is read-only, and must say so')
+      assert.equal(summary.runId, `l1:${sessionId.slice(-8)}`)
+      assert.equal(summary.worktreeBranch, 'guard/l1-cold')
     } finally {
       ops.cleanup()
     }

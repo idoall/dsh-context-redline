@@ -7,6 +7,7 @@ import { attachSupervisor, armSupervisorGoal } from './goal-supervisor/attach'
 import { finalizeDshWorktreeRun, markSetupFailed } from './goal-supervisor/create'
 import { harnessHomeOf, locateRunRoot } from './goal-supervisor/run-location'
 import { GuardStore } from './goal-supervisor/store'
+import type { RunMeta } from './goal-supervisor/schema'
 import {
   dshWorktreeServiceOf,
   isDshCreatedWorktree,
@@ -402,6 +403,24 @@ function systemPromptFace(value: unknown): CarrierSessionControlContext['systemP
   return value !== null && typeof value === 'object' ? value : undefined
 }
 
+/**
+ * The phase of the ledger one REUSED checkout belongs to, or `null` when there is
+ * no readable record at that path.
+ *
+ * A null answer is deliberately NOT "ready": a missing ledger cannot be dirtied,
+ * and {@link markSetupFailed} would write nothing for it anyway.
+ */
+async function setupPhaseOf(cwd: string, runId: string, home: string | null): Promise<RunMeta['phase'] | null> {
+  const located = await locateRunRoot({ cwd, runId, home, workspace: cwd })
+  if (located === null) return null
+  try {
+    const meta = await new GuardStore(located.root).readMeta()
+    return meta === null ? null : meta.phase
+  } catch {
+    return null
+  }
+}
+
 /** One controller owns live handles and per-carrier critical sections. */
 export function createRedlineSessionControl(
   ctx: CarrierSessionControlContext,
@@ -663,7 +682,18 @@ export function createRedlineSessionControl(
           try {
             await ctx.workingDirectory.set(agent, reusable.path)
           } catch (error) {
-            return { ok: false, state: 'unknown', cause: `working-directory-failed:${failureCause(error)}` }
+            const message = failureCause(error)
+            if (guardRunId !== undefined) {
+              // A run that has NOT started working yet is a failed setup the human
+              // must be able to see. A `running`/`completed` one is NOT: rewriting
+              // its phase would dirty a live run over a directory move that failed
+              // on a retry, and the ledger would then lie about work already done.
+              const phase = await setupPhaseOf(reusable.path, guardRunId, home)
+              if (phase !== 'running' && phase !== 'completed') {
+                await markSetupFailedOf(reusable.path, guardRunId, 'worktree', message, home).catch(() => undefined)
+              }
+            }
+            return { ok: false, state: 'unknown', cause: `working-directory-failed:${message}` }
           }
         }
       }

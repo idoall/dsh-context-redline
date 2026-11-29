@@ -587,6 +587,37 @@ describe('goal-supervisor merge checked-out target (docs/23 §M4-3 branch A)', (
     assert.deepEqual(after.files, before.files, 'every byte of the target checkout must stay identical')
   })
 
+  // P2-1 · `merge --abort` 之后的「恢复干净」不能只看 `status` 的 stdout：
+  // 一条跑到这里已经 exit 128 的 `git status`（index.lock 占用、索引损坏）输出
+  // 恰好是空字符串，旧实现于是把**读不到**当成**干净**，报一句「已恢复」。
+  test('a merge failure with an unreadable git status is never reported as a clean restore', async () => {
+    const fixture = await checkedOutTargetFixture('abortstatusfail')
+    const canonicalWorktree = await realpath(fixture.worktree)
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+
+    let attempted = false
+    const failing: GitRunner = async (cwd, args) => {
+      if (cwd === canonicalWorktree && args[0] === 'merge' && args.includes('--no-ff')) {
+        attempted = true
+        return { code: 1, stdout: '', stderr: 'simulated hook rejection' }
+      }
+      if (attempted && cwd === canonicalWorktree && args[0] === 'status') {
+        return { code: 128, stdout: '', stderr: 'fatal: unable to read index' }
+      }
+      return await fixture.recording.runner(cwd, args)
+    }
+
+    const applied = await applyRunMerge({
+      ...previewInputOf(fixture), gitRun: failing, mergeToken: preview.mergeToken, confirm: 'merge',
+    })
+    assert.equal(attempted, true, 'the merge really ran')
+    assert.equal(applied.ok, false)
+    if (applied.ok) return
+    assert.equal(applied.reasonCode, 'conflict')
+    assert.match(applied.message, /could not be restored clean/)
+  })
+
   // M7 · 审计写入必须是「读最新快照再改」，不是拿合并前的旧快照整表覆盖：
   // 合并期间的并发写（例如驱动器记下的 goalBlocked）不能被这次审计抹掉。
   test('a concurrent ledger write during the merge is preserved by the audit', async () => {

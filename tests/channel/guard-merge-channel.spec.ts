@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -106,7 +106,7 @@ async function gitRepo(root: string): Promise<string> {
  * decides `guard.repo.worktreeServiceAvailable` and the preflight green/yellow
  * level, so each fixture can ask for the composition it means to test.
  */
-async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops> {
+async function boot(options: { readonly worktrees?: boolean, readonly home?: boolean } = {}): Promise<Ops> {
   const root = tempRoot('w09-')
   const home = join(root, 'home')
   mkdirSync(home, { recursive: true })
@@ -124,7 +124,11 @@ async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops
   ctx.provide('connection', {
     fetch: { register(route: CapturedRoute) { routes.push(route); return () => {} } },
   })
-  ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+  // `home: false` is a composition WITHOUT a harness home: the historical
+  // `docs/guard` layout inside the checkout is then the only ledger there is.
+  if (options.home !== false) {
+    ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+  }
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   const sourceSession = ctx.sessions.create(undefined, { meta: { cwd } })
@@ -418,12 +422,13 @@ describe('guard.preflight · worktree.service (docs/23 §M3-2)', () => {
     const unsafeBase = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: '--force' })), 'worktree.service')
     assert.equal(unsafeBase.level, 'red', JSON.stringify(unsafeBase))
 
-    // 4 · 本 run 自己的分支存在时**不是**红灯（H4b）：`guard.prepare` 已经为本次 run
-    //     建好了 `guard/<runId>`（plugin 模式尤其必然），旧断言「已存在 → 红」是在
-    //     惩罚人按正常顺序操作，等于自我阻塞。台账能定位到，就说明这条分支是自己的。
+    // 4 · 旧断言在这里问的是 fixture 里那个**已完工**的 run：它曾经被答成 green，
+    //     而那正是 P1-1 的缺陷 —— 发车前判 green，`worktrees.create` 却必然撞
+    //     `WORKTREE_ALREADY_EXISTS`（完工 run 的分支和检出都还在）。绿灯必须改成
+    //     红灯，并说清「刷新 runId」；正常可发车的同类正例见下面 ①/② 两条。
     const own = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'dev', runId: fixture.runId })), 'worktree.service')
-    assert.equal(own.level, 'green', JSON.stringify(own))
-    assert.ok(!own.detail.includes('已存在'), own.detail)
+    assert.equal(own.level, 'red', JSON.stringify(own))
+    assert.ok(own.detail.includes('已被别的运行占用'), own.detail)
 
     // 5 · service + home → green (the native pool).
     const green = checkOf(reportOf(await fixture.ops.call({ ...base, worktree: true, worktreeFrom: 'dev', runId: '20261129-fresh' })), 'worktree.service')
@@ -480,6 +485,123 @@ test('a same-named guard branch that belongs to no run is still red', async () =
   assert.ok(check.detail.includes(`guard/${orphanRunId}`), check.detail)
   assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
   assert.equal(check.fix, '重新生成 runId')
+})
+
+// ── 1b. 「这条分支是本 run 自己的」判据：归属 + 阶段 + 模式 ──────────────────
+//
+// P1-1 · 只问「同一 dshHome 里有没有同名台账」会同时犯三个错：跨仓误绿（仓 B
+// 的台账替仓 A 的孤儿分支背书）、待建 DSH run 误绿（分支已存在 ⟹ 建树必撞
+// WORKTREE_ALREADY_EXISTS）、无 dshHome 的 plugin 检出恒红（台账在检出里，
+// 按源仓永远查不到）。下面每条都钉一种真实场景。
+
+/** A real plugin checkout + ledger, exactly what `guard.prepare` leaves behind. */
+async function preparePluginRun(
+  ops: Ops,
+  label: string,
+  options: { readonly home?: boolean } = {},
+): Promise<{ readonly runId: string, readonly checkout: string }> {
+  const runId = `20261129-${label}`
+  await prepareGuardRun(ops.cwd, {
+    goal: '把分支占用判据修正',
+    acceptance: '所有任务 DONE',
+    discipline: '只改判据，不新建第二条台账',
+    tasks: 'T1 | 落盘 | 文件存在 | src/**',
+    worktree: true,
+    worktreeMode: 'plugin',
+    runId,
+    ...(options.home === false ? {} : { dshHome: ops.home }),
+  })
+  return { runId, checkout: join(ops.cwd, '.guard', 'worktrees', runId) }
+}
+
+async function worktreeCheckOf(ops: Ops, runId: string): Promise<PreflightCheck> {
+  return checkOf(reportOf(await ops.call({
+    op: 'guard.preflight',
+    cwd: ops.cwd,
+    tasks: [{ id: 'T1', scope: ['src'] }],
+    acceptance: '文件存在',
+    worktree: true,
+    worktreeFrom: 'dev',
+    runId,
+  })), 'worktree.service')
+}
+
+describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式）', () => {
+  test('① 有 dshHome 的 plugin 检出：本仓未发车的 run 不报占用', async () => {
+    const ops = await boot({ worktrees: true })
+    const { runId, checkout } = await preparePluginRun(ops, 'plugin-own')
+    assert.ok(existsSync(checkout), 'the plugin checkout really exists')
+
+    const check = await worktreeCheckOf(ops, runId)
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+  })
+
+  test('② 没有 dshHome 的 plugin 检出（台账在检出内 docs/guard）同样不报占用', async () => {
+    const ops = await boot({ home: false })
+    const { runId, checkout } = await preparePluginRun(ops, 'plugin-nohome', { home: false })
+    assert.ok(
+      existsSync(join(checkout, 'docs', 'guard', runId)),
+      'the compatibility layout keeps its ledger INSIDE the checkout',
+    )
+
+    const check = await worktreeCheckOf(ops, runId)
+    // No native service in this composition → yellow fallback, but never red.
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+  })
+
+  test('③ 待创建的 DSH run 遇到仓库里已有的同名孤儿分支仍是红灯', async () => {
+    const ops = await boot({ worktrees: true })
+    const runId = '20261129-dsh-pending-orphan'
+    await prepareGuardRun(ops.cwd, {
+      goal: '把分支占用判据修正',
+      acceptance: '所有任务 DONE',
+      discipline: '只改判据',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'dsh',
+      worktreeFrom: 'dev',
+      dshHome: ops.home,
+      runId,
+    })
+    // `worktreePending` means git has NO branch yet; this one is an orphan.
+    await git(ops.cwd, 'branch', `guard/${runId}`)
+
+    const check = await worktreeCheckOf(ops, runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes(`guard/${runId}`), check.detail)
+    assert.equal(check.fix, '重新生成 runId')
+  })
+
+  test('④ 已完工 run 的同名分支不再被答成可发车', async () => {
+    const fixture = await mergeFixture('finished-own-branch', { worktrees: true })
+    const check = await worktreeCheckOf(fixture.ops, fixture.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.equal(check.fix, '重新生成 runId')
+  })
+
+  test('⑤ 另一个仓库在同一 dshHome 的同名 run 不能为这个仓库的分支背书', async () => {
+    const ops = await boot({ worktrees: true })
+    const otherCwd = await gitRepo(tempRoot('w09-foreign-'))
+    const runId = '20261129-cross-repo'
+    await prepareGuardRun(otherCwd, {
+      goal: '另一个仓库的活动',
+      acceptance: '所有任务 DONE',
+      discipline: '不碰本仓',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'dsh',
+      worktreeFrom: 'dev',
+      dshHome: ops.home,
+      runId,
+    })
+    await git(ops.cwd, 'branch', `guard/${runId}`)
+
+    const check = await worktreeCheckOf(ops, runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
+  })
 })
 
 // ── 2. the confirmation gate ────────────────────────────────────────────────

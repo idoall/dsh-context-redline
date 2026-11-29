@@ -658,6 +658,52 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     assert.equal(rig.goalCount, 1, 'and no second goal')
   })
 
+  // P2-4 · Step 4b 的搬迁失败同样是一次「开工失败」：台账还停在可开工的阶段时必须
+  // 落 `setup-failed(worktree)`，否则这个 run 永远显示「准备中」而没人知道为什么。
+  test('W04-4e 复用搬迁失败时，未开工的台账落 setup-failed(worktree)', async () => {
+    // The checkout really exists (finalize ran) and the run never started working
+    // (the mount failed), which is the recoverable shape a crash between step 5
+    // and step 6 leaves behind: phase stays `setup-failed`, no goal, no turn.
+    const rig = await makeRig({
+      attachError: 'the supervisor could not mount',
+      workingDirectorySetError: 'the host refused the move',
+    })
+    const first = await rig.start(dshRequest(rig))
+    assert.equal(first.ok, false)
+    assert.equal(first.ok ? '' : first.cause, 'supervisor-attach-failed:the supervisor could not mount')
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['anchors'], 'the checkout exists, nothing is working yet')
+    assert.equal((await rig.meta())?.phase, 'setup-failed')
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    if (second.ok) assert.fail('a refused move must not report success')
+    assert.match(second.cause, /^working-directory-failed:/)
+
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['anchors', 'worktree'])
+    assert.equal(rig.failureCalls[1]?.runId, rig.ledger.runId)
+    const meta = await rig.meta()
+    assert.equal(meta?.phase, 'setup-failed', 'the human must be able to see that setup failed')
+    assert.equal(meta?.setup.failedStep, 'worktree')
+  })
+
+  // …but a run that already started working is NOT a setup failure: marking it
+  // would overwrite a live phase and make the card report a lie.
+  test('W04-4f 已开工（running）的 run 搬迁失败时不被改成 setup-failed', async () => {
+    const rig = await makeRig({ workingDirectorySetError: 'the host refused the move' })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    const metaPath = join(rig.ledger.root, 'run.json')
+    const before = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+    await writeFile(metaPath, JSON.stringify({ ...before, phase: 'running' }), 'utf8')
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    assert.deepEqual(rig.failureCalls, [], 'a running run must not be dirtied by a setup failure')
+    const after = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+    assert.equal(after.phase, 'running')
+    assert.equal(after.setup.failedStep, undefined)
+  })
+
   test('W04-5 无 dshWorktree：零行为变化（零 create、一次 set、setup 内 attach、preset 在末尾）', async () => {
     const rig = await makeRig()
     const result = await rig.start({

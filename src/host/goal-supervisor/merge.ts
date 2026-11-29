@@ -612,9 +612,17 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
       const merged = await exec(targetWorktreePath, ['merge', '--no-ff', '--no-edit', '-m', message, next.sourceHeadSha])
       if (merged.code !== 0) {
         const aborted = await exec(targetWorktreePath, ['merge', '--abort'])
-        const residue = (await exec(targetWorktreePath, ['status', '--porcelain'])).stdout.trim()
-        const head = (await exec(targetWorktreePath, ['rev-parse', 'HEAD'])).stdout.trim()
-        if (residue !== '' || head !== next.targetHeadSha) {
+        // "Restored clean" is a fact about the checkout, not about the text a
+        // command happened to print: an exit code says whether `status` and
+        // `rev-parse` even answered. A failing `git status` returns an EMPTY
+        // stdout, which used to read as "no residue" — the one case where the
+        // human must be told the checkout could not be proven clean.
+        const statusResult = await exec(targetWorktreePath, ['status', '--porcelain'])
+        const residue = statusResult.stdout.trim()
+        const headResult = await exec(targetWorktreePath, ['rev-parse', 'HEAD'])
+        const head = headResult.stdout.trim()
+        if (statusResult.code !== 0 || residue !== ''
+          || headResult.code !== 0 || head !== next.targetHeadSha) {
           return {
             ok: false,
             reasonCode: 'conflict',

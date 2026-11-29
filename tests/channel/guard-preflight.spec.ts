@@ -637,6 +637,9 @@ describe('guard.preflight · 只读发车前检查（M5）', () => {
       { evaluatorFallback: { provider: 'provider-a' } },
       { visual: 'yes' },
       { acceptance: 42 },
+      // P2-5 · `null` 是调用方**发出来的值**，不是「没发」：它与 `guardTierArgOf`
+      // 同一条纪律（显式给了就必须合法），绝不能被当成缺省静默忽略。
+      { guardTier: null },
     ]
     for (const extra of cases) {
       const reply = await ops.call({ op: 'guard.preflight', sessionId: ops.sessionId, ...extra })

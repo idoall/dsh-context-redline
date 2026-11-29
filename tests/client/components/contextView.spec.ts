@@ -1049,7 +1049,9 @@ describe('ContextView — supervisor card', () => {
     stubSupervisor(summaryOf({
       runId: 'l1:anchor01',
       guardTier: 'side-eval',
-      status: 'completed',
+      // P1-3 · 活的 L1 规则会话是「进行中」，不是「已完成 0/0」。宿主曾经写死
+      // `completed`，卡片于是顶着「已完成」而任务数是 0/0 —— 自相矛盾的读数。
+      status: 'active',
       worktreeBranch: 'guard/h5a-l1',
       tasks: [],
       done: 0,
@@ -1058,6 +1060,11 @@ describe('ContextView — supervisor card', () => {
     }), calls)
     const m = await mountRich('sv-supervisor-l1')
     await until(() => card(m.container) !== null, 'the L1 card appears instead of vanishing')
+    assert.ok(
+      text(card(m.container) as HTMLElement).includes(DICT_EN['supervisor.status.active']),
+      'an active L1 rule session reads as running, not as a finished 0/0 run',
+    )
+    assert.ok(!text(card(m.container) as HTMLElement).includes(DICT_EN['supervisor.status.completed']))
     const badge = m.container.querySelector<HTMLElement>('[data-redline-supervisor-branch]')
     assert.ok(badge !== null, 'the branch badge is what an L1 card is allowed to show')
     assert.ok(text(badge).includes(DICT_EN['supervisor.worktreeBranch'].replace('{branch}', 'guard/h5a-l1')))

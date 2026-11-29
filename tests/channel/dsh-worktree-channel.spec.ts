@@ -19,7 +19,8 @@
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -793,6 +794,30 @@ describe('W05 · carrierGuardOf 的三种合法归属（docs/23 §4.4.3，§4 �
     assert.equal(Object.hasOwn(frozen, 'dshWorktree'), false, 'a plugin run never grows a host checkout')
     assert.deepEqual(ops.workingDirectorySets.map(entry => entry.path), [checkout], 'the session really moved into the checkout')
   })
+
+  // 对抗用例：`<源仓>/.guard/worktrees/<runId>` 若是**符号链接**指向另一个仓库的
+  // 同名检出，历史 plugin 分支的 `isDirectoryPath` + `realpathOrSelf` 会让它通过
+  // 归属校验，随后 `carrier.start` 把会话 `workingDirectory.set` 切进异仓执行督导。
+  // 边界必须和 `anchorStart` 一样：解析后的候选必须逐字等于 `<worktrees 根>/<runId>`。
+  test('异仓 plugin 检出的符号链接不能冒充本仓 run', async () => {
+    const ops = await boot()
+    // `mkdtemp` answers the `/var` spelling while `realpath` answers `/private/var`:
+    // resolve it once so the recorded ledger owner and the symlink target agree.
+    const otherCwd = await realpath(await gitRepo())
+    const runId = 'run-w05-symlink-escape'
+    await preparedRun(ops, otherCwd, runId, { worktree: true, worktreeMode: 'plugin' })
+    const foreign = join(otherCwd, '.guard', 'worktrees', runId)
+    assert.ok(existsSync(foreign), 'the foreign checkout really exists')
+
+    mkdirSync(join(ops.cwd, '.guard', 'worktrees'), { recursive: true })
+    symlinkSync(foreign, join(ops.cwd, '.guard', 'worktrees', runId), 'dir')
+
+    const refused = failure(await ops.call(await planBody(ops, { guardTier: 'supervised', guardRunId: runId })))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.match(refused.message, /run-w05-symlink-escape is missing for this workspace/)
+    assert.equal(ops.creates.length, 0, 'a foreign checkout must never open a session')
+    assert.equal(ops.workingDirectorySets.length, 0, 'and the session is never moved into it')
+  })
 })
 
 describe('W05 · 确认 token 与冻结的迁移输入（docs/23 §4.4.3/§4.4.4）', () => {
@@ -824,6 +849,30 @@ describe('W05 · 确认 token 与冻结的迁移输入（docs/23 §4.4.3/§4.4.4
     }))
     assert.equal(refused.code, REDLINE_ERROR.draftsChanged)
     assert.equal(ops.creates.length, 0, '被拒的确认绝不创建会话')
+  })
+
+  // P2-2 · plugin 检出不进 `dshWorktree`，但它的 `worktreeCwd` 同样决定「会话在
+  // 哪棵树里跑」。不把它算进确认指纹，就等于让一个确认过的 token 去执行一棵人没
+  // 看过的检出（同一个 runId 在预览后被重新准备成 plugin worktree）。
+  test('预览之后把同一个 run 重新准备成 plugin 检出：旧 token 必须 draftsChanged', async () => {
+    const ops = await boot()
+    const runId = 'run-w05-wt-fingerprint'
+    await preparedRun(ops, ops.cwd, runId, {})
+    const planned = value(await ops.call(await planBody(ops, { guardTier: 'supervised', guardRunId: runId })))
+
+    await preparedRun(ops, ops.cwd, runId, { worktree: true, worktreeMode: 'plugin' })
+    assert.ok(existsSync(join(ops.cwd, '.guard', 'worktrees', runId)), 'the run really works in a plugin checkout now')
+
+    const refused = failure(await ops.call({
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: HUMAN_TASK,
+      guardTier: 'supervised',
+      guardRunId: runId,
+      confirmationToken: planned.draftRevision,
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.draftsChanged)
+    assert.equal(ops.creates.length, 0, 'a stale confirmation must not create a session')
   })
 
   test('L2 迁移开工同时传 projectCwd 与 dshWorktree，并把两者冻结进台账', async () => {

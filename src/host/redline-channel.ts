@@ -1377,15 +1377,6 @@ async function sameRealDirectory(left: string | undefined, right: string): Promi
   }
 }
 
-/** `realpath`, falling back to the given spelling when the path cannot be resolved. */
-async function realpathOrSelf(path: string): Promise<string> {
-  try {
-    return await realpath(path)
-  } catch {
-    return path
-  }
-}
-
 /**
  * True when `candidate` is `root` or lives inside it, both resolved.
  *
@@ -1520,18 +1511,43 @@ async function probeGuardRunRoot(
   // 归属，而 plugin 模式的 runCwd 就是检出），所以第 1 条「按源仓找台账」永远错过它，
   // 迁移弹窗会对一个真实的 run 答 `missing for this workspace`。判据同时要求台账里的
   // 工作树目录就是这棵检出：同名目录不算。
-  const pluginCheckout = join(sourceCwd, '.guard', 'worktrees', runId)
-  if (await isDirectoryPath(pluginCheckout)) {
-    for (const candidate of new Set([pluginCheckout, await realpathOrSelf(pluginCheckout)])) {
-      const located = await locateRunRoot({ cwd: candidate, runId, home, workspace: candidate })
-      if (located === null) continue
-      const probed = await materialize(located.root)
-      if (!probed.ok) return probed
-      if (probed.meta.worktreeMode === 'dsh') continue
-      const recorded = probed.state?.worktree.path ?? probed.meta.workspace
-      if (await sameRealDirectory(recorded, candidate)) return probed
+  //
+  // 边界与 `anchorStart` 逐字一致：`realpath` 后的候选必须正好是
+  // `<realpath(.guard/worktrees)>/<runId>`，且检出里真的有 `.git`。没有这两条，
+  // 一个指向**另一个仓库**同名检出的符号链接会让本仓的会话通过归属校验，随后
+  // `carrier.start`/`anchor.start` 把 `workingDirectory` 切进异仓执行督导与合并。
+  const worktreesRoot = join(sourceCwd, '.guard', 'worktrees')
+  const pluginCheckout = join(worktreesRoot, runId)
+  try {
+    const resolvedRoot = await realpath(worktreesRoot)
+    const resolvedCandidate = await realpath(pluginCheckout)
+    if (resolvedCandidate === join(resolvedRoot, runId)) {
+      await access(join(resolvedCandidate, '.git'))
+      // Both spellings of the same checkout are tried: macOS resolves `/var` to
+      // `/private/var`, and a plugin-data ledger records whichever one `cwd` used.
+      for (const owner of new Set([resolvedCandidate, pluginCheckout])) {
+        const located = await locateRunRoot({ cwd: owner, runId, home, workspace: owner })
+        if (located === null) continue
+        const probed = await materialize(located.root)
+        if (!probed.ok) return probed
+        // A DSH run has no checkout here, and a plugin run only owns the checkout
+        // its ledger records: a same-named directory (or a symlinked foreign one)
+        // is not this run, and neither is a ledger without a worktree at all.
+        const recorded = probed.state?.worktree.path ?? probed.meta.workspace
+        if (probed.meta.worktreeMode !== 'dsh'
+          && probed.state?.worktree.enabled === true
+          && typeof recorded === 'string' && recorded !== ''
+          && await sameRealDirectory(recorded, resolvedCandidate)) {
+          // The ledger's spelling is what every downstream reader compares `cwd`
+          // against (`locateRunOf`), and macOS resolves `/var` to `/private/var`,
+          // so handing back ONLY the canonical spelling would make the run
+          // "missing" for its own checkout. Both spellings were proven to be the
+          // same directory above, and that directory is inside this repository.
+          return { ...probed, path: recorded }
+        }
+      }
     }
-  }
+  } catch { /* not a checkout of this repository: keep probing the other shapes */ }
 
   // 3 · 会话日志记录的工作树，且与源会话同仓。
   for (const created of await readSessionCreatedWorktrees(ctx, sessionId)) {
@@ -1659,6 +1675,7 @@ function carrierTaskFingerprint(
   guardTier?: GuardTier,
   guardRunId?: string,
   dshWorktree?: { readonly name?: string; readonly from?: string },
+  worktreeCwd?: string,
 ): string {
   // The tier and the prepared run are part of what the human confirmed: flipping
   // either between the preview and the confirmation must require a fresh look,
@@ -1672,7 +1689,12 @@ function carrierTaskFingerprint(
   const wtSuffix = dshWorktree === undefined
     ? ''
     : `\u0000dsh-worktree\u0000${dshWorktree.name ?? ''}\u0000${dshWorktree.from ?? ''}`
-  const suffix = tierSuffix + runSuffix + wtSuffix
+  // A historical plugin checkout is frozen as the execution `cwd` too: it is the
+  // tree the session really works in, so re-preparing the same run into one must
+  // require a fresh confirmation. Absent contributes zero bytes, which keeps
+  // every legacy token byte-identical.
+  const cwdSuffix = worktreeCwd === undefined ? '' : `\u0000worktree-cwd\u0000${worktreeCwd}`
+  const suffix = tierSuffix + runSuffix + wtSuffix + cwdSuffix
   if (mode === 'runtime') return stableFingerprint(`${task}\u0000runtime\u0000${anchor}${suffix}`)
   return stableFingerprint((anchor === '' ? task : `${task}\u0000${anchor}`) + suffix)
 }
@@ -2026,7 +2048,7 @@ const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
         // between preview and confirmation must not reuse this token.
         taskFingerprint: carrierTaskFingerprint(
           typeof call.humanTask === 'string' ? call.humanTask.trim() : '', anchor, anchorMode,
-          guard.guard.tier, guard.guard.runId, guard.guard.dshWorktree,
+          guard.guard.tier, guard.guard.runId, guard.guard.dshWorktree, guard.guard.worktreeCwd,
         ),
         diagnosticRevision: wire.diagnosticRevision,
       }),
@@ -2066,6 +2088,7 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   // or checkout name makes the confirmed token stale (`docs/23` §4.4.3).
   if (carrierTaskFingerprint(
     humanTask.trim(), anchor, anchorMode, guard.guard.tier, guard.guard.runId, guard.guard.dshWorktree,
+    guard.guard.worktreeCwd,
   ) !== expectedTask) {
     return fail(REDLINE_ERROR.draftsChanged)
   }
@@ -3190,9 +3213,10 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
   if (call.runId !== undefined && typeof call.runId !== 'string') {
     return { ok: false, message: 'runId must be a string' }
   }
-  // 档位与其它参数同一条纪律：显式给了就必须合法，绝不当成"没给"。
+  // 档位与其它参数同一条纪律：显式给了就必须合法，绝不当成"没给"。`null` 是
+  // 调用方发出来的值，与 `guardTierArgOf` 一样按非法值拒绝，不静默忽略。
   let guardTier: GuardTier | undefined
-  if (call.guardTier !== undefined && call.guardTier !== null) {
+  if (call.guardTier !== undefined) {
     const parsedTier = parseGuardTier(call.guardTier)
     if (!parsedTier.ok) return { ok: false, message: parsedTier.message }
     guardTier = parsedTier.tier
@@ -3513,6 +3537,75 @@ async function baseRefExists(cwd: string, ref: string): Promise<boolean> {
 }
 
 /**
+ * True when ONE ledger is the pending run that would own `guard/<runId>`.
+ *
+ * Three facts must hold together, and each one alone was a real false reading:
+ * the run must not be mounted/finished (its branch already belongs to a checkout
+ * that `control.start` cannot create again), a pending DSH run must still have
+ * no branch (otherwise `worktrees.create` answers `WORKTREE_ALREADY_EXISTS`), and
+ * a plugin run must still have the checkout its branch was made in.
+ */
+async function ledgerOwnsPendingBranch(ledgerRoot: string, cwd: string, runId: string): Promise<boolean> {
+  const read = await metaAt(ledgerRoot)
+  if (!read.ok || read.meta === null) return false
+  const meta = read.meta
+  // Phase: only a run that has NOT been dispatched can be the run this dialog is
+  // about to start. A mounted or completed one would be refused by
+  // `control.start` anyway, so a green light would lie about the dispatch.
+  if (meta.sessionId !== undefined) return false
+  if (meta.phase !== 'ready' && meta.phase !== 'setup-failed') return false
+  if (meta.worktreeMode === 'dsh') {
+    // A pending DSH run has no branch in git at all: a same-named branch is
+    // somebody else's, and `worktrees.create` would collide on it.
+    return meta.worktreePending !== true
+  }
+  // A plugin run's branch belongs to its checkout, so that checkout has to still
+  // exist AND be this repository's own `<cwd>/.guard/worktrees/<runId>`.
+  let state: GuardState | null = null
+  try { state = await new GuardStore(ledgerRoot).readState() } catch { state = null }
+  if (state?.worktree.enabled !== true) return false
+  const checkout = state.worktree.path
+  if (checkout === undefined) return false
+  return await sameRealDirectory(checkout, join(cwd, '.guard', 'worktrees', runId))
+    && await isDirectoryPath(checkout)
+}
+
+/**
+ * True when `guard/<runId>` is the branch of the PENDING run this dialog is about.
+ *
+ * The ledger must really belong to `cwd`: plugin data is one directory shared by
+ * every project, so a run of another repository with the same id is not evidence
+ * for this one (passing `workspace` is what makes that check exist at all).
+ */
+async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Promise<boolean> {
+  const home = dshHomeOf(ctx)
+  // ① The project-side layouts: plugin data, `.guard/runs` and `docs/guard` of
+  // this repository. `workspace` is REQUIRED — without it `ownedBy` accepts any
+  // run of the shared plugin-data directory.
+  const projectSide = await locateRunRoot({ cwd, runId, home, workspace: cwd })
+  if (projectSide !== null && await ledgerOwnsPendingBranch(projectSide.root, cwd, runId)) return true
+  // ② A ledger that lives INSIDE this repository's own checkout (a plugin run
+  // works in `<cwd>/.guard/worktrees/<runId>`, so its ledger may sit there).
+  // The boundary is the same one `anchorStart` enforces: the resolved candidate
+  // must be exactly `<resolved worktrees root>/<runId>`, with a real `.git`.
+  const worktreesRoot = join(cwd, '.guard', 'worktrees')
+  const checkout = join(worktreesRoot, runId)
+  try {
+    const resolvedRoot = await realpath(worktreesRoot)
+    const resolvedCheckout = await realpath(checkout)
+    if (resolvedCheckout !== join(resolvedRoot, runId)) return false
+    await access(join(resolvedCheckout, '.git'))
+    for (const owner of new Set([resolvedCheckout, checkout])) {
+      const located = await locateRunRoot({ cwd: owner, runId, home, workspace: owner })
+      if (located !== null && await ledgerOwnsPendingBranch(located.root, cwd, runId)) return true
+    }
+  } catch {
+    // No checkout of that id in this repository: nothing to prove.
+  }
+  return false
+}
+
+/**
  * The seventh preflight check: what the isolated-worktree option would do.
  *
  * The order is the contract (`docs/23` §M3-2) and is not negotiable: a red light
@@ -3555,10 +3648,11 @@ async function preflightWorktreeCheck(
       // A branch that belongs to THIS run is not a collision: `guard.prepare`
       // already created `guard/<runId>` (a plugin-mode run ALWAYS has it), so
       // reporting "already exists" red would block the human for doing exactly
-      // what the dialog asked. The ledger is what tells the two apart: the same
-      // id located under this workspace means the branch is this run's own.
-      const ownRun = await locateRunRoot({ cwd, runId: request.runId, home: dshHomeOf(ctx) })
-      if (ownRun === null) {
+      // what the dialog asked. Ownership alone is NOT enough (P1-1): the ledger
+      // must name THIS workspace, the run must still be pending, and its mode
+      // must not promise a checkout `control.start` cannot create.
+      const ownRun = await ownPendingBranchOf(ctx, cwd, request.runId)
+      if (!ownRun) {
         return {
           id,
           level: 'red',
@@ -3830,9 +3924,15 @@ const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   // as "my run disappeared" even though the ledger was intact. Read the
   // remembered mount instead and mark the card read-only.
   const remembered = await recallSupervisorRun(supervisorIndexDirOf(ctx), sessionId)
-  if (remembered === null) return fail(REDLINE_ERROR.notLive)
-  const summary = await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx))
-  if (summary === null) return fail(REDLINE_ERROR.notLive)
+  const summary = remembered === null ? null : await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx))
+  if (summary === null) {
+    // No readable L2 mount — but a plugin-minted L1 rule session keeps its card
+    // in plugin data and owns no `runs/` entry, so a process restart (or a tab
+    // closed before re-attach) must not erase a card that is still on disk. The
+    // card is read-only, and it says so.
+    const l1 = await l1SummaryOf(ctx, sessionId, { agentLive: false })
+    return l1 === null ? fail(REDLINE_ERROR.notLive) : redlineOk(l1)
+  }
   return redlineOk({ ...summary, agentLive: false })
 }
 
@@ -3852,6 +3952,7 @@ const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
 async function l1SummaryOf(
   ctx: Context,
   sessionId: string,
+  options: { readonly agentLive?: boolean } = {},
 ): Promise<SupervisorStatusSummary | null> {
   // Only a session THIS plugin minted can own an anchor card, so an ordinary
   // conversation pays for no lookup at all.
@@ -3865,10 +3966,17 @@ async function l1SummaryOf(
     return null
   }
   if (card === null) return null
+  // An L1 rule card names the checkout it runs in; once that directory is gone,
+  // the card must SAY so instead of offering merge/rollback on a vanished tree.
+  const worktreeMissing = card.worktreeBranch !== undefined && !(await isDirectoryPath(card.cwd))
   return {
     runId: `l1:${sessionId.slice(-8)}`,
     phase: 'ready',
-    status: 'completed',
+    // A live rule session is running, not "completed 0/0": every L2 field below
+    // is a neutral default and the card renders the tasks the summary names —
+    // none. `mergeSectionOf` still keeps the merge area away by tier AND by the
+    // `l1:` id, so the status change opens no L2 action.
+    status: 'active',
     goal: card.goal,
     parallel: 1,
     enforcement: 'warn-only',
@@ -3880,6 +3988,8 @@ async function l1SummaryOf(
     trajectory: [],
     guardTier: 'side-eval',
     ...(card.worktreeBranch === undefined ? {} : { worktreeBranch: card.worktreeBranch }),
+    ...(worktreeMissing ? { worktreeMissing: true } : {}),
+    ...(options.agentLive === undefined ? {} : { agentLive: options.agentLive }),
   }
 }
 
