@@ -286,3 +286,48 @@
   .redline-guard-preflight-note { flex: 1 1 100%; }
 }
 
+
+/* ── v4.1 · 工作树选项（L1/L2 共用）与完工「合并确认」（`docs/23` §4.6）──────────
+   颜色一律取宿主别名令牌（深浅色自适应）；所有选择器都只命中我们自己的
+   `redline-` 类（`scripts/css-closure.mjs` 的门禁 ①）。 */
+
+/* 工作树开关 + 基础分支：与档位行同一块，两个对话框共用同一个控件。 */
+.redline-worktree-options { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 9px; border-top: 1px dashed var(--dsw-alias-border-l1); }
+.redline-worktree-base { align-items: center; gap: 8px 12px; }
+.redline-worktree-base .redline-guard-select { flex: 0 0 auto; max-width: 220px; }
+
+/* 完工合并区：在「隔离分支」提示下面，自带边框，不抢状态卡的头。 */
+.redline-merge-section { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; padding: 11px 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 9px; background: var(--dsw-alias-bg-layer-1); }
+.redline-merge-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+.redline-merge-title { font-size: 12px; font-weight: 650; line-height: 1.4; color: var(--dsw-alias-label-primary); }
+.redline-merge-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.redline-merge-target { flex: 0 0 auto; }
+.redline-merge-note { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+.redline-merge-applied { display: inline-flex; align-self: flex-start; padding: 4px 9px; font-size: 11px; font-weight: 650; line-height: 1.4; color: var(--dsw-alias-label-primary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-interactive-bg-hover-solid); }
+.redline-merge-error { font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover-solid); border: 1px solid var(--dsw-alias-border-l2); border-left-width: 3px; border-radius: 6px; padding: 6px 8px; overflow-wrap: anywhere; }
+.redline-merge-missing { margin-top: 4px; }
+
+/* 二次确认对话框：复用仓库既有的 modal 骨架与确认按钮，只补内容排版。 */
+.redline-merge-dialog { width: min(620px, calc(100vw - 48px)); }
+.redline-merge-line { font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-merge-status { display: inline-flex; flex-wrap: wrap; align-items: center; align-self: flex-start; gap: 4px; padding: 3px 9px; font-size: 11px; font-weight: 650; line-height: 1.45; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover-solid); }
+.redline-merge-status-ok { border-color: var(--dsw-alias-state-success-primary, var(--dsw-alias-label-secondary)); }
+.redline-merge-status-warn { border-color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-border-l4)); }
+.redline-merge-status-bad { border-color: var(--dsw-alias-state-error-primary, var(--dsw-alias-border-l4)); }
+.redline-merge-status-muted { opacity: 0.78; font-weight: 600; }
+.redline-merge-reason { font-weight: 500; color: var(--dsw-alias-label-tertiary); }
+.redline-merge-files { display: flex; flex-direction: column; gap: 3px; font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }
+.redline-merge-files-title { font-weight: 650; color: var(--dsw-alias-label-primary); }
+.redline-merge-files ul { margin: 0; padding-left: 18px; }
+.redline-merge-files li { overflow-wrap: anywhere; }
+.redline-merge-command-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.redline-merge-command-label { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.redline-merge-command { flex: 1 1 220px; min-width: 0; padding: 4px 8px; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; line-height: 1.6; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; overflow-wrap: anywhere; }
+.redline-merge-copy-fallback-text { width: 100%; box-sizing: border-box; min-height: 54px; padding: 6px 8px; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; }
+.redline-merge-declare { font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); padding: 6px 8px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 6px; }
+@media (max-width: 420px) {
+  .redline-worktree-base { align-items: flex-start; flex-direction: column; }
+  .redline-worktree-base .redline-guard-select { width: 100%; max-width: none; }
+  .redline-merge-actions { flex-direction: column; align-items: stretch; }
+  .redline-merge-command { flex: 1 1 100%; }
+}

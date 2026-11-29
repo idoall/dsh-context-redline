@@ -86,6 +86,21 @@ What each tier adds:
 
 **What is automated vs. pending.** Everything above is covered by the repository tests and scripts listed under Development. None of it has been restarted in production `dsh web`, and no human has accepted the new picker, pre-flight panel, or blocked-reason card on screen. Treat the release as: local automation finished, production acceptance outstanding.
 
+## DSH worktrees and human-confirmed merge (v4.1, unreleased)
+
+On this branch the supervised-run worktree option grows up into native DeepSeek Harness worktrees, and a completed run can be merged into a local branch by a human, once. None of it is published, pushed, tagged, installed or restarted in production `dsh web`; the frozen contract is [docs/23](docs/23-dsh-worktree-and-merge-spec.md) and the execution record is [docs/24](docs/24-dsh-worktree-and-merge-execution.md).
+
+- **Native checkout.** When the host exposes a `worktrees` service and a harness home exists, the rule-bearing (L1) session, the supervised (L2) run and a migrated L2 all create their checkout through the host's `worktrees.create`, inside the repository's host pool (`<repo>/.agents/worktrees/` by default). You pick the base branch (`worktreeFrom`, default the current `HEAD`) before launching. The plugin creates **no** `.guard/worktrees` and **never** edits `.git/info/exclude`. A new anchored conversation can enable it at L1 or L2; the migration dialog offers it only for **L2**, because that path creates a checkout exclusively from an L2 ledger — an L1 migration has no run to check out.
+- **Graceful degradation.** Without that service — or when the ledger is not in the plugin-data layout — the built-in `.guard/worktrees/<runId>` checkout stays available in compatibility mode, without archive cleanup. The plugin has **zero hard dependency** on the experimental worktree package: it does not import it and does not list it in `inject`.
+- **Creation order.** Session first (preset only) → `permissionPresets.set` → one idempotent `worktrees.create` → the ledger switches to `created.path` and **recomputes `baselineDirty` inside that clean checkout** → `attachSupervisor(created.path)` → first message → goal armed. A failed creation lands in `setup-failed(step:'worktree')` with **no first message and no armed goal**, and a retry reuses the existing checkout instead of creating a second one.
+- **Merge is a human decision.** The “Task complete · Merge confirmation” block on the status card appears only when every L2 task is `DONE` and the run is `completed`, and it offers only targets that really exist locally (`dev` / `main` / `master` / the default branch). A read-only preview always runs first: a zero-write conflict check (`git merge-tree --write-tree`), dirty-tree checks on source and target, and a frozen `mergeToken`. Nothing moves until you click **Confirm local merge**.
+- **Zero-pollution merge.** Unfinished, unconfirmed, expired token, dirty tree or conflict means **zero writes**. A checked-out target gets `merge --no-ff`, and any error triggers `merge --abort` plus byte-for-byte restoration; an unchecked-out target gets `merge-tree` + `commit-tree` + a CAS `update-ref`, so the plugin **never runs `git checkout` on your branches**.
+- **Never.** `push`, `tag`, `publish`, `reset`, `clean`, `branch -D`, `worktree remove`, deleting the source branch: the merge module asserts those subcommand call counts stay at 0 for its whole lifetime.
+- **Already merged.** If the target already contains the source head, the preview reports “Already contains every commit of this branch” (`already-merged`, grey) and nothing can be clicked; after a successful merge the same `(target, sourceHeadSha)` pair is not offered again, and the dialog can also just copy the command if you prefer to run it by hand.
+- **Cold start.** After a DSH restart an L1/L2 session re-attaches by its effective working directory. If the checkout was removed or reclaimed externally, the card says “The worktree directory was removed externally or reclaimed on archive — merging/rolling back is unavailable.” and stays read-only — it **never silently falls back to running in the source repository**.
+
+Click-by-click flow, the four pre-flight colours and merge troubleshooting are in the [user guide](docs/12-user-guide.md).
+
 ## Install
 
 Requires DeepSeek Harness `0.2.3-alpha.2` or a newer supported `0.2.x`, plus Node.js `24.22.3+` (or `26.13.1+` on the 26.x line). Older DSH installations should stay on plugin `0.8.4` until upgrading DSH.
@@ -125,7 +140,7 @@ Uninstalling does not automatically delete local drafts and operation ledgers un
 5. If you are not sure what to fill, run the `context-redline-handoff` skill first; it recommends migration or a fresh anchored conversation and outputs the matching fields. The snapshot is frozen before creation and re-declared after compaction.
 6. In the migration flow, enter the task; optionally add a short anchor (keywords or hard constraints) and choose **first message** or **runtime rule**, then finish the exact final message.
 7. Choose a model; keep effort at **Use model default** unless needed. In an anchored conversation, optionally enable **Supervised run**: paste the four-column task table and probe commands; checking it moves the session execution model into the options panel, right before its executor fallback (unchecked, it stays in the runtime section below), where you can optionally pick an independent evaluator model, executor/evaluator fallback models, enable visual evidence with a multimodal witness, and decide whether to enable strict mode or an isolated worktree (`<workspace>/.guard/worktrees/<runId>` on branch `guard/<runId>`, locally git-ignored so it never enters a commit, and deliberately **not** registered as a DSH workspace — the session stays grouped under the current workspace while only its working directory moves to the checkout). When the workspace is a git repository the dialog pre-selects that isolated worktree (you can turn it off; turning it off on `main`/`master` warns that supervised commits will land there). The migration flow uses the same tier picker: choosing L1 or L2 there requires goal, acceptance criteria and discipline, and those become the per-request runtime rule instead of prose inside the first message.
-8. Confirm. For L1/L2 the dialog first runs the read-only pre-flight; yellow or red lights stop the default launch until you fix them or explicitly override.
+8. Confirm. For L1/L2 the dialog first runs the read-only pre-flight; yellow or red lights stop the default launch until you fix them or explicitly override. From v4.1 the isolated-worktree option prefers the host's native pool, and `.guard/worktrees/<runId>` is only the compatibility fallback — see [DSH worktrees and human-confirmed merge](#dsh-worktrees-and-human-confirmed-merge-v41-unreleased).
 9. Open the new session from the left sidebar.
 10. In the migration flow, the bound result returns automatically after completion.
 
@@ -157,6 +172,14 @@ Context checkup boundaries:
 - The confirmed final message remains the only delivery authority.
 - 8192 codepoints is a plain-text hint (not tokens, not a usefulness verdict); D01 80% / 95% is a capacity reminder only; unknown is not 0.
 - No health score and no billing-savings claim; entries are reported as facts, never as a quality verdict.
+
+### v4.1 worktree and merge limits
+
+1. No controlled-ledger CLI (`dsh-context-redline guard claim/notes`); it belongs to a later iteration.
+2. No `workspace-ignored` storage-mode UI switch; internal support with `plugin-data` as the default stays as it is.
+3. No automatic `git push`, no PR creation, no deleting the source branch or the worktree; archiving and removal are done by DSH or by you, and this plugin never deletes a branch for you.
+4. No cross-repository merge and no arbitrary branch name; the target is strictly this repository's local `dev` / `main` / `master` / `defaultBranch`.
+5. No change to the DSH host or to `@deepseek-ai/dsh-experimental-worktree`, no change under `~/.dsh/profiles/**`, and no restart of the production `dsh web`.
 
 ## Where this sits in an orchestration stack
 
@@ -192,7 +215,7 @@ Pushing a `v*` tag runs the version and bilingual-release-note gate, tests, pack
 
 **Implemented**: the read-only **Context Diagnostics V1** card, placed between the context browser and the carrier card. Its per-item decisions stay plugin-local, and an unaccepted suggestion never changes delivery.
 
-The v4.0 guard upgrade on this branch is implemented and covered by automated tests, but is not released; see [What's new in v4.0](#whats-new-in-v40-unreleased).
+The v4.0 guard upgrade on this branch is implemented and covered by automated tests, but is not released; see [What's new in v4.0](#whats-new-in-v40-unreleased). The v4.1 DSH-worktree and human-confirmed merge work is on the same footing; see [DSH worktrees and human-confirmed merge](#dsh-worktrees-and-human-confirmed-merge-v41-unreleased).
 
 **Not implemented** (out of scope): AI reconstruction, semantic deduplication, history search, automatic trimming, and any model-facing tool for diagnostics.
 
@@ -203,6 +226,8 @@ The v4.0 guard upgrade on this branch is implemented and covered by automated te
 - [Goal supervisor design (v3.1, historical)](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
 - [Autonomous long-run guard upgrade spec (v4.0)](https://github.com/idoall/dsh-context-redline/blob/main/docs/21-autonomous-guard-upgrade-spec.md)
 - [v4.0 execution checklist and handoff](https://github.com/idoall/dsh-context-redline/blob/main/docs/22-autonomous-guard-upgrade-execution.md)
+- [DSH worktree and merge spec (v4.1)](docs/23-dsh-worktree-and-merge-spec.md)
+- [v4.1 execution checklist and handoff](docs/24-dsh-worktree-and-merge-execution.md)
 - [Problem register: cross-version defects and regression guards](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [Context Diagnostics V1 contract](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
 - [Context Diagnostics V1 execution and handoff](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)

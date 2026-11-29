@@ -20,6 +20,8 @@ const required = [
   'docs/19-context-diagnostics-v1.md', 'docs/20-context-diagnostics-execution.md',
   // v4.0 autonomous long-run guard: frozen spec + TDD execution handoff.
   'docs/21-autonomous-guard-upgrade-spec.md', 'docs/22-autonomous-guard-upgrade-execution.md',
+  // v4.1 DSH worktree integration + human-confirmed merge: frozen spec + TDD execution handoff.
+  'docs/23-dsh-worktree-and-merge-spec.md', 'docs/24-dsh-worktree-and-merge-execution.md',
 ]
 const removedHistory = [
   'docs/00-scope.md', 'docs/01-platform-facts.md', 'docs/02-architecture.md', 'docs/03-ui-spec.md',
@@ -53,6 +55,15 @@ for (const heading of ['Features', 'Images and attachments', 'Install', 'License
 }
 for (const heading of ['能做什么', '图片和附件', '安装', '许可']) {
   if (!readmeZh.includes(`## ${heading}`)) problems.push(`README.zh.md 缺少章节：${heading}`)
+}
+// The two READMEs document one product: same section count, one section per
+// section. Without this, a Chinese section can be added or dropped alone and
+// every heading check above still passes.
+const sectionsOf = (text) => [...text.matchAll(/^## /gm)].length
+const enSections = sectionsOf(readme)
+const zhSections = sectionsOf(readmeZh)
+if (enSections !== zhSections) {
+  problems.push(`README.md 与 README.zh.md 章节数不一致：${enSections} !== ${zhSections}`)
 }
 
 const all = documents.map(path => `${path}\n${readFileSync(join(ROOT, path), 'utf8')}`).join('\n')

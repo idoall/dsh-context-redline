@@ -86,6 +86,21 @@
 
 **哪些是自动化、哪些还没做。** 上面这些都由「开发」一节列出的仓库测试与脚本覆盖。它们没有在生产 `dsh web` 里重启加载过，也没有人在屏幕上验收新的档位选择器、发车体检面板与「为什么停了」卡片。请按这个口径理解：**本地自动化已完成，生产人工验收仍未完成**。
 
+## DSH 工作树与完工人工确认合并（v4.1，未发布）
+
+这个分支上，督导运行的「独立 worktree」选项长大成 DSH 原生工作树，完工之后还可以由人在本地合并一次。这些能力**没有发布、没有 push、没有打 tag、没有装到任何环境，也没有重启生产 `dsh web`**；冻结合同见 [docs/23](docs/23-dsh-worktree-and-merge-spec.md)，逐卡执行记录见 [docs/24](docs/24-dsh-worktree-and-merge-execution.md)。
+
+- **原生检出。** 当宿主提供 `worktrees` 服务且存在 harness home 时，带规则会话（L1）、督导运行（L2）与迁移到 L2 的会话都通过宿主 `worktrees.create` 在本仓的宿主工作树池（默认 `<repo>/.agents/worktrees/`）里创建检出；发车前可以选择基础分支（`worktreeFrom`，默认当前 `HEAD`）。插件**零新建 `.guard/worktrees`**、**零修改 `.git/info/exclude`**。新建带规则对话在 L1 或 L2 都能开这个选项；迁移弹窗只有 **L2（督导）** 给——迁移链路只按 L2 台账建检出，迁移到 L1 没有台账可检。
+- **优雅降级。** 宿主没有这个服务时（或台账不是 plugin-data 布局），仍然回落到插件内建的 `.guard/worktrees/<runId>`（兼容模式，没有归档自动回收）。插件对实验包**零硬依赖**：不 import、也不进 `inject`。
+- **创建顺序。** 先建会话（只挂 preset）→ `permissionPresets.set` → 一次幂等 `worktrees.create` → 台账切到 `created.path` 并**在这个干净检出内重算 `baselineDirty`** → `attachSupervisor(created.path)` → 发首条消息 → 激活 goal。创建失败落 `setup-failed(step:'worktree')`，**不发首条消息、不激活 goal**；重试复用已有检出，绝不二次创建。
+- **合不合并由人定。** 只有 L2 全部任务 `DONE` 且运行 `completed` 时，状态卡才出现「任务已完成 · 合并确认」区，且目标只列本仓真实存在的本地 `dev` / `main` / `master` / 默认分支。点目标分支先跑一次只读预览：`git merge-tree --write-tree` 零落盘冲突预检、源/目标脏树检查、冻结 `mergeToken`；你在弹窗里点「确认本地合并」之前，什么都还没动。
+- **合并零污染。** 未完成 / 未确认 / 令牌过期 / 脏树 / 冲突，全部**零写入**。目标已检出 → `merge --no-ff`，出现异常立即 `merge --abort` 并逐字节还原；目标未检出 → `merge-tree` + `commit-tree` + CAS `update-ref`，所以插件**绝不 `git checkout` 切换你的分支**。
+- **绝不。** `push`、打 `tag`、`publish`、`reset`、`clean`、`branch -D`、`worktree remove`、删除源分支：合并模块在整个生命周期内断言这些子命令的调用次数恒为 0。
+- **已合并过。** 目标分支已包含源分支头提交时，预览显示「已包含该分支的全部提交」（`already-merged`，灰），没有可点的按钮；成功合并过一次之后，同一 `(target, sourceHeadSha)` 组合不再出现，弹窗也支持「仅复制合并命令」，你要手工跑同样的合并也可以。
+- **冷启与缺失。** DSH 重启后 L1/L2 会按有效工作目录自动恢复；如果检出被外部删除或归档回收，状态卡会显示「工作树目录已被外部移除或归档清理，不可继续合并/回滚。」并保持只读，**绝不静默回落到源仓库执行**。
+
+逐次点击怎么办、发车体检「工作树」那一行的四色含义、合并失败怎么处理，见[用户指南](docs/12-user-guide.md)。
+
 ## 安装
 
 需要 DeepSeek Harness `0.2.3-alpha.2` 或更新且受支持的 `0.2.x`，以及 Node.js `24.22.3+`（26.x 系列为 `26.13.1+`）。旧版 DSH 请先使用插件 `0.8.4`，升级 DSH 后再更新插件。
@@ -125,7 +140,7 @@ dsh plugin --profile web remove dsh-context-redline
 5. 不确定填什么时，先执行 `context-redline-handoff` 技能；它会推荐迁移还是新建带规则对话，强制拆出任务清单并为每个任务派子会话，判断是否需要做有头 UAT，并给出对应字段。锚定会话的标题直接用目标，不再加“新对话”前缀。
 6. 迁移流程里填写任务；可选填写一小段锚点（关键词或硬约束）并选择「放在首条消息」或「每轮运行时规则」，再在「最终发送全文」中完成最后修改。
 7. 选择模型；推理等级可保持「使用模型默认值」。在锚定会话中可选开启 **督导运行**：粘贴四列任务表与探针命令；勾选后「对话执行模型」会移进选项区并排在「执行回退模型」之前（未勾选时仍在下方运行配置里），再按需另选独立评估模型、执行/评估回退模型，决定是否启用视觉取证（勾了要选多模态 witness）、严格模式或独立 worktree（在当前工作区的 `.guard/worktrees/<runId>` 建隔离检出、分支 `guard/<runId>`，该目录本地忽略不入提交，且**不注册新的 DSH 工作区**——新会话仍归当前工作区，只有运行目录切到隔离检出）。**检测到 git 仓库时会默认勾选独立 worktree**（可取消）；在默认分支上取消会给出「提交会落在 `main`」的警告。迁移流程用的是同一个档位选择器：在这里选 L1/L2 同样要填目标、验收标准与执行纪律，并且它们会注册成每轮运行时规则，而不是塞进第一句话里。
-8. 确认创建。L1/L2 会先跑一次只读发车体检；黄灯或红灯默认挡住发车，直到你按建议修好或明确选择放行。
+8. 确认创建。L1/L2 会先跑一次只读发车体检；黄灯或红灯默认挡住发车，直到你按建议修好或明确选择放行。v4.1 起，独立 worktree 选项优先用宿主原生工作树池，`.guard/worktrees/<runId>` 只作为兼容回落——见 [DSH 工作树与完工人工确认合并](#dsh-工作树与完工人工确认合并v41未发布)。
 9. 在左侧打开新会话。
 10. 迁移流程里，新会话结束后结果会自动回到来源会话。
 
@@ -157,6 +172,14 @@ dsh plugin --profile web remove dsh-context-redline
 - 最终确认的全文仍是唯一投递权威。
 - 8192 是纯文本码点提示（不是 token，也不是"没用"的判决）；D01 的 80% / 95% 只是容量提醒；未知不是 0。
 - 没有健康评分，也不对账单节省作任何承诺；条目按事实报告，不作品质判决。
+
+### v4.1 工作树与合并的限制
+
+1. **不做受控台账 CLI 脚本（`dsh-context-redline guard claim/notes`）**：属后续独立迭代，严禁顺手混入本次 PR。
+2. **不暴露 `workspace-ignored` 存储模式 UI 开关**：继续保持内部支持与默认 `plugin-data`。
+3. **不做自动 `git push` / 自动创建 PR / 自动删除源分支或 worktree**：删除/回收工作树由 DSH 归档回收或用户自行操作，本插件永不代删分支。
+4. **不做跨仓库或任意自定义分支名合并**：合并目标严格限定本仓本地 `dev` / `main` / `master` / `defaultBranch`。
+5. **不修改 DSH 宿主或 `@deepseek-ai/dsh-experimental-worktree` 源码**，不改 `~/.dsh/profiles/**`，不重启生产 `dsh web`。
 
 ## 在编排体系里的位置
 
@@ -192,7 +215,7 @@ pnpm pack --dry-run
 
 **已实现**：只读的「上下文体检 V1」卡，位于上下文浏览器与承载会话卡之间。逐条决定只保存在插件本地，未接受的建议不改变投递。
 
-这个分支上的 v4.0 护栏升级已实现并有自动化测试覆盖，但尚未发布；见 [v4.0 有什么新东西](#v40-有什么新东西未发布)。
+这个分支上的 v4.0 护栏升级已实现并有自动化测试覆盖，但尚未发布；见 [v4.0 有什么新东西](#v40-有什么新东西未发布)。v4.1 的 DSH 工作树与完工人工确认合并同样是「已实现、未发布」；见 [DSH 工作树与完工人工确认合并](#dsh-工作树与完工人工确认合并v41未发布)。
 
 **尚未实现**（范围外）：AI 重建、语义去重、历史检索、自动裁剪，以及任何面向模型的体检工具。
 
@@ -203,6 +226,8 @@ pnpm pack --dry-run
 - [督导运行设计（v3.1 历史稿）](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
 - [自主长线护航升级规范（v4.0）](https://github.com/idoall/dsh-context-redline/blob/main/docs/21-autonomous-guard-upgrade-spec.md)
 - [v4.0 实施清单与交接](https://github.com/idoall/dsh-context-redline/blob/main/docs/22-autonomous-guard-upgrade-execution.md)
+- [DSH 工作树与合并规范（v4.1）](docs/23-dsh-worktree-and-merge-spec.md)
+- [v4.1 实施清单与交接](docs/24-dsh-worktree-and-merge-execution.md)
 - [问题档案：跨版本缺陷与防回归](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [上下文体检 V1 合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
 - [上下文体检 V1 执行清单与交接](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)

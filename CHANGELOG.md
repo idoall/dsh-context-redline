@@ -1,8 +1,8 @@
 # 更新日志 / Changelog
 
-## [未发布 / Unreleased] — v4.0 自主长线护航升级
+## [未发布 / Unreleased] — v4.0 自主长线护航升级 + v4.1 DSH 工作树与合并确认
 
-> 状态：**未提交、未 push、未打 tag、未发布、未安装**。`package.json` 版本仍是 `0.10.0`。本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/22-autonomous-guard-upgrade-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
+> 状态：**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
 
 ### 新增 / Added
 
@@ -40,6 +40,34 @@
 - 60s 单次评估硬墙（及「60s×2」式白等），由双计时器取代。
 - head/tail 两份重复的 ≤2KB 锚点注入。
 - 新督导运行默认把台账写进 `<workspace>/docs/guard/<runId>/` 的旧布局（历史台账仍兼容）。
+
+### v4.1 · 新增 / Added（DSH 工作树与完工人工确认合并）
+
+- **DSH 原生工作树**：宿主提供 `worktrees` 服务且存在 harness home 时，L1 规则会话、L2 督导运行与迁移到 L2 的会话都通过宿主 `worktrees.create` 在本仓的宿主工作树池（默认 `<repo>/.agents/worktrees/`）里建检出。插件**零新建 `.guard/worktrees`**、**零修改 `.git/info/exclude`**；对实验包零硬依赖（不 import、不进 `inject`）。
+- **基础分支选择**：确认框新增「基础分支（`worktreeFrom`）」，选项来自 `guard.repo.localBranches`，默认当前 `HEAD`，L0 纯净新会话不显示。
+- **完工人工确认合并**：仅当 L2 全部任务 `DONE` 且运行 `completed` 时，状态卡出现「合并确认」区；目标只列本仓真实存在的本地 `dev` / `main` / `master` / 默认分支。必先跑只读预览（`git merge-tree --write-tree` 零落盘冲突预检 + 源/目标脏树检查 + 冻结 `mergeToken`），再由人在弹窗里点「确认本地合并」。
+- **零污染合并两条路径**：目标已检出 → `merge --no-ff`，异常立即 `merge --abort` 并逐字节还原；目标未检出 → `merge-tree` + `commit-tree` + CAS `update-ref`，**绝不 `git checkout`**。全生命周期的 `push` / `tag` / `publish` / `reset` / `clean` / `branch -D` / `worktree remove` 调用次数恒为 0。
+- **发车前工作树检查**：`guard.preflight` 新增第 7 项 `worktree.service`——绿 = DSH 原生工作树池；黄 = 回落插件 `.guard/worktrees`（无归档自动回收）；红 = 基础分支不存在/不合法，或 `guard/<runId>` 分支已被占用；灰 = 未勾选，跳过。
+- **双语 UI 与文档**：工作树选项、基础分支下拉、预检「工作树」行、合并确认弹窗与成功徽标的中英文案同步；中英文 README、用户指南与设计说明成对补齐；`docs/23`、`docs/24` 纳入 `scripts/check-docs.mjs` 的当前文档清单（17 → 19 份）。
+
+### v4.1 · 变更 / Changed
+
+- L1、L2 与迁移到 L2 的链路都支持工作树（迁移到 L1 不提供该开关：迁移链路只按 L2 台账建检出）；`control.start` 固定为 7 步时序：建会话（只挂 preset）→ `permissionPresets.set` → 幂等 `worktrees.create` → 台账切到 `created.path` 并在该干净检出内重算 `baselineDirty` → `attachSupervisor(created.path)` → `followup` → `armSupervisorGoal`。建树失败落 `setup-failed(step:'worktree')`，不发首条消息、不激活 goal；重试复用已有检出，绝不二次创建。
+- 宿主没有工作树服务时回落历史 `.guard/worktrees/<runId>`（兼容模式，无归档自动回收）。
+- `guard.repo` 新增只读字段 `worktreeServiceAvailable`、`localBranches`、`mergeTargets`；`SupervisorSummary` 新增 `worktreeMode`、`worktreeMissing`、`merged`、`mergeTargets`。
+- 台账新增 `worktree.created` 与 `run.merged` 事件；缺 `worktree.mode` 的老台账按 `'plugin'` 解释，键集合逐字节不变。
+
+### v4.1 · 修复 / Fixed
+
+- **DEV-27（R2）** 源仓库脏文件污染新建工作树的 `baselineDirty`：dsh 模式改为建树后在 `created.path` 内重算 run 级与每任务基线。
+- **DEV-28（R1）** `attachSupervisor` 早于 `worktrees.create`，Turn 1 落在源仓库：改为目录确定后再挂督导，`workingDirectory.set` 全程 0 次。
+- **DEV-29（R6）** 迁移弹窗把合法工作树 run 判成 `supervisor run is missing for this workspace`：`carrierGuardOf` / `anchor.start` 扩为三种合法归属。
+- **DEV-30（R7）** 合并冲突会在目标检出留下冲突标记与 `MERGE_HEAD`：异常路径 `merge --abort` + 逐字节还原，未检出目标改走 `merge-tree` / `commit-tree` / CAS。
+
+### v4.1 · 未发布声明 / Not shipped
+
+- 本次只做到本地开发分支 `feat/dsh-worktree-merge`：**未提交合并到主干、未 push、未打 tag、未 publish、未安装到任何 profile、未重启生产 `dsh web`**。
+- `package.json` 版本仍是 `0.10.0`。生产人工视觉/真机验收（工作树选项、基础分支下拉、预检「工作树」行、合并确认弹窗与成功徽标）**待用户执行**；本文不声称该项通过。
 
 ## [0.10.0] — 2026-11-25
 

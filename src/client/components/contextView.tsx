@@ -21,17 +21,19 @@ import { makeContextBrowser } from './browser'
 import { makeDiagnosticsCard } from './diagnostics'
 import { useRedlineDrafts } from '../redlineDrafts'
 import {
-  planChild, readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor, startChild, switchSupervisor,
-  preflight as runPreflight,
+  applyMerge, planChild, previewMerge, readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor,
+  startChild, switchSupervisor, preflight as runPreflight,
 } from '../redlineChannel'
 import type {
-  CarrierAnchorMode, ChildPlan, ChildStarted, GuardPreflightInput, RedlineResult,
-  SupervisorBlockCategory, SupervisorStatusSummary, SupervisorTrajectoryEntry,
+  CarrierAnchorMode, ChildPlan, ChildStarted, GuardPreflightInput, MergeAppliedSnapshot, MergePreviewSnapshot,
+  MergeReasonCode, RedlineResult, SupervisorBlockCategory, SupervisorStatusSummary, SupervisorTrajectoryEntry,
 } from '../redlineChannel'
+import { mergeAppliedFor, mergePreviewFor } from '../redlineChannel'
 import type { GuardTier } from '../../shared/redline-guard-tier'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
 import { useChildSessions } from '../childSessions'
 import { makeChildCard } from './childCard'
+import { useEscapeClose } from './escapeClose'
 import { makeEventList } from './events'
 import { makeUpgradeGate } from './upgradeGate'
 import { makeRequestDetail } from './requestDetail'
@@ -151,6 +153,404 @@ export function SupervisorBlockRow(props: SupervisorBlockRowProps): ReactElement
     }, t('supervisor.block.action.' + actionId))
     : h('span', { className: 'redline-guard-block-readonly', 'data-redline-supervisor-block-readonly': '1' },
       actionId === undefined ? t('supervisor.block.noAction') : t('supervisor.block.unknownAction')))
+}
+
+/**
+ * W11 · 完工合并确认（`docs/23` §4.6-2）。
+ *
+ * 只读预览 + 需显式二次确认的本地合并入口。卡片只把**摘要里真实存在**的字段
+ * 交给它，组件自己不会按状态猜一个可合并的结论。
+ */
+const MERGE_SHORT_SHA = 7
+
+/** 短 SHA：人眼核对的唯一长度（完整 SHA 留在宿主的审计里）。 */
+function mergeShortShaOf(sha: string): string {
+  return sha.length > MERGE_SHORT_SHA ? sha.slice(0, MERGE_SHORT_SHA) : sha
+}
+
+type MergeTone = 'ok' | 'warn' | 'bad' | 'muted'
+
+interface MergeStatusView {
+  readonly key: string
+  readonly tone: MergeTone
+}
+
+/**
+ * 每个 `reasonCode` 一句固定话 + 一个色标：绿 = 可以合并、红 = 冲突、
+ * 黄 = 脏树、灰 = 已包含/不可合并（`docs/23` §4.6-2 第 2 条）。
+ */
+const MERGE_STATUS_OF: Record<MergeReasonCode, MergeStatusView> = {
+  ready: { key: 'merge.status.ready', tone: 'ok' },
+  conflict: { key: 'merge.status.conflict', tone: 'bad' },
+  'source-dirty': { key: 'merge.status.sourceDirty', tone: 'warn' },
+  'target-dirty': { key: 'merge.status.targetDirty', tone: 'warn' },
+  'already-merged': { key: 'merge.status.alreadyMerged', tone: 'muted' },
+  'invalid-target': { key: 'merge.status.invalidTarget', tone: 'muted' },
+  'not-completed': { key: 'merge.status.notCompleted', tone: 'muted' },
+  'no-worktree': { key: 'merge.status.noWorktree', tone: 'bad' },
+  'token-mismatch': { key: 'merge.status.tokenMismatch', tone: 'warn' },
+}
+
+function mergeStatusOf(code: MergeReasonCode): MergeStatusView {
+  return MERGE_STATUS_OF[code]
+}
+
+/**
+ * 这张卡片此刻能不能给合并入口。
+ *
+ * L1（`side-eval`）只有规则状态与工作树分支徽标：合并是 L2 完工后的人工动作
+ * （`docs/23` §4.6-2 第 7 条）。工作树目录被移除时一律不给入口 —— 合并/回滚
+ * 会作用在一个已经不存在的目录上。
+ */
+export function mergeSectionOf(summary: WorktreeMergeSummary): boolean {
+  if (summary.status !== 'completed') return false
+  if (summary.worktreeMissing === true) return false
+  if (summary.worktreeBranch === undefined) return false
+  if (summary.guardTier === 'side-eval' || summary.guardTier === 'none') return false
+  return summary.worktreeMode === 'dsh' || summary.worktreeMode === 'plugin'
+}
+
+/**
+ * 写剪贴板；平台没有剪贴板（或拒绝）时 `done(false)`，调用方降级成可选中的文本块。
+ * 这里刻意不依赖 `navigator.clipboard` 一定存在：jsdom、无权限的页面都走降级。
+ */
+function writeClipboard(text: string, done: (ok: boolean) => void): void {
+  const clip = typeof navigator === 'undefined'
+    ? undefined
+    : (navigator as { readonly clipboard?: { writeText?: (value: string) => Promise<void> } }).clipboard
+  const write = clip?.writeText
+  if (write === undefined) { done(false); return }
+  try {
+    void Promise.resolve(write.call(clip, text)).then(() => { done(true) }).catch(() => { done(false) })
+  } catch {
+    done(false)
+  }
+}
+
+export type WorktreeMergeSummary = Pick<
+  SupervisorStatusSummary,
+  'runId' | 'status' | 'guardTier' | 'worktreeBranch' | 'worktreeMode' | 'worktreeMissing' | 'merged' | 'mergeTargets'
+>
+
+export interface WorktreeMergeAreaProps {
+  readonly sessionId: string
+  readonly summary: WorktreeMergeSummary
+  readonly t: ViewKit['t']
+  readonly previewMerge: (
+    sessionId: string,
+    input: { readonly runId: string; readonly targetBranch: string },
+  ) => Promise<RedlineResult<MergePreviewSnapshot>>
+  readonly applyMerge: (
+    sessionId: string,
+    input: { readonly runId: string; readonly targetBranch: string; readonly mergeToken: string },
+  ) => Promise<RedlineResult<MergeAppliedSnapshot>>
+  readonly onRefresh?: () => void
+}
+
+export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement | null {
+  const { t, sessionId, summary } = props
+  const targets = summary.mergeTargets ?? []
+  const [openBranch, setOpenBranch] = useState<string | null>(null)
+  const [snapshot, setSnapshot] = useState<MergePreviewSnapshot | null>(null)
+  const [previewing, setPreviewing] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [sectionError, setSectionError] = useState<string | null>(null)
+  const [sectionNote, setSectionNote] = useState<string | null>(null)
+  const [applyError, setApplyError] = useState<string | null>(null)
+  const [applied, setApplied] = useState<MergeAppliedSnapshot | null>(null)
+  const [copied, setCopied] = useState<{ readonly command: string; readonly ok: boolean } | null>(null)
+
+  // 迟到的回答只有一个判据：`mergePreviewFor` / `mergeAppliedFor`。会话 id 变了就丢掉，
+  // 绝不让上一个会话的预览长到新会话的卡片上（`docs/23` §4.6-2 第 6 条）。
+  const preview = mergePreviewFor(sessionId, snapshot)
+  const shownApplied = mergeAppliedFor(sessionId, applied)
+  const dialogOpen = openBranch !== null && preview !== null
+
+  const closeDialog = useCallback((): void => {
+    setOpenBranch(null)
+    setSnapshot(null)
+    setApplyError(null)
+    setBusy(false)
+    // 取消 = 什么都不发生：连上一轮复制的临时文本也不留在界面上。
+    setCopied(null)
+  }, [])
+  useEscapeClose(dialogOpen, closeDialog)
+
+  if (!mergeSectionOf(summary)) return null
+
+  const mergedBadge = summary.merged !== undefined
+    ? { branch: summary.merged.to, sha: summary.merged.mergeSha }
+    : shownApplied === null
+      ? null
+      : { branch: shownApplied.targetBranch, sha: shownApplied.mergeSha }
+
+  const copyCommand = (command: string): void => {
+    const text = command.trim()
+    if (text === '') return
+    writeClipboard(text, (ok) => {
+      setCopied({ command: text, ok })
+      if (!ok) setSectionNote(t('merge.copyFallback'))
+    })
+  }
+
+  /**
+   * 「仅复制合并命令」：仍然先要一份只读预览（命令只对当前 SHA 有意义），
+   * 然后只写剪贴板 —— 这条路径**永不**调用 apply，也不打开确认框。
+   */
+  const copyOnly = (): void => {
+    const first = targets.length === 0 ? undefined : targets[0]
+    if (first === undefined || previewing || busy) return
+    setSectionError(null)
+    setSectionNote(null)
+    setPreviewing(true)
+    void props.previewMerge(sessionId, { runId: summary.runId, targetBranch: first.branch }).then((answer) => {
+      setPreviewing(false)
+      if (!answer.ok) {
+        setSectionError(t('merge.previewFailed', { reason: answer.message.trim() === '' ? answer.code : answer.message }))
+        return
+      }
+      const value = mergePreviewFor(sessionId, answer.value)
+      if (value === null) { setSectionError(t('merge.stale')); return }
+      if (value.commandPreview.trim() === '') {
+        // 没有命令 = 前置条件没满足：说明原因，绝不拿一份空命令冒充可合并。
+        setSectionNote(t(mergeStatusOf(value.reasonCode).key))
+        return
+      }
+      copyCommand(value.commandPreview)
+    })
+  }
+
+  const openTarget = (branch: string): void => {
+    if (previewing || busy) return
+    setSectionError(null)
+    setSectionNote(null)
+    setApplyError(null)
+    setSnapshot(null)
+    setOpenBranch(branch)
+    setPreviewing(true)
+    void props.previewMerge(sessionId, { runId: summary.runId, targetBranch: branch }).then((answer) => {
+      setPreviewing(false)
+      if (!answer.ok) {
+        setOpenBranch(null)
+        setSectionError(t('merge.previewFailed', { reason: answer.message.trim() === '' ? answer.code : answer.message }))
+        return
+      }
+      if (mergePreviewFor(sessionId, answer.value) === null) {
+        // 回答属于另一个会话：丢弃，并让「丢弃」这件事可观测。
+        setOpenBranch(null)
+        setSectionError(t('merge.stale'))
+        return
+      }
+      setSnapshot(answer.value)
+    })
+  }
+
+  /** 唯一的写入入口：只由「确认本地合并」按钮调用一次。 */
+  const confirmMerge = (): void => {
+    const value = preview
+    if (value === null || busy || !value.canMerge) return
+    setBusy(true)
+    setApplyError(null)
+    void props.applyMerge(sessionId, {
+      runId: summary.runId,
+      targetBranch: value.targetBranch,
+      mergeToken: value.mergeToken,
+    }).then((answer) => {
+      setBusy(false)
+      if (!answer.ok) {
+        // 宿主拼好的冲突/脏文件细节是唯一能修的东西：原样显示，弹窗保持打开。
+        setApplyError(answer.message.trim() === '' ? answer.code : answer.message)
+        return
+      }
+      if (mergeAppliedFor(sessionId, answer.value) === null) {
+        setApplyError(t('merge.stale'))
+        return
+      }
+      setApplied(answer.value)
+      setOpenBranch(null)
+      setSnapshot(null)
+      setApplyError(null)
+      // 状态只来自宿主的刷新，本地不伪造 `merged`（`docs/23` §4.6-2 第 3 条）。
+      props.onRefresh?.()
+    })
+  }
+
+  const status = preview === null ? null : mergeStatusOf(preview.reasonCode)
+  const section = h('div', {
+    className: 'redline-merge-section',
+    'data-testid': 'merge-section',
+    'data-redline-merge-section': '1',
+  },
+  h('div', { className: 'redline-merge-head' },
+    h('span', { className: 'redline-merge-title' }, t('merge.title'))),
+  mergedBadge === null
+    ? h('div', { className: 'redline-merge-actions' },
+      targets.map(target => h('button', {
+        key: target.branch,
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-ok redline-merge-target',
+        'data-testid': 'merge-target-' + target.branch,
+        'data-redline-merge-target': target.branch,
+        disabled: previewing || busy,
+        onClick: () => { openTarget(target.branch) },
+      }, t('merge.target', { branch: target.branch }))),
+      h('button', {
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-cancel',
+        'data-testid': 'merge-copy-command-only',
+        'data-redline-merge-copy-only': '1',
+        disabled: targets.length === 0 || previewing || busy,
+        onClick: copyOnly,
+      }, t('merge.copyOnly')))
+    : h('div', {
+      className: 'redline-merge-applied',
+      'data-testid': 'merge-applied-badge',
+      'data-redline-merge-applied': mergedBadge.sha,
+    }, t('merge.applied', { branch: mergedBadge.branch, sha: mergeShortShaOf(mergedBadge.sha) })),
+  targets.length > 0 || mergedBadge !== null
+    ? null
+    : h('div', { className: 'redline-merge-note', 'data-testid': 'merge-no-targets' }, t('merge.noTargets')),
+  previewing
+    ? h('div', { className: 'redline-merge-note', 'data-testid': 'merge-previewing' }, t('merge.previewing'))
+    : null,
+  sectionError === null
+    ? null
+    : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'merge-section-error' }, sectionError),
+  sectionNote === null
+    ? null
+    : h('div', { className: 'redline-merge-note', 'data-testid': 'merge-section-note' }, sectionNote),
+  copied !== null && copied.ok
+    ? h('div', { className: 'redline-merge-note', 'data-testid': 'merge-copied' }, t('merge.copied'))
+    : null,
+  // 剪贴板不可用时的降级：命令本身仍然可选可复制（「仅复制命令」这条路径不开弹窗）。
+  copied !== null && !copied.ok && copied.command !== '' && openBranch === null
+    ? h('textarea', {
+      className: 'redline-merge-copy-fallback-text',
+      readOnly: true,
+      rows: 3,
+      'data-testid': 'merge-command-selectable',
+      'aria-label': t('merge.command'),
+      value: copied.command,
+    })
+    : null)
+
+  // 对话框只从「有预览、且预览属于当前会话」派生：迟到回答连弹窗都开不出来。
+  if (openBranch === null || preview === null) return section
+  const tone = status === null ? 'muted' : status.tone
+  return h('div', { className: 'redline-merge-section' },
+    section,
+    h('div', {
+      className: 'redline-modal-backdrop',
+      onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
+        if (event.target === event.currentTarget && !busy) closeDialog()
+      },
+    }, h('div', {
+      className: 'redline-modal-card redline-merge-dialog',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': t('merge.dialogTitle'),
+      'data-testid': 'merge-confirm-dialog',
+    },
+    h('div', { className: 'redline-modal-head' },
+      h('h2', { className: 'redline-modal-title' }, t('merge.dialogTitle')),
+      h('button', {
+        type: 'button', className: 'redline-modal-close', 'data-testid': 'merge-close', disabled: busy,
+        onClick: closeDialog,
+      }, '×')),
+    h('div', { className: 'redline-confirm-body' },
+      h('div', { className: 'redline-merge-line', 'data-testid': 'merge-source' },
+        t('merge.source', {
+          branch: preview.sourceBranch,
+          sha: mergeShortShaOf(preview.sourceHeadSha),
+          ahead: preview.aheadCount,
+        })),
+      h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-line' },
+        t('merge.targetLine', {
+          branch: preview.targetBranch,
+          sha: mergeShortShaOf(preview.targetHeadSha),
+        })),
+      h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-checkout' },
+        preview.targetWorktreePath === undefined
+          ? t('merge.targetNoCheckout')
+          : t('merge.targetWorktree', { path: preview.targetWorktreePath })),
+      h('div', {
+        className: 'redline-merge-status redline-merge-status-' + tone,
+        'data-testid': 'merge-status',
+        'data-merge-reason': preview.reasonCode,
+        'data-merge-tone': tone,
+      },
+      t(status === null ? 'merge.status.invalidTarget' : status.key),
+      preview.reason === undefined
+        ? null
+        : h('span', { className: 'redline-merge-reason', 'data-testid': 'merge-reason' },
+          ' · ' + t('merge.reasonDetail', { reason: preview.reason }))),
+      h('div', { className: 'redline-merge-files', 'data-testid': 'merge-conflict-files' },
+        h('div', { className: 'redline-merge-files-title' }, t('merge.conflictFiles')),
+        h('ul', null, preview.conflictFiles.map(file => h('li', { key: file, 'data-redline-merge-conflict': file }, file)))),
+      h('div', { className: 'redline-merge-files', 'data-testid': 'merge-dirty-files' },
+        h('div', { className: 'redline-merge-files-title' }, t('merge.dirtyFiles')),
+        h('ul', null, preview.dirtyFiles.map(file => h('li', { key: file, 'data-redline-merge-dirty': file }, file)))),
+      h('div', { className: 'redline-merge-command-row' },
+        h('span', { className: 'redline-merge-command-label' }, t('merge.command')),
+        h('code', { className: 'redline-merge-command', 'data-testid': 'merge-command' },
+          preview.commandPreview.trim() === '' ? t('merge.commandEmpty') : preview.commandPreview),
+        h('button', {
+          type: 'button',
+          className: 'redline-confirm-btn redline-confirm-btn-cancel',
+          'data-testid': 'merge-copy-command',
+          disabled: preview.commandPreview.trim() === '',
+          onClick: () => { copyCommand(preview.commandPreview) },
+        }, t(copied !== null && copied.ok ? 'merge.copied' : 'merge.copy'))),
+      copied !== null && !copied.ok && copied.command !== ''
+        ? h('textarea', {
+          className: 'redline-merge-copy-fallback-text',
+          readOnly: true,
+          rows: 3,
+          'data-testid': 'merge-dialog-command-selectable',
+          'aria-label': t('merge.command'),
+          value: copied.command,
+        })
+        : null,
+      h('div', { className: 'redline-merge-declare', 'data-testid': 'merge-declaration' }, t('merge.declaration')),
+      applyError === null
+        ? null
+        : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'merge-apply-error' },
+          t('merge.failed', { reason: applyError }))),
+    h('div', { className: 'redline-modal-foot' },
+      h('button', {
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-cancel',
+        'data-testid': 'merge-cancel',
+        disabled: busy,
+        onClick: closeDialog,
+      }, t('merge.cancel')),
+      h('button', {
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-ok',
+        'data-testid': 'merge-confirm',
+        'data-redline-merge-confirm': '1',
+        // 唯一判据是 `canMerge`：`mergeToken`/`commandPreview` 为空只是“拒绝时没东西可冻结”，
+        // 反过来也绝不能因为字段非空就以为可以合并。
+        disabled: busy || !preview.canMerge,
+        onClick: confirmMerge,
+      }, t('merge.confirm'))))))
+}
+
+/**
+ * 「工作树已被移除」的只读提示（`docs/23` §4.6-2）：卡片顶部一条醒目告警，
+ * 不是脚注 —— 这块区域缺席正是合并/回滚按钮消失的原因。
+ */
+export function WorktreeMissingNotice(props: {
+  readonly summary: Pick<WorktreeMergeSummary, 'worktreeMissing'>
+  readonly t: ViewKit['t']
+}): ReactElement | null {
+  if (props.summary.worktreeMissing !== true) return null
+  return h('div', {
+    className: 'redline-guard-alert redline-guard-alert-warn redline-merge-missing',
+    role: 'alert',
+    'data-testid': 'worktree-missing',
+    'data-redline-supervisor-worktree-missing': '1',
+  }, props.t('merge.missing'))
 }
 
 export function makeContextView(
@@ -505,6 +905,19 @@ export function makeContextView(
       lastProgress.current = value === null ? null : { status: value.status, done: value.done }
     }
 
+    /**
+     * 合并成功后的状态刷新：只重新读一次宿主摘要，**绝不**在本地伪造 `merged`
+     * （`docs/23` §4.6-2 第 3 条）。迟到的回答按既有轮询代次丢弃。
+     */
+    const refreshSupervisorNow = (): void => {
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      const generation = supervisorPollGen.current
+      void readSupervisor(sessionId).then((answer) => {
+        if (supervisorPollGen.current !== generation) return
+        if (answer.ok) setSupervisor(answer.value)
+      })
+    }
+
     // Rollback is destructive (it reverts commits and restores the reopened
     // task's scope to the checkpoint): arm on the first click, execute on the
     // second, so a stray click never rewrites history.
@@ -660,6 +1073,9 @@ export function makeContextView(
           h('span', { className: chip }, t(`supervisor.status.${effectiveStatus}`)),
           h('span', { className: 'redline-guard-progress' }, `${supervisor.done}/${supervisor.total}`)),
         h('div', { className: 'redline-guard-run', title: supervisor.runId }, t('supervisor.run', { runId: supervisor.runId })),
+        // 工作树被外部移除 / 归档回收：醒目只读提示，且合并区与回滚按钮都消失
+        // （`docs/23` §4.6-2 第 5 条）——对不存在的目录做合并/回滚只会更糟。
+        h(WorktreeMissingNotice, { summary: supervisor, t }),
         // 档位：旧台账没有记录就如实说"未分级"，绝不替它猜一个 L0/L2。
         h('div', {
           className: 'redline-guard-eval',
@@ -719,6 +1135,16 @@ export function makeContextView(
           ? null
           : h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-branch': '1' },
             t('supervisor.worktreeBranch', { branch: supervisor.worktreeBranch })),
+        // 完工「合并确认」区：只在 `docs/23` §4.6-2 的准入条件下渲染（组件内部再判一次）。
+        // 两个通道函数是本卡唯一能触达本地合并的入口；`applyMerge` 只在人点过确认后才被调用。
+        h(WorktreeMergeArea, {
+          sessionId: typeof sessionId === 'string' ? sessionId : '',
+          summary: supervisor,
+          t,
+          previewMerge,
+          applyMerge,
+          onRefresh: refreshSupervisorNow,
+        }),
         supervisor.evaluatorModel === undefined
           ? null
           : h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-evaluator': '1' },
@@ -774,7 +1200,9 @@ export function makeContextView(
             null),
         // Rollback is not a recovery: it is offered whenever this run has any
         // recorded state, and stays usable when a run is read from disk.
-        supervisor.tasks.some(task => task.status !== 'TODO')
+        // A checkout that no longer exists cannot be rolled back either
+        // (`docs/23` §4.6-2 第 5 条): hide the destructive action with the merge area.
+        supervisor.tasks.some(task => task.status !== 'TODO') && supervisor.worktreeMissing !== true
           ? h('div', { className: 'redline-guard-actions' },
             h('button', {
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-danger', 'data-redline-supervisor-rollback': '1',
@@ -955,11 +1383,14 @@ export function makeContextView(
       anchorMode?: CarrierAnchorMode,
       guardTier?: GuardTier,
       guardRunId?: string,
+      worktree?: { readonly worktree?: boolean; readonly worktreeFrom?: string },
     ): Promise<RedlineResult<ChildPlan>> => {
       if (typeof sessionId !== 'string' || sessionId === '') {
         return { ok: false, code: 'redline/not-live', message: 'no session' }
       }
-      return await planChild(sessionId, humanTask, anchor, anchorMode, guardTier, guardRunId)
+      // 工作树意图（`docs/23` §4.4.3）：迁移新建 L2 的检出由台账决定，这份参数只是
+      // 让人在确认前就能看见的那一份意图；缺省即旧形状。
+      return await planChild(sessionId, humanTask, anchor, anchorMode, guardTier, guardRunId, worktree)
     }, [sessionId])
     const startChildWithTier = useCallback(async (
       humanTask: string,
@@ -970,6 +1401,7 @@ export function makeContextView(
       anchorMode?: CarrierAnchorMode,
       guardTier?: GuardTier,
       guardRunId?: string,
+      worktree?: { readonly worktree?: boolean; readonly worktreeFrom?: string },
     ): Promise<RedlineResult<ChildStarted>> => {
       if (guardTier === undefined || guardTier === 'none') {
         return await children.start(humanTask, confirmationToken, finalText, config, anchor, anchorMode)
@@ -979,6 +1411,7 @@ export function makeContextView(
       }
       return await startChild(
         sessionId, humanTask, confirmationToken, finalText, config, anchor, anchorMode, guardTier, guardRunId,
+        worktree,
       )
     }, [children.start, sessionId])
     const childPreflight = useCallback(async (input: GuardPreflightInput) => {

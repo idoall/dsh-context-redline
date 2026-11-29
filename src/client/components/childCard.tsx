@@ -31,6 +31,18 @@ import { planCountsOf, planDecisionSnapshotOf } from '../redlineChannel'
 import type { AnchorInput, AnchorPlan, AnchorStarted, CarrierAnchorMode, CarrierModelOption, ChildPlan, ChildStarted, GuardPreflightInput, GuardPrepareInput, GuardPrepared, PreflightReport, RedlineResult, RepoFacts } from '../redlineChannel'
 import { GUARD_TIERS, type GuardTier } from '../../shared/redline-guard-tier'
 
+/**
+ * 工作树意图（`docs/23` §4.6-1）：只带人真的选了的东西。
+ *
+ * `worktreeFrom` 缺省 = 宿主用自己的默认（当前分支）。宿主把 `worktreeFrom` 当作
+ * 「必须真实存在的本地分支/提交」来校验，所以**只有显式选了别的分支才发送**，
+ * 绝不把「当前分支」当成一个名字发过去。
+ */
+export interface ChildWorktreeIntent {
+  readonly worktree?: boolean
+  readonly worktreeFrom?: string
+}
+
 export interface ChildCardProps {
   /** The parent session the panel is showing. */
   readonly sessionId?: string
@@ -62,6 +74,7 @@ export interface ChildCardProps {
     anchorMode?: CarrierAnchorMode,
     guardTier?: GuardTier,
     guardRunId?: string,
+    worktree?: ChildWorktreeIntent,
   ) => Promise<RedlineResult<ChildPlan>>
   /** `child.start` — the ONLY session write the panel can perform. */
   readonly start: (
@@ -73,6 +86,7 @@ export interface ChildCardProps {
     anchorMode?: CarrierAnchorMode,
     guardTier?: GuardTier,
     guardRunId?: string,
+    worktree?: ChildWorktreeIntent,
   ) => Promise<RedlineResult<ChildStarted>>
   /** Read-only preview of one anchored conversation. */
   readonly planAnchor: (input: AnchorInput) => Promise<RedlineResult<AnchorPlan>>
@@ -455,6 +469,9 @@ export function PreflightPanel(props: PreflightPanelProps): ReactElement | null 
       return h('li', {
         key: check.id,
         className: 'redline-guard-preflight-check redline-guard-preflight-' + check.level,
+        // Stable hook for one named row (`worktree.service` is #7 in `docs/23` §4.6-1);
+        // `.` is not valid in a test id, so the id becomes `preflight-worktree-service`.
+        'data-testid': 'preflight-' + check.id.split('.').join('-'),
         'data-redline-preflight-check': check.id,
         'data-level': check.level,
       },
@@ -499,6 +516,108 @@ export function PreflightPanel(props: PreflightPanelProps): ReactElement | null 
 }
 
 /**
+ * 基础分支下拉的候选（`docs/23` §4.6-1）：**只**来自宿主的 `localBranches`。
+ * 宿主没给清单时返回空数组 —— 界面绝不发明一个仓库里不存在的分支名。
+ */
+export function worktreeBaseOptionsOf(repo: RepoFacts | null): readonly string[] {
+  return repo?.localBranches ?? []
+}
+
+/**
+ * 默认基础分支：当前分支（当它确实在候选里），否则第一项，否则 `''`
+ * （`''` = 唯一那个「当前分支」占位项）。
+ */
+export function defaultWorktreeBaseOf(repo: RepoFacts | null): string {
+  const options = worktreeBaseOptionsOf(repo)
+  if (options.length === 0) return ''
+  const branch = repo?.branch
+  if (branch !== undefined && options.includes(branch)) return branch
+  return options[0] ?? ''
+}
+
+/**
+ * 发给宿主的 `worktreeFrom`：**只有显式选了别的分支**才发送。
+ *
+ * 「当前分支」不是一个可以发送的 ref —— 宿主会把它当成必须存在的本地分支/提交
+ * 去校验（`docs/23` §4.6-1）。默认（HEAD）交给宿主自己决定。
+ */
+export function worktreeFromOf(base: string, repo: RepoFacts | null): string | undefined {
+  const value = base.trim()
+  if (value === '') return undefined
+  if (repo?.branch !== undefined && value === repo.branch) return undefined
+  return value
+}
+
+/** 「在 DSH 工作树中运行」还是兼容模式：措辞与提交的模式唯一由服务探测决定。 */
+export function worktreeModeOf(repo: RepoFacts | null): 'dsh' | 'plugin' {
+  return repo?.worktreeServiceAvailable === true ? 'dsh' : 'plugin'
+}
+
+export interface WorktreeOptionsProps {
+  readonly t: ViewKit['t']
+  /** `guard.repo` 的回答；`null` = 还没读到（按兼容模式措辞，绝不假装有服务）。 */
+  readonly repo: RepoFacts | null
+  readonly checked: boolean
+  readonly onChecked: (next: boolean) => void
+  /** The base branch the picker shows; `''` = the "current branch" placeholder. */
+  readonly base: string
+  readonly onBase: (next: string) => void
+  /** Namespace for the data attributes: two dialogs coexist in one card. */
+  readonly name: string
+}
+
+/**
+ * 工作树开关 + 基础分支选择器（L1 与 L2 共用，L0 不渲染这一块）。
+ *
+ * 两个对话框（带规则对话 / 迁移弹窗）用的是同一个控件，所以「勾了会不会真的隔离」
+ * 只有一个答案；文案按宿主是否提供 `worktrees` 服务切换，而不是按档位猜。
+ */
+export function WorktreeOptions(props: WorktreeOptionsProps): ReactElement {
+  const { t, repo } = props
+  const dsh = worktreeModeOf(repo) === 'dsh'
+  const branches = worktreeBaseOptionsOf(repo)
+  return h('div', {
+    className: 'redline-worktree-options',
+    'data-testid': 'anchor-worktree-row',
+    'data-redline-worktree-row': props.name,
+  },
+  h('label', { className: 'redline-guard-check' },
+    h('input', {
+      type: 'checkbox',
+      'data-redline-anchor-supervisor-worktree': '1',
+      'data-redline-worktree-checkbox': props.name,
+      checked: props.checked,
+      onChange: (event: ChangeEvent<HTMLInputElement>) => { props.onChecked(event.target.checked) },
+    }),
+    h('div', { className: 'redline-guard-check-text' },
+      h('div', { className: 'redline-guard-row-title' }, t(dsh ? 'worktree.dsh' : 'worktree.plugin')),
+      h('div', { className: 'redline-guard-row-hint' }, t(dsh ? 'worktree.dshHint' : 'worktree.pluginHint')))),
+  props.checked
+    ? h('div', {
+      className: 'redline-guard-row redline-worktree-base',
+      'data-testid': 'anchor-worktree-base',
+      'data-redline-worktree-base': props.name,
+    },
+    h('div', { className: 'redline-guard-row-meta' },
+      h('span', { className: 'redline-guard-row-title' }, t('worktree.baseLabel')),
+      h('span', { className: 'redline-guard-row-hint' }, t('worktree.baseHint'))),
+    h('select', {
+      className: 'redline-guard-select',
+      'data-testid': 'anchor-worktree-from',
+      'data-redline-anchor-worktree-from': props.name,
+      'aria-label': t('worktree.baseLabel'),
+      value: props.base,
+      onChange: (event: ChangeEvent<HTMLSelectElement>) => { props.onBase(event.target.value) },
+    },
+    branches.length === 0
+      ? h('option', { value: '' }, repo?.branch === undefined
+        ? t('worktree.currentBranch')
+        : t('worktree.currentBranchNamed', { branch: repo.branch }))
+      : branches.map(branch => h('option', { key: branch, value: branch }, branch))))
+    : null)
+}
+
+/**
  * One anchored root conversation: goal + acceptance + discipline become a
  * runtime snapshot; the task is the first user message. Nothing is migrated
  * from the current session and no result is returned to it.
@@ -517,6 +636,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const [repo, setRepo] = useState<RepoFacts | null>(null)
   /** True once the human touched the worktree row: never override their choice. */
   const worktreeTouched = useRef(false)
+  /** Base branch shown by the picker; `''` = "current branch" (the host's HEAD). */
+  const [worktreeBase, setWorktreeBase] = useState('')
+  /** True once the human picked a base: a late `guard.repo` answer must not reset it. */
+  const worktreeBaseTouched = useRef(false)
   const readRepoRef = useRef(props.readRepo)
   readRepoRef.current = props.readRepo
   const [supervisorEnforce, setSupervisorEnforce] = useState(false)
@@ -690,6 +813,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     setSupervisorWorktree(false)
     setRepo(null)
     worktreeTouched.current = false
+    setWorktreeBase('')
+    worktreeBaseTouched.current = false
     setSupervisorEnforce(false)
     setSupervisorEvalRoute('')
     setSupervisorEvalEffort('')
@@ -731,10 +856,21 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     void probe().then((answer) => {
       if (!alive || !answer.ok) return
       setRepo(answer.value)
-      if (answer.value.isGit && !worktreeTouched.current) setSupervisorWorktree(true)
+      // The picker defaults to the branch this checkout is on; a late answer must
+      // not overwrite a base the human already chose.
+      if (!worktreeBaseTouched.current) setWorktreeBase(defaultWorktreeBaseOf(answer.value))
     }).catch(() => undefined)
     return () => { alive = false }
   }, [props.open])
+
+  // L2 defaults to an isolated checkout inside a git repository (an in-place run
+  // commits on the CURRENT branch); L1 keeps it off — a rule-only conversation
+  // stays zero-write until the human ticks the box themselves (`docs/23` §2.2).
+  useEffect(() => {
+    if (!props.open || !supervisorEnabled) return
+    if (repo === null || !repo.isGit || worktreeTouched.current) return
+    setSupervisorWorktree(true)
+  }, [props.open, repo, supervisorEnabled])
 
   // Any supervisor input change invalidates the prepared directory: the ledger
   // must be rewritten from the card the human is actually looking at.
@@ -742,7 +878,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     setPrepared(null)
   }, [
     task, goal, acceptance, discipline, supervisorTasks,
-    supervisorWorktree, supervisorEnforce, supervisorEvalRoute, supervisorEvalEffort, supervisorProbes,
+    supervisorWorktree, worktreeBase, supervisorEnforce, supervisorEvalRoute, supervisorEvalEffort, supervisorProbes,
     // Model/visual choices are part of the frozen run card too: changing them
     // after a failed start must not reuse the previously prepared directory.
     route, effort, executorFallbackRoute, executorFallbackEffort,
@@ -750,14 +886,15 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     visualEnabled, visualRoute, visualEffort, visualFallbackRoute, visualFallbackEffort,
   ])
 
-  // Switching checkout mode (main workspace <-> isolated worktree) must mint a
-  // fresh run id and operation id instead of reusing the previous mode's ledger.
+  // Switching checkout mode (main workspace <-> isolated worktree) or its base
+  // branch must mint a fresh run id and operation id instead of reusing the
+  // previous mode's ledger: `worktreeFrom` is frozen inside the run card.
   useEffect(() => {
     if (preparedRunId.current !== null) {
       preparedRunId.current = null
       operationId.current = randomUuid()
     }
-  }, [supervisorWorktree])
+  }, [supervisorWorktree, worktreeBase])
 
   // The first token is the binary, the rest are argv — no shell, no quoting, one
   // exit code-0 expectation. Invalid lines are reported through `supervisorValid`.
@@ -819,6 +956,12 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
    * 唯一的开关 —— 界面上的档位行与发给宿主的档位永远同源。
    */
   const guardTier: GuardTier = supervisorEnabled ? 'supervised' : 'side-eval'
+  /**
+   * 工作树意图的三份读数（同一个来源，界面与提交不会分叉）：
+   * `worktreeMode` 由宿主的服务探测决定；`worktreeFrom` 只在人显式选了别的分支时存在。
+   */
+  const worktreeMode = worktreeModeOf(repo)
+  const worktreeFrom = worktreeFromOf(worktreeBase, repo)
   /** 判官路由：显式评估模型优先，否则跟随执行模型（与真发车时的选择同一套）。 */
   const evaluatorForPreflight = selectedEvalModel !== undefined
     ? {
@@ -845,6 +988,11 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       ...(fallback === undefined ? {} : { evaluatorFallback: fallback }),
       ...(supervisorEnabled ? { visualEnabled } : {}),
       acceptance,
+      // 第 7 行 `worktree.service`（`docs/23` §4.6-1）：只读检查服务可用性与基础分支，
+      // 已准备的 runId 也带上，让「`guard/<runId>` 已存在」能被指着说。
+      ...(supervisorWorktree ? { worktree: true } : {}),
+      ...(supervisorWorktree && worktreeFrom !== undefined ? { worktreeFrom } : {}),
+      ...(preparedRunId.current === null ? {} : { runId: preparedRunId.current }),
     }
   }
   const runPreflight = async (override?: Partial<GuardPreflightInput>): Promise<PreflightReport | null> => {
@@ -870,22 +1018,27 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       launch()
     })()
   }
-  /** 一键修补：只做客户端真能替人做的那一步，然后复检（复检干净才发车）。 */
-  const applyPreflightFix = (checkId: string): void => {
+  /**
+   * 一键修补：只做客户端真能替人做的那一步，然后复检（复检干净才发车）。
+   *
+   * 未知 check id（例如宿主新增的 `worktree.service`）一律稳定返回 `null`：
+   * 面板把「能不能修」交给调用方的 `fixable` 清单，修补器不替新行编一个假动作。
+   */
+  const applyPreflightFix = (checkId: string): null => {
     if (checkId === 'rules.visual') {
       setVisualEnabled(true)
       rerunPreflight({ visualEnabled: true })
-      return
+      return null
     }
     if (checkId === 'rules.evaluator-fallback') {
       const primary = evaluatorForPreflight
       const candidate = models.find(model => primary === undefined
         || model.provider !== primary.provider || model.model !== primary.model)
-      if (candidate === undefined) return
+      if (candidate === undefined) return null
       setEvaluatorFallbackRoute(JSON.stringify([candidate.provider, candidate.model]))
       setEvaluatorFallbackEffort('')
       rerunPreflight({ evaluatorFallback: { provider: candidate.provider, model: candidate.model } })
-      return
+      return null
     }
     if (checkId === 'tasks.scope') {
       // 「改 scope」不是替人改路径：把人送到任务表那一行，拼写由人来定。
@@ -895,6 +1048,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         area.scrollIntoView({ block: 'center' })
       }
     }
+    return null
   }
   const proceedAfterPreflight = (): void => {
     preflightAck.current = true
@@ -935,6 +1089,15 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
           const selectedEvalModel = models.find(model => JSON.stringify([model.provider, model.model]) === supervisorEvalRoute)
           const preparedAnswer = await props.prepareGuard({
             task, goal, acceptance, discipline, tasks: supervisorTasks, worktree: supervisorWorktree,
+            // Which worktree implementation, and the base branch the human picked
+            // (`docs/23` §4.6-1). Omitted when the option is off, so the legacy
+            // in-place card keeps its exact shape.
+            ...(supervisorWorktree
+              ? {
+                worktreeMode,
+                ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
+              }
+              : {}),
             ...(supervisorEnforce ? { enforcement: 'enforce' as const } : {}),
             // "Follow the session model" plus an explicit level is still a
             // concrete judge route: sending nothing would silently drop the
@@ -1006,6 +1169,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         task, goal, acceptance, discipline,
         ...(guardRunId === undefined ? {} : { guardRunId }),
         ...(activeRun?.worktreePath === undefined ? {} : { guardWorktreePath: activeRun.worktreePath }),
+        // L1 的工作树就是这里交出去的：没有台账时宿主只认这份意图（L2 由台账决定，
+        // 多带一份同值意图不会改变它）。
+        ...(supervisorWorktree ? { worktree: true } : {}),
+        ...(supervisorWorktree && worktreeFrom !== undefined ? { worktreeFrom } : {}),
         ...(dangerFullAccess ? { permissionPreset: 'danger-full-access' as const } : {}),
       }, frozen.snapshotFingerprint, frozen.requestFingerprint, config)
       setBusy(false)
@@ -1144,6 +1311,39 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
           h('span', { className: 'redline-guard-row-title' }, t('guard.tier.currentLabel')),
           h('span', { className: 'redline-guard-tier-name' }, t('guard.tier.' + guardTier + '.label')),
           h('span', { className: 'redline-guard-row-hint' }, t('guard.tier.' + guardTier + '.hint'))),
+        // 工作树选项对 L1 与 L2 **同一份控件**（`docs/23` §4.6-1）：锚点对话框没有 L0，
+        // 所以这一行在这里始终存在；迁移弹窗按档位决定是否渲染。
+        h(WorktreeOptions, {
+          t,
+          repo,
+          checked: supervisorWorktree,
+          onChecked: (next: boolean) => {
+            worktreeTouched.current = true
+            setSupervisorWorktree(next)
+          },
+          base: worktreeBase,
+          onBase: (next: string) => {
+            worktreeBaseTouched.current = true
+            setWorktreeBase(next)
+          },
+          name: 'anchor',
+        }),
+        // 仓库读数与「在默认分支上原地跑」的告警跟着工作树行走，不再只藏在 L2 面板里。
+        repo !== null && repo.isGit
+          ? h('div', {
+            className: 'redline-guard-row-hint',
+            'data-redline-anchor-repo-hint': '1',
+          }, t(repo.remoteKind === 'gitlab' ? 'anchor.supervisorRepoGitlab' : repo.remoteKind === 'github' ? 'anchor.supervisorRepoGithub' : 'anchor.supervisorRepoGit',
+            repo.branch === undefined ? {} : { branch: repo.branch }))
+          : null,
+        repo !== null && repo.isGit && !supervisorWorktree
+          && repo.branch !== undefined && repo.defaultBranch !== undefined && repo.branch === repo.defaultBranch
+          ? h('div', {
+            className: 'redline-editor-err',
+            role: 'alert',
+            'data-redline-anchor-worktree-warn': '1',
+          }, t('anchor.supervisorWorktreeMainWarn', { branch: repo.branch }))
+          : null,
         supervisorEnabled
           ? h('textarea', {
             rows: 5, 'data-redline-anchor-supervisor-tasks': '1', placeholder: t('anchor.supervisorTasksPlaceholder'),
@@ -1305,34 +1505,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
                   }),
                   h('div', { className: 'redline-guard-check-text' },
                     h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorEnforce')),
-                    h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEnforceHint'))))),
-              h('div', null,
-                h('label', { className: 'redline-guard-check' },
-                  h('input', {
-                    type: 'checkbox', 'data-redline-anchor-supervisor-worktree': '1', checked: supervisorWorktree,
-                    onChange: (event: ChangeEvent<HTMLInputElement>) => {
-                      worktreeTouched.current = true
-                      setSupervisorWorktree(event.target.checked)
-                    },
-                  }),
-                  h('div', { className: 'redline-guard-check-text' },
-                    h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorWorktree')),
-                    h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorWorktreeHint')))))),
-            repo !== null && repo.isGit
-              ? h('div', {
-                className: 'redline-guard-row-hint',
-                'data-redline-anchor-repo-hint': '1',
-              }, t(repo.remoteKind === 'gitlab' ? 'anchor.supervisorRepoGitlab' : repo.remoteKind === 'github' ? 'anchor.supervisorRepoGithub' : 'anchor.supervisorRepoGit',
-                repo.branch === undefined ? {} : { branch: repo.branch }))
-              : null,
-            repo !== null && repo.isGit && !supervisorWorktree
-              && repo.branch !== undefined && repo.defaultBranch !== undefined && repo.branch === repo.defaultBranch
-              ? h('div', {
-                className: 'redline-editor-err',
-                role: 'alert',
-                'data-redline-anchor-worktree-warn': '1',
-              }, t('anchor.supervisorWorktreeMainWarn', { branch: repo.branch }))
-              : null)
+                    h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEnforceHint')))))))
           : null),
       h('div', { className: 'redline-confirm-task' },
         h('span', { className: 'redline-confirm-task-label' }, t('anchor.runtimeLabel')),
@@ -1343,8 +1516,12 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
                 h('div', { className: 'redline-guard-row-title' }, t('anchor.runDirLabel')),
                 h('div', { className: 'redline-guard-row-hint' }, t('anchor.runDirHint'))),
               h('div', { className: 'redline-guard-run-dir', 'data-redline-anchor-run-dir': '1' },
-                supervisorEnabled && supervisorWorktree
-                  ? `${plan.cwd.replace(/\/+$/, '')}/.guard/worktrees/<runId>`
+                // 唯一真相是宿主创建后落盘的 `created.path`（`docs/23` R4）：这里只画一个
+                // 说明「会切到哪儿」的预览，绝不硬编码成真的创建目标。
+                supervisorWorktree
+                  ? `${plan.cwd.replace(/\/+$/, '')}/${worktreeMode === 'dsh'
+                    ? `.agents/worktrees/${supervisorEnabled ? 'guard/<runId>' : '<自动生成>'}`
+                    : '.guard/worktrees/<runId>'}`
                   : plan.cwd))
             : null,
           supervisorEnabled ? null : execModelRow,
@@ -1409,6 +1586,13 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     // L2 迁移要一个已经建好的督导台账（U16 的 carrier.plan/start 已接受 guardRunId）。
     // runId 可以为空 = 还没准备；准备成功后它进确认指纹，换 runId 必须重新预览。
     const [childRunId, setChildRunId] = useState('')
+    // 工作树选项（`docs/23` §4.6-1）：迁移 L2 在准备台账时就冻结模式与基础分支，
+    // 所以这两项一变，已准备的台账必须作废。
+    const [childRepo, setChildRepo] = useState<RepoFacts | null>(null)
+    const [childWorktree, setChildWorktree] = useState(false)
+    const [childWorktreeBase, setChildWorktreeBase] = useState('')
+    const childWorktreeTouched = useRef(false)
+    const childWorktreeBaseTouched = useRef(false)
     const [childPrepare, setChildPrepare] = useState<{
       status: 'idle' | 'preparing' | 'ready' | 'failed'
       error?: string
@@ -1445,6 +1629,11 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setChildDiscipline('')
       setChildTasks('')
       setChildRunId('')
+      setChildWorktree(false)
+      setChildWorktreeBase('')
+      setChildRepo(null)
+      childWorktreeTouched.current = false
+      childWorktreeBaseTouched.current = false
       setChildPrepare({ status: 'idle' })
       setChildPreflight({ status: 'idle' })
       childPreflightAck.current = false
@@ -1464,6 +1653,11 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setChildDiscipline('')
       setChildTasks('')
       setChildRunId('')
+      setChildWorktree(false)
+      setChildWorktreeBase('')
+      setChildRepo(null)
+      childWorktreeTouched.current = false
+      childWorktreeBaseTouched.current = false
       setChildPrepare({ status: 'idle' })
       setChildPreflight({ status: 'idle' })
       childPreflightAck.current = false
@@ -1475,6 +1669,23 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setBusy(false)
       setError(null)
     }, [props.sessionId])
+
+    // The migration dialog's worktree option is the SAME control as the creation
+    // dialog's, so it needs the same read-only repository facts (service
+    // availability + local branches). Nothing here writes or prepares a run.
+    const childReadRepo = props.readRepo
+    useEffect(() => {
+      if (!open) return
+      const probe = childReadRepo
+      if (probe === undefined) return
+      let alive = true
+      void probe().then((answer) => {
+        if (!alive || !answer.ok) return
+        setChildRepo(answer.value)
+        if (!childWorktreeBaseTouched.current) setChildWorktreeBase(defaultWorktreeBaseOf(answer.value))
+      }).catch(() => undefined)
+      return () => { alive = false }
+    }, [open, childReadRepo])
 
     // ── U18 · 档位派生（迁移路径）──────────────────────────────────────────────
     // L1/L2 的规则就是目标/验收/纪律这三段：它们必须以**每轮运行时规则**注册，
@@ -1492,6 +1703,16 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const planTier = childTier === 'none' ? undefined : childTier
     const childRunReady = childTier !== 'supervised' || childRunId.trim() !== ''
     const planRunId = childTier === 'supervised' && childRunId.trim() !== '' ? childRunId.trim() : undefined
+    /**
+     * 迁移路径的工作树意图：**只有 L2（督导运行）**才有意义 —— 宿主 `carrier.plan/start`
+     * 按台账（`worktreePending`）解析检出，没有台账的 L1 拿不到工作树。所以界面在 L1 上
+     * 连开关都不渲染，这里也绝不发出去（`undefined` = 老形状，一个字节都不多发）。
+     */
+    const childWorktreeFrom = worktreeFromOf(childWorktreeBase, childRepo)
+    const childWorktreeMode = worktreeModeOf(childRepo)
+    const childWorktreeIntent: ChildWorktreeIntent | undefined = childTier === 'supervised' && childWorktree
+      ? { worktree: true, ...(childWorktreeFrom === undefined ? {} : { worktreeFrom: childWorktreeFrom }) }
+      : undefined
     // L2 的任务表是**督导参数**，不是装饰：它同时喂 preflight 的 scope 检查。
     const childTaskRows = childTasks.split(/\r?\n/).map(line => line.trim()).filter(line => line !== '').map((line) => {
       const cells = splitTaskRow(line)
@@ -1529,6 +1750,14 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       generation.current += 1
       childPreflightAck.current = false
       setChildPreflight({ status: 'idle' })
+      // 工作树只在 L2 生效：切到 L0/L1 时把勾选与基础分支一起清掉，
+      // 免得残留状态在之后再切回 L2 时被静默带上（人看到的是没勾）。
+      if (next !== 'supervised') {
+        setChildWorktree(false)
+        setChildWorktreeBase('')
+        childWorktreeTouched.current = false
+        childWorktreeBaseTouched.current = false
+      }
       setChildTier(next)
       setPlan(null)
       setFinalText('')
@@ -1547,7 +1776,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       if (childTier === 'supervised' && planRunId === undefined) { setPlan(null); return }
       const timer = setTimeout(() => {
         void (async () => {
-          const answer = await props.plan(task, childRuleText, childRuleMode, planTier, planRunId)
+          // 老形状逐字保留：没有工作树意图时连一个 `undefined` 参数都不多发。
+          const answer = childWorktreeIntent === undefined
+            ? await props.plan(task, childRuleText, childRuleMode, planTier, planRunId)
+            : await props.plan(task, childRuleText, childRuleMode, planTier, planRunId, childWorktreeIntent)
           if (generation.current !== mine) return
           if (!answer.ok) { setError({ code: answer.code, message: answer.message }); setPlan(null); return }
           setError(null)
@@ -1564,7 +1796,11 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         })()
       }, 220)
       return () => { clearTimeout(timer) }
-    }, [open, task, anchor, anchorMode, childRuleText, childRuleMode, planTier, planRunId, childTier, props.plan])
+    }, [
+      open, task, anchor, anchorMode, childRuleText, childRuleMode, planTier, planRunId, childTier, props.plan,
+      // 工作树意图进入确认指纹：勾选/改基础分支都必须重新预览（对象每轮重建，所以按值比较）。
+      childWorktree, childWorktreeFrom,
+    ])
 
     const catalog = props.models ?? []
     const currentConfig = plan?.config
@@ -1610,10 +1846,15 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         const answer = legacyPlan
           ? await props.start(task, plan.draftRevision)
           : childTier === 'supervised'
-            // L2：台账 id 与档位一起交给宿主（确认令牌里已经冻结了同一对值）。
-            ? await props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'supervised', childRunId)
+            // L2：台账 id 与档位一起交给宿主（确认令牌里已经冻结了同一对值）；
+            // 工作树意图只在人真的勾了时追加，老形状的参数个数保持逐字不变。
+            ? await (childWorktreeIntent === undefined
+              ? props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'supervised', childRunId)
+              : props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'supervised', childRunId, childWorktreeIntent))
             : childTier === 'side-eval'
-              ? await props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'side-eval')
+              ? await (childWorktreeIntent === undefined
+                ? props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'side-eval')
+                : props.start(task, plan.draftRevision, finalText, selectedConfig, childRuleText, 'runtime', 'side-eval', undefined, childWorktreeIntent))
               : anchor.trim() === ''
                 ? await props.start(task, plan.draftRevision, finalText, selectedConfig)
                 : await props.start(task, plan.draftRevision, finalText, selectedConfig, anchor, anchorMode)
@@ -1627,6 +1868,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     }, [
       anchor, anchorMode, busy, childAnchored, childRuleText, childTier, close, finalText,
       legacyPlan, plan, refused, selectedEffort, selectedModel, props.start, task, childRunId,
+      childWorktreeIntent,
     ])
 
     /**
@@ -1651,6 +1893,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         ...(evaluator === undefined ? {} : { evaluator }),
         visualEnabled: false,
         acceptance: childAcceptance,
+        // 第 7 行 `worktree.service`：迁移路径只有 L2 会真的建检出，所以只有 L2 体检它。
+        ...(childTier === 'supervised' && childWorktree ? { worktree: true } : {}),
+        ...(childTier === 'supervised' && childWorktree && childWorktreeFrom !== undefined ? { worktreeFrom: childWorktreeFrom } : {}),
+        ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
       })
       if (!answer.ok) {
         setChildPreflight({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
@@ -1676,6 +1922,15 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         const answer = await props.prepareGuard({
           task, goal: childGoal, acceptance: childAcceptance, discipline: childDiscipline,
           tasks: childTasks,
+          // 工作树开关与基础分支就是这份台账的一部分（`docs/23` §4.6-1）：人改了
+          // 模式或基础分支，`invalidateChildRun` 会把 runId 清掉，这里重新冻结。
+          ...(childWorktree
+            ? {
+              worktree: true,
+              worktreeMode: childWorktreeMode,
+              ...(childWorktreeFrom === undefined ? {} : { worktreeFrom: childWorktreeFrom }),
+            }
+            : {}),
           ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
         })
         if (!answer.ok) {
@@ -1693,7 +1948,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       })()
     }, [
       childAcceptance, childDiscipline, childGoal, childPrepare.status, childRunId, childTasks,
-      childTier, props.prepareGuard, task,
+      childTier, props.prepareGuard, task, childWorktree, childWorktreeMode, childWorktreeFrom,
     ])
 
     /** 红灯/黄灯下人的明确放行（只对这一次发车生效）。 */
@@ -2022,6 +2277,35 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     },
                   })),
               ]
+              : null,
+            // 迁移路径只有 L2（督导运行）能真的建工作树：L0 是老路径、L1 没有台账，
+            // 两者都不渲染这个开关 —— 一个"勾了也不会生效"的开关比没有更糟。
+            childTier === 'supervised'
+              ? h(WorktreeOptions, {
+                key: 'worktree',
+                t,
+                repo: childRepo,
+                checked: childWorktree,
+                onChecked: (next: boolean) => {
+                  childWorktreeTouched.current = true
+                  generation.current += 1
+                  setChildWorktree(next)
+                  // 换模式 = 换台账：旧 runId 不能继续描述这一轮。
+                  invalidateChildRun()
+                  setPlan(null)
+                  setFinalText('')
+                },
+                base: childWorktreeBase,
+                onBase: (next: string) => {
+                  childWorktreeBaseTouched.current = true
+                  generation.current += 1
+                  setChildWorktreeBase(next)
+                  invalidateChildRun()
+                  setPlan(null)
+                  setFinalText('')
+                },
+                name: 'child',
+              })
               : null,
             childTier === 'supervised'
               ? [

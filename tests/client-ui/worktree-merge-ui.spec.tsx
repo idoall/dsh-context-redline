@@ -1,0 +1,677 @@
+// W11 · 客户端 UI：工作树选项（L1/L2 共用）与完工「合并确认」区（`docs/23` §4.6、`docs/24` W11）。
+//
+// 先红灯再实现。红灯必须是**真行为**缺失，而不是缺导出/类型错：
+//   ① L1（side-eval）没有工作树勾选行，只有 L2 有；L0 也会冒出这一行；
+//   ② 完工卡没有合并确认区，点了目标分支直接 `guard.merge.apply`（或者干脆没有入口）；
+//   ③ 冲突预览照样给出可点的「确认本地合并」；
+//   ④ 取消会重新预览、`worktreeMissing` 仍给合并按钮、L1 卡也出现合并区。
+//
+// 负例与红线（同一份文件）：未点二次确认零 apply、取消零写入且不重新预览、
+// `mergeToken`/`commandPreview` 为空不等于「可合并」（只看 `canMerge`）、
+// 迟到回答必须经 `mergePreviewFor` 过滤、apply 失败原文可见且可重试。
+
+import { act, createElement as h } from 'react'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import assert from 'node:assert/strict'
+import { describe, test } from 'vitest'
+import { PREFLIGHT_FIXABLE, makeChildCard, type ChildCardProps } from '../../src/client/components/childCard'
+import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeSummary } from '../../src/client/components/contextView'
+import {
+  DICT_EN, DICT_ZH,
+} from '../../src/client/i18n'
+import type {
+  GuardPrepareInput, GuardPreflightInput, MergeAppliedSnapshot, MergePreviewSnapshot, MergePreviewValue,
+  RepoFacts,
+} from '../../src/client/redlineChannel'
+import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
+
+const kit = makeKit()
+const Card = makeChildCard(kit)
+const t = kit.t
+
+const PLAN = {
+  items: [{ label: '从哪儿开始', text: '从最后聊完的那一轮开始。' }],
+  carriedSeqs: [1], excludedSeqs: [], draftRevision: 'd1-w11', prompt: '任务 A',
+  metrics: { bytes: 10, lines: 1, edits: 1 }, refusal: null,
+  config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
+}
+
+const ANCHOR_PLAN = {
+  snapshot: '目标：目标 A\n\n验收：验收 A\n\n纪律：纪律 A',
+  snapshotFingerprint: 'sf-w11', requestFingerprint: 'rf-w11', title: '目标 A', workspaceId: 'workspace',
+  cwd: '/repo',
+  config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
+}
+
+const MODELS = [{ provider: 'provider-a', providerName: 'A', model: 'model-a', modelName: 'A', efforts: [] }]
+
+async function openCard(props: Partial<ChildCardProps> = {}): Promise<Mounted> {
+  const full = {
+    sessionId: 'session-parent',
+    rows: [],
+    live: true,
+    turnOpen: false,
+    carriedCount: 0,
+    models: MODELS,
+    plan: () => Promise.resolve({ ok: true as const, value: PLAN }),
+    start: () => Promise.resolve({
+      ok: true as const,
+      value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null },
+    }),
+    planAnchor: () => Promise.resolve({ ok: true as const, value: ANCHOR_PLAN }),
+    prepareGuard: () => Promise.resolve({
+      ok: true as const,
+      value: { runId: 'run-w11', root: '/repo/.guard/runs/run-w11', files: ['tasks.json'] },
+    }),
+    startAnchor: () => Promise.resolve({
+      ok: true as const,
+      value: {
+        sessionId: 'session-anchor-w11', title: '目标 A', mode: 'created' as const,
+        delivery: 'sent' as const, messageId: 'm1',
+      },
+    }),
+    openSession: () => {},
+    ...props,
+  } as unknown as ChildCardProps
+  return await mount(h(Card, full))
+}
+
+async function settle(ms = 40): Promise<void> {
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
+}
+
+async function click(el: Element | undefined | null, ms = 40): Promise<void> {
+  assert.ok(el !== undefined && el !== null, '要点击的元素不存在')
+  await act(async () => { (el as HTMLElement).click() })
+  await settle(ms)
+}
+
+function byTestId<T extends Element = HTMLElement>(root: ParentNode, id: string): T | null {
+  return root.querySelector<T>(`[data-testid="${id}"]`)
+}
+
+function allByTestId<T extends Element = HTMLElement>(root: ParentNode, id: string): T[] {
+  return [...root.querySelectorAll<T>(`[data-testid="${id}"]`)]
+}
+
+async function setArea(root: ParentNode, selector: string, value: string): Promise<void> {
+  const area = query<HTMLTextAreaElement>(root, selector)
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+    setter?.call(area, value)
+    area.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+async function openAnchorDialog(m: Mounted): Promise<HTMLElement> {
+  await click(query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]'), 30)
+  return query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
+}
+
+async function openChildDialog(m: Mounted): Promise<HTMLElement> {
+  await click(query<HTMLButtonElement>(m.container, '[data-redline-spawn]'), 30)
+  return query<HTMLElement>(m.container, '[data-redline-confirm]')
+}
+
+// ── 完工合并区的桩数据 ────────────────────────────────────────────────────────
+
+const REPO_WITH_DSH: RepoFacts = {
+  isGit: true, branch: 'dev', defaultBranch: 'main', localBranches: ['main', 'dev'],
+  worktreeServiceAvailable: true,
+}
+
+function summaryOf(extra: Record<string, unknown> = {}): WorktreeMergeSummary {
+  return {
+    runId: 'run-merge',
+    status: 'completed',
+    guardTier: 'supervised',
+    worktreeMode: 'dsh',
+    worktreeBranch: 'guard/run-merge',
+    mergeTargets: [{ branch: 'dev' }, { branch: 'main', checkedOutAt: '/repo/main' }],
+    ...extra,
+  } as unknown as WorktreeMergeSummary
+}
+
+function previewOf(over: Partial<MergePreviewValue> = {}): MergePreviewValue {
+  return {
+    canMerge: true,
+    reasonCode: 'ready',
+    runId: 'run-merge',
+    sourceBranch: 'guard/run-merge',
+    sourceHeadSha: 'abc1234def5678',
+    targetBranch: 'dev',
+    targetHeadSha: '9876543fedcba',
+    aheadCount: 3,
+    targetWorktreePath: '/repo/dev',
+    conflictFiles: [],
+    dirtyFiles: [],
+    mergeToken: 'tok-dev',
+    commandPreview: 'git -C "/repo/dev" merge --no-ff guard/run-merge',
+    ...over,
+  }
+}
+
+function previewSnapshot(sessionId: string, over: Partial<MergePreviewValue> = {}): MergePreviewSnapshot {
+  return { sessionId, preview: previewOf(over) }
+}
+
+interface MergeStubs {
+  readonly previews: { sessionId: string; input: { runId: string; targetBranch: string } }[]
+  readonly applies: { sessionId: string; input: { runId: string; targetBranch: string; mergeToken: string } }[]
+  readonly refreshes: number
+}
+
+function mergeHarness(options: {
+  readonly preview?: (sessionId: string, input: { runId: string; targetBranch: string }) => Promise<unknown>
+  readonly apply?: (sessionId: string, input: { runId: string; targetBranch: string; mergeToken: string }) => Promise<unknown>
+} = {}): MergeStubs & {
+  props: {
+    previewMerge: (sessionId: string, input: { runId: string; targetBranch: string }) => Promise<never>
+    applyMerge: (sessionId: string, input: { runId: string; targetBranch: string; mergeToken: string }) => Promise<never>
+    onRefresh: () => void
+  }
+} {
+  const stubs = {
+    previews: [] as MergeStubs['previews'],
+    applies: [] as MergeStubs['applies'],
+    refreshes: 0,
+  }
+  return {
+    ...stubs,
+    get refreshes() { return stubs.refreshes },
+    get previews() { return stubs.previews },
+    get applies() { return stubs.applies },
+    props: {
+      previewMerge: ((sessionId: string, input: { runId: string; targetBranch: string }) => {
+        stubs.previews.push({ sessionId, input })
+        const answer = options.preview?.(sessionId, input)
+          ?? Promise.resolve({ ok: true as const, value: previewSnapshot(sessionId) })
+        return answer as Promise<never>
+      }) as never,
+      applyMerge: ((sessionId: string, input: { runId: string; targetBranch: string; mergeToken: string }) => {
+        stubs.applies.push({ sessionId, input })
+        const answer = options.apply?.(sessionId, input)
+          ?? Promise.resolve({
+            ok: true as const,
+            value: {
+              sessionId,
+              applied: {
+                mergeSha: 'abc1234def5678', sourceBranch: 'guard/run-merge', targetBranch: 'dev',
+                preview: previewOf(),
+              },
+            },
+          })
+        return answer as Promise<never>
+      }) as never,
+      onRefresh: () => { stubs.refreshes += 1 },
+    },
+  }
+}
+
+async function mountMergeArea(summary: WorktreeMergeSummary, stubs: ReturnType<typeof mergeHarness>): Promise<Mounted> {
+  return await mount(h(WorktreeMergeArea, {
+    sessionId: 'session-merge',
+    summary,
+    t,
+    previewMerge: stubs.props.previewMerge,
+    applyMerge: stubs.props.applyMerge,
+    onRefresh: stubs.props.onRefresh,
+  }))
+}
+
+function targetButton(root: ParentNode, branch: string): HTMLElement | null {
+  return byTestId(root, `merge-target-${branch}`)
+}
+
+function confirmButton(root: ParentNode): HTMLButtonElement | null {
+  return byTestId<HTMLButtonElement>(root, 'merge-confirm')
+}
+
+// ── ① 工作树选项：L1 与 L2 共用，L0 不渲染 ────────────────────────────────────
+
+describe('W11 · 工作树选项（L1 与 L2 共用）', () => {
+  test('① L1 与 L2 都显示可勾选的工作树行，L0 完全不渲染该行', async () => {
+    const m = await openCard({
+      readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }),
+    })
+    // L1：带规则对话的默认档位（督导未勾选）
+    const anchor = await openAnchorDialog(m)
+    const l1Row = byTestId(anchor, 'anchor-worktree-row')
+    assert.ok(l1Row !== null, 'L1（side-eval）也必须显示工作树勾选行')
+    const l1Box = query<HTMLInputElement>(anchor, '[data-redline-anchor-supervisor-worktree]')
+    await click(l1Box)
+    assert.equal(l1Box.checked, true, 'L1 的工作树行必须真的可勾选')
+
+    // L2：勾督导后仍是同一行（不是第二份控件）
+    await click(query<HTMLInputElement>(anchor, '[data-redline-anchor-supervisor]'), 60)
+    assert.equal(allByTestId(anchor, 'anchor-worktree-row').length, 1, 'L2 复用同一行，不重复渲染')
+    assert.equal(byTestId(anchor, 'merge-section'), null, '创建弹窗永远不出现合并区')
+    await m.unmount()
+
+    // 迁移弹窗：只有 L2（督导）才渲染 —— L0 与 L1 都不给"勾了也不会生效"的开关。
+    const m2 = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
+    const childDialog = await openChildDialog(m2)
+    assert.equal(byTestId(childDialog, 'anchor-worktree-row'), null, 'L0 不许出现工作树行')
+    assert.equal(allByTestId(childDialog, 'anchor-worktree-row').length, 0)
+    await click(query<HTMLInputElement>(childDialog, '[data-redline-guard-tier="side-eval"]'), 60)
+    assert.equal(byTestId(childDialog, 'anchor-worktree-row'), null, '迁移 L1 不渲染工作树行（宿主没有台账可建树）')
+    await click(query<HTMLInputElement>(childDialog, '[data-redline-guard-tier="supervised"]'), 60)
+    assert.ok(byTestId(childDialog, 'anchor-worktree-row') !== null, '迁移 L2 才渲染工作树行')
+    await click(query<HTMLInputElement>(childDialog, '[data-redline-guard-tier="side-eval"]'), 60)
+    assert.equal(byTestId(childDialog, 'anchor-worktree-row'), null, '切回 L1 后又消失')
+    await m2.unmount()
+  })
+
+  test('①b 迁移弹窗只有 L2 渲染工作树行：L0 与 L1 都不渲染，L2 渲染且可勾选', async () => {
+    const m = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
+    const dialog = await openChildDialog(m)
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 0, 'L0（默认档位）不渲染')
+    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="side-eval"]'), 60)
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 0, 'L1 不渲染')
+    assert.equal(dialog.querySelector('[data-redline-anchor-supervisor-worktree]'), null)
+    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="supervised"]'), 60)
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, 'L2 渲染且只有一份')
+    const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
+    await click(box)
+    assert.equal(box.checked, true, 'L2 的开关真的可勾选')
+    assert.ok(byTestId(dialog, 'anchor-worktree-base') !== null, '勾选后出现基础分支选择器')
+    await m.unmount()
+  })
+
+  test('①c 迁移弹窗从 L2 切到 L1 后，carrier.plan/start 的参数不含 worktree（老形状逐字节一致）', async () => {
+    const plans: unknown[][] = []
+    const starts: unknown[][] = []
+    const m = await openCard({
+      plan: (...args: unknown[]) => {
+        plans.push(args)
+        return Promise.resolve({ ok: true as const, value: PLAN })
+      },
+      start: (...args: unknown[]) => {
+        starts.push(args)
+        return Promise.resolve({
+          ok: true as const,
+          value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null },
+        })
+      },
+      prepareGuard: () => Promise.resolve({
+        ok: true as const,
+        value: { runId: 'run-l2', root: '/repo/.guard/runs/run-l2', files: ['tasks.json'] },
+      }),
+    })
+    const dialog = await openChildDialog(m)
+
+    // L2：勾工作树 + 准备台账 → 预览真的带上工作树意图（第 6 个参数）。
+    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="supervised"]'), 60)
+    await setArea(dialog, '[data-redline-child-goal]', '目标 A')
+    await setArea(dialog, '[data-redline-child-acceptance]', '验收 A')
+    await setArea(dialog, '[data-redline-child-discipline]', '纪律 A')
+    await setArea(dialog, '[data-redline-child-tasks]', 'T1 | 落盘 | 文件存在 | src/client')
+    await settle(320)
+    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]'))
+    await click(query<HTMLButtonElement>(dialog, '[data-redline-child-prepare]'), 60)
+    await settle(320)
+    assert.ok(plans.length > 0, 'L2 准备后必须重新预览')
+    const l2Plan = plans.at(-1) ?? []
+    assert.equal(l2Plan.length, 6, 'L2 的预览带工作树意图')
+    assert.deepEqual(l2Plan[5], { worktree: true })
+
+    // 切到 L1：开关消失、残留勾选被清空、预览回到老形状（5 个参数）。
+    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="side-eval"]'), 60)
+    await settle(320)
+    assert.equal(byTestId(dialog, 'anchor-worktree-row'), null, '切到 L1 后开关消失')
+    const l1Plan = plans.at(-1) ?? []
+    assert.equal(l1Plan.length, 5, 'L1 的预览不带第 6 个参数（老形状）')
+    assert.equal(l1Plan[5], undefined)
+
+    // 发车：参数个数与老版逐字节一致（第 7 个是档位），没有任何 worktree 字段。
+    await click(query<HTMLButtonElement>(dialog, '[data-redline-confirm-ok]'), 80)
+    assert.equal(starts.length, 1)
+    const args = starts[0] ?? []
+    assert.equal(args.length, 7, 'L1 发车参数与老版逐字节一致')
+    assert.equal(args[6], 'side-eval')
+    assert.equal(
+      args.some(value => typeof value === 'object' && value !== null && 'worktree' in (value as object)),
+      false,
+      'L1 不许再发 worktree / worktreeFrom',
+    )
+    await m.unmount()
+  })
+
+  test('⑨ 文案随 worktreeServiceAvailable 切换：DSH 工作树 / 兼容模式', async () => {
+    assert.ok(DICT_ZH['worktree.dsh'].includes('DSH 工作树'), '中文 DSH 文案含「DSH 工作树」')
+    assert.ok(DICT_ZH['worktree.plugin'].includes('兼容模式'), '中文兼容模式文案含「兼容模式」')
+
+    const dsh = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
+    const dshDialog = await openAnchorDialog(dsh)
+    assert.ok(text(byTestId(dshDialog, 'anchor-worktree-row') ?? dshDialog).includes(DICT_EN['worktree.dsh']))
+    assert.ok(!text(dshDialog).includes(DICT_EN['worktree.plugin']))
+    await dsh.unmount()
+
+    const compat = await openCard({
+      readRepo: () => Promise.resolve({ ok: true as const, value: { isGit: true, branch: 'dev' } }),
+    })
+    const compatDialog = await openAnchorDialog(compat)
+    assert.ok(text(byTestId(compatDialog, 'anchor-worktree-row') ?? compatDialog).includes(DICT_EN['worktree.plugin']))
+    assert.ok(!text(compatDialog).includes(DICT_EN['worktree.dsh']))
+    await compat.unmount()
+  })
+
+  test('⑩ 基础分支选择器来自 localBranches 并默认当前分支；缺省只有一个占位选项', async () => {
+    const m = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
+    const dialog = await openAnchorDialog(m)
+    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor]'), 60)
+    const picker = byTestId<HTMLSelectElement>(dialog, 'anchor-worktree-from')
+    assert.ok(picker !== null, '勾选后必须出现基础分支选择器')
+    const options = [...picker.querySelectorAll('option')]
+    assert.deepEqual(options.map(option => option.value), ['main', 'dev'], '选项就是 localBranches（不发明分支）')
+    assert.equal(picker.value, 'dev', '默认选中当前分支 repo.branch')
+    await m.unmount()
+
+    const noList = await openCard({
+      readRepo: () => Promise.resolve({ ok: true as const, value: { isGit: true, branch: 'dev', worktreeServiceAvailable: true } }),
+    })
+    const noListDialog = await openAnchorDialog(noList)
+    await click(query<HTMLInputElement>(noListDialog, '[data-redline-anchor-supervisor]'), 60)
+    const placeholder = byTestId<HTMLSelectElement>(noListDialog, 'anchor-worktree-from')
+    assert.ok(placeholder !== null)
+    const placeholderOptions = [...placeholder.querySelectorAll('option')]
+    assert.equal(placeholderOptions.length, 1, 'localBranches 缺省时只有一个占位选项')
+    assert.equal(placeholderOptions[0]?.value, '')
+    assert.ok(text(placeholderOptions[0] as unknown as HTMLElement).includes('dev'), '占位项写明当前分支名')
+    await noList.unmount()
+  })
+
+  test('⑩b 只有显式改基础分支才发送 worktreeFrom；L1/L2 都把工作树意图交给宿主', async () => {
+    const prepared: GuardPrepareInput[] = []
+    const anchors: unknown[][] = []
+    const stubProps = {
+      readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }),
+      prepareGuard: (input: GuardPrepareInput) => {
+        prepared.push(input)
+        return Promise.resolve({
+          ok: true as const,
+          value: { runId: 'run-w11', root: '/repo/.guard/runs/run-w11', files: ['tasks.json'] },
+        })
+      },
+      startAnchor: (...args: unknown[]) => {
+        anchors.push(args)
+        return Promise.resolve({
+          ok: true as const,
+          value: {
+            sessionId: 'session-anchor-w11', title: '目标 A', mode: 'created' as const,
+            delivery: 'sent' as const, messageId: 'm1',
+          },
+        })
+      },
+    }
+
+    // L1：手动勾选工作树，默认基础分支 = 当前分支 ⟹ 发 worktree 但不发 worktreeFrom。
+    const m = await openCard(stubProps)
+    const dialog = await openAnchorDialog(m)
+    await setArea(dialog, '[data-redline-anchor-task]', '任务 A')
+    await setArea(dialog, '[data-redline-anchor-acceptance]', '验收 A')
+    await settle(320)
+    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]'))
+    await click(query<HTMLButtonElement>(dialog, '[data-redline-anchor-confirm]'), 60)
+    assert.equal(prepared.length, 0, 'L1 不准备督导台账')
+    assert.equal(anchors.length, 1)
+    const l1Input = anchors[0]?.[1] as { worktree?: boolean; worktreeFrom?: string }
+    assert.equal(l1Input.worktree, true, 'L1 也要真的把工作树意图交给宿主')
+    assert.equal(l1Input.worktreeFrom, undefined, '默认当前分支不显式发送')
+    await m.unmount()
+
+    // L2：显式改基础分支 → worktreeMode + worktreeFrom 一起进台账。
+    const l2 = await openCard(stubProps)
+    const l2Dialog = await openAnchorDialog(l2)
+    await setArea(l2Dialog, '[data-redline-anchor-task]', '任务 A')
+    await setArea(l2Dialog, '[data-redline-anchor-acceptance]', '验收 A')
+    await click(query<HTMLInputElement>(l2Dialog, '[data-redline-anchor-supervisor]'), 60)
+    await setArea(l2Dialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle(320)
+    const picker = byTestId<HTMLSelectElement>(l2Dialog, 'anchor-worktree-from')
+    assert.ok(picker !== null, 'L2 勾选后有基础分支选择器')
+    await act(async () => {
+      picker.value = 'main'
+      picker.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await settle(320)
+    await click(query<HTMLButtonElement>(l2Dialog, '[data-redline-anchor-confirm]'), 80)
+    assert.equal(prepared.length, 1, '改基础分支后重新准备台账')
+    assert.equal(prepared[0]?.worktree, true)
+    assert.equal(prepared[0]?.worktreeMode, 'dsh', '服务可用时走 DSH 工作树')
+    assert.equal(prepared[0]?.worktreeFrom, 'main')
+    assert.equal(anchors.length, 2)
+    const l2Input = anchors[1]?.[1] as { worktree?: boolean; worktreeFrom?: string }
+    assert.equal(l2Input.worktree, true)
+    assert.equal(l2Input.worktreeFrom, 'main')
+    await l2.unmount()
+
+    // L2 默认基础分支（= 当前分支）：worktreeMode 有、worktreeFrom 不发。
+    const dflt = await openCard(stubProps)
+    const dfltDialog = await openAnchorDialog(dflt)
+    await setArea(dfltDialog, '[data-redline-anchor-task]', '任务 A')
+    await setArea(dfltDialog, '[data-redline-anchor-acceptance]', '验收 A')
+    await click(query<HTMLInputElement>(dfltDialog, '[data-redline-anchor-supervisor]'), 60)
+    await setArea(dfltDialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle(320)
+    await click(query<HTMLButtonElement>(dfltDialog, '[data-redline-anchor-confirm]'), 80)
+    assert.equal(prepared.length, 2)
+    assert.equal(prepared[1]?.worktreeMode, 'dsh')
+    assert.equal(prepared[1]?.worktreeFrom, undefined, '默认当前分支不显式发送')
+    await dflt.unmount()
+  })
+
+  test('⑥b Preflight 的 worktree.service 行有稳定 testid，未知 id 的一键修补不崩', async () => {
+    const preflights: GuardPreflightInput[] = []
+    const m = await openCard({
+      readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve({
+          ok: true as const,
+          value: {
+            ok: true as const, elapsedMs: 12,
+            checks: [{
+              id: 'worktree.service', level: 'yellow', title: '工作树服务', detail: '基础分支不存在',
+              fix: '换一个本地分支',
+            }],
+          },
+        })
+      },
+    })
+    const dialog = await openAnchorDialog(m)
+    await setArea(dialog, '[data-redline-anchor-task]', '任务 A')
+    await setArea(dialog, '[data-redline-anchor-acceptance]', '验收 A')
+    await settle(320)
+    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]'))
+    await click(query<HTMLButtonElement>(dialog, '[data-redline-anchor-confirm]'), 120)
+    assert.equal(preflights.length, 1, '发车前体检')
+    assert.equal(preflights[0]?.worktree, true, '体检要把工作树意图一起送过去')
+    const row = byTestId(dialog, 'preflight-worktree-service')
+    assert.ok(row !== null, 'worktree.service 行有稳定的 data-testid')
+    assert.ok(text(row).includes('基础分支不存在'), '原文细节可见')
+    // 这一行客户端**不能**一键修好：绝不能给一个点了只会返回 null 的假按钮。
+    assert.equal(PREFLIGHT_FIXABLE.includes('worktree.service'), false, '工作树行不提供假的一键修补')
+    await m.unmount()
+  })
+})
+
+// ── ② 完工「合并确认」区 ──────────────────────────────────────────────────────
+
+describe('W11 · 完工合并确认区', () => {
+  test('② 完工卡渲染两个目标按钮；点「合并到 dev」只预览，绝不 apply', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf(), stubs)
+    assert.ok(byTestId(m.container, 'merge-section') !== null, '完工 L2 卡必须渲染合并区')
+    assert.ok(targetButton(m.container, 'dev') !== null)
+    assert.ok(targetButton(m.container, 'main') !== null)
+    assert.equal(stubs.applies.length, 0, '进入卡片时零写入')
+
+    await click(targetButton(m.container, 'dev'), 60)
+    assert.equal(stubs.previews.length, 1, '点目标分支只调只读预览一次')
+    assert.deepEqual(stubs.previews[0], { sessionId: 'session-merge', input: { runId: 'run-merge', targetBranch: 'dev' } })
+    assert.equal(stubs.applies.length, 0, '未点二次确认时 apply 必须为 0')
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, '预览后弹出二次确认对话框')
+    await m.unmount()
+  })
+
+  test('③ 冲突预览逐条列出冲突文件，确认按钮禁用且零 apply', async () => {
+    const stubs = mergeHarness({
+      preview: sessionId => Promise.resolve({
+        ok: true as const,
+        value: previewSnapshot(sessionId, {
+          canMerge: false, reasonCode: 'conflict', conflictFiles: ['a.txt', 'b.txt'],
+          mergeToken: '', commandPreview: '', targetWorktreePath: undefined,
+        }),
+      }),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    const dialog = byTestId(m.container, 'merge-confirm-dialog')
+    assert.ok(dialog !== null)
+    const body = text(dialog)
+    assert.ok(body.includes('a.txt') && body.includes('b.txt'), '冲突文件必须逐条列出')
+    assert.ok(body.includes(DICT_EN['merge.status.conflict']), '要有红色的「存在冲突」状态')
+    assert.equal(confirmButton(dialog)?.disabled, true, '冲突时不许点确认')
+    assert.equal(stubs.applies.length, 0)
+    await m.unmount()
+  })
+
+  test('④ 就绪预览确认后 apply 恰好一次（不含 confirm），成功显示「已合并到 dev（abc1234）」', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    const dialog = query<HTMLElement>(m.container, '[data-testid="merge-confirm-dialog"]')
+    const confirm = confirmButton(dialog)
+    assert.ok(confirm !== null)
+    assert.equal(confirm.disabled, false, 'canMerge=true 时确认按钮可用')
+    assert.ok(text(dialog).includes(DICT_EN['merge.declaration']), '必须有「不 push / 不 tag / 不删分支」声明')
+
+    await click(confirm, 80)
+    assert.equal(stubs.applies.length, 1, '确认后恰好 apply 一次')
+    const args = stubs.applies[0]?.input ?? { runId: '', targetBranch: '', mergeToken: '' }
+    assert.deepEqual(args, { runId: 'run-merge', targetBranch: 'dev', mergeToken: 'tok-dev' })
+    assert.equal(Object.prototype.hasOwnProperty.call(args, 'confirm'), false, '客户端不传 confirm（通道内部写死）')
+    assert.equal(byTestId(m.container, 'merge-confirm-dialog'), null, '成功后关闭弹窗')
+    const badge = byTestId(m.container, 'merge-applied-badge')
+    assert.ok(badge !== null)
+    assert.ok(text(badge).includes(DICT_EN['merge.applied'].replace('{branch}', 'dev').replace('{sha}', 'abc1234')))
+    assert.equal(stubs.refreshes, 1, '成功后刷新 status，而不是本地伪造 merged')
+    await m.unmount()
+  })
+
+  test('⑤ 取消零写入，且不会重新预览', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    assert.equal(stubs.previews.length, 1)
+    const cancel = byTestId(m.container, 'merge-cancel')
+    assert.ok(cancel !== null)
+    await click(cancel, 40)
+    assert.equal(byTestId(m.container, 'merge-confirm-dialog'), null, '取消关闭弹窗')
+    assert.equal(stubs.applies.length, 0, '取消 = 零写入')
+    assert.equal(stubs.previews.length, 1, '取消不重新预览')
+    await m.unmount()
+  })
+
+  test('⑥ worktreeMissing 时显示只读提示且合并区不存在', async () => {
+    const stubs = mergeHarness()
+    const summary = summaryOf({ worktreeMissing: true })
+    const notice = await mount(h(WorktreeMissingNotice, { summary, t }))
+    const alert = byTestId(notice.container, 'worktree-missing')
+    assert.ok(alert !== null, '工作树被移除时必须给出醒目只读提示')
+    assert.ok(text(alert).includes(DICT_EN['merge.missing']))
+    await notice.unmount()
+
+    const healthy = await mount(h(WorktreeMissingNotice, { summary: summaryOf(), t }))
+    assert.equal(byTestId(healthy.container, 'worktree-missing'), null, '工作树正常时不出提示')
+    await healthy.unmount()
+
+    const m = await mountMergeArea(summary, stubs)
+    assert.equal(byTestId(m.container, 'merge-section'), null, '工作树不在时没有合并入口')
+    assert.equal(queryAll(m.container, 'button').length, 0, '也不给任何合并按钮')
+    await m.unmount()
+  })
+
+  test('⑦ L1 卡只有工作树分支徽标，绝不渲染合并区', async () => {
+    const stubs = mergeHarness()
+    const l1 = summaryOf({
+      guardTier: 'side-eval', worktreeMode: undefined, mergeTargets: undefined, merged: undefined,
+    })
+    const m = await mountMergeArea(l1, stubs)
+    assert.equal(byTestId(m.container, 'merge-section'), null, 'L1 绝不渲染合并区')
+    assert.equal(queryAll(m.container, 'button').length, 0, 'L1 卡不出现任何合并按钮')
+    assert.equal(stubs.previews.length, 0)
+    assert.equal(stubs.applies.length, 0)
+    await m.unmount()
+
+    // 同一条负例必须能区分「L1 被规则挡住」与「组件永远不渲染」：L2 完工要渲染出来。
+    const l2 = await mountMergeArea(summaryOf(), mergeHarness())
+    assert.ok(byTestId(l2.container, 'merge-section') !== null, 'L2 完工时合并区必须存在（否则这条负例只是空转）')
+    await l2.unmount()
+
+    const running = summaryOf({ status: 'active' })
+    const m2 = await mountMergeArea(running, stubs)
+    assert.equal(byTestId(m2.container, 'merge-section'), null, '未完工的运行不给合并入口')
+    await m2.unmount()
+
+    // 接线证据：状态卡真的挂上了合并区，创建弹窗里没有任何合并区。
+    const view = readFileSync(join(process.cwd(), 'src/client/components/contextView.tsx'), 'utf8')
+    assert.ok(view.includes('h(WorktreeMergeArea'), '状态卡要接上合并区')
+    assert.ok(view.includes('previewMerge') && view.includes('applyMerge'), '两条通道函数都接上')
+    const card = readFileSync(join(process.cwd(), 'src/client/components/childCard.tsx'), 'utf8')
+    assert.ok(!card.includes("'merge-section'"), '创建弹窗不渲染合并区')
+  })
+
+  test('⑧ already-merged 为灰色状态、确认按钮禁用、文案含「已包含」', async () => {
+    const stubs = mergeHarness({
+      preview: sessionId => Promise.resolve({
+        ok: true as const,
+        value: previewSnapshot(sessionId, {
+          canMerge: false, reasonCode: 'already-merged', aheadCount: 0, mergeToken: '', commandPreview: '',
+        }),
+      }),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'main'), 60)
+    const dialog = query<HTMLElement>(m.container, '[data-testid="merge-confirm-dialog"]')
+    const status = byTestId(dialog, 'merge-status')
+    assert.ok(status !== null)
+    assert.equal(status.getAttribute('data-merge-tone'), 'muted', '已合并是灰色，不是红/绿')
+    assert.ok(text(dialog).includes(DICT_EN['merge.status.alreadyMerged']))
+    assert.equal(confirmButton(dialog)?.disabled, true)
+    assert.equal(stubs.applies.length, 0)
+    await m.unmount()
+  })
+
+  test('⑪ 迟到的旧会话预览被 mergePreviewFor 丢弃，不展示任何弹窗内容', async () => {
+    const stubs = mergeHarness({
+      preview: () => Promise.resolve({ ok: true as const, value: previewSnapshot('session-other') }),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    assert.equal(stubs.previews.length, 1)
+    assert.equal(byTestId(m.container, 'merge-confirm-dialog'), null, '旧会话的预览不许渲染到新会话卡上')
+    const note = byTestId(m.container, 'merge-section-error')
+    assert.ok(note !== null, '丢弃必须可观测，而不是静默当成成功')
+    assert.ok(text(note).includes(DICT_EN['merge.stale']))
+    assert.equal(stubs.applies.length, 0)
+    await m.unmount()
+  })
+
+  test('⑫ apply 失败时弹窗保持打开、宿主原文可见、确认按钮仍可用', async () => {
+    const stubs = mergeHarness({
+      apply: () => Promise.resolve({ ok: false as const, code: 'redline/conflict', message: '冲突：a.txt' }),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    const dialog = query<HTMLElement>(m.container, '[data-testid="merge-confirm-dialog"]')
+    await click(confirmButton(dialog), 80)
+    assert.equal(stubs.applies.length, 1)
+    assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, '失败后弹窗保持打开以便重新预览')
+    assert.ok(text(m.container).includes('冲突：a.txt'), '宿主的细节必须原样显示')
+    assert.equal(confirmButton(m.container)?.disabled, false, '允许重试')
+    await m.unmount()
+  })
+})

@@ -665,3 +665,48 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
   - **视觉规则按开关注入**：`SYSTEM` 无条件要求判官读 `CANDIDATE.visual_witness`，但该 run 未启用视觉取证，payload 里没有这个字段——判官三次索要一个不可能存在的证据。改为 `systemPromptOf()`：`state.visual.enabled === true` 才注入视觉规则；未启用时明确写「payload 不含截图观察记录，不要索要缺失字段，视觉类验收只能按 deterministic 证据与文字判断」。
   - **回归**：`goal-supervisor-evidence.spec.ts`（多段声明取最后一段、`mergeCandidatePaths` 顺序与去重）、`goal-supervisor-git.spec.ts`（未跟踪二进制进入 `diff_stat`、深目录不能挤掉浅层产物）、`goal-supervisor-evaluator.spec.ts`（视觉关闭/开启两套 SYSTEM、有回退时超时不重试同路由、显式等级超时降档、两次超时如实计数）、`goal-supervisor-loop.spec.ts`（超时/MAX_TOKENS/空回复三种阻塞文案）。
   - **耗时分布**：同 run 15 次判官结论的耗时 p50 44.4s、p90 60.1s、最长 91.6s（该次是 60s 超时 + 31.5s 成功），12/15 在 60s 内——60s 单次预算贴近 p90，判官偶发超时属于提供方时延，不是代码缺陷；能减少的是白等（有回退仍重试、显式 Max 不降档）与文案不准确。
+
+## 22. v4.1 增量：DSH 原生工作树、延迟编排与完工人工合并（2026-11-29）
+
+> 本节是 v4.0 之后新增的一层。冻结合同是 [docs/23](<23-dsh-worktree-and-merge-spec.md>)，逐卡执行记录是 [docs/24](<24-dsh-worktree-and-merge-execution.md>)。第 5、19 节里「独立 worktree 固定建在 `.guard/worktrees/<runId>`」只在**兼容模式**下继续成立。本节只描述本地开发分支上的实现，不代表已发布或已通过生产验收。
+
+### 22.1 工作树生命周期
+
+- 存储字段是 `state.worktree: { enabled, mode?: 'dsh' | 'plugin', pending?, path?, branch?, from?, baseCommit?, repositoryRoot? }`。**缺 `mode` 的老台账按 `'plugin'` 解释**，旧 run 的键集合逐字节不变。
+- **`'dsh'` 分支**：`guard.prepare` 只写台账（`pending: true`、`branch: 'guard/<runId>'`、`workspace/sourceWorkspace` 都记源目录），**不建 `.guard/worktrees/<runId>`、不写 `.git/info/exclude`、不调 `createRunWorktree`**。真正的检出发生在 `control.start`，此时目录还不存在，所以台账里没有 `path`。
+- **`'plugin'` 分支**：100% 沿用历史实现（插件自己 `git worktree add` 到 `.guard/worktrees/<runId>`，无归档自动回收）。选择规则：显式 `'dsh'` 必须 `storageMode === 'plugin-data'`，否则明确报错；未显式指定时，宿主服务可用且是 plugin-data 才取 `'dsh'`，其余一律 `'plugin'`。
+- 模式一旦落到台账就是事实；L1 规则卡新增可选 `worktreeBranch` / `repositoryRoot`，缺省仍合法可读。
+- 仓库事实 `guard.repo` 新增三个只读字段：`worktreeServiceAvailable`（宿主是否提供 `worktrees` 服务）、`localBranches`（最多 50 条，当前/dev/main 置顶，供基础分支下拉）、`mergeTargets`（只含真实存在的 `dev`/`main`/`master`/默认分支，仅完工 run 探测）。
+
+### 22.2 `worktrees.create` 的 7 步时序（`control.start`，L1/L2 与迁移 L2 共用；迁移到 L1 不建检出）
+
+1. **前置能力校验（零副作用）**：`worktrees` 服务缺失立即返回 `worktree-service-unavailable`，**不创建会话**。
+2. **建会话但只挂 preset 与冻结卡**：header 的 `cwd` 仍是源项目，侧边栏分组不变；`setup()` 里只记录 `agentCtx`，**此时绝不 `attachSupervisor`**。
+3. **先设权限预设**：`permissionPresets.set(agent.session, …)` 放在建树之前，避免沙箱策略落在旧目录上。
+4. **幂等建树**：台账已有 `pending === false && path`，或本会话已有 `plugin:worktree/created` 记录且目录存在 → 直接复用，**绝不二次 `worktrees.create`**；否则用 `{ name?, from? }` 调一次。
+5. **回写台账并重算基线**：`finalizeDshWorktreeRun` 在 store 锁内把 `pending` 置 false、写入 `path`/`branch`/`baseCommit`/`repositoryRoot`，`run.json` 的 `workspace` 切成 `created.path`、`sourceWorkspace` 记 `created.repositoryRoot`，并用 `dirtyHashes(created.path, '')` **在新树内重算 `baselineDirty`**（源仓库脏文件不许污染新树基线）。
+6. **挂督导**：此时目录已确定，`attachSupervisor({ cwd: created.path })`。
+7. **发首条消息并激活 goal**：`followup` 之后才 `armSupervisorGoal({ cwd: effectiveCwd })`。
+
+失败隔离是硬语义：第 4/6 步任何异常 → `setup-failed(step: 'worktree' | 'anchors')`，**不发首条消息、不激活 goal**，`workingDirectory.set` 全程 0 次。
+
+### 22.3 `mergeToken` 五元组冻结
+
+- 只读预览 `guard.merge.preview` 先做硬准入：`status === 'completed'`、全部任务 `DONE`、`worktree.enabled` 且分支非空、目标属于本仓真实本地合并目标集合、源工作树（排除台账目录）干净。
+- 冲突预检用 `git merge-tree --write-tree --name-only <targetSha> <sourceSha>`：退出码 1 解析冲突文件，退出码 0 才 `canMerge: true`。**纯对象库计算，磁盘零改动**。
+- 令牌 `mergeToken = stableFingerprint(JSON.stringify({ runId, sourceBranch, sourceHeadSha, targetBranch, targetHeadSha }))`——这五个字段就是冻结面；任何一个在预览之后移动，令牌即失配。
+- `guard.merge.apply` 必填 `confirm: 'merge'`，并先拿 `withSessionLock` + `withRepoMergeLock`，**在锁内重跑一次完整预览并比对令牌**；失配返回 `token-mismatch`（客户端看到 conflict 类提示「重新预览」），零写入。这样两个标签页或外部 `git` 同时动作都不会把半截状态写进仓库。
+
+### 22.4 两条合并路径（A / B）
+
+- **路径 A · 目标分支已检出在干净 worktree `W`**：`git -C W merge --no-ff --no-edit -m "merge(guard): <source> into <target> (run <runId>)" <sourceBranch>`。任何非 0 退出（hook 拒绝、极端并发冲突）立即 `git -C W merge --abort`，校验 `W` 恢复干净后返回结构化失败与冲突清单——**`W` 的字节零残留**，不会留下冲突标记或 `MERGE_HEAD`。
+- **路径 B · 目标分支没有检出**：`treeSha` 来自锁内刚通过的 `merge-tree --write-tree`，用 `commit-tree <treeSha> -p <targetSha> -p <sourceSha>` 造合并提交，再 `update-ref refs/heads/<target> <mergeSha> <targetSha>` 做 CAS。期间 ref 被外部改写 → CAS 失败且零破坏。这条路径**绝不 `git checkout`**，因此永远不会把用户的另一个检出切走。
+- **白名单**：合并模块全生命周期只允许只读探查与 `merge --no-ff` / `merge --abort` / `merge-tree` / `commit-tree` / `update-ref`。`push` / `tag` / `reset` / `clean` / `checkout` / `branch` / `worktree remove` 的调用次数**恒为 0**，由测试记录全部 argv 后断言。
+
+### 22.5 审计事件与只读语义
+
+- `worktree.created`：`{ mode, path, branch, baseCommit, repositoryRoot }`，写在台账切换成功之后，所以「有事件」等价于「检出已可复算基线」。
+- `run.merged`：`{ from, fromSha, to, toSha, mergeSha, targetWorktreePath? }`，与 `state.merged` 在同一把 store 锁内写入；失败的合并**不写**这条事件。
+- `SupervisorSummary` 只读扩展：`worktreeMode`、`worktreeMissing`、`merged`、`mergeTargets`。`worktreeMissing` 只由有 IO 的 `findSupervisorRun` 判定，`summaryOf` 仍是纯同步零 IO。
+- **`worktreeMissing` 是只读语义**：检出被外部删除或归档回收后，卡片标「工作树缺失」并禁用合并/回滚，**绝不静默回落到源仓库执行**；冷启恢复同理，三条 warn 原文形如 `guard restore skipped for <id>: worktree <path> is missing`。
+- 合并区只在 L2 卡片渲染；L1 卡片只显示规则状态与工作树分支徽标，不渲染任何合并入口。
