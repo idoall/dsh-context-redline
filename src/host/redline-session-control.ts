@@ -730,14 +730,34 @@ export function createRedlineSessionControl(
             }
             return target
           }
+          /**
+           * What the ledger said about recording this Step 4b failure.
+           *
+           * Two different silences used to look identical to the human: "no ledger
+           * could be found" and "the ledger is here but its phase must not be
+           * rewritten" both produced a bare `working-directory-failed:…`, so a run
+           * that stays in "preparing" had no explanation anywhere. Both branches
+           * — the missing-service early return and a rejected move — report it the
+           * same way.
+           */
+          const setupFailureNote = (target: SetupFailureTarget): string => {
+            if (guardRunId === undefined) return ''
+            if (target.cwd === null) {
+              return `; ledger not located at ${reusable.path} or ${headerCwd}`
+            }
+            if (target.phase === null || !SETUP_FAILURE_MARKABLE.has(target.phase)) {
+              return `; ledger phase ${String(target.phase)} is not a setup phase`
+            }
+            return ''
+          }
           if (typeof ctx.workingDirectory?.set !== 'function') {
             // The move cannot even be attempted — still a failed setup, and the
             // human must be able to see why instead of reading "preparing" forever.
-            await recordFailedSetup(NO_WORKING_DIRECTORY_SERVICE)
+            const target = await recordFailedSetup(NO_WORKING_DIRECTORY_SERVICE)
             return {
               ok: false,
               state: 'unknown',
-              cause: `working-directory-failed:${NO_WORKING_DIRECTORY_SERVICE}`,
+              cause: `working-directory-failed:${NO_WORKING_DIRECTORY_SERVICE}${setupFailureNote(target)}`,
             }
           }
           try {
@@ -750,12 +770,7 @@ export function createRedlineSessionControl(
             // move that failed on a retry, and the ledger would then lie about
             // work already done.
             const target = await recordFailedSetup(message)
-            // "We could not even find the ledger" is a diagnosis, not a silent
-            // success: keep it observable in the cause the caller reports.
-            const note = guardRunId !== undefined && target.cwd === null
-              ? `; ledger not located at ${reusable.path}`
-              : ''
-            return { ok: false, state: 'unknown', cause: `working-directory-failed:${message}${note}` }
+            return { ok: false, state: 'unknown', cause: `working-directory-failed:${message}${setupFailureNote(target)}` }
           }
         }
       }

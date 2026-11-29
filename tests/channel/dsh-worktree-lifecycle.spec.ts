@@ -826,6 +826,51 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     assert.match(String(meta?.setup.errorMessage), /working-directory service/)
   })
 
+  // R3 P2-6 · 早退分支（宿主没有 `workingDirectory.set`）当时把 `recordFailedSetup`
+  // 的返回值丢掉了，于是它与 `catch` 分支不对称：同样「两处都定位不到台账」，
+  // catch 会说 `ledger not located at …`，早退分支只说一句「没有服务」。诊断信息
+  // 丢了，而这个 run 恰恰停在一个谁也看不出原因的状态里。
+  test('W04-4l 没有 workingDirectory.set 且两处都定位不到台账时，cause 里写明未定位与两个路径', async () => {
+    const rig = await makeRig({
+      dropWorkingDirectorySet: true,
+      stubFinalize: true,
+      homeService: false,
+    })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    if (second.ok) return
+    assert.match(second.cause, /^working-directory-failed:/)
+    assert.match(second.cause, /ledger not located at /)
+    assert.ok(second.cause.includes(rig.createdPath), `the checkout path must be named: ${second.cause}`)
+    assert.ok(second.cause.includes(rig.sourceCwd), `and so must the header project: ${second.cause}`)
+    assert.deepEqual(rig.failureCalls, [], 'no phase is invented when the ledger cannot be found')
+  })
+
+  // …and the other half of the same asymmetry: the ledger WAS located but its phase
+  // is not a setup phase (`running`). Nothing is written (that would dirty a live
+  // run), but the cause must say WHY no `setup-failed` was recorded.
+  test('W04-4m 没有 workingDirectory.set 且 phase 为 running 时，cause 里写明该 phase 不可标记', async () => {
+    const rig = await makeRig({ dropWorkingDirectorySet: true })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    const metaPath = join(rig.ledger.root, 'run.json')
+    const raw = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+    await writeFile(metaPath, JSON.stringify({ ...raw, phase: 'running' }), 'utf8')
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false)
+    if (second.ok) return
+    assert.match(second.cause, /^working-directory-failed:/)
+    assert.match(second.cause, /ledger phase running is not a setup phase/)
+    assert.deepEqual(rig.failureCalls, [], 'a running run must not be relabelled as a failed setup')
+    const after = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+    assert.equal(after.phase, 'running')
+    assert.equal(after.setup.failedStep, undefined)
+  })
+
   test('W04-5 无 dshWorktree：零行为变化（零 create、一次 set、setup 内 attach、preset 在末尾）', async () => {
     const rig = await makeRig()
     const result = await rig.start({

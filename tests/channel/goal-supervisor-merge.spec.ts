@@ -625,6 +625,43 @@ describe('goal-supervisor merge checked-out target (docs/23 §M4-3 branch A)', (
     assert.deepEqual(applied.conflictFiles, preview.conflictFiles, 'the conflict list is still reported')
   })
 
+  // R3 P2-5 · 另一条「读不到 ≠ 干净」的邻路：`status` 与 `rev-parse` 都 exit 0，
+  // 但 HEAD 不是期望的那个提交（abort 后又有人提交、或 abort 落到了别处）。旧文案
+  // 只说 `HEAD exit 0`，人看不到**实际落点**，也分不清「没 abort」和「abort 到别处」。
+  test('a restore that lands on the wrong HEAD reports the actual and the expected SHA', async () => {
+    const fixture = await checkedOutTargetFixture('wronghead')
+    const canonicalWorktree = await realpath(fixture.worktree)
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+
+    const strangerSha = 'f'.repeat(40)
+    let attempted = false
+    const wrongHead: GitRunner = async (cwd, args) => {
+      if (cwd === canonicalWorktree && args[0] === 'merge' && args.includes('--no-ff')) {
+        attempted = true
+        return { code: 1, stdout: '', stderr: 'simulated hook rejection' }
+      }
+      if (attempted && cwd === canonicalWorktree && args[0] === 'status') {
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      if (attempted && cwd === canonicalWorktree && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { code: 0, stdout: `${strangerSha}\n`, stderr: '' }
+      }
+      return await fixture.recording.runner(cwd, args)
+    }
+
+    const applied = await applyRunMerge({
+      ...previewInputOf(fixture), gitRun: wrongHead, mergeToken: preview.mergeToken, confirm: 'merge',
+    })
+    assert.equal(attempted, true, 'the merge really ran')
+    assert.equal(applied.ok, false)
+    if (applied.ok) return
+    assert.equal(applied.reasonCode, 'conflict')
+    assert.match(applied.message, /could not be restored clean/)
+    assert.ok(applied.message.includes(strangerSha), applied.message)
+    assert.ok(applied.message.includes(preview.targetHeadSha), `the expected SHA must be named: ${applied.message}`)
+  })
+
   // M7 · 审计写入必须是「读最新快照再改」，不是拿合并前的旧快照整表覆盖：
   // 合并期间的并发写（例如驱动器记下的 goalBlocked）不能被这次审计抹掉。
   test('a concurrent ledger write during the merge is preserved by the audit', async () => {

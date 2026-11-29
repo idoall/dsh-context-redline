@@ -228,12 +228,18 @@ function writeClipboard(text: string, done: (ok: boolean) => void): void {
 }
 
 /**
- * The one reason a rejected transport reports. It is a fixed token, never the raw
- * `Error.message`: the card renders it inside the localized
- * `merge.previewFailed` / `merge.failed` templates, so an unlocalized transport
- * string would be the only English sentence in a Chinese UI.
+ * The reason a rejected transport reports.
+ *
+ * The host's own `Error.message` is kept whenever it says anything: replacing it
+ * with one fixed token threw away the only text that identifies WHICH transport
+ * failure happened. Only an EMPTY (or whitespace-only) message falls back to a
+ * localized sentence, so a Chinese card never shows an English token and an
+ * English card never shows a Chinese one.
  */
-const TRANSPORT_ERROR = 'transport error'
+function transportReasonOf(t: ViewKit['t'], error: unknown): string {
+  const message = error instanceof Error ? error.message.trim() : ''
+  return message === '' ? t('merge.transportError') : message
+}
 
 export type WorktreeMergeSummary = Pick<
   SupervisorStatusSummary,
@@ -274,22 +280,6 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   const shownApplied = mergeAppliedFor(sessionId, applied)
   const dialogOpen = openBranch !== null && preview !== null
 
-  const closeDialog = useCallback((): void => {
-    // `busy` is part of the close contract everywhere else (backdrop, ×, cancel):
-    // Escape must not be the one way around it. The early return lives HERE, not
-    // in `useEscapeClose(dialogOpen && !busy, …)`: deactivating the hook mid-merge
-    // would run its cleanup and yank focus back to whatever was focused before the
-    // dialog opened, while the dialog is still on screen.
-    if (busy) return
-    setOpenBranch(null)
-    setSnapshot(null)
-    setApplyError(null)
-    setBusy(false)
-    // 取消 = 什么都不发生：连上一轮复制的临时文本也不留在界面上。
-    setCopied(null)
-  }, [busy])
-  useEscapeClose(dialogOpen, closeDialog)
-
   // 换会话或换 run = 换一张卡，也是一代新的请求。
   //
   // 只把回调里的会话常量改个名（`const asked = sessionId`）挡不住任何东西：
@@ -297,6 +287,59 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   // **代次**：任何在途回答都要先问「现在还是我发船的那一代吗」，不是就整份丢弃
   // —— 报错、弹窗、预览、剪贴板、busy 和「已合并」一个都不许落到新会话的卡上。
   const requestGenRef = useRef(0)
+
+  const closeDialog = useCallback((): void => {
+    // `busy` is part of the close contract everywhere else (backdrop, ×, cancel):
+    // Escape must not be the one way around it. The early return lives HERE, not
+    // in `useEscapeClose(dialogOpen && !busy, …)`: deactivating the hook mid-merge
+    // would run its cleanup and yank focus back to whatever was focused before the
+    // dialog opened, while the dialog is still on screen.
+    if (busy) return
+    // Closing is ALSO a generation boundary: a clipboard write (or a preview) that
+    // is still in flight belongs to the dialog the human just dismissed, so its
+    // answer must not paint a "copied" receipt — or a fallback textarea — on the
+    // card behind it. A new preview takes a fresh generation, so the next attempt
+    // in this same session is unaffected.
+    requestGenRef.current += 1
+    setOpenBranch(null)
+    setSnapshot(null)
+    setApplyError(null)
+    setBusy(false)
+    // 取消 = 什么都不发生：连上一轮复制的临时文本也不留在界面上。
+    setCopied(null)
+  }, [busy])
+
+  /**
+   * Whether this card actually owns a dialog right now.
+   *
+   * `mergeSectionOf` is not a render-time decoration: when it flips false the
+   * whole area returns `null`, so a dialog that was open is gone from the screen
+   * while `openBranch`/`preview` still say "open". Everything below keys on this
+   * — the Escape subscription and the generation, not just the JSX.
+   */
+  const mergeable = mergeSectionOf(summary)
+  const visible = mergeable && openBranch !== null
+  useEscapeClose(dialogOpen && visible, closeDialog)
+
+  useEffect(() => {
+    // Nothing here is on screen: either the area hid itself (`mergeable` false —
+    // the run finished, the worktree disappeared) or the dialog was dismissed
+    // without going through `closeDialog`. Both are ways out of this card, so both
+    // invalidate in-flight work, exactly like a cancel — a `copyOnly` preview that
+    // answers after the card vanished must not write the clipboard — and reset the
+    // dialog's own state, or the next summary to show this area would inherit a
+    // stale snapshot. The card being GONE counts even with no dialog open, which
+    // is why `mergeable` is a dependency of its own.
+    if (visible) return
+    requestGenRef.current += 1
+    setOpenBranch(null)
+    setSnapshot(null)
+    setPreviewing(false)
+    setBusy(false)
+    setApplyError(null)
+    setCopied(null)
+  }, [mergeable, visible])
+
   useEffect(() => {
     requestGenRef.current += 1
     setOpenBranch(null)
@@ -316,7 +359,7 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     return () => { requestGenRef.current += 1 }
   }, [sessionId, summary.runId])
 
-  if (!mergeSectionOf(summary)) return null
+  if (!mergeable) return null
 
   const mergedBadge = summary.merged !== undefined
     ? { branch: summary.merged.to, sha: summary.merged.mergeSha }
@@ -374,12 +417,12 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
         return
       }
       copyCommand(value.commandPreview, gen)
-    }).catch(() => {
+    }).catch((error: unknown) => {
       // A rejected transport is NOT `{ok:false}`: without this branch the card
       // stayed on "previewing" forever with no explanation.
       if (requestGenRef.current !== gen) return
       setPreviewing(false)
-      setSectionError(t('merge.previewFailed', { reason: TRANSPORT_ERROR }))
+      setSectionError(t('merge.previewFailed', { reason: transportReasonOf(t, error) }))
     })
   }
 
@@ -408,11 +451,11 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
         return
       }
       setSnapshot(answer.value)
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (requestGenRef.current !== gen) return
       setPreviewing(false)
       setOpenBranch(null)
-      setSectionError(t('merge.previewFailed', { reason: TRANSPORT_ERROR }))
+      setSectionError(t('merge.previewFailed', { reason: transportReasonOf(t, error) }))
     })
   }
 
@@ -448,10 +491,10 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
       setApplyError(null)
       // 状态只来自宿主的刷新，本地不伪造 `merged`（`docs/23` §4.6-2 第 3 条）。
       props.onRefresh?.()
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (requestGenRef.current !== gen) return
       setBusy(false)
-      setApplyError(TRANSPORT_ERROR)
+      setApplyError(transportReasonOf(t, error))
     })
   }
 

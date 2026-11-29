@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, cpSync, realpathSync, symlinkSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -651,6 +651,95 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
       assert.equal(check.level, 'green', JSON.stringify(check))
       assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
     })
+
+  // P2-2 ① · 已 finalize 的 DSH run：`run.json.workspace` 指着宿主建的检出。检出被
+  // 手工删掉（或归档回收）而 `guard/<runId>` 分支仍在时，旧判据只看「阶段 + 模式 +
+  // 未发车」就答绿 —— 而 `anchor.start` 随后以 `the run worktree directory is
+  // missing` 硬拒：**preflight 撒谎**。可复用必须包含「那棵目录还在」。
+  test('⑥ 已 finalize 但检出目录被删、分支仍在 → preflight 报红并说清缺失', async () => {
+    const ops = await boot({ worktrees: true })
+    const runId = '20261129-finalized-gone'
+    await prepareGuardRun(ops.cwd, {
+      goal: '把分支占用判据修正',
+      acceptance: '所有任务 DONE',
+      discipline: '只改判据',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'dsh',
+      worktreeFrom: 'dev',
+      dshHome: ops.home,
+      runId,
+    })
+    const runCwd = join(ops.root, 'wt-gone')
+    await git(ops.cwd, 'worktree', 'add', '-q', '-b', `guard/${runId}`, runCwd, 'dev')
+    const baseCommit = await git(ops.cwd, 'rev-parse', 'dev')
+    await finalizeDshWorktreeRun({
+      home: ops.home,
+      runId,
+      created: { path: runCwd, branch: `guard/${runId}`, baseCommit, repositoryRoot: ops.cwd },
+    })
+    // The human (or an archive sweep) removes the checkout by hand.
+    rmSync(runCwd, { recursive: true, force: true })
+    assert.equal(existsSync(runCwd), false)
+    assert.notEqual(await git(ops.cwd, 'branch', '--list', `guard/${runId}`), '', 'the branch really outlives the checkout')
+
+    const check = await worktreeCheckOf(ops, runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('缺失'), check.detail)
+    assert.ok((check.fix ?? '').includes('归档'), String(check.fix))
+  })
+
+  // P2-2 ② · `ledgerOwnsPendingBranch` 里那处 `sameRealDirectory(checkout, join(cwd,
+  // '.guard', 'worktrees', runId))` 没有像其他四处那样锚定在 `realpath(cwd)` 上。
+  // 把本仓的 `.guard` 手工做成指向**另一个仓库**的同名检出时，两侧都经软链解析
+  // 成同一个目录 —— 于是本仓的 preflight 为一条属于异仓的检出判绿（`anchor.start`
+  // / `carrier.plan` 随后拦，但发车前的绿灯已经是谎话）。
+  test('⑦ 本仓 `.guard` 是软链指向异仓时，异仓的同名台账不能替本仓分支背书', async () => {
+    const ops = await boot({ worktrees: true })
+    const { runId } = await preparePluginRun(ops, 'symlinked-guard')
+    // A historical ledger of the same run, readable from the source project: the
+    // real code wrote it, this test only relocates it to the legacy layout and
+    // drops the `workspace` field a pre-`workspace` build never recorded.
+    const ledgerRoot = join(ops.home, 'dsh-context-redline', 'runs', runId)
+    const legacyRoot = join(ops.cwd, 'docs', 'guard', runId)
+    mkdirSync(join(ops.cwd, 'docs', 'guard'), { recursive: true })
+    cpSync(ledgerRoot, legacyRoot, { recursive: true })
+    const legacyMetaPath = join(legacyRoot, 'run.json')
+    const legacyMeta = JSON.parse(readFileSync(legacyMetaPath, 'utf8')) as Record<string, unknown>
+    delete legacyMeta.workspace
+    writeFileSync(legacyMetaPath, JSON.stringify({ ...legacyMeta, storageMode: 'legacy-docs' }, null, 2))
+    // The foreign repository owns a run with the SAME id, so it really has a
+    // checkout of that name.
+    const foreignCwd = await gitRepo(tempRoot('w09-foreign-'))
+    const foreignHome = join(ops.root, 'foreign-home')
+    mkdirSync(foreignHome, { recursive: true })
+    await prepareGuardRun(foreignCwd, {
+      goal: '另一个仓库的活动',
+      acceptance: '所有任务 DONE',
+      discipline: '不碰本仓',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'plugin',
+      runId,
+      dshHome: foreignHome,
+    })
+    const foreignCheckout = join(foreignCwd, '.guard', 'worktrees', runId)
+    assert.ok(existsSync(foreignCheckout), 'the foreign checkout really exists')
+    assert.ok(existsSync(join(foreignHome, 'dsh-context-redline', 'runs', runId)), 'and so does its ledger')
+
+    // The human replaces this repository's `.guard` with a link into the foreign one.
+    rmSync(join(ops.cwd, '.guard'), { recursive: true, force: true })
+    symlinkSync(join(foreignCwd, '.guard'), join(ops.cwd, '.guard'), 'dir')
+    assert.equal(
+      realpathSync(join(ops.cwd, '.guard', 'worktrees', runId)),
+      realpathSync(foreignCheckout),
+      'the link really resolves this repository\'s expected checkout into the foreign one',
+    )
+
+    const check = await worktreeCheckOf(ops, runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
+  })
 })
 
 // ── 2. the confirmation gate ────────────────────────────────────────────────

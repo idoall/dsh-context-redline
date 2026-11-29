@@ -213,19 +213,24 @@ function mergeAreaElement(
   sessionId: string,
   summary: WorktreeMergeSummary,
   stubs: ReturnType<typeof mergeHarness>,
+  translate: typeof t = t,
 ): ReactElement {
   return h(WorktreeMergeArea, {
     sessionId,
     summary,
-    t,
+    t: translate,
     previewMerge: stubs.props.previewMerge,
     applyMerge: stubs.props.applyMerge,
     onRefresh: stubs.props.onRefresh,
   })
 }
 
-async function mountMergeArea(summary: WorktreeMergeSummary, stubs: ReturnType<typeof mergeHarness>): Promise<Mounted> {
-  return await mount(mergeAreaElement('session-merge', summary, stubs))
+async function mountMergeArea(
+  summary: WorktreeMergeSummary,
+  stubs: ReturnType<typeof mergeHarness>,
+  translate: typeof t = t,
+): Promise<Mounted> {
+  return await mount(mergeAreaElement('session-merge', summary, stubs, translate))
 }
 
 interface Deferred<T> {
@@ -1076,14 +1081,16 @@ describe('W11 · 仅复制命令/在途请求的代次与异常（R2 P1-A/P2-D�
     }
   })
 
-  test('㉒ transport 直接 reject 时复位 previewing/busy 并给出可读错误（不卡死）', async () => {
+  test('㉒ transport 直接 reject 时复位 previewing/busy 并把宿主错误原文带上（不卡死、不吞细节）', async () => {
     const previewStubs = mergeHarness({ preview: () => Promise.reject(new Error('socket closed')) })
     const m = await mountMergeArea(summaryOf(), previewStubs)
     await click(targetButton(m.container, 'dev'), 30)
     assert.equal(byTestId(m.container, 'merge-previewing'), null, 'in-flight notice is cleared, not stuck')
     const error = byTestId(m.container, 'merge-section-error')
     assert.ok(error !== null, 'a rejected transport is reported, never swallowed')
-    assert.ok(text(error).includes(DICT_EN['merge.previewFailed'].replace('{reason}', 'transport error')), text(error))
+    // The reason has to stay observable: a fixed token threw away the only text
+    // that says WHICH transport failure this was.
+    assert.ok(text(error).includes('socket closed'), text(error))
     assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null, 'no dialog without a preview')
     assert.equal(
       (targetButton(m.container, 'dev') as HTMLButtonElement | null)?.disabled,
@@ -1101,7 +1108,34 @@ describe('W11 · 仅复制命令/在途请求的代次与异常（R2 P1-A/P2-D�
     assert.ok(dialog !== null, 'the dialog stays open for a retry')
     const applyError = byTestId(m2.container, 'merge-apply-error')
     assert.ok(applyError !== null, 'the failed write is reported')
+    assert.ok(text(applyError).includes('socket closed'), text(applyError))
     assert.equal(confirmButton(m2.container)?.disabled, false, 'the confirm button is not locked forever')
+    await m2.unmount()
+  })
+
+  // …and when the rejection carries no message at all (an empty `Error`, or a
+  // non-Error throw), the reason must be a LOCALIZED fallback sentence: a Chinese
+  // card that prints an English token is the one sentence the dictionaries exist
+  // to prevent.
+  test('㉒b 空消息的 transport 失败渲染本地化兜底文案（读/写两条路径）', async () => {
+    const zh = makeKit('zh')
+    const previewStubs = mergeHarness({ preview: () => Promise.reject(new Error('')) })
+    const m = await mountMergeArea(summaryOf(), previewStubs, zh.t)
+    await click(targetButton(m.container, 'dev'), 30)
+    const error = byTestId(m.container, 'merge-section-error')
+    assert.ok(error !== null, 'a rejected transport is still reported')
+    assert.ok(text(error).includes(DICT_ZH['merge.transportError']), text(error))
+    assert.equal(text(error).includes('transport error'), false, 'no hard-coded English reason in the card')
+    await m.unmount()
+
+    const applyStubs = mergeHarness({ apply: () => Promise.reject(new Error('   ')) })
+    const m2 = await mountMergeArea(summaryOf(), applyStubs, zh.t)
+    await click(targetButton(m2.container, 'dev'), 30)
+    await click(confirmButton(m2.container), 30)
+    const applyError = byTestId(m2.container, 'merge-apply-error')
+    assert.ok(applyError !== null)
+    assert.ok(text(applyError).includes(DICT_ZH['merge.transportError']), text(applyError))
+    assert.equal(confirmButton(m2.container)?.disabled, false)
     await m2.unmount()
   })
 
@@ -1135,5 +1169,95 @@ describe('W11 · 仅复制命令/在途请求的代次与异常（R2 P1-A/P2-D�
     assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null, 'a successful merge closes the dialog')
     assert.ok(byTestId(m.container, 'merge-applied-badge') !== null, 'and the receipt is shown')
     await m.unmount()
+  })
+
+  // R3 P2-4 ① · 取消不是「关掉一个 div」，而是作废这一代请求：`writeText` 是异步
+  // 的，回包时弹窗已经不在了，可旧实现仍然 `setCopied`/`setSectionNote`，于是被
+  // 取消的卡片上冒出「已复制」或降级 textarea。
+  test('㉔ 取消弹窗作废在途的剪贴板回调（不冒「已复制」，也不降级成可选中文本）', async () => {
+    const clip = controlledClipboard()
+    try {
+      const stubs = mergeHarness()
+      const m = await mountMergeArea(summaryOf(), stubs)
+      await click(targetButton(m.container, 'dev'), 60)
+      assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'the dialog really opened')
+      await click(byTestId(m.container, 'merge-copy-command'), 30)
+      assert.equal(clip.pending.length, 1, 'the dialog really handed the command to the clipboard')
+      await click(byTestId(m.container, 'merge-cancel'), 30)
+      assert.ok(byTestId(m.container, 'merge-confirm-dialog') === null, 'cancel closes the dialog')
+      await act(async () => { clip.pending[0]?.resolve() })
+      await settle(40)
+      assert.ok(byTestId(m.container, 'merge-copied') === null, 'a cancelled dialog must not paint a receipt')
+      assert.ok(byTestId(m.container, 'merge-command-selectable') === null)
+
+      // The failure branch must not paint the fallback textarea either.
+      await click(targetButton(m.container, 'dev'), 60)
+      await click(byTestId(m.container, 'merge-copy-command'), 30)
+      assert.equal(clip.pending.length, 2, 'the second dialog reached the clipboard too')
+      await click(byTestId(m.container, 'merge-cancel'), 30)
+      await act(async () => { clip.pending[1]?.reject(new Error('clipboard denied')) })
+      await settle(40)
+      assert.ok(byTestId(m.container, 'merge-command-selectable') === null, 'no fallback textarea after a cancel')
+      assert.ok(byTestId(m.container, 'merge-section-note') === null, 'and no fallback note either')
+      // A fresh dialog in the SAME session is not poisoned by the bump.
+      await click(targetButton(m.container, 'dev'), 60)
+      assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'the next preview still works')
+      await m.unmount()
+    } finally {
+      clip.restore()
+    }
+  })
+
+  // R3 P2-4 ② · `mergeSectionOf(summary)` 翻假会让整个区域 `return null` 隐藏，但
+  // `useEscapeClose(dialogOpen, …)` 仍拿着 `dialogOpen === true`：下一次全局 Escape
+  // 被一张看不见的卡片吞掉，而在途的 `copyOnly` 回包照样写剪贴板。
+  test('㉕ 卡片隐藏时作废在途请求，且不再吞掉 Escape', async () => {
+    const disappeared = summaryOf({ worktreeMissing: true })
+    // A bubble-phase probe: the hook stops the event in its CAPTURE phase on
+    // window, so a listener that never runs proves Escape is still being eaten
+    // for a card that is no longer on screen.
+    const escapes: string[] = []
+    const probe = (event: KeyboardEvent): void => { if (event.key === 'Escape') escapes.push(event.key) }
+    window.addEventListener('keydown', probe)
+    const clip = controlledClipboard()
+    try {
+      const stubs = mergeHarness()
+      const m = await mountMergeArea(summaryOf(), stubs)
+      await click(targetButton(m.container, 'dev'), 60)
+      assert.ok(byTestId(m.container, 'merge-confirm-dialog') !== null, 'the dialog really opened')
+
+      await m.update(mergeAreaElement('session-merge', disappeared, stubs))
+      await settle(30)
+      assert.equal(byTestId(m.container, 'merge-section'), null, 'the whole merge area is gone')
+
+      escapes.length = 0
+      await keydown('Escape', document.body)
+      assert.deepEqual(escapes, ['Escape'], 'a hidden card must not swallow the next global Escape')
+
+      // The other half: a `copyOnly` preview that lands after the card vanished
+      // must not reach the clipboard.
+      const pending = deferred<unknown>()
+      const stubs2 = mergeHarness({ preview: () => pending.promise as never })
+      const m2 = await mountMergeArea(summaryOf(), stubs2)
+      await click(byTestId<HTMLButtonElement>(m2.container, 'merge-copy-command-only'), 30)
+      assert.equal(clip.writes.length, 0, 'the preview has not answered yet')
+      await m2.update(mergeAreaElement('session-merge', disappeared, stubs2))
+      await settle(20)
+      await act(async () => {
+        pending.resolve({
+          ok: true as const,
+          value: previewSnapshot('session-merge', {
+            commandPreview: 'git -C "/repo/dev" merge --no-ff guard/run-merge',
+          }),
+        })
+      })
+      await settle(30)
+      assert.deepEqual(clip.writes, [], 'a card that left the screen must not write the clipboard')
+      await m.unmount()
+      await m2.unmount()
+    } finally {
+      window.removeEventListener('keydown', probe)
+      clip.restore()
+    }
   })
 })

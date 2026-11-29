@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, symlinkSync } from 'node:fs'
+import { existsSync, symlinkSync, unlinkSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterEach, describe, test } from 'vitest'
+import { afterEach, describe, test, vi } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { attachSupervisor, findRunForSession } from '../../src/host/goal-supervisor/attach'
 import { findSupervisorRun } from '../../src/host/goal-supervisor/status'
@@ -14,10 +14,30 @@ import { rollbackRun } from '../../src/host/goal-supervisor/rollback'
 import { changedPaths } from '../../src/host/goal-supervisor/git'
 import { captureRollbackBackup } from '../../src/host/goal-supervisor/patch'
 import {
-  guardDirRelOf, locateRunRoot, runDirLabel, runRootFor, scanRuns, storageModeOf,
+  configureRealpathCache, guardDirRelOf, locateRunRoot, runDirLabel, runRootFor, scanRuns, storageModeOf,
 } from '../../src/host/goal-supervisor/run-location'
 import { notesSnapshot } from '../../src/host/goal-supervisor/evidence'
 import { GUARD_SCHEMA_VERSION, type GuardState, type RunMeta } from '../../src/host/goal-supervisor/schema'
+
+/**
+ * Every `realpath` the module under test asks for, in order.
+ *
+ * "One poll costs one resolution per spelling" cannot be inferred from a result
+ * (a naive re-resolution answers identically), so it has to be MEASURED. The
+ * wrapper delegates to the real `fs.realpath`, so every fixture stays real.
+ */
+const realpathCalls = vi.hoisted(() => ({ paths: [] as string[] }))
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  const real = actual.realpath as (path: string, options?: unknown) => Promise<string>
+  return {
+    ...actual,
+    async realpath(path: string, options?: unknown): Promise<string> {
+      realpathCalls.paths.push(path)
+      return await real(path, options)
+    },
+  }
+})
 
 const git = promisify(execFile)
 const roots: string[] = []
@@ -423,6 +443,80 @@ describe('goal-supervisor run location', () => {
       ['spelled-once'],
     )
     assert.deepEqual(await scanRuns({ cwd: alias, home, workspace: other }), [])
+  })
+
+  // P2-1 · `realpathCache` 是进程级的（`dsh web` 一活就是几天），而软链是可以被
+  // 改指向的：`/work/cur -> repoA` 改成 `-> repoB` 之后，旧实现仍然拿 `repoA`
+  // 的答案回答 `ownedBy`，于是这条 run 被归属到一个它已经不在的仓库 —— 直到
+  // 512 条上限把整张表清空为止。缓存必须过期重算。
+  //
+  // 时钟用注入的接缝：真实 TTL 是 5 秒，睡过去的测试既慢又脆弱；`ttlMs: 0` 则
+  // 会把这条用例要断言的缓存本身关掉。
+  test('a retargeted symlink is noticed once the TTL expires (never a permanent answer)', async () => {
+    const repoA = await repo()
+    const repoB = await repo()
+    const home = await temp('guard-home-')
+    const linkRoot = await temp('guard-link-')
+    const link = join(linkRoot, 'cur')
+    symlinkSync(repoA, link, 'dir')
+    const prepared = await prepareGuardRun(repoA, { ...card, runId: 'retargeted', dshHome: home } as never)
+    let now = 1_000
+    const restore = configureRealpathCache({ ttlMs: 5_000, now: () => now })
+    try {
+      // The recorded spelling is `repoA`; asking with the alias forces a realpath.
+      assert.equal(
+        (await locateRunRoot({ cwd: repoA, runId: 'retargeted', home, workspace: link }))?.root,
+        prepared.root,
+        'the link really points at the owning repository first',
+      )
+
+      unlinkSync(link)
+      symlinkSync(repoB, link, 'dir')
+      // Inside one TTL the cached answer stands — that is the price of not paying
+      // for `realpath` on every card refresh, and it is bounded by the TTL.
+      assert.equal(
+        (await locateRunRoot({ cwd: repoA, runId: 'retargeted', home, workspace: link }))?.root,
+        prepared.root,
+        'within the TTL one poll reuses the resolved spelling',
+      )
+
+      now += 6_000
+      assert.equal(
+        await locateRunRoot({ cwd: repoA, runId: 'retargeted', home, workspace: link }),
+        null,
+        'after the TTL the repointed link is another repository, which must not own this run',
+      )
+    } finally {
+      restore()
+    }
+  })
+
+  // …and the opposite failure: a cache that "fixes" staleness by never being one
+  // (re-resolving on every comparison) would turn one card refresh into two
+  // `realpath` calls per run. One spelling per poll, not per run.
+  test('one poll resolves each spelling once, however many runs share it', async () => {
+    const cwd = await repo()
+    const home = await temp('guard-home-')
+    const aliasRoot = await temp('guard-alias-')
+    const alias = join(aliasRoot, 'polled')
+    symlinkSync(cwd, alias, 'dir')
+    await prepareGuardRun(cwd, { ...card, runId: 'cache-one', dshHome: home } as never)
+    await prepareGuardRun(cwd, { ...card, runId: 'cache-two', dshHome: home } as never)
+    const restore = configureRealpathCache()
+    try {
+      realpathCalls.paths.length = 0
+      const found = await scanRuns({ cwd: alias, home, workspace: alias })
+      assert.deepEqual(found.map(entry => entry.runId).sort(), ['cache-one', 'cache-two'])
+      // Both runs record the SAME workspace spelling, so a cache-less reader asks
+      // about the caller's alias twice.
+      assert.deepEqual(
+        realpathCalls.paths.filter(path => path === alias),
+        [alias],
+        `the caller's spelling must be resolved once per poll: ${JSON.stringify(realpathCalls.paths)}`,
+      )
+    } finally {
+      restore()
+    }
   })
 
   test('captureRollbackBackup writes to plugin data and reports exactly what it covered', async () => {

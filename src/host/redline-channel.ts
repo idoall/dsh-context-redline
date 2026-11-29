@@ -3561,53 +3561,111 @@ async function baseRefExists(cwd: string, ref: string): Promise<boolean> {
 }
 
 /**
- * True when ONE ledger is the pending run that would own `guard/<runId>`.
+ * What one ledger says about the pending run that would own `guard/<runId>`.
+ *
+ * `'gone'` is a separate answer from `'no'` on purpose: "the checkout this run
+ * promised is no longer on disk" is a repair the human can perform (restore it,
+ * or archive the run and mint a new id), while "this branch belongs to somebody
+ * else" is not. Collapsing the two into one red light is what made the dialog
+ * tell the human to "refresh the runId" for damage they could actually undo.
+ */
+type PendingBranchOwnership = 'own' | 'gone' | 'no'
+
+/**
+ * What ONE ledger says about `guard/<runId>`.
  *
  * Three facts must hold together, and each one alone was a real false reading:
  * the run must not be mounted/finished (its branch already belongs to a checkout
  * that `control.start` cannot create again), a pending DSH run must still have
  * no branch (otherwise `worktrees.create` answers `WORKTREE_ALREADY_EXISTS`), and
- * a plugin run must still have the checkout its branch was made in.
+ * a run whose checkout already exists must still HAVE that checkout — otherwise
+ * `anchor.start` refuses with "the run worktree directory is missing" right
+ * after this check promised a green light.
  */
-async function ledgerOwnsPendingBranch(ledgerRoot: string, cwd: string, runId: string): Promise<boolean> {
+async function ledgerOwnsPendingBranch(ledgerRoot: string, cwd: string, runId: string): Promise<PendingBranchOwnership> {
   const read = await metaAt(ledgerRoot)
-  if (!read.ok || read.meta === null) return false
+  if (!read.ok || read.meta === null) return 'no'
   const meta = read.meta
   // Phase: only a run that has NOT been dispatched can be the run this dialog is
   // about to start. A mounted or completed one would be refused by
   // `control.start` anyway, so a green light would lie about the dispatch.
-  if (meta.sessionId !== undefined) return false
-  if (meta.phase !== 'ready' && meta.phase !== 'setup-failed') return false
+  if (meta.sessionId !== undefined) return 'no'
+  if (meta.phase !== 'ready' && meta.phase !== 'setup-failed') return 'no'
+  let state: GuardState | null = null
+  try { state = await new GuardStore(ledgerRoot).readState() } catch { state = null }
   if (meta.worktreeMode === 'dsh') {
     // A pending DSH run has no branch in git at all: a same-named branch is
     // somebody else's, and `worktrees.create` would collide on it.
-    return meta.worktreePending !== true
+    if (meta.worktreePending === true) return 'no'
+    // A finalized DSH run's branch belongs to the checkout the host created, and
+    // that checkout has to still be there: `anchor.start` reads the same field
+    // (`state.worktree.path`, falling back to `run.json.workspace`) and refuses
+    // a missing directory outright, so answering "reusable" here would make the
+    // pre-flight a lie.
+    const checkout = state?.worktree.path ?? meta.workspace
+    if (typeof checkout !== 'string' || checkout === '') return 'no'
+    return await isDirectoryPath(checkout) ? 'own' : 'gone'
   }
   // A plugin run's branch belongs to its checkout, so that checkout has to still
   // exist AND be this repository's own `<cwd>/.guard/worktrees/<runId>`.
-  let state: GuardState | null = null
-  try { state = await new GuardStore(ledgerRoot).readState() } catch { state = null }
-  if (state?.worktree.enabled !== true) return false
+  if (state?.worktree.enabled !== true) return 'no'
   const checkout = state.worktree.path
-  if (checkout === undefined) return false
-  return await sameRealDirectory(checkout, join(cwd, '.guard', 'worktrees', runId))
-    && await isDirectoryPath(checkout)
+  if (checkout === undefined) return 'no'
+  // The SAME anchored boundary `anchorStart`, `carrier.plan` and
+  // `probeGuardRunRoot` enforce, and for the same reason: when `.guard` itself is
+  // a symlink into another repository, a `realpath`-aware comparison resolves
+  // BOTH sides into that repository and proves only that the foreign checkout
+  // equals itself. So the candidate is resolved and then compared as a STRING
+  // against the anchored expectation, which keeps `.guard` an actual directory of
+  // THIS checkout.
+  let anchor: string
+  try {
+    anchor = join(await realpath(cwd), '.guard', 'worktrees', runId)
+  } catch {
+    // This repository cannot even be resolved: nothing is provable.
+    return 'no'
+  }
+  let resolved: string | null = null
+  try { resolved = await realpath(checkout) } catch { resolved = null }
+  if (resolved === null) {
+    // The recorded path cannot be resolved: either it is another repository's
+    // spelling (not this run), or this run's own checkout was removed. Only the
+    // anchored spelling can tell those apart, and only the second one is repairable.
+    return checkout === anchor ? 'gone' : 'no'
+  }
+  if (resolved !== anchor) return 'no'
+  return await isDirectoryPath(checkout) ? 'own' : 'gone'
 }
 
 /**
- * True when `guard/<runId>` is the branch of the PENDING run this dialog is about.
+ * Whether `guard/<runId>` is the branch of the PENDING run this dialog is about.
  *
  * The ledger must really belong to `cwd`: plugin data is one directory shared by
  * every project, so a run of another repository with the same id is not evidence
  * for this one (passing `workspace` is what makes that check exist at all).
+ *
+ * `'gone'` wins over `'no'` but never over `'own'`: one ledger proving the
+ * checkout was removed is enough to explain the red light, and a green light is
+ * only reported when some ledger really owns the branch.
  */
-async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Promise<boolean> {
+async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Promise<PendingBranchOwnership> {
   const home = dshHomeOf(ctx)
+  // A box, not a `let`: the probe helper below assigns it, and a captured
+  // primitive would be narrowed to "never true" by the flow analysis.
+  const seen = { gone: false }
+  const handle = (ownership: PendingBranchOwnership): PendingBranchOwnership | null => {
+    if (ownership === 'own') return 'own'
+    if (ownership === 'gone') seen.gone = true
+    return null
+  }
   // ① The project-side layouts: plugin data, `.guard/runs` and `docs/guard` of
   // this repository. `workspace` is REQUIRED — without it `ownedBy` accepts any
   // run of the shared plugin-data directory.
   const projectSide = await locateRunRoot({ cwd, runId, home, workspace: cwd })
-  if (projectSide !== null && await ledgerOwnsPendingBranch(projectSide.root, cwd, runId)) return true
+  if (projectSide !== null) {
+    const own = handle(await ledgerOwnsPendingBranch(projectSide.root, cwd, runId))
+    if (own !== null) return own
+  }
   // ①b A run whose ledger has ALREADY been finalized lives in shared plugin data
   // with `workspace = <the host's checkout>`, so the lookup above cannot own it
   // from the source project — only `sourceWorkspace` still names this repository
@@ -3620,8 +3678,10 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
     if (read.ok && read.meta !== null
       && read.meta.worktreeMode === 'dsh'
       && read.meta.worktreePending !== true
-      && await withinRepository(cwd, read.meta.sourceWorkspace ?? '')
-      && await ledgerOwnsPendingBranch(pluginRoot, cwd, runId)) return true
+      && await withinRepository(cwd, read.meta.sourceWorkspace ?? '')) {
+      const own = handle(await ledgerOwnsPendingBranch(pluginRoot, cwd, runId))
+      if (own !== null) return own
+    }
   }
   // ② A ledger that lives INSIDE this repository's own checkout (a plugin run
   // works in `<cwd>/.guard/worktrees/<runId>`, so its ledger may sit there).
@@ -3635,16 +3695,18 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
     // escape in its purest form — a foreign checkout that equals itself.
     const anchor = join(await realpath(cwd), '.guard', 'worktrees', runId)
     const resolvedCheckout = await realpath(checkout)
-    if (resolvedCheckout !== anchor) return false
+    if (resolvedCheckout !== anchor) return seen.gone ? 'gone' : 'no'
     await access(join(resolvedCheckout, '.git'))
     for (const owner of new Set([resolvedCheckout, checkout])) {
       const located = await locateRunRoot({ cwd: owner, runId, home, workspace: owner })
-      if (located !== null && await ledgerOwnsPendingBranch(located.root, cwd, runId)) return true
+      if (located === null) continue
+      const own = handle(await ledgerOwnsPendingBranch(located.root, cwd, runId))
+      if (own !== null) return own
     }
   } catch {
     // No checkout of that id in this repository: nothing to prove.
   }
-  return false
+  return seen.gone ? 'gone' : 'no'
 }
 
 /**
@@ -3693,8 +3755,21 @@ async function preflightWorktreeCheck(
       // what the dialog asked. Ownership alone is NOT enough (P1-1): the ledger
       // must name THIS workspace, the run must still be pending, and its mode
       // must not promise a checkout `control.start` cannot create.
-      const ownRun = await ownPendingBranchOf(ctx, cwd, request.runId)
-      if (!ownRun) {
+      const ownership = await ownPendingBranchOf(ctx, cwd, request.runId)
+      // The run IS this one, but the checkout it promised is gone: `anchor.start`
+      // refuses that outright, so the pre-flight must not promise a dispatch the
+      // human cannot perform. Naming the missing directory (and the repair) is the
+      // difference between "refresh the runId" and something actionable.
+      if (ownership === 'gone') {
+        return {
+          id,
+          level: 'red',
+          title,
+          detail: '本 run 的工作树目录已缺失，但分支 ' + runBranch + ' 仍在',
+          fix: '恢复该工作树目录后重试，或归档/删除这个运行后重新生成 runId',
+        }
+      }
+      if (ownership !== 'own') {
         return {
           id,
           level: 'red',

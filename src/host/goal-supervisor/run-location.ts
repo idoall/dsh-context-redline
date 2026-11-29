@@ -225,18 +225,68 @@ function candidateRoot(mode: StorageMode, input: RunLocationInput): string | nul
 const REALPATH_CACHE_LIMIT = 512
 
 /**
- * Resolved spelling of one path, memoized per process.
+ * How long one resolved spelling stays valid.
+ *
+ * A resolution is not a fact for the lifetime of a process: a `dsh web` runs for
+ * days, and a symlink can be repointed (`/work/cur -> repoA` becomes `-> repoB`).
+ * An entry that never expired kept answering for the OLD repository, so
+ * `ownedBy` attributed a checkout to a workspace it no longer lives in until the
+ * 512-entry ceiling happened to clear the table. Five seconds is comfortably
+ * longer than one card refresh cycle — which is the whole point of the cache —
+ * and short enough that a repointed link is noticed on the next poll.
+ */
+const REALPATH_CACHE_TTL_MS = 5_000
+
+interface RealpathCacheEntry {
+  readonly value: string
+  /** Monotonic timestamp of the resolution, compared against the TTL. */
+  readonly at: number
+}
+
+/**
+ * Resolved spelling of one path, memoized per process for at most one TTL.
  *
  * `null` (unresolvable) is deliberately NOT cached: a directory can appear
  * later, and caching a failure would hide a real ledger for the rest of the
  * process. The cost is one `fs.realpath` per missing path per call, which is
  * the same order as the `readFile` that already failed.
  */
-const realpathCache = new Map<string, string>()
+const realpathCache = new Map<string, RealpathCacheEntry>()
+
+/** The clock the cache ages against; a test seam exists only to cross the TTL. */
+let realpathClock: () => number = () => performance.now()
+let realpathTtlMs = REALPATH_CACHE_TTL_MS
+
+/**
+ * Override the cache clock/TTL and start from an empty table.
+ *
+ * Test-only seam, in the same injected-clock style the session controller uses
+ * for its cold-read delays: with a real 5-second TTL a spec would have to sleep
+ * to prove an entry expires, and a `ttlMs: 0` spec would disable the very caching
+ * it asserts. Returns the restore function so one test cannot leak its clock into
+ * the next.
+ */
+export function configureRealpathCache(
+  options: { readonly ttlMs?: number; readonly now?: () => number } = {},
+): () => void {
+  const previousNow = realpathClock
+  const previousTtl = realpathTtlMs
+  if (options.now !== undefined) realpathClock = options.now
+  if (options.ttlMs !== undefined) realpathTtlMs = options.ttlMs
+  realpathCache.clear()
+  return () => {
+    realpathClock = previousNow
+    realpathTtlMs = previousTtl
+    realpathCache.clear()
+  }
+}
 
 async function cachedRealpath(path: string): Promise<string | null> {
+  const now = realpathClock()
   const hit = realpathCache.get(path)
-  if (hit !== undefined) return hit
+  // Lazy expiry: an entry past its TTL is simply not a hit, and the resolution
+  // below overwrites it. Nothing sweeps the map, so an idle process pays nothing.
+  if (hit !== undefined && now - hit.at < realpathTtlMs) return hit.value
   let resolved: string
   try {
     resolved = await realpath(path)
@@ -244,7 +294,7 @@ async function cachedRealpath(path: string): Promise<string | null> {
     return null
   }
   if (realpathCache.size >= REALPATH_CACHE_LIMIT) realpathCache.clear()
-  realpathCache.set(path, resolved)
+  realpathCache.set(path, { value: resolved, at: realpathClock() })
   return resolved
 }
 

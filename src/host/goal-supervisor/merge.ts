@@ -633,12 +633,20 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
           const headReason = headResult.stderr.trim() === ''
             ? ''
             : ` (${headResult.stderr.trim()})`
+          // An exit code alone cannot describe a completed read: `HEAD exit 0` with
+          // a commit that is not the target one is exactly the "abort landed
+          // somewhere else" case, and it used to read like a clean restore. Naming
+          // the commit that is really checked out (next to the expected one) is
+          // what lets the human compare it with `git log` without guessing.
+          const headFact = headResult.code === 0
+            ? ` (HEAD ${head === '' ? '(unreadable)' : head}, expected ${next.targetHeadSha})`
+            : ''
           return {
             ok: false,
             reasonCode: 'conflict',
             message: 'git merge failed and the checkout could not be restored clean: '
               + `git status exit ${statusResult.code}${statusReason}; `
-              + `HEAD exit ${headResult.code}${headReason}; `
+              + `HEAD exit ${headResult.code}${headReason}${headFact}; `
               + `residue ${residue === '' ? '(clean)' : residue}; `
               + `abort exit ${aborted.code}; merge: ${failureText(merged)}`,
             conflictFiles: next.conflictFiles,
