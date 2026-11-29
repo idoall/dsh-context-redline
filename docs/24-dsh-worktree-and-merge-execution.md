@@ -309,3 +309,105 @@ pnpm pack --dry-run
 | 临时 worktree | `.agents/worktrees/dsh-worktree-merge` 已清理（`git worktree remove`），本地分支 `feat/dsh-worktree-merge` **保留**在 `b429993` 以便追溯 |
 | 未执行（未授权） | **未** `git push`、**未**打 `tag`、**未** `npm publish`、**未**改 `~/.dsh/profiles/**`、**未**跑 `scripts/clean-lib.mjs`、**未**重启生产 `dsh web` |
 | 生产验收状态 | 自动化全绿 **≠** 生产人工视觉/真机验收；后者仍待用户重启 `dsh web` 后执行（清单见交付报告） |
+
+---
+
+## 8. 需求判定表（oracle，2026-11-29 补记）
+
+> 这一节存在的理由：v4.1 交付后做过 7 轮审查，累计 30 多条缺陷，其中约 40% 是「同一个事实在两处各算一遍」。根因不是实现写错，而是**测试从实现出发**：先读代码分支、再给每个分支补一条断言，于是实现漏掉的那一格永远没有测试。本节把 `docs/23` 的需求逐条翻成**可观测期望**，形成「需求 → 状态空间 → 期望结论」的判定表；测试必须逐格覆盖，且预期值只能来自本表、跨入口一致性、以及不变量三类 oracle，**不得由被测实现反推**。
+>
+> 用法：每一格是一个测试用例 id（`N1.3` 这种），测试名必须带 id。新增需求先加行、再加测试；实现与表冲突时，先判断是表错还是实现对，不许为了让测试变绿而改表。
+
+### 8.1 N1 · 单一工作树池（`docs/23` §1.3-1、M1）
+
+| 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |
+|---|---|---|---|
+| N1.1 | 有 `worktrees` 服务且存在 `dshHome` 时，L1 新建走 DSH `worktrees.create` | `anchor.start` L1 + `worktree:true` | `worktrees.create` 恰 1 次；`.guard/worktrees` 目录不存在；L1 卡 `cwd === created.path` |
+| N1.2 | 同上，L2 新建 | `guard.prepare(dsh)` → `anchor.start` | `.guard` 目录都不存在；`.git/info/exclude` 与 `git status` 前后逐字节相同 |
+| N1.3 | 同上，迁移 L2 | `carrier.plan/start` + 已准备 run | `worktrees.create` 恰 1 次、无 `.guard/worktrees` |
+| N1.4 | 可在发车前选基础分支，默认 HEAD | `worktreeFrom='dev'` vs 省略 | 前者 `baseCommit === refs/heads/dev`；后者 `=== HEAD` |
+| N1.5 | 无 `worktrees` 服务时回落 `.guard/worktrees`，旧行为不变 | 宿主无服务 | 建 `.guard/worktrees/<runId>`；`git status` 前后不变（已本地忽略） |
+
+### 8.2 N2 · 零半挂 / 幂等 / 冷启（`docs/23` §1.3-2、§4.3、§4.4-4）
+
+| 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |
+|---|---|---|---|
+| N2.1 | 7 步原子顺序 | 正常 L2 + dsh | 调用序 `preset → create → finalize → attach → followup → goal`；`attach.cwd === created.path` |
+| N2.2 | `worktrees.create` 失败 → `setup-failed(step:'worktree')`，绝不发首条消息/激活 goal/挂督导 | create 抛任意 `WORKTREE_*` | `run.json.phase=setup-failed` + `failedStep=worktree`；`followup`=0、`goals.create`=0、`attach`=0 |
+| N2.3 | 重试不重复创建 | create 成功后再调一次 | `worktrees.create` 总数恒 1 |
+| N2.4 | 复用已存在检出时必须把会话搬进去 | 台账 `pending:false` + 检出在、活会话在源仓 | `workingDirectory.set` 恰 1 次且参数=检出；`followup` 1 次 |
+| N2.5 | 复用判定必须是「仍在 + 仍是 git 检出 + 仍是本仓」 | 检出：①被删 ②指向空目录的软链 ③指向异仓的软链 | 三种都不复用（建新树），且绝不把会话搬进坏目录 |
+| N2.6 | 冷启按 `effectiveCwd` 恢复；目录缺失绝不回落源仓执行 | L2/L1/子会话 + 检出被删 | 挂载 0 次、`goals.create` 0 次；状态卡 `worktreeMissing:true` |
+| N2.7 | 已 finalize 但检出被删 → 硬拒且零副作用 | `anchor.start` + 该 runId | `badRequest`「directory is missing」；会话 0、建树 0、台账字节不变 |
+| N2.8 | 已 finalize 但检出被换成异仓 → 硬拒 | 同上 + 软链指向异仓 | `badRequest`「another repository」；同上零副作用 |
+| N2.9 | 台账损坏不得被当成「可复用」 | `tasks.json` 缺失 | preflight 红「台账已损坏」；`anchor.start` 拒 |
+| N2.10 | 检出被换成异仓/空目录时，合并入口也必须拒 | 完工 run + 坏软链 | `guard.merge.preview/apply` 均 `badRequest`、零 git 写 |
+
+### 8.3 N3 · 完工人工确认合并（`docs/23` §1.3-3、§4.5）
+
+| 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |
+|---|---|---|---|
+| N3.1 | 缺 `confirm:'merge'` 或缺 `mergeToken` → 立即 `badRequest`，零 git 写 | 两种残缺请求 | `badRequest`；git 写调用 0 |
+| N3.2 | 准入：未 completed / 有任务非 DONE / 无 worktree / 无 branch | 四种状态 | `not-completed` / `no-worktree` 等；零写 |
+| N3.3 | `targetBranch` 校验：非法名、=source、`guard/` 前缀、非本地存在分支 | 四种输入 | `invalid-target`；零写 |
+| N3.4 | 源树脏（排除台账）→ `source-dirty` + 列文件 | 源检出放脏文件 | `canMerge:false`、`dirtyFiles` 含该文件；零写 |
+| N3.5 | 目标树脏/中间态（MERGE_HEAD 等）→ `target-dirty` | 目标检出脏 | 同上；目标字节不变 |
+| N3.6 | 冲突 → `conflict` + 逐条冲突文件，且**目标检出字节零变化** | 真冲突仓 | `conflictFiles===['f.txt']`；`f.txt` SHA-256 前后相同；`git status` 前后相同 |
+| N3.7 | `aheadCount===0` 或源是目标祖先 → `already-merged` | 已合并 | `canMerge:false`、`reasonCode:'already-merged'` |
+| N3.8 | 令牌 CAS：预览后源或目标 HEAD 变动 → `conflict`，零写 | 预览后推进源分支 | `guard.merge.apply` 返回 `redline/conflict`；目标 ref 不动；未审提交未并入 |
+| N3.9 | 分支 A 用锁定提交合并，失败必 `merge --abort` 且恢复可验证 | hook 拒绝 | 无 `MERGE_HEAD`、`git status` 干净、不写 `run.merged`；恢复不可验证时**不得**声称已恢复 |
+| N3.10 | 分支 B（目标未检出）不得 `checkout` | 目标分支未检出 | `commit-tree` + CAS `update-ref`；`checkout` 0 次；主仓仍在原分支 |
+| N3.11 | 白名单：`push`/`tag`/`reset`/`clean`/`checkout`/`branch`/`worktree remove` 恒 0 | 全部合并路径 | 记录器断言为 0（先证真有调用再断零） |
+| N3.12 | 审计：`state.merged` + `run.merged` 事件；并发写不丢 | 合并成功；合并期间另一写者改台账 | 字段齐全；并发写保留 |
+| N3.13 | 合并不删源分支、不删工作树 | 成功合并 | `refs/heads/guard/<runId>` 仍存在；`worktree remove` 0 次 |
+
+### 8.4 N4 · 全量向后兼容（`docs/23` §1.3-4、§2.2）
+
+| 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |
+|---|---|---|---|
+| N4.1 | 老台账（无 `worktreeMode`/`worktreePending`/`sourceWorkspace`）可读、行为不变 | 手写老 `run.json` | 摘要 key 集合与旧版一致；启动走旧链路 |
+| N4.2 | 无 `worktrees` 服务 → plugin 链路逐字不变 | 宿主无服务 | `workingDirectory.set` 1 次、`projectCwd` 传源仓、setup 内 attach |
+| N4.3 | 老 carrier 台账无新字段时确认令牌逐字节不变 | 旧 `CarrierOperation` | 指纹与旧算法一致 |
+| N4.4 | 历史 `plugin` 检出（`.guard/worktrees/<runId>`）仍可迁移与发车 | plugin 模式 run | `carrier.plan` 命中、`cwd`=检出、`projectCwd`=源仓 |
+
+### 8.5 N5 · 客户端交互（`docs/23` §4.6）
+
+| 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |
+|---|---|---|---|
+| N5.1 | 工作树选项为 L1/L2 共用控件，L0 不显示；**迁移弹窗只对 L2 渲染**（`§4.6-1` 标题即「迁移弹窗 L2」） | 创建弹窗 L1/L2 + 迁移弹窗 L0/L1/L2 | 创建弹窗 L1、L2 有；迁移弹窗仅 L2 有；L0 两处都无 |
+| N5.2 | 文案按 `worktreeServiceAvailable` 切换 | 有/无服务 | 有 → DSH 文案；无 → 兼容模式文案 |
+| N5.3 | 基础分支下拉来自 `localBranches`，默认当前分支 | `repo` 有分支列表 | 选项集合相等；默认值=当前分支；当前分支不回传为 `worktreeFrom` |
+| N5.4 | 无服务时 L1 不得承诺工作树 | L1 + 无服务 | 复选框禁用并说明；preflight 红 |
+| N5.5 | 合并区准入：`completed` + `worktreeBranch` + 非 L1 + 非 `worktreeMissing` → **渲染**（`§4.6-2` 第 2 条原文没有 `worktreeMode` 条件；`worktreeMode` 缺失按 `§4.2`「历史行为解释为 plugin」，**不得**因缺它而不渲染） | 4 种摘要 + 老台账形状（有 `worktreeBranch`、无 `worktreeMode`） | 第 1 种与老台账形状都渲染；未完成 / L1 / `worktreeMissing` 不渲染 |
+| N5.6 | 未点确认绝不 apply；取消零写 | 点目标→预览→取消 | `apply` 0 次、`preview` 1 次 |
+| N5.7 | 迟到回答不得跨会话落地 | 预览/复制/合并在途时切会话或卸载 | 新会话零错误、零剪贴板写入、busy 复位 |
+| N5.8 | `worktreeMissing` → 只读提示 + 无合并/回滚 | 摘要置真 | 提示存在；合并区与回滚按钮均不存在 |
+| N5.9 | L1 卡片只显示分支徽标，绝不渲染合并区 | L1 摘要（`runId:'l1:…'`） | 徽标存在；合并区/合并按钮 0 |
+
+### 8.6 N6 · `guard.preflight` 第 7 项（`docs/23` §4.6-1、M3-2）
+
+| 格 | 需求原文（可观测期望） | 输入/状态 | 期望 |
+|---|---|---|---|
+| N6.1 | 未勾选 → 灰 | `worktree` 缺省 | `level:'gray'` |
+| N6.2 | `worktreeFrom` 不存在或非法 → 红 + 给出可选本地分支 | 非法 ref | `level:'red'`；`fix` 含本地分支清单 |
+| N6.3 | `guard/<runId>` 已存在且属于**别的**运行 → 红 | 孤儿同名分支 | `level:'red'`「已被别的运行占用」 |
+| N6.4 | `guard/<runId>` 属于**本次待发车**的 run（plugin 已建分支 / 已 finalize 且检出在）→ 不因「已存在」报红 | 本 run 自己的分支 | 绿/黄（按服务） |
+| N6.5 | 已 finalize 但检出被删/异仓 → 红 | 两种破坏 | `red`，文案分别含「目录已缺失」「另一个仓库」（分支在不在都要报） |
+| N6.6 | 服务可用 → 绿；不可用 → 黄 | 两种宿主 | 绿/黄对应 |
+| N6.7 | 整项 100% 只读 | 任意输入 | 零写入；`worktrees.create` 0 次；台账字节不变 |
+
+### 8.7 按判定表穷举后的结果与裁决（2026-11-29）
+
+用 `N1–N6` 共 44 格写成的三个测试文件：`requirements-worktree-lifecycle.spec.ts`（N1/N2）、`requirements-merge.spec.ts`（N3/N4）、`requirements-preflight-worktree.spec.ts`（N6）、`requirements-client-contract.spec.tsx`（N5）。首轮结果：**42 格通过，2 格实现不符需求**，另有 2 条判定表未覆盖的真缺陷被补充用例抓出。
+
+| 编号 | 现象 | 判定 | 处理 |
+|---|---|---|---|
+| R1 | 复用已存在的 DSH 检出时，Step 5 仍无条件调 `finalizeDshWorktreeRun`，导致 `state.jsonl` 追加**第二条相同的 `worktree.created`** | 实现不符需求（`§4.3` 第 4 步要求「直接复用」；`§4.3` 第 5 步的重算基线只为**全新**检出洗掉源仓污染） | 复用来源为**台账**时跳过 finalize；来源为**会话日志**（曾崩溃在 create 与 finalize 之间）时仍 finalize |
+| R2 | 同一处 finalize 在复用检出里重算 `baselineDirty`，把 run **自己**刚改的文件吸收成「基线脏」，后续 scope 审计会误豁免它 | 实现不符需求（同 R1；这条比 R1 严重，会弱化越界审计） | 同 R1 一处修复 |
+| R3 | `mergeSectionOf` 额外要求 `worktreeMode === 'dsh' \| 'plugin'`，`§4.6-2` 没有这个条件；于是「有 `worktreeBranch`、无 `worktreeMode`」的老台账永远拿不到合并入口 | 实现不符需求 | 去掉硬闸门，`worktreeMode` 缺失按 `§4.2` 解释为 `plugin` |
+| R4 | 需求表述歧义：N5.1「L1/L2 共用」与 `§4.6-1` 标题「迁移弹窗 L2」冲突 | 判定表不够精确 | 已把 N5.1 改写为「共用控件 + 迁移弹窗仅 L2」（见上文） |
+| R5 | 需求表述歧义：N5.5 是否隐含 `worktreeMode` | 判定表不够精确 | 已把 N5.5 改写为显式禁止该隐含条件（见上文） |
+
+> 方法学结论（写进本节是为了下次照做）：这三份测试的价值不只在「抓到 4 个缺陷」，更在于**证明 42 格确实成立**——此前那 42 格只能靠人反复读代码来相信。按实现写测试做不到这一点：实现漏掉的格子，测试也会一起漏掉。
+
+> 已知合同偏差（必须在实现里注明理由，不得静默）：`docs/23` M3-2 原文把「`guard/<runId>` 分支已存在」一律判红；实现把「属于本次待发车 run 自己的分支」排除（`N6.4`），否则 plugin 模式下 `guard.prepare` 建好的分支会自我阻塞。该偏差已由 `N6.3`（别人的分支仍红）与 `N6.5`（本 run 但检出坏了仍红）双向约束。

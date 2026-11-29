@@ -342,6 +342,22 @@ interface ReusableWorktreeInput {
   readonly name: string | undefined
 }
 
+/** A reused checkout, plus WHERE the proof came from — Step 5 depends on it. */
+interface ReusableDshWorktree {
+  readonly created: DshCreatedWorktree
+  /**
+   * `true` only when the run's own ledger already recorded the host's result
+   * (`worktree.mode: 'dsh'`, `pending: false`, the four host fields, and
+   * `run.json.worktreePending: false`).
+   *
+   * That means `finalizeDshWorktreeRun` — the whole of Step 5 — has already run
+   * for this checkout. `false` is the crash window between `worktrees.create` and
+   * `finalize`: the host made a checkout, the session log names it, and the
+   * ledger still says `pending: true`, so the write-back is still owed.
+   */
+  readonly alreadyFinalized: boolean
+}
+
 /**
  * A checkout this run already owns, or `undefined` when one must be created.
  *
@@ -352,10 +368,15 @@ interface ReusableWorktreeInput {
  *   2. the session log carries the host's `plugin:worktree/created` record — this
  *      is what makes a plain retry idempotent after `finalize` moved `workspace`.
  *
+ * The two proofs are NOT equivalent, and the answer says which one fired: proof 1
+ * means Step 5 already ran (so it must not run again — see
+ * {@link ReusableDshWorktree.alreadyFinalized}), while proof 2 means the checkout
+ * merely exists and the ledger write-back is still owed.
+ *
  * A directory that no longer exists is never "reuse": the run would then work in
  * a path nobody can see, so the caller must create a fresh checkout instead.
  */
-async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<DshCreatedWorktree | undefined> {
+async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<ReusableDshWorktree | undefined> {
   if (input.runId !== undefined) {
     const located = await locateRunRoot({ cwd: input.sourceCwd, runId: input.runId, home: input.home })
     if (located !== null) {
@@ -389,7 +410,15 @@ async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<DshCre
         // An unusable checkout is not a failure here — it is "cannot reuse", and
         // creating a fresh tree (the caller's fallback) is the correct repair.
         && await checkoutUsability(input.sourceCwd, path) === 'ok') {
-        return { path, branch, baseCommit, repositoryRoot }
+        // "Finalized" needs BOTH halves of Step 5 to be visible. `finalize` writes
+        // `tasks.json` first and `run.json` second, so a crash in that window
+        // leaves `pending: false` next to `worktreePending: true`; treating that
+        // as complete would strand the run in "preparing" forever, so the
+        // repair path (run Step 5 again) is the honest answer there.
+        return {
+          created: { path, branch, baseCommit, repositoryRoot },
+          alreadyFinalized: state.worktree.mode === 'dsh' && meta.worktreePending === false,
+        }
       }
     }
   }
@@ -400,7 +429,9 @@ async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<DshCre
     // once created, and a link that no longer leads to this run's repository is
     // not that checkout any more.
     if (await checkoutUsability(input.sourceCwd, record.path) !== 'ok') continue
-    return record
+    // Only the session log can name this checkout, so its ledger write-back has
+    // not happened yet: Step 5 must still run.
+    return { created: record, alreadyFinalized: false }
   }
   return undefined
 }
@@ -688,7 +719,11 @@ export function createRedlineSessionControl(
         home,
         name: dshWorktree.name,
       })
-      let created = reusable
+      // A checkout this run already owns: `docs/23` §4.3 step 4 says to reuse it
+      // directly and never call `worktrees.create` twice. `alreadyFinalized` is
+      // reported separately because Step 5 is owed on some reuses and not on
+      // others (see `reusableDshWorktree`).
+      let created = reusable?.created
       if (created === undefined) {
         try {
           created = await worktrees.create(agent, {
@@ -731,7 +766,7 @@ export function createRedlineSessionControl(
           current = undefined
         }
         const alreadyThere = typeof current === 'string' && current !== ''
-          && await sameDirectory(current, reusable.path)
+          && await sameDirectory(current, reusable.created.path)
         if (!alreadyThere) {
           /**
            * Record the failure on a ledger that may still be relabelled, and report
@@ -745,7 +780,7 @@ export function createRedlineSessionControl(
            */
           const recordFailedSetup = async (message: string): Promise<SetupFailureRecord> => {
             if (guardRunId === undefined) return { target: { phase: null, cwd: null }, wrote: null }
-            const target = await setupFailureTargetOf(guardRunId, reusable.path, headerCwd, home)
+            const target = await setupFailureTargetOf(guardRunId, reusable.created.path, headerCwd, home)
             if (target.cwd !== null && target.phase !== null && SETUP_FAILURE_MARKABLE.has(target.phase)) {
               // `markSetupFailed` ANSWERS whether it wrote: `false` is the TOCTOU
               // window (the record was found by the phase probe and was gone when
@@ -773,7 +808,7 @@ export function createRedlineSessionControl(
             const notes: string[] = []
             const { target, wrote } = record
             if (target.cwd === null) {
-              notes.push(`ledger not located at ${reusable.path} or ${headerCwd}`)
+              notes.push(`ledger not located at ${reusable.created.path} or ${headerCwd}`)
             } else if (target.phase === null || !SETUP_FAILURE_MARKABLE.has(target.phase)) {
               notes.push(`ledger phase ${String(target.phase)} is not a setup phase`)
             }
@@ -791,7 +826,7 @@ export function createRedlineSessionControl(
             }
           }
           try {
-            await ctx.workingDirectory.set(agent, reusable.path)
+            await ctx.workingDirectory.set(agent, reusable.created.path)
           } catch (error) {
             const message = failureCause(error)
             // A run that has NOT started working yet is a failed setup the human
@@ -806,7 +841,25 @@ export function createRedlineSessionControl(
       }
 
       // ── Step 5 · ledger + clean baseline, in the checkout ─────────────────
-      if (guardRunId !== undefined) {
+      //
+      // `finalizeDshWorktreeRun` exists for a checkout THIS call created: its job
+      // is to point the ledger at the new tree, to strip the SOURCE repository's
+      // pre-existing dirt out of the baseline, and to record `worktree.created`.
+      // A checkout reused from an ALREADY-FINALIZED ledger needs none of that —
+      // and re-running it is actively wrong in two ways (`docs/23` §4.3 steps 4/5):
+      //
+      //   R1  the append-only ledger would claim the same checkout was created
+      //       twice (`state.jsonl` gains a second, identical `worktree.created`);
+      //   R2  `baselineDirty` would be recomputed over the RUN'S OWN WORK, so the
+      //       files this run already changed would be laundered into "dirty
+      //       before we started" and later scope audits would stop reporting
+      //       them as out-of-scope.
+      //
+      // The distinction is NOT "reuse or not": a checkout reused from the SESSION
+      // LOG is the crash window between `worktrees.create` and `finalize`, whose
+      // ledger is still `pending: true`. That write-back is very much owed, so
+      // only `alreadyFinalized` skips this step.
+      if (guardRunId !== undefined && reusable?.alreadyFinalized !== true) {
         try {
           await finalizeWorktreeOf({ home, runId: guardRunId, created })
         } catch (error) {

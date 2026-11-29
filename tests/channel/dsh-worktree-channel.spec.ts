@@ -624,7 +624,10 @@ describe('W05 · 已建树的 DSH run 可从源会话幂等重开（docs/23 §4.
 
     // 幂等：复用台账里的检出，既不再建树，也不换目录。
     assert.equal(ops.worktreeRequests.length, 0, '复用台账检出，绝不第二次建树')
-    assert.equal(createdEventCount(prepared.root), 2, 'finalize 被再次调用（append-only，幂等结果）')
+    // `docs/23` §4.3 第 4 步要求复用是「直接复用」，第 5 步的 finalize 是给**新建**
+    // 检出回写的（需求测试 N2.3+）。在已 finalize 的台账上重跑，会让审计日志声称
+    // 同一个检出被创建了两次，并重算 `baselineDirty`（需求测试 N2.3#）。
+    assert.equal(createdEventCount(prepared.root), 1, '台账复用绝不追写第二条 worktree.created')
     // H2 · 旧断言「dsh 链路绝不自己搬家」只对**新建**检出成立：那是宿主
     // `worktrees.create` 搬的。复用检出时宿主什么都不做，而这次 `start` 开出的会话
     // 还在源项目（header），所以复用分支必须自己搬一次 —— 否则督导绑在检出、模型

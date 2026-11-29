@@ -201,13 +201,21 @@ function mergeStatusOf(code: MergeReasonCode): MergeStatusView {
  * L1（`side-eval`）只有规则状态与工作树分支徽标：合并是 L2 完工后的人工动作
  * （`docs/23` §4.6-2 第 7 条）。工作树目录被移除时一律不给入口 —— 合并/回滚
  * 会作用在一个已经不存在的目录上。
+ *
+ * 准入条件就是 `docs/23` §4.6-2 第 2 条列出的这四个，**没有第五个**：
+ * `completed` + `worktreeBranch` + 非 L1 + 非 `worktreeMissing`。
+ *
+ * 这里曾额外要求 `worktreeMode === 'dsh' | 'plugin'`，于是「有 `worktreeBranch`、
+ * 没有 `worktreeMode`」的老台账永远拿不到合并入口 —— 而没有这个字段并不说明
+ * 这条 run 不能合并（§4.2：历史行为解释为 `plugin`）。用「少一个可选字段」
+ * 悄悄藏掉入口，等于让一条真实可合并的检出无路可走。
  */
 export function mergeSectionOf(summary: WorktreeMergeSummary): boolean {
   if (summary.status !== 'completed') return false
   if (summary.worktreeMissing === true) return false
   if (summary.worktreeBranch === undefined) return false
   if (summary.guardTier === 'side-eval' || summary.guardTier === 'none') return false
-  return summary.worktreeMode === 'dsh' || summary.worktreeMode === 'plugin'
+  return true
 }
 
 /**

@@ -86,6 +86,21 @@ async function readJson<T>(path: string): Promise<T> {
   return JSON.parse(await readFile(path, 'utf8')) as T
 }
 
+/**
+ * How many `worktree.created` events the append-only ledger holds.
+ *
+ * The whole R1 symptom is a COUNT (`1` expected, `2` observed after a reuse), so
+ * the assertion reads the event stream itself rather than any derived state.
+ */
+async function createdEventCount(root: string): Promise<number> {
+  const raw = await readFile(join(root, 'state.jsonl'), 'utf8')
+  return raw
+    .split('\n')
+    .filter(line => line.trim() !== '')
+    .filter((line) => (JSON.parse(line) as { type?: string }).type === 'worktree.created')
+    .length
+}
+
 const CARD = {
   goal: '把 DSH 工作树接通',
   acceptance: '所有任务 DONE',
@@ -125,6 +140,15 @@ interface RigKnobs {
    * `null` and the orchestration must not fail because of it.
    */
   readonly stubFinalize?: boolean
+  /**
+   * Same seam, but only for the FIRST finalize call.
+   *
+   * That is the crash window `docs/23` §4.3 steps 4→5 describe: the host really
+   * created the checkout (so the session log names it) and the ledger was never
+   * moved into it (`worktreePending: true`). The second start is the recovery,
+   * and it must still perform the owed write-back exactly once.
+   */
+  readonly stubFinalizeOnce?: boolean
   /** Error code the fake `worktrees.create` rejects with. */
   readonly createError?: string
   /** Makes the injected supervisor mount reject. */
@@ -380,6 +404,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       calls.push('finalize')
       finalizeCalls.push({ home: input.home, runId: input.runId, created: input.created })
       if (knobs.stubFinalize === true) return { root: 'stub-run-root' }
+      if (knobs.stubFinalizeOnce === true && finalizeCalls.length === 1) return { root: 'stub-run-root' }
       return await finalizeDshWorktreeRun(input)
     },
     markSetupFailed: async (cwd, runId, step, message, homePath) => {
@@ -586,7 +611,69 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     assert.equal(rig.createCount, 1, 'a retry must never create a second checkout')
     assert.equal(rig.worktreeRequests.length, 1)
     assert.equal(second.mode, 'live')
-    assert.deepEqual(rig.finalizeCalls.map(call => call.created.path), [rig.createdPath, rig.createdPath])
+    // `docs/23` §4.3 step 4/5（需求测试 N2.3+ / N2.3# 钉住）：台账复用是「直接复用」，
+    // 第 5 步的 finalize 只属于**新建**检出。重跑它会在 append-only 台账里再写一条
+    // `worktree.created`，并把 run 自己改脏的文件洗成 `baselineDirty`。这条断言
+    // 以前把「重跑两次」当成幂等形状，那正是 R1/R2 的实现缺陷。
+    assert.deepEqual(rig.finalizeCalls.map(call => call.created.path), [rig.createdPath], 'a ledger reuse must not re-finalize')
+  })
+
+  // R1/R2 · 台账复用必须**跳过**第 5 步（`docs/23` §4.3 第 4/5 步；需求测试
+  // N2.3+ / N2.3#）。第 5 步的职责是给**全新**检出清洗源仓污染；复用检出自己就是
+  // 工作现场，重跑它只会做两件错事：在 append-only 台账里追写第二条
+  // `worktree.created`（R1），以及把 run 自己改脏的文件重算成 `baselineDirty`
+  // （R2，后续 scope 审计会把这些改动误判成非越界）。
+  test('W04-R1 台账复用不重跑 finalize：worktree.created 仍 1 条，baselineDirty 逐字节不变', async () => {
+    const rig = await makeRig()
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(rig.finalizeCalls.length, 1, 'a brand-new checkout is finalized exactly once')
+    assert.equal(await createdEventCount(rig.ledger.root), 1)
+
+    // 复用检出里已经有 run 自己的改动：重算基线会把它吸收成「本来就脏」。
+    const checkout = rig.createdPath
+    await writeFile(join(checkout, 'README.md'), 'the run changed this file\n')
+    const tasksPath = join(rig.ledger.root, 'tasks.json')
+    const before = await readFile(tasksPath, 'utf8')
+    const beforeBaseline = JSON.stringify((JSON.parse(before) as GuardState).baselineDirty ?? {})
+
+    const second = await rig.start(dshRequest(rig, { promptRequestId: 'prompt-w04-ledger-reuse' }))
+    if (!second.ok) assert.fail(`retry failed: ${second.cause}`)
+
+    assert.equal(rig.createCount, 1, 'the ledger checkout is reused, never re-created')
+    assert.equal(rig.finalizeCalls.length, 1, 'a finalized ledger must not be finalized a second time')
+    assert.equal(await createdEventCount(rig.ledger.root), 1, 'exactly one worktree.created survives the reuse')
+    const after = await readFile(tasksPath, 'utf8')
+    assert.equal(
+      JSON.stringify((JSON.parse(after) as GuardState).baselineDirty ?? {}),
+      beforeBaseline,
+      "the run's own edit must not be absorbed into baselineDirty",
+    )
+    // 更强的形状：第 5 步整个不跑，所以 `tasks.json` 一个字节都不该被重写。
+    assert.equal(after, before, 'Step 5 is skipped, so the ledger file is not rewritten at all')
+    assert.equal((await rig.meta())?.worktreePending, false)
+  })
+
+  // R1 · 会话日志复用 ≠ 台账复用：它是 `worktrees.create` 成功、`finalize` 没跑完的
+  // 崩溃窗口（`docs/23` §4.3 第 4→5 步）。台账仍是 `pending: true`，这次回写**欠着**，
+  // 所以必须补，而且只补一次。
+  test('W04-R2 会话日志复用（create 与 finalize 之间崩溃）仍必须补 finalize', async () => {
+    const rig = await makeRig({ stubFinalizeOnce: true })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    // 崩溃窗口的真实形状：检出存在、会话日志有记录，但台账从未被搬进去。
+    assert.equal((await rig.meta())?.worktreePending, true, 'the crash window leaves the ledger pending')
+    assert.equal(await createdEventCount(rig.ledger.root), 0, 'no worktree.created was written')
+
+    const second = await rig.start(dshRequest(rig, { promptRequestId: 'prompt-w04-crash-recovery' }))
+    if (!second.ok) assert.fail(`recovery failed: ${second.cause}`)
+
+    assert.equal(rig.createCount, 1, 'the session log is enough evidence to reuse the checkout')
+    assert.equal(rig.finalizeCalls.length, 2, 'the owed write-back really runs on the recovery')
+    assert.equal(rig.finalizeCalls[1]?.created.path, rig.createdPath, 'it finalizes the reused checkout')
+    assert.equal(await createdEventCount(rig.ledger.root), 1, 'the crash window costs exactly one worktree.created')
+    assert.equal((await rig.meta())?.worktreePending, false, 'run.json is settled by the recovery')
+    assert.equal((await rig.state())?.worktree.pending, false, 'tasks.json is settled by the recovery')
   })
 
   test('W04-2 finalize 恰好一次，且透传 home / runId / created', async () => {
