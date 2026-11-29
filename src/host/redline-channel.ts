@@ -3953,6 +3953,23 @@ async function preflightWorktreeCheck(
           fix: '重新生成 runId',
         }
       }
+      // The run IS this one and its checkout is still usable, but the branch the
+      // run promised is gone: `guard.merge.preview`, the merge and every
+      // checkpoint read `guard/<runId>`, so the "isolated branch" promise is
+      // already broken. It is NOT red — the checkout is intact, so the run can
+      // go on in it — but a green light would hide a run that can never be
+      // merged as its own branch, which is exactly what the human must hear
+      // before the dispatch, not after it. `'own'` proves the checkout, never
+      // the branch, so the branch is the one thing this answer has to add.
+      if (ownership === 'own' && !branchExists) {
+        return {
+          id,
+          level: 'yellow',
+          title,
+          detail: '本 run 的工作树分支 ' + runBranch + ' 已不在本仓；该运行仍可在现有检出里继续，但无法作为隔离分支合并，请恢复该分支或归档后用新 runId 重新准备',
+          fix: '恢复分支：git branch ' + runBranch + ' <该运行记录的 baseCommit 或最近提交>',
+        }
+      }
     }
   }
   if (dshWorktreeServiceOf(ctx) !== undefined && dshHomeOf(ctx) !== null) {

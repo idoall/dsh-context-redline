@@ -1162,6 +1162,40 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     )
   })
 
+  // R6 P2-B · 归属判据 `'own'` 只证明「检出还在、是这个仓的」，它从不看分支。于是
+  // 「检出还在、`tasks.json` 完好、只有 `guard/<runId>` 被删」这条最常见的清理形状
+  // 仍然判绿：人可以发车，但这个 run 的工作树分支已经不存在，
+  // `guard.merge.preview` / 合并 / checkpoint 的分支语义全部落空 —— 绿是谎话，红又
+  // 过头（检出可用、运行还能继续）。它必须是**黄**：说清缺的是隔离分支，而不是缺
+  // 检出或检出属于别人。
+  //
+  // 这个形状只能这样造出来：git 拒绝删除正被某棵工作树检出的分支
+  // （`error: cannot delete branch 'guard/<runId>' used by worktree at …`），所以
+  // 先把该检出的 HEAD 摘开、再真正执行 `git branch -D` —— 检出原样保留，只有分支
+  // ref 消失，这与人工清理「分支没了、目录还在」的终态完全一致。
+  test('⑫ 已 finalize 的 run：检出仍在、只删了 guard/<runId> 分支 → 报黄并说清分支已不在本仓', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'branch-only-gone')
+    // The intact shape really is startable: dropping only the branch is the variable.
+    const intact = await worktreeCheckOf(ops, run.runId)
+    assert.equal(intact.level, 'green', JSON.stringify(intact))
+
+    // The human's cleanup: detach the checkout so git lets the branch go, then drop
+    // the branch. The checkout itself is NOT touched.
+    await git(run.runCwd, 'checkout', '--detach')
+    await git(ops.cwd, 'branch', '-D', `guard/${run.runId}`)
+    // Re-checked the way the host checks it (`rev-parse --verify --quiet`), not by
+    // grepping `branch --list`: the assertion must not be able to pass on a tag.
+    assert.equal(await branchExists(ops.cwd, `guard/${run.runId}`), false, 'the branch really is gone')
+    assert.equal(existsSync(join(run.runCwd, '.git')), true, 'and the checkout really outlives it')
+
+    const check = await worktreeCheckOf(ops, run.runId)
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok(check.detail.includes('已不在本仓'), check.detail)
+    assert.ok(check.detail.includes(`guard/${run.runId}`), check.detail)
+    assert.ok(String(check.fix ?? '').includes('git branch'), String(check.fix))
+  })
+
   // R4 A2b · A2 的同一句话在**最常见的形状**里也得成立：plugin run 的台账住在
   // plugin data（不在检出里），所以检出被删后台账还在、`run.json.workspace` 记的
   // 却是那条已不存在的路径。`locateRunRoot` 的归属判据要求记录可解析（`ownedBy`
