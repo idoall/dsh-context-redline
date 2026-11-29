@@ -218,10 +218,30 @@ export interface GuardState {
   /** 1–10; 1 means strictly sequential. */
   readonly parallel: number
   readonly enforcement: EnforcementMode
+  /**
+   * The checkout this run works in. `mode` absent means a legacy `plugin`
+   * worktree (or none); `pending` marks a DSH worktree registered by
+   * `guard.prepare` but not created yet; `from` is the requested base branch.
+   */
   readonly worktree: {
     readonly enabled: boolean
+    readonly mode?: WorktreeMode
+    readonly pending?: boolean
     readonly path?: string
     readonly branch?: string
+    readonly from?: string
+    readonly baseCommit?: string
+    readonly repositoryRoot?: string
+  }
+  /** The most recent human-confirmed local merge of this run (optional). */
+  readonly merged?: {
+    readonly from: string
+    readonly fromSha: string
+    readonly to: string
+    readonly toSha: string
+    readonly mergeSha: string
+    readonly at: number
+    readonly targetWorktreePath?: string
   }
   /** Optional project-level compile/smoke command for the merge queue. */
   readonly smokeCommand?: SmokeCommand
@@ -307,6 +327,17 @@ export function orderedByCompletion(
  */
 export type StorageMode = 'plugin-data' | 'workspace-ignored' | 'legacy-docs'
 
+/**
+ * How this run's worktree was provisioned (`docs/23` §4.1/§4.2).
+ *
+ * `plugin` is the historical behaviour: the plugin created
+ * `<cwd>/.guard/worktrees/<runId>` itself. `dsh` means the host worktree
+ * service created it in the host's own pool and the four-field result was
+ * persisted. A ledger written before this field existed has no mode at all,
+ * which is why `worktree.mode` stays optional and absent means `plugin`.
+ */
+export type WorktreeMode = 'dsh' | 'plugin'
+
 /** `run.json`: mount and mirror metadata, not task state. */
 export interface RunMeta {
   readonly version: typeof GUARD_SCHEMA_VERSION
@@ -331,6 +362,21 @@ export interface RunMeta {
    * 否则一次“没记录”会被界面说成“已开启全托管”。
    */
   readonly guardTier?: GuardTier
+  /**
+   * The worktree mode this run was prepared with. Absent on a legacy ledger,
+   * which behaved exactly like `'plugin'`.
+   */
+  readonly worktreeMode?: WorktreeMode
+  /**
+   * True while `guard.prepare` has registered the run but the host worktree
+   * has not been created yet (creation happens inside `control.start`).
+   */
+  readonly worktreePending?: boolean
+  /**
+   * The source project root, kept so a delayed DSH worktree can be created
+   * from it and a migrated run can be attributed to the same project.
+   */
+  readonly sourceWorkspace?: string
   /** Reserved for the optional epoch fallback; starts at 1. */
   readonly epoch: number
   readonly goalHash: string
@@ -340,7 +386,9 @@ export interface RunMeta {
     readonly anchors: boolean
     readonly guard: boolean
     readonly firstMessage: boolean
-    readonly failedStep?: 'goal' | 'anchors' | 'guard' | 'firstMessage'
+    /** True once the host worktree exists and the run ledger points at it. */
+    readonly worktree?: boolean
+    readonly failedStep?: 'goal' | 'anchors' | 'guard' | 'firstMessage' | 'worktree'
     readonly errorMessage?: string
   }
   readonly mirror: {
@@ -497,4 +545,29 @@ export type GuardEvent =
     readonly latencyMs: number
     readonly code?: string
     readonly model?: string
+  }
+  // ── DSH worktree and human-confirmed merge audit (`docs/23` §4.2) ────────
+  //
+  // `worktree.created` is appended once the host service returned the four
+  // fields, so a cold start can explain where the run's checkout came from.
+  // `run.merged` is appended only after a human confirmed `guard.merge.apply`;
+  // it never implies a push, tag or branch deletion.
+  | {
+    readonly type: 'worktree.created'
+    readonly at: number
+    readonly mode: WorktreeMode
+    readonly path: string
+    readonly branch: string
+    readonly baseCommit: string
+    readonly repositoryRoot: string
+  }
+  | {
+    readonly type: 'run.merged'
+    readonly at: number
+    readonly from: string
+    readonly fromSha: string
+    readonly to: string
+    readonly toSha: string
+    readonly mergeSha: string
+    readonly targetWorktreePath?: string
   }

@@ -98,6 +98,10 @@ export interface AnchorRecord {
   readonly discipline: string
   readonly goalHash: string
   readonly cwd: string
+  /** The DSH worktree branch this anchored conversation runs in (optional). */
+  readonly worktreeBranch?: string
+  /** The repository root of that worktree; an absolute path (optional). */
+  readonly repositoryRoot?: string
   readonly sideEvalConfig: AnchorSideEvalConfig
   readonly executorFallback?: AnchorModelRoute
   /**
@@ -117,6 +121,8 @@ export interface AnchorRecordInput {
   readonly acceptance: string
   readonly discipline: string
   readonly cwd: string
+  readonly worktreeBranch?: string
+  readonly repositoryRoot?: string
   readonly sideEvalConfig?: AnchorSideEvalConfig
   readonly executorFallback?: AnchorModelRoute
   readonly activeExecutor?: AnchorModelRoute
@@ -159,7 +165,8 @@ const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
 
 const RECORD_FIELDS: ReadonlySet<string> = new Set([
   'version', 'sessionId', 'guardTier', 'goal', 'acceptance', 'discipline',
-  'goalHash', 'cwd', 'sideEvalConfig', 'executorFallback', 'activeExecutor', 'createdAt', 'updatedAt',
+  'goalHash', 'cwd', 'worktreeBranch', 'repositoryRoot',
+  'sideEvalConfig', 'executorFallback', 'activeExecutor', 'createdAt', 'updatedAt',
 ])
 const SIDE_EVAL_FIELDS: ReadonlySet<string> = new Set([
   'enabled', 'everySteps', 'cooldownMs', 'idleTimeoutMs', 'totalTimeoutMs',
@@ -227,6 +234,26 @@ function cwdOf(value: unknown): string {
   if (typeof value !== 'string' || value === '') throw schemaError('anchor cwd must be a non-empty absolute path')
   if (value !== value.trim()) throw schemaError('anchor cwd must be trimmed')
   if (!isAbsolute(value)) throw schemaError('anchor cwd must be an absolute path')
+  return value
+}
+
+/**
+ * A DSH worktree branch recorded on an L1 card.
+ *
+ * It is a ref name, not a path: an absolute value or a control character is a
+ * corrupted card, not something to sanitize.
+ */
+function worktreeBranchOf(value: unknown): string {
+  const branch = identifierOf(value, 'worktreeBranch')
+  if (isAbsolute(branch)) throw schemaError('anchor worktreeBranch must not be an absolute path')
+  return branch
+}
+
+/** The repository root of a worktree card; unlike a branch, it must be absolute. */
+function repositoryRootOf(value: unknown): string {
+  if (typeof value !== 'string' || value === '') throw schemaError('anchor repositoryRoot must be a non-empty absolute path')
+  if (value !== value.trim()) throw schemaError('anchor repositoryRoot must be trimmed')
+  if (!isAbsolute(value)) throw schemaError('anchor repositoryRoot must be an absolute path')
   return value
 }
 
@@ -316,6 +343,8 @@ export function buildAnchorRecord(input: AnchorRecordInput): AnchorRecord {
   const acceptance = trimmedFieldOf(input.acceptance, 'acceptance')
   const discipline = trimmedFieldOf(input.discipline, 'discipline')
   const cwd = cwdOf(input.cwd)
+  const worktreeBranch = input.worktreeBranch === undefined ? undefined : worktreeBranchOf(input.worktreeBranch)
+  const repositoryRoot = input.repositoryRoot === undefined ? undefined : repositoryRootOf(input.repositoryRoot)
   const now = timestampOf(input.now ?? Date.now(), 'updatedAt')
   const sideEvalConfig = input.sideEvalConfig === undefined
     ? DEFAULT_ANCHOR_SIDE_EVAL
@@ -335,6 +364,8 @@ export function buildAnchorRecord(input: AnchorRecordInput): AnchorRecord {
     discipline,
     goalHash: anchorGoalHash({ goal, acceptance, discipline }),
     cwd,
+    ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
+    ...(repositoryRoot === undefined ? {} : { repositoryRoot }),
     sideEvalConfig,
     ...(executorFallback === undefined ? {} : { executorFallback }),
     ...(activeExecutor === undefined ? {} : { activeExecutor }),
@@ -367,6 +398,8 @@ function normalizeRecord(value: unknown, expectedSessionId: string | null): Anch
     throw new AnchorStoreError('identity', 'anchor goalHash does not match the frozen card')
   }
   const cwd = cwdOf(value.cwd)
+  const worktreeBranch = value.worktreeBranch === undefined ? undefined : worktreeBranchOf(value.worktreeBranch)
+  const repositoryRoot = value.repositoryRoot === undefined ? undefined : repositoryRootOf(value.repositoryRoot)
   const sideEvalConfig = sideEvalConfigOf(value.sideEvalConfig)
   const executorFallback = value.executorFallback === undefined
     ? undefined
@@ -385,6 +418,8 @@ function normalizeRecord(value: unknown, expectedSessionId: string | null): Anch
     discipline,
     goalHash: value.goalHash,
     cwd,
+    ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
+    ...(repositoryRoot === undefined ? {} : { repositoryRoot }),
     sideEvalConfig,
     ...(executorFallback === undefined ? {} : { executorFallback }),
     ...(activeExecutor === undefined ? {} : { activeExecutor }),
@@ -415,6 +450,8 @@ function serializeRecord(record: AnchorRecord): string {
     discipline: record.discipline,
     goalHash: record.goalHash,
     cwd: record.cwd,
+    ...(record.worktreeBranch === undefined ? {} : { worktreeBranch: record.worktreeBranch }),
+    ...(record.repositoryRoot === undefined ? {} : { repositoryRoot: record.repositoryRoot }),
     sideEvalConfig: {
       enabled: config.enabled,
       everySteps: config.everySteps,
