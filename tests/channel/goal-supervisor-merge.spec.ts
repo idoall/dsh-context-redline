@@ -1,0 +1,781 @@
+/**
+ * `docs/23` §M4 (4.5 严格准入与零污染协议) / `docs/24` W08: the zero-pollution
+ * merge engine.
+ *
+ * Every fixture below is a REAL temporary git repository: two real branches,
+ * real worktrees created by `git worktree add`, and a real same-line conflict.
+ * No git output is stubbed, because the whole point of this card is that the
+ * engine never touches a byte of the user's checkout unless the merge really
+ * succeeds. Every git argv the engine would run is recorded by an injected
+ * runner, and the last test in this file re-reads that recording to prove that
+ * `push` / `tag` / `reset` / `clean` / `checkout` / `branch` / `worktree remove`
+ * were never called.
+ */
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, test } from 'vitest'
+import {
+  applyRunMerge,
+  previewRunMerge,
+  type MergeApplyInput,
+  type MergePreview,
+  type MergePreviewInput,
+} from '../../src/host/goal-supervisor/merge'
+import type { GitResult, GitRunner } from '../../src/host/goal-supervisor/git'
+import { GUARD_SCHEMA_VERSION, type GuardEvent, type GuardState, type GuardTask, type RunMeta, type TaskStatus } from '../../src/host/goal-supervisor/schema'
+import { GuardStore } from '../../src/host/goal-supervisor/store'
+
+const exec = promisify(execFile)
+const roots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+})
+
+// ── real repositories ───────────────────────────────────────────────────────
+
+/** Run git for real (fixture setup only; the engine never uses this helper). */
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const { stdout } = await exec('git', args, { cwd })
+  return stdout
+}
+
+/** A fresh temp root, symlink-free because macOS `/var` is `/private/var`. */
+async function tempRoot(label: string): Promise<string> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), `guard-merge-${label}-`)))
+  roots.push(root)
+  return root
+}
+
+/** A real repository with one commit on `main`; `<root>/repo`. */
+async function initRepo(root: string): Promise<string> {
+  const cwd = join(root, 'repo')
+  await mkdir(cwd, { recursive: true })
+  await git(cwd, 'init', '-q', '-b', 'main', '.')
+  await git(cwd, 'config', 'user.email', 'guard@test')
+  await git(cwd, 'config', 'user.name', 'guard')
+  await git(cwd, 'config', 'commit.gpgsign', 'false')
+  await writeFile(join(cwd, 'f.txt'), 'base\n')
+  await git(cwd, 'add', '.')
+  await git(cwd, 'commit', '-qm', 'base')
+  return cwd
+}
+
+/** Every regular file below `dir`, relative to it, `.git` skipped. */
+async function listFiles(dir: string, base: string = dir): Promise<string[]> {
+  const found: string[] = []
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.name === '.git') continue
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) found.push(...await listFiles(full, base))
+    else found.push(relative(base, full))
+  }
+  return found.sort()
+}
+
+interface Snapshot {
+  /** `git status --porcelain`, trimmed: the whole point of a zero-pollution test. */
+  readonly status: string
+  /** SHA-256 of every file, so a "restored" tree is proven byte-identical. */
+  readonly files: Readonly<Record<string, string>>
+}
+
+async function snapshot(dir: string): Promise<Snapshot> {
+  const status = (await git(dir, 'status', '--porcelain')).trimEnd()
+  const files: Record<string, string> = {}
+  for (const path of await listFiles(dir)) {
+    files[path] = createHash('sha256').update(await readFile(join(dir, path))).digest('hex')
+  }
+  return { status, files }
+}
+
+// ── recording runner ────────────────────────────────────────────────────────
+
+interface RecordedCall {
+  readonly scope: string
+  readonly cwd: string
+  readonly argv: readonly string[]
+}
+
+/** Every call of every test in this file, for the single whitelist assertion. */
+const RECORDED: RecordedCall[] = []
+
+interface Recording {
+  readonly runner: GitRunner
+  readonly calls: readonly string[][]
+}
+
+/** The real git answer for one argv, as the engine's default runner sees it. */
+async function realAnswer(cwd: string, args: readonly string[]): Promise<GitResult> {
+  try {
+    const { stdout, stderr } = await exec('git', [...args], { cwd, maxBuffer: 32 * 1024 * 1024 })
+    return { code: 0, stdout: String(stdout), stderr: String(stderr) }
+  } catch (error) {
+    const failure = error as { readonly code?: unknown; readonly stdout?: unknown; readonly stderr?: unknown }
+    return {
+      code: typeof failure.code === 'number' ? failure.code : 1,
+      stdout: typeof failure.stdout === 'string' ? failure.stdout : '',
+      stderr: typeof failure.stderr === 'string' ? failure.stderr : '',
+    }
+  }
+}
+
+/**
+ * A runner that records every argv and then really runs it.
+ *
+ * Recording is only meaningful if the command actually happens: a runner that
+ * answers canned strings would let a wrong argv (a `checkout` of the human's
+ * main checkout) pass the whitelist while proving nothing about the repository.
+ */
+function recording(scope: string): Recording {
+  const calls: string[][] = []
+  const runner: GitRunner = async (cwd, args) => {
+    const argv = [...args]
+    calls.push(argv)
+    RECORDED.push({ scope, cwd, argv })
+    return await realAnswer(cwd, argv)
+  }
+  return { runner, calls }
+}
+
+const WRITE_COMMANDS = new Set(['merge', 'commit-tree', 'update-ref'])
+
+/** The recorded calls that can change a ref or a worktree. */
+function writeCalls(calls: readonly (readonly string[])[]): string[] {
+  return calls.filter(argv => WRITE_COMMANDS.has(argv[0] ?? '')).map(argv => argv.join(' '))
+}
+
+// ── run ledger fixtures ─────────────────────────────────────────────────────
+
+function guardTask(id: string, status: TaskStatus): GuardTask {
+  return {
+    id,
+    title: `${id} task`,
+    status,
+    scope: [],
+    dependsOn: [],
+    acceptance: [],
+    probes: [],
+    requiredProbes: [],
+    probeResults: {},
+    evidence: [],
+    attempts: [],
+    scopeApprovedCount: 0,
+    baselineDirty: {},
+  }
+}
+
+interface SeedInput {
+  readonly runRoot: string
+  readonly runId: string
+  readonly sourceBranch: string
+  readonly worktreePath: string
+  readonly status?: GuardState['status']
+  readonly phase?: RunMeta['phase']
+  readonly taskStatuses?: readonly TaskStatus[]
+  readonly worktreeEnabled?: boolean
+  readonly branch?: string
+}
+
+/** Write a real `tasks.json` + `run.json` through the plugin's own store. */
+async function seedRun(input: SeedInput): Promise<void> {
+  const store = new GuardStore(input.runRoot)
+  const tasks = (input.taskStatuses ?? ['DONE']).map((status, index) => guardTask(`T${index + 1}`, status))
+  const state: GuardState = {
+    version: GUARD_SCHEMA_VERSION,
+    runId: input.runId,
+    goal: 'merge the guard branch back into the development branch',
+    acceptance: 'a local merge commit exists and nothing was pushed',
+    discipline: 'no push, no tag, no checkout of the human checkout',
+    goalHash: 'merge-goal-hash',
+    tasks,
+    activeTaskIds: [],
+    parallel: 1,
+    enforcement: 'warn-only',
+    worktree: {
+      enabled: input.worktreeEnabled ?? true,
+      mode: 'dsh',
+      pending: false,
+      path: input.worktreePath,
+      branch: input.branch ?? input.sourceBranch,
+    },
+    milestoneEvery: 1,
+    status: input.status ?? 'completed',
+    createdAt: 1,
+    updatedAt: 2,
+  }
+  await store.update(state)
+  const meta: RunMeta = {
+    version: GUARD_SCHEMA_VERSION,
+    runId: input.runId,
+    epoch: 1,
+    goalHash: 'merge-goal-hash',
+    storageMode: 'plugin-data',
+    workspace: input.worktreePath,
+    phase: input.phase ?? 'completed',
+    setup: { goal: true, anchors: true, guard: true, firstMessage: true, worktree: true },
+    mirror: { mode: 'off' },
+    createdAt: 1,
+    updatedAt: 2,
+  }
+  await store.writeMeta(meta)
+}
+
+async function readState(runRoot: string): Promise<GuardState> {
+  return JSON.parse(await readFile(join(runRoot, 'tasks.json'), 'utf8')) as GuardState
+}
+
+async function readEvents(runRoot: string): Promise<GuardEvent[]> {
+  const text = await readFile(join(runRoot, 'state.jsonl'), 'utf8')
+  return text.split('\n').filter(line => line !== '').map(line => JSON.parse(line) as GuardEvent)
+}
+
+/** `state.jsonl` is only created once an event exists, so absence means "no event". */
+async function readEventsIfAny(runRoot: string): Promise<GuardEvent[]> {
+  try {
+    return await readEvents(runRoot)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+// ── merge fixtures ──────────────────────────────────────────────────────────
+
+interface MergeFixture {
+  readonly root: string
+  readonly repo: string
+  /** The worktree that has `dev` checked out (branch A target). */
+  readonly worktree: string
+  /** The run's own checkout: `guard/<runId>` (the merge source). */
+  readonly runCwd: string
+  readonly runRoot: string
+  readonly runId: string
+  readonly sourceBranch: string
+  readonly recording: Recording
+}
+
+/**
+ * `dev` checked out in a second worktree, the run's `guard/<runId>` in a third,
+ * one real commit on the source branch, and a finished ledger.
+ */
+async function checkedOutTargetFixture(label: string, commitSource = true): Promise<MergeFixture> {
+  const root = await tempRoot(label)
+  const repo = await initRepo(root)
+  await git(repo, 'branch', 'dev')
+  const worktree = join(root, 'wt-dev')
+  await git(repo, 'worktree', 'add', '-q', worktree, 'dev')
+  const runId = `20261129-${label}`
+  const sourceBranch = `guard/${runId}`
+  const runCwd = join(root, 'wt-guard')
+  await git(repo, 'worktree', 'add', '-q', '-b', sourceBranch, runCwd, 'dev')
+  if (commitSource) {
+    await writeFile(join(runCwd, 'feature.txt'), 'feature\n')
+    await git(runCwd, 'add', '.')
+    await git(runCwd, 'commit', '-qm', 'feature commit')
+  }
+  const runRoot = join(root, 'run')
+  await seedRun({ runRoot, runId, sourceBranch, worktreePath: runCwd })
+  return { root, repo, worktree, runCwd, runRoot, runId, sourceBranch, recording: recording(label) }
+}
+
+function previewInputOf(fixture: MergeFixture, targetBranch = 'dev'): MergePreviewInput {
+  return {
+    runRoot: fixture.runRoot,
+    runCwd: fixture.runCwd,
+    runId: fixture.runId,
+    targetBranch,
+    gitRun: fixture.recording.runner,
+  }
+}
+
+function applyInputOf(fixture: MergeFixture, preview: MergePreview, targetBranch = 'dev'): MergeApplyInput {
+  return { ...previewInputOf(fixture, targetBranch), mergeToken: preview.mergeToken, confirm: 'merge' }
+}
+
+// ── 1. strict admission ─────────────────────────────────────────────────────
+
+describe('goal-supervisor merge admission (docs/23 §M4-1)', () => {
+  test('an active run is refused with not-completed and apply writes nothing', async () => {
+    const fixture = await checkedOutTargetFixture('active')
+    await seedRun({
+      runRoot: fixture.runRoot,
+      runId: fixture.runId,
+      sourceBranch: fixture.sourceBranch,
+      worktreePath: fixture.runCwd,
+      status: 'active',
+      phase: 'running',
+    })
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'not-completed')
+    assert.equal(preview.mergeToken, '')
+    assert.deepEqual(writeCalls(fixture.recording.calls), [], 'a refused preview must not run one write command')
+
+    const applied = await applyRunMerge({ ...previewInputOf(fixture), mergeToken: 'stale-token', confirm: 'merge' })
+    assert.equal(applied.ok, false)
+    assert.equal(applied.ok ? '' : applied.reasonCode, 'not-completed')
+    assert.deepEqual(writeCalls(fixture.recording.calls), [], 'a refused apply must not run one write command')
+  })
+
+  test('one unfinished task is enough to refuse the merge', async () => {
+    const fixture = await checkedOutTargetFixture('undone')
+    await seedRun({
+      runRoot: fixture.runRoot,
+      runId: fixture.runId,
+      sourceBranch: fixture.sourceBranch,
+      worktreePath: fixture.runCwd,
+      taskStatuses: ['DONE', 'IN_PROGRESS'],
+    })
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'not-completed')
+
+    const applied = await applyRunMerge({ ...previewInputOf(fixture), mergeToken: 'stale-token', confirm: 'merge' })
+    assert.equal(applied.ok, false)
+    assert.deepEqual(writeCalls(fixture.recording.calls), [])
+  })
+
+  test('a completed run without a worktree is refused with no-worktree', async () => {
+    const fixture = await checkedOutTargetFixture('nowt')
+    await seedRun({
+      runRoot: fixture.runRoot,
+      runId: fixture.runId,
+      sourceBranch: fixture.sourceBranch,
+      worktreePath: fixture.runCwd,
+      worktreeEnabled: false,
+    })
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'no-worktree')
+  })
+
+  test('a run root without tasks.json is reported, never thrown (deep path)', async () => {
+    const root = await tempRoot('missing')
+    const repo = await initRepo(root)
+    const missingRoot = join(root, 'nowhere', 'run')
+    const rec = recording('missing-ledger')
+
+    const preview = await previewRunMerge({
+      runRoot: missingRoot,
+      runCwd: repo,
+      runId: '20261129-missing',
+      targetBranch: 'dev',
+      gitRun: rec.runner,
+    })
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'not-completed')
+    assert.equal(rec.calls.length, 0, 'a missing ledger needs no git call at all')
+  })
+
+  test('a ledger whose runId belongs to another run is refused', async () => {
+    const fixture = await checkedOutTargetFixture('other')
+    const preview = await previewRunMerge({ ...previewInputOf(fixture), runId: '20261129-somebody-else' })
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'not-completed')
+  })
+})
+
+// ── 2. explicit confirmation, zero git calls ─────────────────────────────────
+
+describe('goal-supervisor merge apply confirmation (docs/23 §M4-3)', () => {
+  test('a missing confirm and an empty token both fail before any git call', async () => {
+    const fixture = await checkedOutTargetFixture('confirm')
+    const base = previewInputOf(fixture)
+
+    const unconfirmed = await applyRunMerge({ ...base, mergeToken: 'peak-token', confirm: 'no' as never })
+    assert.equal(unconfirmed.ok, false)
+    assert.equal(unconfirmed.ok ? '' : unconfirmed.reasonCode, 'token-mismatch')
+
+    const emptyToken = await applyRunMerge({ ...base, mergeToken: '', confirm: 'merge' })
+    assert.equal(emptyToken.ok, false)
+    assert.equal(emptyToken.ok ? '' : emptyToken.reasonCode, 'token-mismatch')
+
+    assert.equal(fixture.recording.calls.length, 0, 'an unconfirmed merge must not even read the repository')
+  })
+})
+
+// ── 3. real conflict: bytes stay identical ───────────────────────────────────
+
+describe('goal-supervisor merge conflict (docs/23 §M4-2 zero-write pre-check)', () => {
+  /** Both branches rewrite line 1 of `f.txt`: a real content conflict. */
+  async function conflictFixture(): Promise<MergeFixture> {
+    const root = await tempRoot('conflict')
+    const repo = await initRepo(root)
+    const worktree = join(root, 'wt-dev')
+    await git(repo, 'worktree', 'add', '-q', '-b', 'dev', worktree)
+    await writeFile(join(worktree, 'f.txt'), 'dev line\n')
+    await git(worktree, 'add', '.')
+    await git(worktree, 'commit', '-qm', 'dev line')
+
+    const runId = '20261129-conflict'
+    const sourceBranch = `guard/${runId}`
+    // Branched from `main`, NOT from `dev`: a source started at the target tip
+    // would only ever fast-forward, which is the one thing this card must not
+    // mistake for "no conflict".
+    const runCwd = join(root, 'wt-guard')
+    await git(repo, 'worktree', 'add', '-q', '-b', sourceBranch, runCwd, 'main')
+    await writeFile(join(runCwd, 'f.txt'), 'guard line\n')
+    await git(runCwd, 'add', '.')
+    await git(runCwd, 'commit', '-qm', 'guard line')
+
+    const runRoot = join(root, 'run')
+    await seedRun({ runRoot, runId, sourceBranch, worktreePath: runCwd })
+    return { root, repo, worktree, runCwd, runRoot, runId, sourceBranch, recording: recording('conflict') }
+  }
+
+  test('the preview lists f.txt and apply leaves the target worktree byte-identical', async () => {
+    const fixture = await conflictFixture()
+    const before = await snapshot(fixture.worktree)
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'conflict')
+    assert.deepEqual([...preview.conflictFiles], ['f.txt'])
+    assert.equal(preview.aheadCount, 1)
+    assert.equal(preview.targetWorktreePath, await realpath(fixture.worktree))
+
+    const applied = await applyRunMerge(applyInputOf(fixture, preview))
+    assert.equal(applied.ok, false)
+    assert.equal(applied.ok ? '' : applied.reasonCode, 'conflict')
+
+    const after = await snapshot(fixture.worktree)
+    // Printed because the card's evidence table wants the two values verbatim.
+    console.log(`[W08 conflict] before status=${JSON.stringify(before.status)} after status=${JSON.stringify(after.status)}`)
+    console.log(`[W08 conflict] f.txt sha256 before=${before.files['f.txt'] ?? ''} after=${after.files['f.txt'] ?? ''}`)
+    assert.equal(after.status, before.status, 'the target checkout must keep the exact same git status')
+    assert.deepEqual(after.files, before.files, 'every file must keep the exact same bytes')
+    assert.deepEqual(fixture.recording.calls.filter(argv => argv[0] === 'merge'), [], 'a conflict must never reach git merge')
+  })
+})
+
+// ── 4. branch A: the target really is checked out ───────────────────────────
+
+describe('goal-supervisor merge checked-out target (docs/23 §M4-3 branch A)', () => {
+  test('a clean merge advances dev, moves W to the merge commit and audits run.merged', async () => {
+    const fixture = await checkedOutTargetFixture('checked')
+    const metaBefore = await readFile(join(fixture.runRoot, 'run.json'), 'utf8')
+    const sourceHeadBefore = (await git(fixture.runCwd, 'rev-parse', 'HEAD')).trim()
+    const targetHeadBefore = (await git(fixture.worktree, 'rev-parse', 'dev')).trim()
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+    assert.equal(preview.canMerge, true)
+    assert.equal(preview.aheadCount, 1)
+    assert.equal(preview.sourceHeadSha, sourceHeadBefore)
+    assert.equal(preview.targetHeadSha, targetHeadBefore)
+    assert.equal(preview.conflictFiles.length, 0)
+    assert.equal(preview.dirtyFiles.length, 0)
+    assert.ok(preview.mergeToken.length > 0, 'a ready preview must hand out a merge token')
+    assert.equal(preview.commandPreview, `git -C "${await realpath(fixture.worktree)}" merge --no-ff ${fixture.sourceBranch}`)
+    assert.deepEqual(writeCalls(fixture.recording.calls), [], 'the preview itself must never write')
+
+    const applied = await applyRunMerge(applyInputOf(fixture, preview))
+    assert.equal(applied.ok, true, applied.ok ? '' : applied.message)
+    if (!applied.ok) return
+
+    const mergeSha = applied.mergeSha
+    assert.equal(applied.sourceBranch, fixture.sourceBranch)
+    assert.equal(applied.targetBranch, 'dev')
+    assert.equal(applied.targetWorktreePath, await realpath(fixture.worktree))
+    assert.equal((await git(fixture.worktree, 'rev-parse', 'dev')).trim(), mergeSha)
+    assert.equal((await git(fixture.worktree, 'rev-parse', 'HEAD')).trim(), mergeSha)
+
+    const parents = (await git(fixture.worktree, 'rev-list', '--parents', '-n', '1', mergeSha)).trim().split(' ')
+    assert.equal(parents.length, 3, `a --no-ff merge commit has two parents: ${parents.join(' ')}`)
+    assert.equal(parents[1], targetHeadBefore)
+    assert.equal(parents[2], sourceHeadBefore)
+
+    const subject = (await git(fixture.worktree, 'log', '-1', '--format=%s', mergeSha)).trim()
+    assert.equal(subject, `merge(guard): ${fixture.sourceBranch} into dev (run ${fixture.runId})`)
+
+    const state = await readState(fixture.runRoot)
+    assert.equal(state.merged?.from, fixture.sourceBranch)
+    assert.equal(state.merged?.fromSha, sourceHeadBefore)
+    assert.equal(state.merged?.to, 'dev')
+    assert.equal(state.merged?.toSha, targetHeadBefore)
+    assert.equal(state.merged?.mergeSha, mergeSha)
+    assert.equal(state.merged?.targetWorktreePath, await realpath(fixture.worktree))
+
+    const events = await readEvents(fixture.runRoot)
+    const last = events[events.length - 1]
+    assert.equal(last?.type, 'run.merged')
+    assert.equal(last?.type === 'run.merged' ? last.mergeSha : '', mergeSha)
+
+    // `run.json` carries no `merged` field (`RunMeta`, docs/23 §4.2): the audit
+    // lives in `tasks.json` + `state.jsonl` only, so the meta file is untouched.
+    assert.equal(await readFile(join(fixture.runRoot, 'run.json'), 'utf8'), metaBefore)
+  })
+
+  test('a commit that lands in the target checkout between preview and merge is refused', async () => {
+    const fixture = await checkedOutTargetFixture('race')
+    const canonicalWorktree = await realpath(fixture.worktree)
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+
+    // A REAL commit in W, injected exactly between the lock-internal re-check and
+    // the merge: another terminal can do this at any moment.
+    let raced = false
+    const racing: GitRunner = async (cwd, args) => {
+      if (!raced && cwd === canonicalWorktree && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        raced = true
+        await git(fixture.worktree, 'commit', '--allow-empty', '-q', '-m', 'landed mid-merge')
+      }
+      return await fixture.recording.runner(cwd, args)
+    }
+
+    const applied = await applyRunMerge({ ...previewInputOf(fixture), gitRun: racing, mergeToken: preview.mergeToken, confirm: 'merge' })
+    assert.equal(applied.ok, false)
+    assert.equal(applied.ok ? '' : applied.reasonCode, 'token-mismatch')
+    assert.equal(raced, true, 'the race must really have happened')
+    assert.equal((await git(fixture.worktree, 'status', '--porcelain')).trim(), '')
+    assert.equal((await git(fixture.worktree, 'rev-parse', 'dev')).trim(), (await git(fixture.worktree, 'rev-parse', 'HEAD')).trim())
+    assert.deepEqual(fixture.recording.calls.filter(argv => argv[0] === 'merge'), [], 'no merge may run once the target moved')
+  })
+})
+
+// ── 5. branch B: the target is not checked out anywhere ─────────────────────
+
+describe('goal-supervisor merge unchecked-out target (docs/23 §M4-3 branch B)', () => {
+  /** `main` is checked out in the main repo; `dev` exists but no worktree has it. */
+  async function uncheckedFixture(label: string): Promise<MergeFixture> {
+    const root = await tempRoot(label)
+    const repo = await initRepo(root)
+    await git(repo, 'branch', 'dev')
+    const runId = `20261129-${label}`
+    const sourceBranch = `guard/${runId}`
+    const runCwd = join(root, 'wt-guard')
+    await git(repo, 'worktree', 'add', '-q', '-b', sourceBranch, runCwd, 'dev')
+    await writeFile(join(runCwd, 'feature.txt'), 'feature\n')
+    await git(runCwd, 'add', '.')
+    await git(runCwd, 'commit', '-qm', 'feature commit')
+    const runRoot = join(root, 'run')
+    await seedRun({ runRoot, runId, sourceBranch, worktreePath: runCwd })
+    return { root, repo, worktree: repo, runCwd, runRoot, runId, sourceBranch, recording: recording(label) }
+  }
+
+  test('dev advances to a two-parent commit without checking anything out', async () => {
+    const fixture = await uncheckedFixture('unchecked')
+    const repoBefore = await snapshot(fixture.repo)
+    const targetHeadBefore = (await git(fixture.repo, 'rev-parse', 'dev')).trim()
+    const sourceHeadBefore = (await git(fixture.repo, 'rev-parse', fixture.sourceBranch)).trim()
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+    assert.equal(preview.canMerge, true)
+    assert.equal(preview.targetWorktreePath, undefined)
+    assert.equal(preview.commandPreview, `git checkout dev && git merge --no-ff ${fixture.sourceBranch}`)
+
+    const applied = await applyRunMerge(applyInputOf(fixture, preview))
+    assert.equal(applied.ok, true, applied.ok ? '' : applied.message)
+    if (!applied.ok) return
+    assert.equal(applied.targetWorktreePath, undefined)
+
+    const forbidden = fixture.recording.calls.filter(argv => argv[0] === 'checkout' || argv[0] === 'branch')
+    assert.deepEqual(forbidden.map(argv => argv.join(' ')), [], 'an unchecked-out target must never be checked out')
+
+    const parents = (await git(fixture.repo, 'rev-list', '--parents', '-n', '1', applied.mergeSha)).trim().split(' ')
+    assert.equal(parents.length, 3)
+    assert.equal(parents[1], targetHeadBefore)
+    assert.equal(parents[2], sourceHeadBefore)
+    assert.equal((await git(fixture.repo, 'rev-parse', 'dev')).trim(), applied.mergeSha)
+
+    assert.equal((await git(fixture.repo, 'rev-parse', '--abbrev-ref', 'HEAD')).trim(), 'main')
+    const repoAfter = await snapshot(fixture.repo)
+    assert.equal(repoAfter.status, repoBefore.status)
+    assert.deepEqual(repoAfter.files, repoBefore.files, 'the human checkout must keep every byte')
+  })
+
+  test('two concurrent applies: exactly one merges, the other loses the CAS', async () => {
+    const fixture = await uncheckedFixture('cas')
+    const before = (await git(fixture.repo, 'rev-parse', 'dev')).trim()
+
+    const first = await previewRunMerge(previewInputOf(fixture))
+    const second = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(first.canMerge, true)
+    assert.equal(first.mergeToken, second.mergeToken)
+
+    const results = await Promise.all([
+      applyRunMerge(applyInputOf(fixture, first)),
+      applyRunMerge(applyInputOf(fixture, second)),
+    ])
+    const won = results.filter(result => result.ok)
+    const lost = results.filter(result => !result.ok)
+    assert.equal(won.length, 1, `exactly one concurrent merge may win: ${JSON.stringify(results)}`)
+    assert.equal(lost.length, 1)
+    const failure = lost[0]
+    assert.equal(failure !== undefined && !failure.ok ? failure.reasonCode : 'ok', 'token-mismatch')
+
+    const winner = won[0]
+    assert.equal(winner !== undefined && winner.ok ? winner.mergeSha : '', (await git(fixture.repo, 'rev-parse', 'dev')).trim())
+    assert.notEqual((await git(fixture.repo, 'rev-parse', 'dev')).trim(), before)
+    // Exactly ONE merge commit landed: the feature commit plus a single merge.
+    assert.equal((await git(fixture.repo, 'rev-list', '--count', '--merges', `${before}..dev`)).trim(), '1')
+    assert.equal((await git(fixture.repo, 'rev-list', '--count', 'main..dev')).trim(), '2')
+  })
+})
+
+// ── 6. dirty checkouts ──────────────────────────────────────────────────────
+
+describe('goal-supervisor merge dirty checkouts (docs/24 §4 rows 9/10)', () => {
+  test('an untracked file in the target worktree blocks the merge and changes nothing', async () => {
+    const fixture = await checkedOutTargetFixture('targetdirty')
+    await writeFile(join(fixture.worktree, 'scratch.txt'), 'draft\n')
+    const before = await snapshot(fixture.worktree)
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'target-dirty')
+    assert.ok(preview.dirtyFiles.includes('scratch.txt'), `dirtyFiles must name scratch.txt: ${JSON.stringify(preview.dirtyFiles)}`)
+    assert.equal(preview.targetWorktreePath, await realpath(fixture.worktree))
+
+    const applied = await applyRunMerge({ ...previewInputOf(fixture), mergeToken: 'stale-token', confirm: 'merge' })
+    assert.equal(applied.ok, false)
+    assert.deepEqual(writeCalls(fixture.recording.calls), [])
+
+    const after = await snapshot(fixture.worktree)
+    assert.equal(after.status, before.status)
+    assert.deepEqual(after.files, before.files)
+  })
+
+  test('an uncommitted file in the run checkout blocks the merge with source-dirty', async () => {
+    const fixture = await checkedOutTargetFixture('sourcedirty')
+    await writeFile(join(fixture.runCwd, 'notes.txt'), 'draft\n')
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'source-dirty')
+    assert.ok(preview.dirtyFiles.includes('notes.txt'), `dirtyFiles must name notes.txt: ${JSON.stringify(preview.dirtyFiles)}`)
+    assert.deepEqual(writeCalls(fixture.recording.calls), [])
+  })
+})
+
+// ── 7. already merged and invalid targets ───────────────────────────────────
+
+describe('goal-supervisor merge negative admission', () => {
+  test('a source branch already contained in dev reports already-merged', async () => {
+    const fixture = await checkedOutTargetFixture('merged')
+    // Fast-forward `dev` onto the guard commit: the source is now an ancestor.
+    await git(fixture.worktree, 'merge', '--ff-only', fixture.sourceBranch)
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'already-merged')
+    assert.equal(preview.aheadCount, 0)
+
+    const applied = await applyRunMerge(applyInputOf(fixture, preview))
+    assert.equal(applied.ok, false)
+    assert.equal(applied.ok ? '' : applied.reasonCode, 'already-merged')
+    assert.deepEqual(writeCalls(fixture.recording.calls), [])
+  })
+
+  test('every unsafe or unknown target branch is refused as invalid-target', async () => {
+    const fixture = await checkedOutTargetFixture('badtarget')
+    for (const targetBranch of ['--force', 'a b', 'guard/foo', 'nonexistent', 'master']) {
+      const preview = await previewRunMerge(previewInputOf(fixture, targetBranch))
+      assert.equal(preview.canMerge, false, `target ${targetBranch} must be refused`)
+      assert.equal(preview.reasonCode, 'invalid-target', `target ${targetBranch} must be invalid-target`)
+      const applied = await applyRunMerge({
+        ...previewInputOf(fixture, targetBranch),
+        mergeToken: 'stale-token',
+        confirm: 'merge',
+      })
+      assert.equal(applied.ok, false, `target ${targetBranch} must not merge`)
+    }
+    assert.deepEqual(writeCalls(fixture.recording.calls), [], 'no invalid target may reach a write command')
+  })
+
+  test('targeting the run own branch is refused', async () => {
+    const fixture = await checkedOutTargetFixture('self')
+    const preview = await previewRunMerge(previewInputOf(fixture, fixture.sourceBranch))
+    assert.equal(preview.reasonCode, 'invalid-target')
+  })
+})
+
+// ── 8. a real merge failure is rolled back ──────────────────────────────────
+
+describe('goal-supervisor merge failure rollback (docs/23 §M4-3 branch A)', () => {
+  test('a rejecting pre-merge-commit hook aborts and restores every byte', async () => {
+    const fixture = await checkedOutTargetFixture('hook')
+    const before = await snapshot(fixture.worktree)
+    const commonDir = (await git(fixture.worktree, 'rev-parse', '--git-common-dir')).trim()
+    const hookDir = join(commonDir, 'hooks')
+    await mkdir(hookDir, { recursive: true })
+    const hook = join(hookDir, 'pre-merge-commit')
+    await writeFile(hook, '#!/bin/sh\nexit 1\n')
+    await chmod(hook, 0o755)
+
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.reasonCode, 'ready')
+    const applied = await applyRunMerge(applyInputOf(fixture, preview))
+    assert.equal(applied.ok, false)
+    assert.equal(applied.ok ? '' : applied.reasonCode, 'conflict')
+
+    assert.ok(
+      fixture.recording.calls.some(argv => argv[0] === 'merge' && argv.includes('--abort')),
+      `a failed merge must be aborted: ${JSON.stringify(fixture.recording.calls.filter(argv => argv[0] === 'merge'))}`,
+    )
+
+    const after = await snapshot(fixture.worktree)
+    assert.equal(after.status, '')
+    assert.equal(after.status, before.status)
+    assert.deepEqual(after.files, before.files, 'the abort must restore every byte')
+    assert.equal((await git(fixture.worktree, 'rev-parse', 'dev')).trim(), preview.targetHeadSha)
+    // No audit event may be written for a merge that never happened.
+    assert.deepEqual((await readEventsIfAny(fixture.runRoot)).filter(event => event.type === 'run.merged'), [])
+  })
+})
+
+// ── 9. command whitelist ────────────────────────────────────────────────────
+
+describe('goal-supervisor merge command whitelist (docs/24 §2-6)', () => {
+  test('no recorded call ever leaves the whitelist, and nothing pushes, tags or checks out', () => {
+    const allowed = new Set([
+      'rev-parse', 'rev-list', 'merge-base', 'status', 'worktree', 'merge-tree', 'for-each-ref', 'symbolic-ref',
+      'commit-tree', 'update-ref', 'merge',
+    ])
+    assert.ok(RECORDED.length > 0, 'the whitelist must inspect real recorded calls')
+
+    for (const call of RECORDED) {
+      const command = call.argv[0] ?? ''
+      assert.ok(allowed.has(command), `git subcommand '${command}' is outside the merge whitelist (${call.scope})`)
+      if (command === 'worktree') {
+        assert.equal(call.argv[1], 'list', 'the engine may only list worktrees')
+      }
+      if (command === 'merge') {
+        assert.ok(
+          call.argv.includes('--no-ff') || call.argv.includes('--abort'),
+          `git merge is only allowed as --no-ff or --abort: ${call.argv.join(' ')}`,
+        )
+      }
+    }
+
+    for (const forbidden of ['push', 'tag', 'reset', 'clean', 'checkout', 'branch']) {
+      const hits = RECORDED.filter(call => call.argv[0] === forbidden)
+      assert.equal(hits.length, 0, `git ${forbidden} must never run: ${hits.map(call => call.argv.join(' ')).join(', ')}`)
+    }
+    const removals = RECORDED.filter(call => call.argv[0] === 'worktree' && call.argv[1] === 'remove')
+    assert.equal(removals.length, 0, 'git worktree remove must never run')
+
+    const counts = new Map<string, number>()
+    for (const call of RECORDED) {
+      const command = call.argv[0] ?? ''
+      counts.set(command, (counts.get(command) ?? 0) + 1)
+    }
+    const summary = [...counts.entries()].sort((left, right) => left[0].localeCompare(right[0]))
+    console.log(`[W08 whitelist] ${RECORDED.length} recorded git calls across ${new Set(RECORDED.map(call => call.scope)).size} scopes`)
+    console.log(`[W08 whitelist] subcommands: ${summary.map(([command, count]) => `${command}×${count}`).join(', ')}`)
+    console.log(`[W08 whitelist] sample argv: ${JSON.stringify(RECORDED.slice(0, 8).map(call => call.argv.join(' ')))}`)
+    for (const expected of ['rev-parse', 'rev-list', 'status', 'worktree', 'merge-tree', 'commit-tree', 'update-ref', 'merge']) {
+      assert.ok(counts.has(expected), `the suite must really have exercised '${expected}': ${JSON.stringify(summary)}`)
+    }
+  })
+})
