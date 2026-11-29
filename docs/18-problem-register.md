@@ -308,6 +308,11 @@ v4.1 合回 `dev` 之后，独立审查（Gemini 4 Neon，只读）对同一份�
 7. **（已解决）`docs/19` 的 seed spike 不再是未跟踪文件。** 该文件随 `wip/context-diagnostics` 的续作一并纳入 dev 版本库，仍只作研究证据，不进入发布包；`docs/19` 的说明文字已同步。
 8. **（已解决）`AGENTS.md` 引用的 `docs/16-goal-guard.md` 不在 dev 树中。** 本轮合并已从 `release/0.9.0` 恢复该文件并纳入 `check-docs` 的 `required` 列表；met/history 条目保留。
 
+9. **v4.1 工作树链路有两条「已知且刻意不修」的窄边界（第 6 轮复审裁决为可不修）。**
+   - 历史 `plugin` 布局的检出被换成异仓软链时，红灯文案说「分支已被别的运行占用」而不是「另一个仓库」：DSH 分支有 `checkoutUsability` 能给出精确诊断，plugin 分支走的是字符串锚点，要同名诊断需再改一次判据。最坏后果是措辞不准，`anchor.start` 与 `guard.merge.*` 都在任何会话/建树/git 写之前硬拒，可逆、零副作用。
+   - 仅传 `cwd`、无活会话、且台账缺 `sourceWorkspace` 的极老形状下，preflight 只能 fail-closed 报「已被别的运行占用」。生产链路有两个前提保证它不会出现：`finalizeDshWorktreeRun` 必写 `sourceWorkspace`，UI 始终带活 `sessionId`。
+   - 两条都**不是**「已通过」：它们是有记录、有触发路径、有裁决理由的保留项。
+
 ## 6. 维护约定
 
 1. **新增条目时必须有五件事**：真实症状、根因、修复提交/绕开方式、防回归、状态。缺任何一件，不要写进台账。
