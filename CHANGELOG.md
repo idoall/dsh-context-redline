@@ -33,6 +33,7 @@
 - **DEV-24** 普通带规则会话重启后丢失规则：L1 规则卡落盘并在 `agent/created` 冷启恢复。
 - **DEV-25** 仓库膨胀与阻塞补丁：新 run 默认零仓库文件，阻塞不再抓 `blocked-*.patch`。
 - **DEV-26** `<goal_round>` 与 `checkTool` 指令打架：BLOCKED 直接拒绝该步，续轮消息只追加覆盖提示。
+- **DEV-31–DEV-38**（v4.1 交付后独立审查补记，详见 [docs/18 第 2.11 节](<docs/18-problem-register.md>)）：DSH 工作树链路的 8 类真实缺陷——首条消息标记写错仓库、复用检出不复位会话目录、合并按分支名而非锁定 SHA 合并、`git status` 失败被当成干净、历史 plugin 检出归属探测缺失与 preflight 自阻、L1 卡片徽标/状态/宿主目标错乱、跨仓软链逃逸（叶子与父目录）及 preflight 与 `anchor.start` 的真相分裂、合并弹窗在途请求跨会话污染。全部按 TDD 修复并有自动门禁。
 
 ### 移除 / Removed
 
