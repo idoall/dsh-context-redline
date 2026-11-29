@@ -1,0 +1,233 @@
+# DSH 原生工作树集成与完工人工合并确认：TDD 实施清单与 DeepSeek 防漂移执行手册（v4.1）
+
+> 状态：**待执行（规范已冻结，尚未改业务代码）**。
+> 唯一需求合同见 [v4.1 冻结设计合同](<23-dsh-worktree-and-merge-spec.md>)；既有硬约束见 [AGENTS.md](<../AGENTS.md>) 与 [v4.0 实施交接](<22-autonomous-guard-upgrade-execution.md>)。
+> 本手册面向**“主控会话持续统筹审查 + 派发写域互斥子任务 + 使用 DeepSeek 模型从头自主执行到底”**的场景编写。每张任务卡锁定唯一写域、真实行为红灯、对抗负例与门禁命令，杜绝 AI 漂移与假绿灯。
+
+---
+
+## 1. 主控与子任务的严格职责边界（违背即打回）
+
+### 1.1 主会话（Coordinator / Reviewer）唯一职责
+
+1. **启动准备**：核查主仓与 `dev` 工作树状态 → 仅把 `docs/23` 与 `docs/24` 提交到 `dev`（保留任何其他未提交改动，严禁 reset/clean/stash）→ 从最新 `dev` 创建独立开发 worktree（分支 `feat/dsh-worktree-merge`）→ `pnpm install` + 完成 `W00` 基线核查。
+2. **定向派发子任务**：按第 3 节的写域互斥批次派发子任务，每次派发必须明确写入：
+   - 本卡允许修改/新建的**唯一写域文件清单**与**严禁触碰文件清单**；
+   - 对应的合同条款（`docs/23` 精确小节号）；
+   - 本卡必须先出现的**真实行为红灯**与必须覆盖的**负例/对抗用例**。
+3. **零信任持续审查（严禁直接采信“已完成”）**：
+   - 每张卡回收时，主会话必须亲自检查 `git status`、`git diff`、核心实现行，并**独立复跑该卡测试命令与所属 lane**；
+   - 核验 6 条硬红线（见 §2），任一条不符立即**打回原写域重做**；**主会话不亲自替子任务写业务代码**。
+4. **唯一收口权**：只有主会话可以更新本文件 `W00`–`W14` 勾选与第 7 节证据表、执行阶段本地 `git commit`、运行第 5 节 17 项全量门禁、合并回本地 `dev` 并在 `dev` 重建 `lib/`。
+
+### 1.2 子任务（Worker）唯一职责
+
+1. 严格在分配的 worktree 和写域内执行 TDD：先写行为红灯断言 → 跑对应测试确认预期失败 → 最小实现转绿 → 补全负例与对抗用例转绿 → 跑所属 vitest lane + `tsc --noEmit` + `oxlint`。
+2. 返回结构化交付证据：① 改动文件清单；② 红灯命令、退出码与失败断言原文；③ 绿灯命令、退出码与通过数；④ 负例测试名清单。
+3. **严禁子任务执行以下动作**：禁止 `git commit` / `git checkout` / `git merge` / 切分支；禁止修改 `docs/24`；禁止触碰写域外文件；禁止跳卡、合卡或擅自修改冻结合同。
+
+---
+
+## 2. DeepSeek 自主执行防漂移 8 条铁律
+
+任何主会话或子任务触发以下任一条即判不合格，必须立刻返工：
+
+1. **禁止硬依赖实验包**：严禁在 `src/**` 中 `import ... from '@deepseek-ai/dsh-experimental-worktree'` 或在 `src/host/index.ts` 的 `export const inject` 中加入 `'worktrees'`；必须走 `ctx.get('worktrees')` 运行期结构化探测与优雅降级。
+2. **禁止靠猜 DSH 签名**：`W01` 必须只读核实本机已安装 DSH（`0.2.3-alpha.3`）的 `WorktreeService`、`worktreeProjection`、`CREATED_RECORD`、`WorktreeError` 真实签名与文件路径并记入第 7 节。
+3. **真行为红灯，禁止假 TDD / 迷你假夹具**：
+   - 语法错、缺少导出、类型报错**不是**有效红灯；
+   - 合并冲突测试必须构造**真实双分支同文件同行冲突的临时 git 仓库**，并在合并失败后用 `git status --porcelain` + 关键文件 SHA-256 证明目标工作树**逐字节未变**；
+   - 禁止 `.skip` / `.todo` 或放宽任何既有断言。
+4. **严守 `control.start` 创建顺序（R1/R2）**：`dsh` 模式下 `permissionPresets.set` 必须在 `worktrees.create` 之前；`worktrees.create` 与 `finalizeDshWorktreeRun`（含在 `created.path` 重算 `baselineDirty`）必须在 `attachSupervisor` 与 `followup` 之前；`worktrees.create` 失败绝不可发首条消息或激活 goal。
+5. **严禁硬编码 `.agents/worktrees` 路径（R4）**：全链路必须以 `worktrees.create` 返回并落盘的 `path` 与 `repositoryRoot` 为唯一真相。
+6. **合并引擎零越权（R7/R8）**：
+   - 严禁注册为模型工具；严禁未传 `confirm: 'merge'` 或 `mergeToken` 过期时执行合并；
+   - 测试必须对 git 命令调用记录做**白名单断言**：`push` / `tag` / `reset` / `clean` / `checkout` / `branch -D` / `worktree remove` 全部 0 次；
+   - 未检出目标分支必须用 `git merge-tree --write-tree` + `commit-tree` + CAS `update-ref`，绝不在用户主工作树执行 `git checkout`。
+7. **保护 `AGENTS.md` 与 v4.0 全部既有红线**：来源日志只追加、迁移全文预填、L1 规则卡不污染用户仓库、历史 `.guard/worktrees` 与 `docs/guard` 100% 兼容、Client 端零 Host runtime import、`handoff-skill.ts` `< 7600` 字符、不跑 `scripts/clean-lib.mjs`、不重启生产 `dsh web`、不 `push`/打 `tag`/`publish`/改 `~/.dsh/profiles/**`。
+8. **全程免打扰**：普通编译/类型/测试失败由主会话分析后打回子任务修复，**不要每卡或每阶段停下来问用户“是否继续”**。仅触发 4 条人类停止红线（需改冻结合同、DSH 缺必需公共 API 且无替代、不可逆外部副作用、安全合规冲突）才停下汇报。
+
+---
+
+## 3. 全量实施卡表与写域互斥批次（W00–W14，分三期）
+
+### 阶段 1 · DSH 工作树地基、生命周期与迁移打通（W00–W06）
+
+| 勾选 / ID | 依赖 | 写域文件（唯一允许修改） | 合同条款与核心任务 | 必须具备的红灯、负例与验收标准 |
+|---|---|---|---|---|
+| [ ] W00 | 无 | 无（只读基线） | 在新建 `feat/dsh-worktree-merge` worktree 执行 `pnpm install`、核查 `git status`、跑 `tsc`、`oxlint`、四 lane 与 `check-docs` | 记录精确退出码、测试文件数与测试总数到 §7 |
+| [ ] W01 | W00 | 无（只读探针） | 实测本机 DSH `0.2.3-alpha.3` 安装树中 `@deepseek-ai/dsh-experimental-worktree` 的 `create` / `enter` / `WorktreeError` / `CREATED_RECORD` / `worktreeProjection` 真实 `.d.ts` 与实现行为，同时确认本机 `git --version` 支持 `merge-tree --write-tree` | 把真实路径、签名与版本号写入 §7.1；缺失必需 API 立即报 blocker |
+| [ ] W02 | W01 | `src/host/dsh-worktree.ts`（新增）、`src/host/goal-supervisor/schema.ts`、`src/host/redline-anchor-store.ts`、`tests/channel/dsh-worktree-adapter.spec.ts`（新增） | 实现无硬依赖的结构化 `dshWorktreeServiceOf`、`isSafeBaseBranchRef`、`readSessionCreatedWorktrees`（确保 observation dispose）；扩展 `GuardState.worktree`、`GuardState.merged`、`RunMeta`、`GuardEvent`（`worktree.created` / `run.merged`）与 `L1AnchorCard`（`worktreeBranch` / `repositoryRoot`） | 红灯：非法分支名（`-evil` / `a..b` / `a b` / `foo.lock`）未被拒、缺失 `worktrees` 服务抛错而非返回 `undefined`；负例：老台账与老 L1 卡缺新字段完全可读、observation 抛错仍 `dispose`、静态扫描 `src/` 零 import `dsh-experimental-worktree` |
+| [ ] W03 | W02 | `src/host/goal-supervisor/create.ts`、`src/host/goal-supervisor/run-location.ts`、`tests/channel/goal-supervisor-dsh-prepare.spec.ts`（新增） | `prepareGuardRun` 支持 `worktreeMode: 'dsh' \| 'plugin'` 与 `worktreeFrom`：`'dsh'` 模式不建 `.guard/worktrees`、要求 `storageMode='plugin-data'`、写 `worktreePending: true`；实现 `finalizeDshWorktreeRun()`（原子更新 `workspace`/`worktree` 并在 `created.path` 重算干净 `baselineDirty` + 追加 `worktree.created`） | 红灯：`dsh` 模式仍创建 `.guard/worktrees/<id>` 或源仓库脏文件污染新工作树 `baselineDirty`；负例：缺 `dshHome` 显式要求 `dsh` 模式必拒、未显式指定时优雅回落 `plugin`、重复 prepare 同 `runId` 幂等、老 `.guard/worktrees` 回归全绿 |
+| [ ] W04 | W03 | `src/host/redline-session-control.ts`、`src/shared/redline-carrier.ts`、`src/host/redline-carrier-recovery.ts`、`tests/channel/dsh-worktree-lifecycle.spec.ts`（新增） | 实现 `control.start` 7 步原子编排（`agents.create` → `permissionPresets.set` → 幂等 `worktrees.create` → `finalizeDshWorktreeRun` → `attachSupervisor(capturedAgentCtx, created.path)` → `followup` → `armSupervisorGoal`）；扩展 `CarrierExecutionInput`（`projectCwd`、`dshWorktree`）与恢复透传 | 红灯：`attachSupervisor` 绑在源仓库而非 `created.path`、`permissionPresets.set` 晚于 `worktrees.create`、`worktrees.create` 失败后仍发首条消息或激活 goal；负例：重试不重复调用 `worktrees.create`（不撞 `WORKTREE_ALREADY_EXISTS`）、`worktrees` 服务缺失零建会话、失败落 `setup-failed(step:'worktree')`、老 carrier 台账恢复零退化 |
+| [ ] W05 | W04 | `src/host/redline-channel.ts`（仅 `anchor.start`、`guard.prepare`、`carrierGuardOf`、`carrier.plan`/`carrier.start`）、`tests/channel/dsh-worktree-channel.spec.ts`（新增） | ① `guard.prepare` 透传 `worktreeMode`/`worktreeFrom`（自动探测 `worktrees` 服务）；② `anchor.start` 支持 L1 DSH 工作树（落 L1 规则卡 `cwd`/`worktreeBranch`/`repositoryRoot`）与 L2 `worktreePending`；③ `carrierGuardOf` 打通工作树归属校验（当前 `effectiveCwd` / `plugin:worktree/created` / 待创建 `sourceWorkspace`）并冻结进确认 token | 红灯：L1 开启工作树不落卡或仍用源仓库、迁移 L2 带工作树 run 报 `missing for this workspace`、L0 传 `worktree:true` 未拒；负例：跨仓他人的 worktree run 仍硬拒、已挂载他会话的 run 仍硬拒、确认前改 `worktreeFrom` 触发 `draftsChanged`、历史 `plugin` worktree 路径全绿 |
+| [ ] W06 | W05 | `src/host/goal-supervisor/attach.ts`、`src/host/goal-supervisor/status.ts`、`tests/channel/dsh-worktree-recovery.spec.ts`（新增） | 冷启恢复覆盖 L1/L2 DSH 工作树（重启后按 `effectiveCwd` 找回 run 与 L1 卡、子会话继承工作树边界）；工作树目录被删除/回收时状态卡标 `worktreeMissing: true` 且不静默回落源仓库执行；`status.ts` 透传 `worktreeMode`、`worktreeMissing`、`merged` | 红灯：重启后 L1 DSH 工作树卡丢失、工作树目录被删后静默在源仓库继续挂载；负例：正常重启 L1/L2 规则+Side-Eval+守卫全部恢复、旧无 `worktreeMode` 台账不报错 |
+
+### 阶段 2 · `guard.repo`/Preflight 增强与零污染合并引擎（W07–W10）
+
+| 勾选 / ID | 依赖 | 写域文件（唯一允许修改） | 合同条款与核心任务 | 必须具备的红灯、负例与验收标准 |
+|---|---|---|---|---|
+| [ ] W07 | W02 | `src/host/goal-supervisor/git.ts`、`tests/channel/goal-supervisor-repo-facts.spec.ts`（新增） | 扩展 `repoFacts`：返回 `localBranches`（≤50，置顶 `current`/`dev`/`main`/`master`）与 `mergeTargets`（结合 `git worktree list --porcelain -z` 解析各目标分支是否已检出及检出路径）；新增纯只读 git 辅助函数（`worktreeList`、`targetBranchCheckout`、`mergeTreeCheck`） | 红灯：无法识别 `dev` 检出在另一 worktree 而 `main` 在主仓的场景、无法列出未检出本地分支；负例：非 git 仓库/无提交空仓/detached HEAD 均优雅降级不抛错 |
+| [ ] W08 | W02,W07 | `src/host/goal-supervisor/merge.ts`（新增）、`tests/channel/goal-supervisor-merge.spec.ts`（新增） | 实现 M4 零污染合并引擎：`previewRunMerge`（全量前置准入 + 源/目标脏树检测 + `git merge-tree --write-tree` 冲突预检 + `mergeToken` + `commandPreview`）与 `applyRunMerge`（`withRepoMergeLock` + 锁内 CAS 重验 + 已检出目标 `merge --no-ff` 异常 `merge --abort` / 未检出目标 `commit-tree` + CAS `update-ref` + 写 `run.merged`） | 红灯：非 `completed` 允许合并、未确认执行写、冲突弄脏目标 worktree、未检出目标切换了主仓分支、SHA 变动未拒；负例：**真实冲突仓**验证冲突前后目标工作树字节 SHA-256 100% 一致；**git 命令白名单断言** `push`/`tag`/`reset`/`clean`/`checkout`/`branch -D`/`worktree remove` 全部 0 次；重复合并已合并分支返回 `already-merged`；并发双合并串行一个成功一个 CAS 冲突 |
+| [ ] W09 | W05,W07,W08 | `src/host/redline-channel.ts`（仅 `readGuardRepo`、`guardPreflight`、`guard.merge.preview`、`guard.merge.apply` 注册）、`tests/channel/guard-merge-channel.spec.ts`（新增） | ① `guard.repo` 返回 `worktreeServiceAvailable`、`localBranches`、`mergeTargets`；② `guard.preflight` 新增第 7 项 `worktree.service` 只读检查；③ 注册 `guard.merge.preview` 与 `guard.merge.apply`（串行 `withSessionLock` + 鉴权 `ownershipGate`/`anchorGate` + 必填 `confirm:'merge'`） | 红灯：`guard.preflight` 未报不存在的 `worktreeFrom` 或已存在的 `guard/<runId>`、`guard.merge.apply` 缺 `confirm:'merge'` 未拒；负例：`guard.merge.preview` 与 `guard.preflight` 全程 0 次磁盘/git 写入；跨会话 `runId` 拒绝；非法目标分支（`--force`、`guard/foo`、不存在分支）全部返回 `badRequest` |
+| [ ] W10 | W06,W08,W09 | `src/shared/redline-supervisor.ts`、`src/client/redlineChannel.ts`、`tests/client-logic/worktree-merge.spec.ts`（新增） | 扩展共享协议与客户端通道方法：`readGuardRepo` 新字段解析、`guard.merge.preview` / `guard.merge.apply` 客户端封装与严格解析、`SupervisorSummary` 新增 `worktreeMode`/`worktreeMissing`/`merged`/`mergeTargets` 白名单解析与切会话迟到响应防线 | 红灯：非法 `mergeTargets` 或切会话迟到 `merge.preview` 响应污染新会话；负例：旧服务端缺新字段优雅降级、网络/RPC 错误保留完整可操作详情 |
+
+### 阶段 3 · 客户端 UI、对抗集成验证、双语文档与全量门禁（W11–W14）
+
+| 勾选 / ID | 依赖 | 写域文件（唯一允许修改） | 合同条款与核心任务 | 必须具备的红灯、负例与验收标准 |
+|---|---|---|---|---|
+| [ ] W11 | W10 | `src/client/components/childCard.tsx`、`src/client/components/contextView.tsx`、`src/client/i18n.ts`、`src/client/styles/*.css`、`tests/client-ui/worktree-merge-ui.spec.tsx`（新增） | ① L1/L2 创建与迁移 L2 弹窗统一支持 DSH 工作树开关 + 基础分支下拉 + Preflight 工作树行；② L2 完工状态卡增加「合并到 dev / main / 仅复制命令」区与显式二次确认弹窗（含冲突/脏树/已合并/不 push 不 tag 声明/合并后 SHA 徽标）；③ `worktreeMissing` 提示 | 红灯：L1 无工作树选项、完工卡无合并入口、未点二次确认就调 `merge.apply`、冲突时确认按钮未禁用；负例：取消确认 0 写调用、L1 卡片绝不渲染合并按钮、Client 零 Host import、`css-closure` 与 `i18n-orphans` 全绿、深浅色与窄屏可用 |
+| [ ] W12 | W06,W08,W09,W11 | `tests/channel/dsh-worktree-merge-e2e.spec.ts`（新增） | 端到端集成与对抗验收测试（真实临时 git 仓 + 模拟 `WorktreeService`）：覆盖完整闭环「`guard.prepare(dsh)` → `anchor.start` / `carrier.start` → `worktrees.create` → L2 任务完成 → `guard.merge.preview` → 确认 `guard.merge.apply` 合并到 `dev` 与 `main`」及 6 条对抗用例（A1 失败不半挂、A2 源仓脏文件不污染新工作树基线、A3 冲突零改动、A4 目标脏树零改动、A5 未检出目标不切主仓分支、A6 零 push/tag/删分支） | 6 类对抗场景先验证边界保护，正反双向断言全绿；`--project channel` 零退化 |
+| [ ] W13 | W11,W12 | `README.md`、`README.zh.md`、`docs/12-user-guide.md`、`docs/17-goal-supervisor-design.md`、`docs/18-problem-register.md`、`CHANGELOG.md`（未发布段）、`scripts/check-docs.mjs`、`src/host/handoff-skill.ts`（若更新须保持 `< 7600` 字符） | 双语同步 v4.1 DSH 工作树与完工人工合并确认能力与边界；把 `docs/23`、`docs/24` 纳入 `scripts/check-docs.mjs` 的 `required` 列表；在 `CHANGELOG.md` 未发布段如实记录且声明未发布/未推送/待生产人工验收 | `node scripts/check-docs.mjs` 通过（19 份当前文档）；`tests/edit/release-metadata.spec.ts` 与 `tests/channel/handoff-skill.spec.ts` 全绿；中英文一致 |
+| [ ] W14 | W13 | 仅 `docs/24` 勾选/§7 证据（主会话亲自执行） | 运行第 5 节全量 17 项门禁 + `git diff --stat` 审计 + 核查无越权改动 + 最终提交 `feat/dsh-worktree-merge` → 合并回本地 `dev` → 在 `dev` 重建 `lib/` 并复跑核心门禁 | 17 项门禁全部 EXIT=0；合并后 `dev` 干净且全绿；明确列出待用户重启生产后的视觉/真机验收清单 |
+
+### 写域互斥并行调度表（主会话严格按批派发）
+
+- **批 0（只读基线）**：`W00`（主会话） → 派只读子任务 `W01`（主会话核验并回填 §7.1）。
+- **批 1.1（单卡地基）**：`W02`（完成后主会话审查）。
+- **批 1.2（并行，写域完全互斥）**：`W03`（`create.ts` / `run-location.ts`） ‖ `W07`（`git.ts`）。
+- **批 1.3（并行，写域完全互斥）**：`W04`（`redline-session-control.ts` / `redline-carrier*`） ‖ `W08`（`merge.ts`）。
+- **批 1.4（串行集成）**：`W05`（`redline-channel.ts` 上半：start/prepare/carrier） → `W06`（`attach.ts` / `status.ts`） → 主会话跑阶段 1 整合测试并做阶段 1 本地提交。
+- **批 2.1（串行协议）**：`W09`（`redline-channel.ts` 下半：repo/preflight/merge） → `W10`（`shared/redline-supervisor.ts` / `client/redlineChannel.ts`） → 主会话跑阶段 2 整合测试并做阶段 2 本地提交。
+- **批 3.1（串行 UI 与集成）**：`W11`（客户端 UI / CSS / i18n） → `W12`（端到端与 6 类对抗集） → `W13`（双语文档与 `check-docs.mjs`） → `W14`（主会话 17 项全量门禁 + 提交 + 合并回本地 `dev` + 重建 `lib/`）。
+
+---
+
+## 4. 核心防漂移验收矩阵（必须由自动化断言锁死）
+
+| # | 风险场景 | 强制自动化断言（对应卡号） |
+|---|---|---|
+| 1 | 硬依赖可选包导致老宿主无法加载 | 静态扫描 `src/**` 零 import `@deepseek-ai/dsh-experimental-worktree`，`index.ts` `inject` 不含 `worktrees`；缺 `worktrees` 时自动回落 `plugin` 模式（W02/W03） |
+| 2 | `attachSupervisor` 抢跑绑错源仓库 | 模拟 `worktrees.create` 返回独立目录 → 断言调用顺序为 `permissionPresets.set` → `worktrees.create` → `finalizeDshWorktreeRun` → `attachSupervisor(created.path)` → `followup`（W04） |
+| 3 | 源仓库脏文件污染全新工作树基线 | 源仓库存在未提交脏文件 → `worktrees.create` 后 `tasks.json.baselineDirty` 为 `{}`（W03/W12-A2） |
+| 4 | `worktrees.create` 失败留半挂僵尸会话 | 模拟抛出 `WORKTREE_ALREADY_EXISTS`/`WORKTREE_TIMEOUT` → `run.json` 落 `setup-failed(step:'worktree')`，`followup` 0 次、`goals.create` 0 次（W04/W12-A1） |
+| 5 | 重试触发二次 `worktrees.create` 冲突 | 模拟首次 `worktrees.create` 成功但 `followup` 失败 → 重试复用已有工作树，`worktrees.create` 总调用次数仍为 1（W04） |
+| 6 | L1 规则会话工作树冷启丢失 | 模拟重启重发 `agent/created` → L1 规则卡与 Side-Eval 自动挂载到 `created.path`，分支信息保留（W05/W06） |
+| 7 | 迁移 L2 仍拒绝合法工作树 run 或放行跨仓 run | 同仓待创建 DSH run / 源会话工作树 run 通过 `carrierGuardOf`；异仓 run 仍被硬拒（W05） |
+| 8 | 未完成或未确认误触发合并 | `status='active'`/`blocked`、缺 `confirm:'merge'`、或 `mergeToken` 过期 → `guard.merge.apply` 硬拒，0 次 git 写操作（W08/W09） |
+| 9 | 合并冲突弄脏目标工作树 | 真实同文件同行冲突仓库执行预览与尝试应用 → 冲突文件清单准确，目标 worktree `git status` 为空且文件 SHA-256 前后 100% 相同（W08/W12-A3） |
+| 10 | 目标工作树脏文件被覆盖 | 目标检出存在未提交文件 → 拒绝合并，脏文件列表准确，磁盘字节零变化（W08/W12-A4） |
+| 11 | 目标分支未检出时误切用户主目录分支 | `dev` 未在任何 worktree 检出、`main` 检出在主仓 → 合并到 `dev` 后 `refs/heads/dev` 指向新双亲 merge commit，主仓仍停留在 `main` 且工作区零变化（W08/W12-A5） |
+| 12 | 合并越权执行 `push`/`tag`/删分支 | 拦截并记录全部 git argv → 白名单外命令（`push`/`tag`/`reset`/`clean`/`checkout`/`branch`/`worktree remove`）全部 0 次（W08/W12-A6） |
+
+---
+
+## 5. 全量自动化验证门禁（最终收口逐条执行）
+
+每条命令必须核对**退出码与判定行**（禁止只看 `tail -1`）：
+
+```sh
+./node_modules/.bin/tsc --noEmit
+./node_modules/.bin/oxlint
+./node_modules/.bin/tsdown
+./node_modules/.bin/vitest run --project edit --project channel --project client-logic --project client-ui
+./node_modules/.bin/vitest run
+node scripts/replay-guard.mjs
+node scripts/check-docs.mjs
+node scripts/check-workflows.mjs
+node scripts/namespace-contract.mjs
+node scripts/css-closure.mjs
+node scripts/i18n-orphans.mjs
+node scripts/check-package.mjs
+node demo/check-static.mjs
+node demo/check-runtime.mjs
+node scripts/check-release-ready.mjs
+node scripts/release-check.mjs
+pnpm pack --dry-run
+```
+
+> 严禁运行 `scripts/clean-lib.mjs`；严禁重启生产 `dsh web`；严禁 `git push` / 打 `tag` / `npm publish` / 改 `~/.dsh/profiles/**`。
+
+---
+
+## 6. 新开窗口一键复制启动提示词（在 `dev` 开 worktree 执行并最终合并回本地 `dev`）
+
+在全新会话窗口中直接复制下方整段提示词发送即可从头自主执行到底：
+
+```text
+你现在作为本次 `dsh-context-redline` v4.1（DSH 原生工作树集成与完工人工合并确认）的【主控架构师 / 审查总管】，采用「主会话持续统筹审查 + 派发写域互斥子任务落地实现」的模式，在 `dev` 分支开独立 worktree，严格按文档完成 `W00`–`W14` 全部开发与 TDD 验收，并最终合并回本地 `dev`。
+
+## 一、主会话与子任务的严格职责边界（绝不越界）
+
+- **主会话（你）只负责**：
+  1. 启动环境准备（检查主仓与 `dev` worktree、仅提交两份新规范文档到 `dev`、从最新 `dev` 创建独立开发 worktree、`pnpm install` + `W00` 基线核验）；
+  2. 按 `docs/24` 第 3 节的写域互斥批次拆解并派发子任务，每次派发必须写清该卡的**唯一写域文件清单、禁止触碰文件、合同条款（`docs/23`）与必须具备的行为红灯/负例（`docs/24`）**；
+  3. **零信任持续审查**：子任务汇报“完成”绝不直接采信——你必须亲自检查 `git status`/`git diff`、逐行核对关键实现、亲自复跑测试命令并核实退出码与断言（确认真行为红灯、真实双分支冲突仓夹具、git 白名单断言、无放宽既有断言、无越界改动）；任一项不达标立刻**打回重派**，**主会话自己不直接写业务代码**；
+  4. 唯一有权更新 `docs/24` 勾选与第 7 节证据表、唯一有权执行阶段本地 `git commit`、跑 17 项全量门禁、以及最终合并回本地 `dev` 并重建 `lib/`。
+- **子任务（Worker）只负责**：
+  1. 严格在分配的开发 worktree 和唯一写域文件内做 TDD（先写行为红灯 → 最小实现转绿 → 补负例/对抗用例转绿 → 跑所属 vitest lane + `tsc --noEmit` + `oxlint`）；
+  2. 返回完整证据：改动文件清单、红灯失败断言原文、绿灯命令与判定行、负例测试名清单；
+  3. **严禁子任务做以下动作**：禁止 `git commit` / `git checkout` / `git merge` / 切分支；禁止修改 `docs/24`；禁止触碰写域外文件；禁止跳卡、合卡或擅自改合同。
+
+## 二、仓库与 Worktree 启动流程（主会话先执行这 4 步）
+
+1. 检查主仓 `/Volumes/SSD/Home/lionm4/my_project/_dsh/idoall/dsh-context-redline` 与现有 `dev` worktree `/Volumes/SSD/Home/lionm4/my_project/_dsh/idoall/dsh-context-redline/.agents/worktrees/dsh-abdb65d0-d68b` 的 `git status -sb` 与 `git log -n 5 --oneline`，保留任何既有未提交改动（严禁 reset/clean/stash）。
+2. 若 `docs/23-dsh-worktree-and-merge-spec.md` 与 `docs/24-dsh-worktree-and-merge-execution.md` 在 `dev` worktree 中为 untracked，先在 `dev` worktree 中**仅 `git add` 并提交这两份文档**到 `dev`（commit message: `docs(guard): add v4.1 DSH worktree and merge confirmation spec and TDD plan`），确保 `dev` 干净且后续合并不产生 untracked 冲突。
+3. 基于最新 `dev` 创建独立开发 worktree 与分支：
+   - 分支：`feat/dsh-worktree-merge`
+   - 路径：`/Volumes/SSD/Home/lionm4/my_project/_dsh/idoall/dsh-context-redline/.agents/worktrees/dsh-worktree-merge`
+   - 命令：`git worktree add -b feat/dsh-worktree-merge /Volumes/SSD/Home/lionm4/my_project/_dsh/idoall/dsh-context-redline/.agents/worktrees/dsh-worktree-merge dev`
+4. 在新 worktree 执行 `pnpm install` 并完成 `W00` 基线验证（记录退出码与测试总数）；后续全部开发、子任务、门禁都在该新 worktree 内执行。
+
+## 三、唯一权威文档（主会话先通读，派子任务时定向引用章节）
+
+- 冻结设计合同：`docs/23-dsh-worktree-and-merge-spec.md`
+- TDD 实施清单与防漂移手册：`docs/24-dsh-worktree-and-merge-execution.md`
+- 既有仓库红线：`AGENTS.md`
+
+## 四、写域互斥的批次调度计划（严禁同批并行触碰同一文件）
+
+- **批 0**：`W00` 基线（主会话）→ 派只读子任务执行 `W01`（实测本机 DSH `0.2.3-alpha.3` `@deepseek-ai/dsh-experimental-worktree` 真实签名与本机 `git merge-tree --write-tree` 支持），核验后写入 `docs/24` §7.1。
+- **阶段 1 · DSH 工作树地基、生命周期与迁移打通（`W02`–`W06`）**：
+  - 批 1.1：`W02`（`dsh-worktree.ts`、`schema.ts`、`redline-anchor-store.ts`）
+  - 批 1.2（并行，写域互斥）：`W03`（`create.ts`、`run-location.ts`）‖ `W07`（`git.ts`）
+  - 批 1.3（并行，写域互斥）：`W04`（`redline-session-control.ts`、`shared/redline-carrier.ts`、`redline-carrier-recovery.ts`）‖ `W08`（新建 `merge.ts`）
+  - 批 1.4（串行）：`W05`（`redline-channel.ts` 的 `guard.prepare`/`anchor.start`/`carrierGuardOf`/`carrier.plan`/`carrier.start`）→ `W06`（`attach.ts`/`status.ts` 冷启恢复与缺失检测）→ 主会话跑阶段 1 整合验证（`tsc` + `oxlint` + 四 lane）→ 全绿后在 `feat/dsh-worktree-merge` 做阶段 1 提交。
+- **阶段 2 · Repo/Preflight 与合并协议（`W09`–`W10`）**：
+  - 批 2.1（串行）：`W09`（`redline-channel.ts` 的 `guard.repo`/`guard.preflight` 第 7 项/`guard.merge.preview`/`guard.merge.apply`）→ `W10`（`shared/redline-supervisor.ts` + `client/redlineChannel.ts`）→ 主会话跑阶段 2 整合验证 → 全绿后做阶段 2 提交。
+- **阶段 3 · 客户端 UI、端到端对抗验收与双语文档（`W11`–`W14`）**：
+  - 批 3.1（串行）：`W11`（`childCard.tsx` / `contextView.tsx` / `i18n.ts` / CSS）→ `W12`（真实 git 仓端到端与 6 类对抗集）→ `W13`（双语文档 + `check-docs.mjs` 纳入 `docs/23`/`docs/24` + `CHANGELOG.md` 未发布段）→ `W14`（主会话 17 项全量门禁 + 最终提交）。
+
+## 五、主会话每卡必查的 7 条硬红线（查到任一条不符立刻打回）
+
+1. **零硬依赖实验包**：`src/**` 不得出现任何 `import ... from '@deepseek-ai/dsh-experimental-worktree'`，`src/host/index.ts` `inject` 不含 `'worktrees'`；缺服务优雅降级 `'plugin'` 模式。
+2. **严格遵守 7 步创建顺序**：`permissionPresets.set` 必须在 `worktrees.create` 之前；`worktrees.create` 与 `finalizeDshWorktreeRun`（含在 `created.path` 重算干净 `baselineDirty`）必须在 `attachSupervisor` 与 `followup` 之前；`worktrees.create` 失败后 `followup` 和 `goals.create` 必须为 0 次且落 `setup-failed(step:'worktree')`。
+3. **禁止硬编码 `.agents/worktrees` 路径**：全部以 `worktrees.create` 返回并落盘的 `path`/`repositoryRoot` 为唯一真相；`dsh` 模式延迟创建仅允许配合 `storageMode='plugin-data'`。
+4. **L1 与 L2 与迁移 L2 均打通**：L1 规则会话支持 DSH 工作树并落 L1 规则卡支持冷启恢复（但 L1 状态卡绝不渲染合并按钮）；迁移 L2 支持待创建/已有工作树 run 同时继续硬拒异仓 run。
+5. **合并引擎零污染与白名单**：未完成/未确认/过期 `mergeToken`/脏树/冲突一律零写入；冲突测试必须用真实 git 冲突仓验证目标 worktree 字节前后 100% 一致；未检出目标分支走 `merge-tree` + `commit-tree` + CAS `update-ref`（零切主仓分支）；断言 `push`/`tag`/`reset`/`clean`/`checkout`/`branch -D`/`worktree remove` 全部 0 次。
+6. **真 TDD + 既有红线零退化**：真行为红灯、无 `.skip`/`.todo`、不放宽既有断言、`handoff-skill.ts` 保持 `< 7600` 字符、Client 零 Host import、`css-closure`/`i18n-orphans`/`namespace-contract` 全闭合。
+7. **全程免打扰**：普通编译/类型/测试失败由主会话分析后打回子任务修复复验，**不要每张卡或每阶段停下来问我“是否继续”**。仅触发 4 条人类停止红线（改冻结合同、DSH 缺必需公共 API 且无替代、不可逆外部副作用、安全合规冲突）才停下汇报。
+
+## 六、终审全量门禁、合并回 `dev` 与权限边界
+
+1. `W00`–`W14` 全部审查通过并在 `docs/24` 登记真实证据后，主会话在开发 worktree 亲自逐条运行 `docs/24` 第 5 节全部 17 项门禁（`tsc`、`oxlint`、`tsdown`、四 lane、全量 `vitest`、`replay-guard`、`check-docs`、`check-workflows`、`namespace-contract`、`css-closure`、`i18n-orphans`、`check-package`、`demo/check-static`、`demo/check-runtime`、`check-release-ready`、`release-check`、`pnpm pack --dry-run`），逐条核对退出码与判定行，全绿后完成 `feat/dsh-worktree-merge` 最终提交。
+2. **本次已授权的本地 git 操作**：
+   - 在 `dev` worktree（`/Volumes/SSD/Home/lionm4/my_project/_dsh/idoall/dsh-context-redline/.agents/worktrees/dsh-abdb65d0-d68b`）将 `feat/dsh-worktree-merge` 合并回本地 `dev`；
+   - 在 `dev` worktree 执行 `./node_modules/.bin/tsdown` 重建 `lib/`，并复跑核心门禁确认合并后的 `dev` 干净且全绿；
+   - 清理临时开发 worktree（保留本地分支或在报告中说明）。
+3. **严格禁止（未授权）**：
+   - 禁止 `git push`、禁止打 `tag`、禁止 `npm publish`；
+   - 禁止修改 `~/.dsh/profiles/**` 或任何其他插件/仓库；
+   - 禁止运行 `scripts/clean-lib.mjs`；
+   - 禁止重启生产 `dsh web`（由我本人验收后重启）。
+
+全部完成后输出：合并后的 `dev` commit SHA、每阶段子任务审查与打回摘要、17 项门禁逐条判定行汇总、已知限制，以及待我重启生产 `dsh web` 后的人工视觉/真机验收步骤。
+```
+
+---
+
+## 7. 执行证据日志（实施时由主会话逐卡填写真实命令与结果）
+
+### 7.1 W01 本机 DSH 与 Git 契约探针实测记录
+
+> 待 `W01` 实测后由主会话回填真实文件路径、版本与签名。
+
+### 7.2 逐卡执行与审查证据表
+
+> 规则：每完成一张卡立刻追加真实命令、退出码、红灯断言原文与关键测试名；禁止只写“已完成”。
+
+| 卡号 | 状态 | 关键提交/改动文件 | 红灯证据 | 绿灯与门禁证据（命令 / 退出码 / 关键测试名） |
+|---|---|---|---|---|
+| W00 | 待执行 | — | — | — |
+| W01 | 待执行 | — | — | — |
+| W02–W14 | 待执行 | — | — | — |
