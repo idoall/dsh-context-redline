@@ -1,0 +1,609 @@
+/**
+ * W03: `guard.prepare` for a DSH host worktree (`docs/23` §4.2 items 2–4).
+ *
+ * Every case runs against a REAL temporary git repository: the whole point of
+ * this card is that a `'dsh'` run must never create `.guard/worktrees/<id>`,
+ * never write `.git/info/exclude`, and must have its `baselineDirty` recomputed
+ * INSIDE the clean checkout the host created. Mocks would prove none of that.
+ */
+
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, test } from 'vitest'
+import { finalizeDshWorktreeRun, markSetupFailed, prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
+import { pluginDataRunRoot, pluginDataRunsRoot } from '../../src/host/goal-supervisor/run-location'
+import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
+
+const run = promisify(execFile)
+
+const roots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+})
+
+async function tempRoot(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix))
+  roots.push(root)
+  return root
+}
+
+/** A real repository with one commit, so HEAD and a clean baseline both exist. */
+async function gitRepo(): Promise<string> {
+  const cwd = await tempRoot('dsh-prepare-')
+  await run('git', ['init', '-q'], { cwd })
+  await run('git', ['config', 'user.email', 'g@test'], { cwd })
+  await run('git', ['config', 'user.name', 'g'], { cwd })
+  await writeFile(join(cwd, 'README.md'), 'base\n')
+  await run('git', ['add', '.'], { cwd })
+  await run('git', ['commit', '-qm', 'base'], { cwd })
+  return cwd
+}
+
+async function currentBranch(cwd: string): Promise<string> {
+  return (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd })).stdout.trim()
+}
+
+async function headSha(cwd: string): Promise<string> {
+  return (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+}
+
+async function readJson<T>(path: string): Promise<T> {
+  return JSON.parse(await readFile(path, 'utf8')) as T
+}
+
+async function stateOf(root: string): Promise<GuardState> {
+  return await readJson<GuardState>(join(root, 'tasks.json'))
+}
+
+async function metaOf(root: string): Promise<RunMeta> {
+  return await readJson<RunMeta>(join(root, 'run.json'))
+}
+
+async function eventsOf(root: string): Promise<Record<string, unknown>[]> {
+  const raw = (await readFile(join(root, 'state.jsonl'), 'utf8')).trim()
+  if (raw === '') return []
+  return raw.split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+}
+
+/** Create `branch` with one extra commit, then return to the branch HEAD was on. */
+async function branchWithCommit(cwd: string, branch: string, file: string): Promise<string> {
+  const original = await currentBranch(cwd)
+  await run('git', ['checkout', '-q', '-b', branch], { cwd })
+  await writeFile(join(cwd, file), 'only on this branch\n')
+  await run('git', ['add', '.'], { cwd })
+  await run('git', ['commit', '-qm', `${branch} only`], { cwd })
+  const sha = await headSha(cwd)
+  await run('git', ['checkout', '-q', original], { cwd })
+  return sha
+}
+
+const card = {
+  goal: '把 DSH 工作树接通',
+  acceptance: '所有任务 DONE',
+  discipline: '主会话只规划/分派/审查',
+  tasks: 'T1 | 登记台账 | 文件存在;测试通过\nT2 | 收尾 | 目录骨架存在',
+} as const
+
+/**
+ * A worktree created OUTSIDE the repository, exactly like `worktrees.create`
+ * does: the host owns its pool, so the plugin must never assume `.agents/...`.
+ */
+async function createHostWorktree(repositoryRoot: string, runId: string): Promise<DshCreatedWorktree> {
+  const pool = await tempRoot('dsh-host-pool-')
+  const path = join(pool, runId)
+  const branch = `guard/${runId}`
+  await run('git', ['worktree', 'add', '-q', '-b', branch, path, 'HEAD'], { cwd: repositoryRoot })
+  return { path, branch, baseCommit: await headSha(repositoryRoot), repositoryRoot }
+}
+
+describe('dsh worktree prepare (W03)', () => {
+  test('dsh mode writes only the plugin-data ledger and never touches .guard/worktrees or .git/info/exclude', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const excludePath = join(cwd, '.git', 'info', 'exclude')
+    const excludeBefore = await readFile(excludePath, 'utf8')
+    const statusBefore = (await run('git', ['status', '--porcelain'], { cwd })).stdout
+
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+    })
+
+    // ── Red A: the plugin must NOT provision its own checkout in dsh mode ───
+    assert.equal(existsSync(join(cwd, '.guard', 'worktrees', prepared.runId)), false)
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+
+    // The checkout and its local-only ignore are the host's business now.
+    assert.equal(await readFile(excludePath, 'utf8'), excludeBefore)
+    assert.equal((await run('git', ['status', '--porcelain'], { cwd })).stdout, statusBefore)
+
+    assert.equal(prepared.storageMode, 'plugin-data')
+    assert.equal(prepared.root, pluginDataRunRoot(home, prepared.runId))
+    assert.equal(prepared.label, prepared.root)
+    assert.equal(prepared.worktreeMode, 'dsh')
+    assert.equal(prepared.worktreePending, true)
+    assert.equal(prepared.worktreeBranch, `guard/${prepared.runId}`)
+    assert.equal(prepared.worktreePath, undefined)
+
+    const state = await stateOf(prepared.root)
+    assert.deepEqual(state.worktree, {
+      enabled: true,
+      mode: 'dsh',
+      pending: true,
+      branch: `guard/${prepared.runId}`,
+    })
+
+    const meta = await metaOf(prepared.root)
+    assert.equal(meta.workspace, cwd)
+    assert.equal(meta.sourceWorkspace, cwd)
+    assert.equal(meta.worktreeMode, 'dsh')
+    assert.equal(meta.worktreePending, true)
+    assert.equal(meta.setup.worktree, undefined)
+  })
+
+  test('a source-dirty baseline is recorded at prepare and replaced by the clean checkout baseline at finalize', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    await writeFile(join(cwd, 'dirty-in-source.txt'), 'pre-existing work\n')
+
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-dirty',
+    })
+    const before = await stateOf(prepared.root)
+    // The pollution this card starts from: the source checkout's dirty file is
+    // the only baseline a prepare can know about.
+    assert.deepEqual(Object.keys(before.baselineDirty ?? {}), ['dirty-in-source.txt'])
+    assert.deepEqual(before.tasks.map(task => Object.keys(task.baselineDirty)), [
+      ['dirty-in-source.txt'],
+      ['dirty-in-source.txt'],
+    ])
+
+    const created = await createHostWorktree(cwd, prepared.runId)
+    const { root } = await finalizeDshWorktreeRun({ home, runId: prepared.runId, created })
+    assert.equal(root, prepared.root)
+
+    const after = await stateOf(root)
+    // ── Red B: a fresh worktree is clean, so the source baseline must vanish ─
+    assert.deepEqual(after.baselineDirty, undefined)
+    assert.equal('baselineDirty' in after, false)
+    assert.deepEqual(after.tasks.map(task => task.baselineDirty), [{}, {}])
+    assert.equal(after.worktree.pending, false)
+    assert.equal(after.worktree.path, created.path)
+  })
+
+  test('defaults to dsh when the caller reports the service and the ledger is plugin-data', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      dshHome: home,
+      dshWorktreeAvailable: true,
+    })
+
+    // ── Red C: no explicit mode still means the host owns the checkout ──────
+    assert.equal(existsSync(join(cwd, '.guard', 'worktrees', prepared.runId)), false)
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+    assert.equal(prepared.worktreeMode, 'dsh')
+    assert.equal(prepared.worktreePending, true)
+    assert.equal(prepared.worktreeBranch, `guard/${prepared.runId}`)
+    assert.equal(prepared.worktreePath, undefined)
+    const state = await stateOf(prepared.root)
+    assert.equal(state.worktree.mode, 'dsh')
+    assert.equal(state.worktree.pending, true)
+  })
+
+  test('refuses an explicit dsh mode without plugin-data storage', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+
+    // No harness home at all: the default layout is legacy-docs, which cannot
+    // host a pending DSH worktree.
+    await assert.rejects(
+      () => prepareGuardRun(cwd, { ...card, worktree: true, worktreeMode: 'dsh' }),
+      (error: unknown) => error instanceof Error && error.message === 'dsh worktree requires plugin-data storage',
+    )
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+    assert.equal(existsSync(join(cwd, 'docs', 'guard')), false)
+
+    // A home that exists but an explicitly legacy layout must be refused too.
+    await assert.rejects(
+      () => prepareGuardRun(cwd, {
+        ...card,
+        worktree: true,
+        worktreeMode: 'dsh',
+        dshHome: home,
+        storageMode: 'legacy-docs',
+      }),
+      (error: unknown) => error instanceof Error && error.message === 'dsh worktree requires plugin-data storage',
+    )
+    assert.equal(existsSync(pluginDataRunsRoot(home)), false)
+    assert.equal(existsSync(join(cwd, 'docs', 'guard')), false)
+  })
+
+  test('falls back to the plugin worktree when the DSH service is not reported', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+
+    const prepared = await prepareGuardRun(cwd, { ...card, worktree: true, dshHome: home })
+
+    const worktree = prepared.worktreePath ?? ''
+    assert.equal(worktree, join(cwd, '.guard', 'worktrees', prepared.runId))
+    assert.ok(existsSync(join(worktree, '.git')))
+    assert.match(await readFile(join(cwd, '.git', 'info', 'exclude'), 'utf8'), /^\.guard\/$/m)
+    assert.equal(prepared.worktreeMode, undefined)
+    assert.equal(prepared.worktreePending, undefined)
+    assert.equal(prepared.storageMode, 'plugin-data')
+    const state = await stateOf(prepared.root)
+    assert.deepEqual(state.worktree, {
+      enabled: true,
+      path: worktree,
+      branch: `guard/${prepared.runId}`,
+    })
+
+    // An explicit `false` is the same fallback, never a half-enabled dsh run.
+    const explicit = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      dshHome: home,
+      dshWorktreeAvailable: false,
+      runId: '20261129-fallback-false',
+    })
+    assert.notEqual(explicit.worktreeMode, 'dsh')
+    assert.equal(explicit.worktreePath, join(cwd, '.guard', 'worktrees', explicit.runId))
+  })
+
+  test('rejects an unsafe worktree base branch and keeps the original value in the message', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    for (const ref of ['-evil', 'a..b', 'a b', 'foo.lock']) {
+      await assert.rejects(
+        () => prepareGuardRun(cwd, {
+          ...card,
+          worktree: true,
+          worktreeMode: 'dsh',
+          dshHome: home,
+          worktreeFrom: ref,
+        }),
+        (error: unknown) => error instanceof Error
+          && /worktree base branch is invalid/.test(error.message)
+          && error.message.includes(ref),
+        `expected ${JSON.stringify(ref)} to be refused`,
+      )
+    }
+    // A refused base branch writes nothing at all.
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+    assert.equal(existsSync(pluginDataRunsRoot(home)), false)
+  })
+
+  test('keeps an explicit dsh run id retry idempotent', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const from = await currentBranch(cwd)
+    const input = {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      worktreeFrom: from,
+      runId: '20261129-dsh-retry',
+    } as const
+
+    const first = await prepareGuardRun(cwd, input)
+    const firstState = await stateOf(first.root)
+    const firstMeta = await metaOf(first.root)
+
+    const second = await prepareGuardRun(cwd, input)
+
+    assert.equal(second.root, first.root)
+    assert.equal(first.worktreeFrom, from)
+    assert.equal(second.worktreeFrom, from)
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+    const secondState = await stateOf(second.root)
+    assert.equal(secondState.worktree.pending, true)
+    assert.equal(secondState.worktree.mode, 'dsh')
+    assert.equal(secondState.worktree.branch, firstState.worktree.branch)
+    assert.equal(secondState.worktree.from, from)
+    assert.equal(secondState.createdAt, firstState.createdAt)
+    const secondMeta = await metaOf(second.root)
+    assert.equal(secondMeta.worktreePending, true)
+    assert.equal(secondMeta.worktreeMode, 'dsh')
+    assert.equal(secondMeta.createdAt, firstMeta.createdAt)
+    assert.equal(secondMeta.sourceWorkspace, cwd)
+  })
+
+  test('refuses to finalize a missing or mismatched run id without writing anything', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-one',
+    })
+    const created = await createHostWorktree(cwd, prepared.runId)
+    const snapshot = async (): Promise<string[]> => [
+      await readFile(join(prepared.root, 'tasks.json'), 'utf8'),
+      await readFile(join(prepared.root, 'run.json'), 'utf8'),
+      await readFile(join(prepared.root, 'state.jsonl'), 'utf8'),
+    ]
+
+    const before = await snapshot()
+    await assert.rejects(
+      () => finalizeDshWorktreeRun({ home, runId: '20261129-does-not-exist', created }),
+      /supervisor run is missing for this workspace/,
+    )
+    assert.deepEqual(await snapshot(), before)
+
+    // A run.json recorded for ANOTHER run id must never be adopted.
+    const metaPath = join(prepared.root, 'run.json')
+    const tampered = { ...await readJson<RunMeta>(metaPath), runId: '20261129-someone-else' }
+    await writeFile(metaPath, JSON.stringify(tampered), 'utf8')
+    const afterTamper = await snapshot()
+    await assert.rejects(
+      () => finalizeDshWorktreeRun({ home, runId: prepared.runId, created }),
+      /supervisor run is missing for this workspace/,
+    )
+    assert.deepEqual(await snapshot(), afterTamper)
+
+    // A payload missing one of the four mandatory fields is refused up front.
+    await writeFile(metaPath, JSON.stringify({ ...tampered, runId: prepared.runId }), 'utf8')
+    const restored = await snapshot()
+    await assert.rejects(
+      () => finalizeDshWorktreeRun({
+        home,
+        runId: prepared.runId,
+        created: { ...created, path: '' },
+      }),
+      /created worktree is invalid/,
+    )
+    assert.deepEqual(await snapshot(), restored)
+  })
+
+  test('finalize rewrites workspace/sourceWorkspace/setup and appends worktree.created', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const from = await currentBranch(cwd)
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      worktreeFrom: from,
+      runId: '20261129-dsh-final',
+    })
+    const created = await createHostWorktree(cwd, prepared.runId)
+    const at = 1764000000123
+
+    const { root } = await finalizeDshWorktreeRun({ home, runId: prepared.runId, created, now: at })
+    assert.equal(root, prepared.root)
+
+    const meta = await metaOf(root)
+    assert.equal(meta.runId, prepared.runId)
+    assert.equal(meta.workspace, created.path)
+    assert.equal(meta.sourceWorkspace, created.repositoryRoot)
+    assert.equal(meta.worktreeMode, 'dsh')
+    assert.equal(meta.worktreePending, false)
+    assert.equal(meta.setup.worktree, true)
+    assert.equal(meta.setup.goal, false)
+    assert.equal(meta.setup.anchors, false)
+    assert.equal(meta.setup.guard, false)
+    assert.equal(meta.setup.firstMessage, false)
+    assert.equal(meta.updatedAt, at)
+
+    const state = await stateOf(root)
+    assert.deepEqual(state.worktree, {
+      enabled: true,
+      mode: 'dsh',
+      pending: false,
+      path: created.path,
+      branch: created.branch,
+      baseCommit: created.baseCommit,
+      repositoryRoot: created.repositoryRoot,
+      from,
+    })
+    assert.equal(state.updatedAt, at)
+
+    const events = await eventsOf(root)
+    const last = events.at(-1) ?? {}
+    assert.equal(last.type, 'worktree.created')
+    assert.equal(last.mode, 'dsh')
+    assert.equal(last.path, created.path)
+    assert.equal(last.branch, created.branch)
+    assert.equal(last.baseCommit, created.baseCommit)
+    assert.equal(last.repositoryRoot, created.repositoryRoot)
+    assert.equal(last.at, at)
+  })
+
+  test('keeps the legacy plugin worktree layout byte-for-byte when mode is plugin', async () => {
+    const cwd = await gitRepo()
+
+    const prepared = await prepareGuardRun(cwd, { ...card, worktree: true, worktreeMode: 'plugin' })
+
+    const worktree = prepared.worktreePath ?? ''
+    assert.equal(worktree, join(cwd, '.guard', 'worktrees', prepared.runId))
+    assert.ok(existsSync(join(worktree, '.git')))
+    assert.equal(prepared.root, join(worktree, 'docs', 'guard', prepared.runId))
+    assert.equal(prepared.storageMode, 'legacy-docs')
+    assert.equal(prepared.worktreeMode, undefined)
+    assert.equal(prepared.worktreePending, undefined)
+    assert.match(await readFile(join(cwd, '.git', 'info', 'exclude'), 'utf8'), /^\.guard\/$/m)
+
+    const state = await stateOf(prepared.root)
+    assert.deepEqual(state.worktree, {
+      enabled: true,
+      path: worktree,
+      branch: `guard/${prepared.runId}`,
+    })
+    const meta = await metaOf(prepared.root)
+    assert.equal(meta.worktreeMode, undefined)
+    assert.equal(meta.worktreePending, undefined)
+    assert.equal(meta.sourceWorkspace, undefined)
+  })
+
+  test('plugin mode creates its checkout from worktreeFrom and records it', async () => {
+    const cwd = await gitRepo()
+    const devSha = await branchWithCommit(cwd, 'dev', 'dev-only.txt')
+
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'plugin',
+      worktreeFrom: 'dev',
+      runId: '20261129-plugin-from',
+    })
+
+    const worktree = prepared.worktreePath ?? ''
+    assert.equal(worktree, join(cwd, '.guard', 'worktrees', prepared.runId))
+    // The checkout starts at `dev`'s commit, not at the source HEAD: a base
+    // branch the dialog offered and the human chose must never be ignored.
+    assert.equal((await run('git', ['rev-parse', 'HEAD'], { cwd: worktree })).stdout.trim(), devSha)
+    assert.ok(existsSync(join(worktree, 'dev-only.txt')))
+    assert.equal((await currentBranch(worktree)), `guard/${prepared.runId}`)
+
+    const state = await stateOf(prepared.root)
+    assert.equal(state.worktree.from, 'dev')
+    assert.equal(state.worktree.mode, undefined)
+    assert.equal(state.worktree.pending, undefined)
+  })
+
+  test('plugin mode without worktreeFrom keeps the legacy ledger and checkout shape', async () => {
+    const cwd = await gitRepo()
+    const sourceHead = await headSha(cwd)
+
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'plugin',
+      runId: '20261129-plugin-no-from',
+    })
+
+    const worktree = prepared.worktreePath ?? ''
+    assert.equal((await run('git', ['rev-parse', 'HEAD'], { cwd: worktree })).stdout.trim(), sourceHead)
+
+    const state = await stateOf(prepared.root)
+    // Exactly the historical keys, in any order: no `mode`, no `pending`, no
+    // `from` when the human did not pick a base branch.
+    assert.deepEqual(Object.keys(state.worktree).sort(), ['branch', 'enabled', 'path'])
+    assert.equal('from' in state.worktree, false)
+    assert.equal(state.worktree.mode, undefined)
+    assert.equal(state.worktree.pending, undefined)
+
+    const meta = await metaOf(prepared.root)
+    assert.deepEqual(
+      Object.keys(meta).filter(key => key === 'sourceWorkspace' || key === 'worktreeMode' || key === 'worktreePending'),
+      [],
+    )
+    assert.equal(prepared.worktreeMode, undefined)
+    assert.equal(prepared.worktreePending, undefined)
+  })
+
+  test('plugin mode refuses an unsafe worktreeFrom before writing anything', async () => {
+    const cwd = await gitRepo()
+
+    await assert.rejects(
+      () => prepareGuardRun(cwd, {
+        ...card,
+        worktree: true,
+        worktreeMode: 'plugin',
+        worktreeFrom: '-evil',
+      }),
+      (error: unknown) => error instanceof Error && error.message === 'worktree base branch is invalid: -evil',
+    )
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+    assert.equal(existsSync(join(cwd, 'docs', 'guard')), false)
+  })
+
+  test('refuses a dsh prepare when the same run id already owns a plugin checkout', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const plugin = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'plugin',
+      runId: '20261129-dsh-collide',
+    })
+    assert.ok(existsSync(join(plugin.worktreePath ?? '', '.git')))
+
+    // One run id may live in at most one checkout mode: a dsh ledger in plugin
+    // data next to an unrelated `.guard/worktrees` ledger would fork the run.
+    await assert.rejects(
+      () => prepareGuardRun(cwd, {
+        ...card,
+        worktree: true,
+        worktreeMode: 'dsh',
+        dshHome: home,
+        runId: '20261129-dsh-collide',
+      }),
+      /run already exists in a worktree/,
+    )
+    assert.equal(existsSync(pluginDataRunRoot(home, '20261129-dsh-collide')), false)
+  })
+
+  test('finalizes the same created worktree twice without losing the clean baseline', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    await writeFile(join(cwd, 'dirty-in-source.txt'), 'pre-existing work\n')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-twice',
+    })
+    const created = await createHostWorktree(cwd, prepared.runId)
+
+    await finalizeDshWorktreeRun({ home, runId: prepared.runId, created })
+    const second = await finalizeDshWorktreeRun({ home, runId: prepared.runId, created })
+    assert.equal(second.root, prepared.root)
+
+    const state = await stateOf(second.root)
+    assert.equal(state.worktree.pending, false)
+    assert.equal(state.worktree.path, created.path)
+    assert.deepEqual(state.baselineDirty, undefined)
+    assert.deepEqual(state.tasks.map(task => task.baselineDirty), [{}, {}])
+    const events = await eventsOf(second.root)
+    assert.equal(events.filter(event => event.type === 'worktree.created').length, 2)
+  })
+
+  test('records a worktree setup failure through markSetupFailed', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-fail',
+    })
+
+    await markSetupFailed(cwd, prepared.runId, 'worktree', 'worktrees.create failed: WORKTREE_TIMEOUT', home)
+
+    const meta = await metaOf(prepared.root)
+    assert.equal(meta.phase, 'setup-failed')
+    assert.equal(meta.setup.failedStep, 'worktree')
+    assert.equal(meta.setup.errorMessage, 'worktrees.create failed: WORKTREE_TIMEOUT')
+    const events = await eventsOf(prepared.root)
+    const last = events.at(-1) ?? {}
+    assert.equal(last.type, 'setup.failed')
+    assert.equal(last.step, 'worktree')
+    assert.equal(last.message, 'worktrees.create failed: WORKTREE_TIMEOUT')
+    // Still zero plugin-owned checkouts in the source project.
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+  })
+})

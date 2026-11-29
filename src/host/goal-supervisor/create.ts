@@ -22,13 +22,17 @@ import type {
   EnforcementMode,
   EvaluatorRoute,
   GuardEvent,
+  GuardState,
   GuardTask,
   ModelRoute,
   ProbeDef,
   RunMeta,
   TaskProbeFile,
   VisualEvidenceConfig,
+  WorktreeMode,
 } from './schema'
+import { isDshCreatedWorktree, isSafeBaseBranchRef } from '../dsh-worktree'
+import type { DshCreatedWorktree } from '../dsh-worktree'
 import { buildRunId, SAFE_RUN_ID, sanitizeRefSegment } from './run-id'
 import {
   guardDirRelOf, isStorageMode, locateRunRoot, pluginDataRunsRoot, readRunMetaAt, runDirLabel, runRootFor,
@@ -71,6 +75,19 @@ export interface PrepareRunInput {
   readonly storageMode?: StorageMode
   /** Work in an isolated worktree on its own branch when the workspace is a repo; no extra DSH workspace is created. */
   readonly worktree?: boolean
+  /** Which worktree provider owns the checkout (`docs/23` §4.2 item 4). */
+  readonly worktreeMode?: WorktreeMode
+  /**
+   * Base branch/commit the checkout is created from. Validated before any
+   * write, because it is passed to git and would otherwise become argument
+   * injection.
+   */
+  readonly worktreeFrom?: string
+  /**
+   * The caller already probed the host's `worktrees` service. Used ONLY to pick
+   * the default mode when {@link worktreeMode} is not explicit.
+   */
+  readonly dshWorktreeAvailable?: boolean
   /** Optional dedicated evaluator model route; defaults to the session's main model. */
   readonly evaluator?: EvaluatorRoute
   /** Evaluator route tried when the primary judge cannot answer. */
@@ -116,6 +133,14 @@ export interface PreparedRun {
   readonly files: readonly string[]
   /** Set when the run works in its own `<cwd>/.guard/worktrees/<run-id>` checkout. */
   readonly worktreePath?: string
+  /** How the checkout is provisioned; absent keeps the historical meaning (`plugin`). */
+  readonly worktreeMode?: WorktreeMode
+  /** True while the host worktree is registered but not created yet. */
+  readonly worktreePending?: boolean
+  /** Branch the host worktree will be created on (`guard/<run-id>`). */
+  readonly worktreeBranch?: string
+  /** Base branch the host worktree was requested from. */
+  readonly worktreeFrom?: string
 }
 
 const TASK_LINE = /^([A-Za-z][A-Za-z0-9_-]*)\s*\|\s*(.+)$/
@@ -333,6 +358,16 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   const acceptance = input.acceptance.trim()
   const discipline = input.discipline.trim()
   if (goal === '') throw new Error('goal is empty')
+  // A base ref is handed to git, so an unvalidated value would be argument
+  // injection. Refuse it before ANY directory or ledger is written, and keep
+  // the offending value in the message so the dialog can show what to fix.
+  const requestedFrom: unknown = input.worktreeFrom
+  if (requestedFrom !== undefined && !isSafeBaseBranchRef(requestedFrom)) {
+    // A rejected value is `never` after the guard's type predicate, so the
+    // offending text is re-derived from the un-narrowed value.
+    const shown = typeof requestedFrom === 'string' ? requestedFrom : JSON.stringify(requestedFrom)
+    throw new Error(`worktree base branch is invalid: ${shown}`)
+  }
   const parsedTable = parseSupervisorTable(input.tasks, input.scopes)
   if (!parsedTable.ok) throw new Error(`task table is invalid: ${parsedTable.reason}`)
   const parallel = clampParallel(input.parallel)
@@ -445,6 +480,22 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   }
 
   const wantWorktree = input.worktree === true && gitRepo && (await headCommit(cwd)) !== null
+  // Effective provider (`docs/23` §4.2 item 4). An explicit `'dsh'` is only
+  // satisfiable with a plugin-data ledger: the checkout does not exist yet, so
+  // there is no checkout-local place to park the run. An explicit `'plugin'`
+  // stays the historical behaviour. Without a choice, the host service's
+  // availability decides, and anything else falls back to `plugin`.
+  let worktreeMode: WorktreeMode | undefined
+  if (wantWorktree) {
+    if (input.worktreeMode === 'plugin') worktreeMode = 'plugin'
+    else if (input.worktreeMode === 'dsh') {
+      if (requestedMode !== 'plugin-data') throw new Error('dsh worktree requires plugin-data storage')
+      worktreeMode = 'dsh'
+    } else {
+      worktreeMode = input.dshWorktreeAvailable === true && requestedMode === 'plugin-data' ? 'dsh' : 'plugin'
+    }
+  }
+  const dshWorktree = worktreeMode === 'dsh'
   const worktreeDir = join(cwd, '.guard', 'worktrees', runId)
   // Check both checkout roots BEFORE touching git or creating any directory:
   // one run id may live in at most one checkout mode, and a running/completed
@@ -472,9 +523,18 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   if (!wantWorktree && worktreeLocation !== null && worktreeLocation.mode !== 'plugin-data') {
     throw new Error('run already exists in a worktree')
   }
+  // `'dsh'` never looks at `.guard/worktrees`, so a ledger left there is exactly
+  // the "opposite mode" this run id must not be forked from.
+  if (dshWorktree && worktreeLocation !== null && worktreeLocation.mode !== 'plugin-data') {
+    throw new Error('run already exists in a worktree')
+  }
 
   let worktreePath: string | undefined
-  if (wantWorktree) {
+  // `'dsh'` mode touches NOTHING in the source checkout: no `.guard/worktrees`,
+  // no `.git/info/exclude` line and no git worktree — the host owns all three,
+  // and its result arrives through `finalizeDshWorktreeRun`. `runCwd` stays the
+  // source project because the checkout does not exist yet.
+  if (wantWorktree && !dshWorktree) {
     worktreePath = worktreeDir
     // Write local-only ignore BEFORE creating `.guard/worktrees` so the main
     // checkout never briefly reports `.guard/` as untracked and no tracked
@@ -484,7 +544,9 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     try { await access(join(worktreePath, '.git')) } catch { mounted = false }
     if (!mounted) {
       await mkdir(join(cwd, '.guard', 'worktrees'), { recursive: true })
-      await createRunWorktree(cwd, worktreePath, `guard/${runId}`)
+      // The base branch the human picked in the dialog. `undefined` keeps the
+      // historical `HEAD` exactly; the value was validated before any write.
+      await createRunWorktree(cwd, worktreePath, `guard/${runId}`, input.worktreeFrom)
     }
   }
   // Runs work in the worktree when they have one. The ledger itself lives
@@ -507,7 +569,9 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   }
   await mkdir(root, { recursive: true })
   const store = new GuardStore(root)
-  const existing = wantWorktree ? worktreeExisting : sourceExisting
+  // A `'dsh'` run has no `.guard/worktrees` ledger to read: its only ledger is
+  // the one `sourceExisting` found, so a retry must keep ITS `createdAt`.
+  const existing = wantWorktree && !dshWorktree ? worktreeExisting : sourceExisting
 
   const now = Date.now()
   // One baseline for the whole run, taken before any task touches the tree: a
@@ -515,6 +579,10 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   // task, and the model's own first-turn writes must never enter the baseline.
   // The ledger's own churn never counts as the task's work; with a plugin-data
   // ledger there is nothing inside the checkout to exclude at all.
+  // In `'dsh'` mode this is the SOURCE checkout's dirt (the host checkout does
+  // not exist yet). That is only a placeholder: `finalizeDshWorktreeRun`
+  // recomputes it inside the new checkout, so no source dirt is ever blamed on
+  // a task working in a fresh tree.
   const baselineDirty = await dirtyHashes(runCwd, guardDirRelOf(mode, runId))
   const baselineEntries = Object.keys(baselineDirty).length
   // Keep small baselines mirrored onto each task for backwards compatibility
@@ -556,9 +624,24 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     activeTaskIds: [],
     parallel,
     enforcement: input.enforcement ?? 'warn-only',
-    worktree: worktreePath === undefined
-      ? { enabled: false }
-      : { enabled: true, path: worktreePath, branch: `guard/${runId}` },
+    worktree: dshWorktree
+      ? {
+        enabled: true,
+        mode: 'dsh' as const,
+        pending: true,
+        branch: `guard/${runId}`,
+        ...(input.worktreeFrom === undefined ? {} : { from: input.worktreeFrom }),
+      }
+      : worktreePath === undefined
+        ? { enabled: false }
+        : {
+          enabled: true,
+          path: worktreePath,
+          branch: `guard/${runId}`,
+          // Only present when the human actually picked a base branch, so the
+          // legacy ledger shape stays byte-for-byte identical otherwise.
+          ...(input.worktreeFrom === undefined ? {} : { from: input.worktreeFrom }),
+        },
     ...(input.smokeCommand === undefined ? {} : { smokeCommand: input.smokeCommand }),
     ...(evaluator === undefined ? {} : { evaluator }),
     ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
@@ -588,6 +671,9 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     // .guard/runs ledger already sits inside the one checkout that may read it,
     // and recording an owner there would break relocating it into a worktree.
     ...(mode === 'plugin-data' ? { workspace: runCwd } : {}),
+    ...(dshWorktree
+      ? { sourceWorkspace: cwd, worktreeMode: 'dsh' as const, worktreePending: true }
+      : {}),
     epoch: (existing?.epoch ?? 0) + 1,
     goalHash: state.goalHash,
     phase: 'ready',
@@ -631,7 +717,95 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     label: runDirLabel(mode, root, runId),
     files,
     ...(worktreePath === undefined ? {} : { worktreePath }),
+    ...(dshWorktree
+      ? {
+        worktreeMode: 'dsh' as const,
+        worktreePending: true,
+        worktreeBranch: `guard/${runId}`,
+        ...(input.worktreeFrom === undefined ? {} : { worktreeFrom: input.worktreeFrom }),
+      }
+      : {}),
   }
+}
+
+export interface FinalizeDshWorktreeInput {
+  readonly home: string | null
+  readonly runId: string
+  readonly created: DshCreatedWorktree
+  readonly now?: number
+}
+
+/**
+ * Point a prepared `'dsh'` run at the checkout the host really created.
+ *
+ * This is the ONLY place the four host fields are trusted, and the only place a
+ * DSH run's baseline is decided: the checkout is brand new, so whatever was
+ * dirty in the source repository must not become "pre-existing work" here.
+ * Recomputing it is what keeps the first task's scope audit honest.
+ *
+ * Idempotent on purpose: `control.start` retries, and a retry after the worktree
+ * already exists must not fail. The event is appended again (the ledger is
+ * append-only), and the baseline is recomputed from the same clean checkout.
+ */
+export async function finalizeDshWorktreeRun(input: FinalizeDshWorktreeInput): Promise<{ readonly root: string }> {
+  if (!isDshCreatedWorktree(input.created)) throw new Error('created worktree is invalid')
+  const located = await locateRunRoot({ cwd: input.created.repositoryRoot, runId: input.runId, home: input.home })
+  if (located === null) throw new Error('supervisor run is missing for this workspace')
+  const store = new GuardStore(located.root)
+  const state = await store.readState()
+  if (state === null || state.runId !== input.runId) throw new Error('supervisor run is missing for this workspace')
+  const meta = await store.readMeta()
+  if (meta === null || meta.runId !== input.runId) throw new Error('supervisor run is missing for this workspace')
+  // Only a run that asked for a DSH checkout may be finalized by the host's
+  // result; a plugin-mode ledger pointed at some other checkout would silently
+  // move the run (and its scope audit) somewhere it never agreed to work.
+  if (state.worktree.mode !== 'dsh') throw new Error('supervisor run was not prepared for a dsh worktree')
+
+  const at = input.now ?? Date.now()
+  const from = state.worktree.from
+  // The clean checkout is the truth: `''` excludes nothing, because there is no
+  // ledger inside it.
+  const baselineDirty = await dirtyHashes(input.created.path, '')
+  const baselineEntries = Object.keys(baselineDirty).length
+  const perTaskBaseline = baselineEntries <= 50 ? baselineDirty : {}
+  const { baselineDirty: _previousBaseline, ...stateWithoutBaseline } = state
+  const nextState: GuardState = {
+    ...stateWithoutBaseline,
+    tasks: state.tasks.map(task => ({ ...task, baselineDirty: perTaskBaseline })),
+    ...(baselineEntries === 0 ? {} : { baselineDirty }),
+    worktree: {
+      enabled: true,
+      mode: 'dsh',
+      pending: false,
+      path: input.created.path,
+      branch: input.created.branch,
+      baseCommit: input.created.baseCommit,
+      repositoryRoot: input.created.repositoryRoot,
+      ...(from === undefined ? {} : { from }),
+    },
+    updatedAt: at,
+  }
+  const created: GuardEvent = {
+    type: 'worktree.created',
+    at,
+    mode: 'dsh',
+    path: input.created.path,
+    branch: input.created.branch,
+    baseCommit: input.created.baseCommit,
+    repositoryRoot: input.created.repositoryRoot,
+  }
+  await store.update(nextState, [created])
+  const nextMeta: RunMeta = {
+    ...meta,
+    workspace: input.created.path,
+    sourceWorkspace: input.created.repositoryRoot,
+    worktreeMode: 'dsh',
+    worktreePending: false,
+    setup: { ...meta.setup, worktree: true },
+    updatedAt: at,
+  }
+  await store.writeMeta(nextMeta)
+  return { root: located.root }
 }
 
 /**
@@ -716,7 +890,7 @@ export async function markFirstMessageDelivered(cwd: string, runId: string, home
 export async function markSetupFailed(
   cwd: string,
   runId: string,
-  step: 'goal' | 'anchors' | 'guard' | 'firstMessage',
+  step: 'goal' | 'anchors' | 'guard' | 'firstMessage' | 'worktree',
   message: string,
   home?: string | null,
 ): Promise<void> {

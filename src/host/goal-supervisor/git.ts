@@ -11,6 +11,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
+import { isSafeBaseBranchRef } from '../dsh-worktree'
 import { sanitizeRefSegment } from './run-id'
 
 export interface GitResult {
@@ -53,10 +54,244 @@ function inGuardDir(path: string, guardDir: string): boolean {
   return path === guardDir || path.startsWith(`${guardDir}/`)
 }
 
+/** Supported merge targets, in the order the confirmation card offers them. */
+const MERGE_TARGET_CANDIDATES: readonly string[] = ['dev', 'main', 'master']
+
+/** Branches the base-branch picker pins above the alphabetical remainder. */
+const LOCAL_BRANCH_PIN_ORDER: readonly string[] = ['dev', 'main', 'master']
+
+/** Upper bound on the branch list handed to the client dialog. */
+const LOCAL_BRANCH_LIMIT = 50
+
+// #region w07-readonly-probes
+// `docs/23` §M3-1 and `docs/24` W07. Everything below is READ-ONLY: it may only
+// run `git worktree list`, `for-each-ref`, `rev-parse`, `merge-tree`, `status`,
+// `config`, `symbolic-ref`, `rev-list` and `merge-base`. The self-audit spec
+// scans this block and fails on any other subcommand, so the delimiters are
+// functional, not decoration.
+
+/**
+ * One git invocation, injectable so a caller (or a spec) can observe every argv
+ * the module would run. The default is this module's own `run`.
+ */
+export type GitRunner = (cwd: string, args: readonly string[]) => Promise<GitResult>
+
+/** One `git worktree list` record. */
+export interface WorktreeEntry {
+  readonly path: string
+  readonly head?: string
+  /** The raw refname, prefix included (`refs/heads/dev`). */
+  readonly branch?: string
+  readonly bare?: boolean
+  readonly detached?: boolean
+}
+
+/** Writable working shape of {@link WorktreeEntry}. */
+interface MutableWorktreeEntry {
+  path: string
+  head?: string
+  branch?: string
+  bare?: boolean
+  detached?: boolean
+}
+
+function parseWorktreeRecords(stdout: string): WorktreeEntry[] {
+  const entries: WorktreeEntry[] = []
+  let current: MutableWorktreeEntry | null = null
+  const flush = (): void => {
+    if (current === null) return
+    entries.push(current)
+    current = null
+  }
+  // `-z` separates the FIELDS of one record with NUL and terminates each RECORD
+  // with an extra NUL, so an empty token is a record boundary. Splitting on `\n`
+  // instead yields a single giant record: the first path swallows every other
+  // worktree and the checked-out-branch map comes back empty.
+  for (const token of stdout.split('\u0000')) {
+    if (token === '') {
+      flush()
+      continue
+    }
+    if (token.startsWith('worktree ')) {
+      flush()
+      current = { path: token.slice('worktree '.length) }
+      continue
+    }
+    if (current === null) continue
+    if (token.startsWith('HEAD ')) {
+      current.head = token.slice('HEAD '.length)
+      continue
+    }
+    if (token.startsWith('branch ')) {
+      current.branch = token.slice('branch '.length)
+      continue
+    }
+    if (token === 'bare') current.bare = true
+    else if (token === 'detached') current.detached = true
+  }
+  flush()
+  return entries
+}
+
+/**
+ * Every worktree this repository has, main checkout included.
+ *
+ * A directory that is not a repository, a failing command and an empty answer
+ * all yield `[]`: the dialog degrades to "not checked out anywhere" instead of
+ * failing to render.
+ */
+export async function worktreeList(cwd: string, runner?: GitRunner): Promise<readonly WorktreeEntry[]> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['worktree', 'list', '--porcelain', '-z'])
+  if (result.code !== 0) return []
+  return parseWorktreeRecords(result.stdout)
+}
+
+/**
+ * The worktree that has `branch` checked out, or `null` when none has.
+ *
+ * The branch name is validated BEFORE anything is spawned: it ends up in an
+ * argv array, so an unvalidated `--force` would be argument injection and an
+ * unvalidated `a b` would split into two arguments.
+ */
+export async function targetBranchCheckout(
+  cwd: string,
+  branch: string,
+  runner?: GitRunner,
+): Promise<{ readonly path: string; readonly head: string } | null> {
+  if (!isSafeBaseBranchRef(branch)) return null
+  const exec = runner ?? run
+  const wanted = `refs/heads/${branch}`
+  const entries = await worktreeList(cwd, exec)
+  const entry = entries.find(candidate => candidate.branch === wanted)
+  if (entry === undefined) return null
+  if (entry.head !== undefined && entry.head !== '') return { path: entry.path, head: entry.head }
+  const resolved = await exec(cwd, ['rev-parse', wanted])
+  const head = resolved.code === 0 ? resolved.stdout.trim() : ''
+  return head === '' ? null : { path: entry.path, head }
+}
+
+/** Result of the zero-write conflict pre-check. */
+export interface MergeTreeResult {
+  readonly code: number
+  /** Exit 0/1: the first stdout line (the toplevel tree OID); `undefined` otherwise. */
+  readonly treeSha?: string
+  /** Exit 1: the conflicting paths, de-duplicated and sorted; never prose. */
+  readonly conflictFiles: readonly string[]
+  readonly stderr: string
+}
+
+/** A 40- or 64-hex object id is a commit id; anything else is not worth a spawn. */
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
+
+function conflictFilesOf(lines: readonly string[]): string[] {
+  const files = new Set<string>()
+  for (const line of lines.slice(1)) {
+    const trimmed = line.trim()
+    // `merge-tree` ends the path list with ONE BLANK LINE and only then prints
+    // its narration (`Auto-merging f.txt`, `CONFLICT (content): …`). Reading
+    // past that blank line reported git's own prose as a conflicting file.
+    if (trimmed === '') break
+    files.add(trimmed)
+  }
+  return [...files].sort((left, right) => left.localeCompare(right))
+}
+
+/**
+ * `git merge-tree --write-tree` against two commits: the disk stays untouched.
+ *
+ * The exit code is git's own. Both commit ids are validated first because they
+ * are handed to git verbatim.
+ */
+export async function mergeTreeCheck(
+  cwd: string,
+  targetSha: string,
+  sourceSha: string,
+  runner?: GitRunner,
+): Promise<MergeTreeResult> {
+  if (!COMMIT_ID.test(targetSha) || !COMMIT_ID.test(sourceSha)) {
+    return { code: 128, treeSha: undefined, conflictFiles: [], stderr: 'invalid commit id' }
+  }
+  const exec = runner ?? run
+  const result = await exec(cwd, ['merge-tree', '--write-tree', '--name-only', targetSha, sourceSha])
+  const lines = result.stdout.split('\n')
+  const first = (lines[0] ?? '').trim()
+  const treeSha = first !== '' && (result.code === 0 || result.code === 1) ? first : undefined
+  const conflictFiles = result.code === 1 ? conflictFilesOf(lines) : []
+  return { code: result.code, treeSha, conflictFiles, stderr: result.stderr }
+}
+
+/** Writable working shape for {@link repoFacts}; the exported one is readonly. */
+interface MutableRepoFacts {
+  isGit: boolean
+  branch?: string
+  defaultBranch?: string
+  remoteKind?: 'gitlab' | 'github' | 'other'
+  remoteHost?: string
+  localBranches?: readonly string[]
+  mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
+}
+
+function linesOf(text: string): string[] {
+  return text.split('\n').map(line => line.trim()).filter(line => line !== '')
+}
+
+/**
+ * Local branch names for the base-branch picker, capped for the client.
+ *
+ * Pinned first, in this order: the checked-out branch, then `dev`/`main`/
+ * `master`. A plain refname sort buries `dev` in the middle of a repository with
+ * many `feat/…` branches, which is exactly the branch the dialog is opened for.
+ */
+async function localBranchNames(cwd: string, current: string | undefined): Promise<readonly string[]> {
+  const refs = await run(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'])
+  if (refs.code !== 0) return []
+  const all = linesOf(refs.stdout)
+  const seen = new Set<string>()
+  const ordered: string[] = []
+  for (const name of [current, ...LOCAL_BRANCH_PIN_ORDER]) {
+    if (name === undefined || seen.has(name) || !all.includes(name)) continue
+    seen.add(name)
+    ordered.push(name)
+  }
+  for (const name of [...all].sort((left, right) => left.localeCompare(right))) {
+    if (seen.has(name)) continue
+    seen.add(name)
+    ordered.push(name)
+  }
+  return ordered.slice(0, LOCAL_BRANCH_LIMIT)
+}
+
+/** Supported merge targets that REALLY exist locally, with their checkout path. */
+async function mergeTargetsOf(
+  cwd: string,
+  defaultBranch: string | undefined,
+): Promise<readonly { readonly branch: string; readonly checkedOutAt?: string }[]> {
+  const candidates = [...MERGE_TARGET_CANDIDATES]
+  if (defaultBranch !== undefined && !candidates.includes(defaultBranch)) candidates.push(defaultBranch)
+  const entries = await worktreeList(cwd)
+  const targets: { branch: string; checkedOutAt?: string }[] = []
+  for (const branch of candidates) {
+    // Advertising `master` in a repository that only has `main` offers a button
+    // whose merge is guaranteed to fail, so existence is probed, not assumed.
+    const exists = await run(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
+    if (exists.code !== 0) continue
+    const checkedOut = entries.find(entry => entry.branch === `refs/heads/${branch}`)
+    targets.push({
+      branch,
+      ...(checkedOut === undefined ? {} : { checkedOutAt: checkedOut.path }),
+    })
+  }
+  return targets
+}
+// #endregion w07-readonly-probes
+
 /**
  * Read-only repository facts the anchor dialog needs before it can offer an
  * isolated worktree: is this a repository at all, which branch is checked out,
- * which branch plays "default", and which forge the origin points at.
+ * which branch plays "default", which forge the origin points at, which local
+ * branches may serve as a base, and which merge targets the completion card may
+ * offer.
  *
  * Every probe here is a plain `git` read; a missing git binary, a directory that
  * is not a repository, or a detached HEAD simply yields fewer fields instead of
@@ -71,6 +306,18 @@ export interface RepoFacts {
   /** Forge inferred from `remote.origin.url`; `other` for any other remote. */
   readonly remoteKind?: 'gitlab' | 'github' | 'other'
   readonly remoteHost?: string
+  /**
+   * Local branch names (at most 50) with the checked-out branch, `dev`, `main`
+   * and `master` pinned first; the remainder is alphabetical. Absent outside a
+   * repository, so the picker falls back to free text.
+   */
+  readonly localBranches?: readonly string[]
+  /**
+   * Supported merge targets (`dev`/`main`/`master` plus `defaultBranch`) that
+   * really exist locally, with the worktree they are checked out in. A target
+   * with no checkout omits `checkedOutAt`; it is never present as `undefined`.
+   */
+  readonly mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
 }
 
 /** Host part of a git remote URL (`ssh://git@host:port/path` or `git@host:path`). */
@@ -87,7 +334,7 @@ function remoteHostOf(url: string): string | undefined {
 
 export async function repoFacts(cwd: string): Promise<RepoFacts> {
   if (!(await hasGit(cwd))) return { isGit: false }
-  const facts: { isGit: true; branch?: string; defaultBranch?: string; remoteKind?: 'gitlab' | 'github' | 'other'; remoteHost?: string } = { isGit: true }
+  const facts: MutableRepoFacts = { isGit: true }
 
   const branch = await run(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
   const branchName = branch.code === 0 ? branch.stdout.trim() : ''
@@ -118,6 +365,8 @@ export async function repoFacts(cwd: string): Promise<RepoFacts> {
       ? 'github'
       : /gitlab/i.test(host) ? 'gitlab' : 'other'
   }
+  facts.localBranches = await localBranchNames(cwd, facts.branch)
+  facts.mergeTargets = await mergeTargetsOf(cwd, facts.defaultBranch)
   return facts
 }
 
@@ -779,8 +1028,13 @@ async function existsAt(cwd: string, path: string): Promise<boolean> {
   }
 }
 
-/** What the worktree holds under EXACTLY this spelling. */
-interface WorktreeEntry {
+/**
+ * What the worktree holds under EXACTLY this spelling.
+ *
+ * Named apart from the `git worktree list` record above: this one describes one
+ * PATH inside a checkout, not one checkout.
+ */
+interface WorktreePathEntry {
   readonly exists: boolean
   readonly exactCase: boolean
   readonly directory: boolean
@@ -796,7 +1050,7 @@ interface WorktreeEntry {
  * exactly the two shapes that made `git mv a.ts A.ts` and a `git rm`-ed file
  * replaced by a directory of the same name fail at commit time.
  */
-async function inspectEntry(cwd: string, path: string): Promise<WorktreeEntry> {
+async function inspectEntry(cwd: string, path: string): Promise<WorktreePathEntry> {
   let directory: boolean
   try {
     directory = (await lstat(join(cwd, path))).isDirectory()
@@ -1464,18 +1718,36 @@ export async function excludeRunWorktreeRoot(cwd: string, relative: string): Pro
 }
 
 /**
- * Create the run's isolated worktree at `path` on its own new branch from HEAD.
+ * Create the run's isolated worktree at `path` on its own new branch.
+ *
+ * `from` is the base revision the human picked in the dialog (`docs/23` §4.6):
+ * a local branch name or a full commit id. Omitting it — or passing `''` keeps
+ * the pre-4.1 behaviour byte for byte, a worktree based on `HEAD`.
  *
  * The main checkout keeps whatever branch and dirty files it already had; the
  * supervisor and the anchored session both work inside `path`. A leftover
  * branch with the same name is refused rather than silently checked out from an
  * older commit.
  */
-export async function createRunWorktree(cwd: string, path: string, branch: string): Promise<void> {
-  const existing = await run(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
+export async function createRunWorktree(
+  cwd: string,
+  path: string,
+  branch: string,
+  from?: string,
+  runner?: GitRunner,
+): Promise<void> {
+  const requested = from ?? ''
+  const base = requested === '' ? 'HEAD' : requested
+  // Validated BEFORE the first spawn: `base` becomes one argv element, so an
+  // unvalidated `-evil` would read as an option and `a b` would split in two.
+  if (!isSafeBaseBranchRef(base)) {
+    throw new Error(`worktree base ref is invalid: ${requested}`)
+  }
+  const exec = runner ?? run
+  const existing = await exec(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
   if (existing.code === 0) {
     throw new Error(`branch already exists: ${branch}`)
   }
-  const add = await run(cwd, ['worktree', 'add', '-b', branch, path, 'HEAD'])
+  const add = await exec(cwd, ['worktree', 'add', '-b', branch, path, base])
   if (add.code !== 0) throw new Error(`git worktree add failed: ${add.stderr.trim()}`)
 }
