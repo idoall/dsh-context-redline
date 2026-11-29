@@ -88,7 +88,7 @@ What each tier adds:
 
 ## DSH worktrees and human-confirmed merge (v4.1, unreleased)
 
-On this branch the supervised-run worktree option grows up into native DeepSeek Harness worktrees, and a completed run can be merged into a local branch by a human, once. None of it is published, pushed, tagged, installed or restarted in production `dsh web`; the frozen contract is [docs/23](docs/23-dsh-worktree-and-merge-spec.md) and the execution record is [docs/24](docs/24-dsh-worktree-and-merge-execution.md).
+On this branch the supervised-run worktree option grows up into native DeepSeek Harness worktrees, and a completed run can be merged into a local branch by a human, once. None of it is published, pushed, tagged, installed or restarted in production `dsh web`; the frozen contract is [docs/23](https://github.com/idoall/dsh-context-redline/blob/main/docs/23-dsh-worktree-and-merge-spec.md) and the execution record is [docs/24](https://github.com/idoall/dsh-context-redline/blob/main/docs/24-dsh-worktree-and-merge-execution.md).
 
 - **Native checkout.** When the host exposes a `worktrees` service and a harness home exists, the rule-bearing (L1) session, the supervised (L2) run and a migrated L2 all create their checkout through the host's `worktrees.create`, inside the repository's host pool (`<repo>/.agents/worktrees/` by default). You pick the base branch (`worktreeFrom`, default the current `HEAD`) before launching. The plugin creates **no** `.guard/worktrees` and **never** edits `.git/info/exclude`. A new anchored conversation can enable it at L1 or L2; the migration dialog offers it only for **L2**, because that path creates a checkout exclusively from an L2 ledger — an L1 migration has no run to check out.
 - **Graceful degradation.** Without that service — or when the ledger is not in the plugin-data layout — the built-in `.guard/worktrees/<runId>` checkout stays available in compatibility mode, without archive cleanup. The plugin has **zero hard dependency** on the experimental worktree package: it does not import it and does not list it in `inject`.
@@ -99,7 +99,7 @@ On this branch the supervised-run worktree option grows up into native DeepSeek 
 - **Already merged.** If the target already contains the source head, the preview reports “Already contains every commit of this branch” (`already-merged`, grey) and nothing can be clicked; after a successful merge the same `(target, sourceHeadSha)` pair is not offered again, and the dialog can also just copy the command if you prefer to run it by hand.
 - **Cold start.** After a DSH restart an L1/L2 session re-attaches by its effective working directory. If the checkout was removed or reclaimed externally, the card says “The worktree directory was removed externally or reclaimed on archive — merging/rolling back is unavailable.” and stays read-only — it **never silently falls back to running in the source repository**.
 
-Click-by-click flow, the four pre-flight colours and merge troubleshooting are in the [user guide](docs/12-user-guide.md).
+Click-by-click flow, the four pre-flight colours and merge troubleshooting are in the [user guide](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md).
 
 ## Install
 
@@ -226,8 +226,8 @@ The v4.0 guard upgrade on this branch is implemented and covered by automated te
 - [Goal supervisor design (v3.1, historical)](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
 - [Autonomous long-run guard upgrade spec (v4.0)](https://github.com/idoall/dsh-context-redline/blob/main/docs/21-autonomous-guard-upgrade-spec.md)
 - [v4.0 execution checklist and handoff](https://github.com/idoall/dsh-context-redline/blob/main/docs/22-autonomous-guard-upgrade-execution.md)
-- [DSH worktree and merge spec (v4.1)](docs/23-dsh-worktree-and-merge-spec.md)
-- [v4.1 execution checklist and handoff](docs/24-dsh-worktree-and-merge-execution.md)
+- [DSH worktree and merge spec (v4.1)](https://github.com/idoall/dsh-context-redline/blob/main/docs/23-dsh-worktree-and-merge-spec.md)
+- [v4.1 execution checklist and handoff](https://github.com/idoall/dsh-context-redline/blob/main/docs/24-dsh-worktree-and-merge-execution.md)
 - [Problem register: cross-version defects and regression guards](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [Context Diagnostics V1 contract](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
 - [Context Diagnostics V1 execution and handoff](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)

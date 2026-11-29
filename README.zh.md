@@ -88,7 +88,7 @@
 
 ## DSH 工作树与完工人工确认合并（v4.1，未发布）
 
-这个分支上，督导运行的「独立 worktree」选项长大成 DSH 原生工作树，完工之后还可以由人在本地合并一次。这些能力**没有发布、没有 push、没有打 tag、没有装到任何环境，也没有重启生产 `dsh web`**；冻结合同见 [docs/23](docs/23-dsh-worktree-and-merge-spec.md)，逐卡执行记录见 [docs/24](docs/24-dsh-worktree-and-merge-execution.md)。
+这个分支上，督导运行的「独立 worktree」选项长大成 DSH 原生工作树，完工之后还可以由人在本地合并一次。这些能力**没有发布、没有 push、没有打 tag、没有装到任何环境，也没有重启生产 `dsh web`**；冻结合同见 [docs/23](https://github.com/idoall/dsh-context-redline/blob/main/docs/23-dsh-worktree-and-merge-spec.md)，逐卡执行记录见 [docs/24](https://github.com/idoall/dsh-context-redline/blob/main/docs/24-dsh-worktree-and-merge-execution.md)。
 
 - **原生检出。** 当宿主提供 `worktrees` 服务且存在 harness home 时，带规则会话（L1）、督导运行（L2）与迁移到 L2 的会话都通过宿主 `worktrees.create` 在本仓的宿主工作树池（默认 `<repo>/.agents/worktrees/`）里创建检出；发车前可以选择基础分支（`worktreeFrom`，默认当前 `HEAD`）。插件**零新建 `.guard/worktrees`**、**零修改 `.git/info/exclude`**。新建带规则对话在 L1 或 L2 都能开这个选项；迁移弹窗只有 **L2（督导）** 给——迁移链路只按 L2 台账建检出，迁移到 L1 没有台账可检。
 - **优雅降级。** 宿主没有这个服务时（或台账不是 plugin-data 布局），仍然回落到插件内建的 `.guard/worktrees/<runId>`（兼容模式，没有归档自动回收）。插件对实验包**零硬依赖**：不 import、也不进 `inject`。
@@ -99,7 +99,7 @@
 - **已合并过。** 目标分支已包含源分支头提交时，预览显示「已包含该分支的全部提交」（`already-merged`，灰），没有可点的按钮；成功合并过一次之后，同一 `(target, sourceHeadSha)` 组合不再出现，弹窗也支持「仅复制合并命令」，你要手工跑同样的合并也可以。
 - **冷启与缺失。** DSH 重启后 L1/L2 会按有效工作目录自动恢复；如果检出被外部删除或归档回收，状态卡会显示「工作树目录已被外部移除或归档清理，不可继续合并/回滚。」并保持只读，**绝不静默回落到源仓库执行**。
 
-逐次点击怎么办、发车体检「工作树」那一行的四色含义、合并失败怎么处理，见[用户指南](docs/12-user-guide.md)。
+逐次点击怎么办、发车体检「工作树」那一行的四色含义、合并失败怎么处理，见[用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)。
 
 ## 安装
 
@@ -226,8 +226,8 @@ pnpm pack --dry-run
 - [督导运行设计（v3.1 历史稿）](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
 - [自主长线护航升级规范（v4.0）](https://github.com/idoall/dsh-context-redline/blob/main/docs/21-autonomous-guard-upgrade-spec.md)
 - [v4.0 实施清单与交接](https://github.com/idoall/dsh-context-redline/blob/main/docs/22-autonomous-guard-upgrade-execution.md)
-- [DSH 工作树与合并规范（v4.1）](docs/23-dsh-worktree-and-merge-spec.md)
-- [v4.1 实施清单与交接](docs/24-dsh-worktree-and-merge-execution.md)
+- [DSH 工作树与合并规范（v4.1）](https://github.com/idoall/dsh-context-redline/blob/main/docs/23-dsh-worktree-and-merge-spec.md)
+- [v4.1 实施清单与交接](https://github.com/idoall/dsh-context-redline/blob/main/docs/24-dsh-worktree-and-merge-execution.md)
 - [问题档案：跨版本缺陷与防回归](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [上下文体检 V1 合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
 - [上下文体检 V1 执行清单与交接](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)
