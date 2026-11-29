@@ -532,6 +532,43 @@ async function prepareDshRun(ops: ChannelOps, runId: string, over: Record<string
   return prepared.root
 }
 
+/**
+ * 同一个台账，经**真实**的 `guard.prepare` RPC 准备（对话框走的那一条）。
+ *
+ * 直接调 `prepareGuardRun(… worktreeMode: 'dsh')` 是手传实现参数：一个把
+ * `dshWorktreeAvailable` 忽略掉、只在显式 `worktreeMode` 时才走 dsh 的实现同样能过。
+ * 这里只给 `worktree:true`，模式必须由宿主服务探测出来。
+ */
+async function prepareRunViaRpc(ops: ChannelOps, runId: string, over: Record<string, unknown> = {}): Promise<string> {
+  const prepared = value(await ops.call({
+    op: 'guard.prepare',
+    sessionId: ops.sessionId,
+    ...ANCHOR,
+    tasks: TASKS,
+    worktree: true,
+    ...over,
+    runId,
+  }))
+  const root = String(prepared.root)
+  const meta = readJson<RunMeta>(join(root, 'run.json'))
+  assert.equal(meta.worktreeMode, 'dsh', 'the dialog sends no worktreeMode: the host service decides the mode')
+  assert.equal(meta.worktreePending, true, 'a freshly prepared dsh run must still be pending')
+  return root
+}
+
+/** 另一个真实仓库里的同名 run，与本源仓共用同一个插件 home（plugin-data 是全局的）。 */
+async function prepareForeignRun(repo: string, home: string, runId: string): Promise<string> {
+  const prepared = await prepareGuardRun(repo, {
+    ...CARD,
+    tasks: TASKS,
+    worktree: true,
+    worktreeMode: 'dsh',
+    dshHome: home,
+    runId,
+  })
+  return prepared.root
+}
+
 async function startAnchorL1(ops: ChannelOps, over: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
   const preview = value(await ops.call({ op: 'anchor.plan', sessionId: ops.sessionId, ...ANCHOR }))
   return await ops.call({
@@ -1011,6 +1048,15 @@ describe('N1 · 单一工作树池', () => {
     // ④ 会话本身仍然分组在源项目（header 永留源仓），检出由宿主搬。
     const create = ops.creates[0]!
     assert.equal((create.meta as { cwd?: string }).cwd, ops.cwd)
+
+    // ⑤ L1 只把「人选的基线分支」传下去，绝不替宿主起名字：`name` 一旦被插件
+    //    发明出来，宿主就会用这个名字建分支，而 L1 没有台账能证明那是不是本 run 的。
+    assert.equal(ops.worktreeRequests[0]!.from, 'dev', 'the chosen base branch must reach the host verbatim')
+    assert.equal(
+      Object.hasOwn(ops.worktreeRequests[0]!, 'name'),
+      false,
+      `an L1 start must not invent a worktree name: ${JSON.stringify(ops.worktreeRequests[0])}`,
+    )
   })
 
   test('N1.2 L2 anchor.start：.guard 整体不存在，.git/info/exclude 与 git status 逐字节不变', async () => {
@@ -1021,7 +1067,8 @@ describe('N1 · 单一工作树池', () => {
     const excludePath = join(ops.cwd, '.git', 'info', 'exclude')
     const excludeBefore = bytesOf(excludePath)
     const statusBefore = await gitRaw(ops.cwd, ['status', '--porcelain'])
-    await prepareDshRun(ops, runId)
+    // 台账经真实 `guard.prepare` RPC 准备：`worktreeMode` 由宿主服务探测决定。
+    await prepareRunViaRpc(ops, runId)
 
     const started = await startAnchorL2(ops, runId)
     assert.equal(started.ok, true, JSON.stringify(started))
@@ -1035,7 +1082,8 @@ describe('N1 · 单一工作树池', () => {
   test('N1.3 迁移 L2（carrier.plan + carrier.start）：同一磁盘状态，恰 1 次 create，零 .guard/worktrees', async () => {
     const ops = await bootChannel({ worktrees: true })
     const runId = 'req-n13'
-    await prepareDshRun(ops, runId)
+    // 同一条迁移链路，台账经真实 `guard.prepare` RPC 准备（不手传 worktreeMode）。
+    await prepareRunViaRpc(ops, runId)
 
     const planned = value(await ops.call({
       op: 'carrier.plan',
@@ -1059,6 +1107,26 @@ describe('N1 · 单一工作树池', () => {
     const created = ops.created[0]!
     // 跨入口一致：迁移入口的检出与 L1/L2 是同一个池语义（路径由宿主给出）。
     assert.equal(existsSync(created.path), true)
+
+    // 负例（同一入口、同一插件 home，只换台账归属）：另一个真实仓库里的同名 run
+    // 绝不能被本仓的迁移入口当成自己的 —— plugin-data 是全局目录，`runId` 是唯一的
+    // 隔离键，认错仓库就会在这个仓里建一条属于别人 run 的分支。
+    const foreignCwd = await gitRepo()
+    const foreignRunId = 'req-n13-foreign'
+    const foreignRoot = await prepareForeignRun(foreignCwd, ops.home, foreignRunId)
+    assert.equal(existsSync(join(foreignRoot, 'run.json')), true, 'the foreign ledger must really be on disk')
+    const beforeForeign = ops.worktreeRequests.length
+    const crossPlan = await ops.call({
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: HUMAN_TASK,
+      guardTier: 'supervised',
+      guardRunId: foreignRunId,
+    })
+    const crossFailure = failure(crossPlan)
+    assert.equal(crossFailure.code, REDLINE_ERROR.badRequest, JSON.stringify(crossPlan))
+    assert.match(crossFailure.message, /missing|另一个|another|workspace/i, crossFailure.message)
+    assert.equal(ops.worktreeRequests.length, beforeForeign, 'a foreign run must never reach the host worktree service')
   })
 
   test('N1.4 发车前可选基础分支：from=dev 传到宿主且 baseCommit=dev；省略则无 from 且 baseCommit=HEAD', async () => {
@@ -1253,6 +1321,85 @@ describe('N2 · 零半挂 / 幂等 / 冷启', () => {
     )
   })
 
+  test('N2.3* create→finalize 崩溃窗口：会话日志有记录、台账仍 pending，重试必须补跑 finalize', async () => {
+    // §4.3 第 4 步的「直接复用」有一个例外：`worktrees.create` 成功、`finalize` 还没跑完
+    // 就崩溃。此时台账仍是 `pending:true`，检出只存在于会话日志里 —— 重试必须把这一笔
+    // 账补上，否则这个 run 永远停在「准备中」，而它的检出已经在磁盘上了。
+    const rig = await makeControlRig()
+    const checkout = join(rig.pool, 'crash-checkout')
+    await git(rig.sourceCwd, ['worktree', 'add', '-q', '--detach', checkout, 'HEAD'])
+    const record = {
+      path: checkout,
+      branch: rig.branch,
+      baseCommit: await headSha(rig.sourceCwd),
+      repositoryRoot: rig.sourceCwd,
+    }
+    // 上一个进程留下的唯一证据：会话日志里的 `plugin:worktree/created`。
+    rig.records.push(record)
+    rig.current.cwd = rig.sourceCwd
+    assert.equal(rig.meta().worktreePending, true, 'the ledger must still be pending: finalize never ran')
+    assert.equal(createdEventCount(rig.root), 0, 'no worktree.created may exist before the retry')
+
+    const result = await rig.start({
+      guardRunId: rig.runId,
+      permissionPreset: 'danger-full-access',
+      dshWorktree: { name: rig.branch },
+    })
+    if (!result.ok) assert.fail(`the crash-window retry must succeed: ${result.cause}`)
+
+    assert.equal(rig.createRequests.length, 0, 'the logged checkout must be reused, not created a second time')
+    assert.equal(rig.meta().worktreePending, false, 'the retry must write the ledger back')
+    assert.equal(rig.state().worktree.path, checkout, 'the ledger must point at the reused checkout')
+    assert.equal(createdEventCount(rig.root), 1, 'exactly one worktree.created: the owed finalize ran exactly once')
+    assert.equal(rig.calls.filter(entry => entry === 'finalize').length, 1, 'the owed Step 5 must run')
+    assert.equal(rig.workingDirectorySets.length, 1, 'the session must be moved into the reused checkout')
+    assert.equal(rig.workingDirectorySets[0]!.path, checkout)
+    assert.equal(rig.followups.length, 1, 'and then really work there')
+  })
+
+  test('N2.3** 源目录是子目录或另一检出时重试仍不重复 finalize', async () => {
+    // 复用的归属判据是「同一个**仓库**」，不是「同一个目录」（`docs/23` §1.2 R4）：
+    // 源会话可能坐在子目录里，也可能坐在同仓的另一个 linked checkout 里。两种情况都必须
+    // 认出这条台账是自己的，于是复用检出、只搬会话，**不再跑**一次 Step 5。
+    const rig = await makeControlRig()
+    const first = await rig.start({
+      guardRunId: rig.runId,
+      permissionPreset: 'danger-full-access',
+      dshWorktree: { name: rig.branch },
+    })
+    if (!first.ok) assert.fail(`first start failed: ${first.cause}`)
+    const checkout = rig.created[0]!.path
+    assert.equal(createdEventCount(rig.root), 1)
+    assert.equal(rig.calls.filter(entry => entry === 'finalize').length, 1)
+
+    const subdir = join(rig.sourceCwd, 'src')
+    assert.equal(statSync(subdir).isDirectory(), true, 'the fixture needs a real subdirectory')
+    const sibling = join(rig.pool, 'sibling-checkout')
+    await git(rig.sourceCwd, ['worktree', 'add', '-q', '--detach', sibling, 'HEAD'])
+
+    for (const [label, cwd] of [['subdir', subdir], ['sibling checkout', sibling]] as const) {
+      const setsBefore = rig.workingDirectorySets.length
+      // 一次重试就是一个新会话，它此刻所在的目录就是请求里的 cwd。
+      rig.current.cwd = cwd
+      const result = await rig.start({
+        cwd,
+        // 侧栏分组（`workspaceRegistry` 按目录精确匹配）是与本格无关的另一道门：
+        // 这里要测的是「同仓不同目录仍认出这条台账」，所以不声明工作区归属。
+        workspaceId: undefined,
+        guardRunId: rig.runId,
+        permissionPreset: 'danger-full-access',
+        dshWorktree: { name: rig.branch },
+        promptRequestId: `prompt-req-${label === 'subdir' ? 'subdir' : 'sibling'}`,
+      })
+      if (!result.ok) assert.fail(`the retry from the ${label} must succeed: ${result.cause}`)
+      assert.equal(rig.createRequests.length, 1, `no second create from the ${label}`)
+      assert.equal(createdEventCount(rig.root), 1, `no second worktree.created from the ${label}`)
+      assert.equal(rig.calls.filter(entry => entry === 'finalize').length, 1, `finalize must not run again from the ${label}`)
+      assert.equal(rig.workingDirectorySets.length, setsBefore + 1, `the session must enter the checkout from the ${label}`)
+      assert.equal(rig.workingDirectorySets.at(-1)!.path, checkout, `never the ${label} itself`)
+    }
+  })
+
   test('N2.4 复用已有检出必须把会话搬进去：workingDirectory.set 恰 1 次且=检出，followup 1 次', async () => {
     const rig = await makeControlRig()
 
@@ -1428,6 +1575,72 @@ describe('N2 · 零半挂 / 幂等 / 冷启', () => {
     assert.equal(summary.worktreePath, rig.created.path)
   })
 
+  test('N2.6+ 同一夹具、检出未删：L2 挂载、L1 卡恢复、子会话继承边界，worktreeMissing 不置真', async () => {
+    // 判据必须是「目录在 → 恢复正常」，否则一个「一律不挂载」的实现也能过 N2.6 的负例。
+    // 磁盘状态与 N2.6 完全相同，唯一的差别是检出还在。
+    const rig = await dshRig('20261129-req-n26-ok')
+    const l2 = 'req-n26-ok-l2'
+    const child = 'req-n26-ok-child'
+    const l1 = 'session-anchor-req-n26-ok'
+    for (const id of [l2, child, l1]) mounted.add(id)
+    bindRunSession(rig.root, l2)
+    writeL1Card(rig.home, l1, rig.created.path, {
+      worktreeBranch: `guard/${rig.runId}`,
+      repositoryRoot: rig.sourceCwd,
+    })
+    assert.equal(existsSync(rig.created.path), true, 'this fixture keeps its checkout on purpose')
+
+    const parentAgent = agentHarness()
+    const parentFace = { id: l2, session: { id: l2, header: { cwd: rig.sourceCwd } }, ctx: parentAgent.ctx }
+    const childAgent = agentHarness()
+    const childFace = {
+      id: child,
+      session: { id: child, header: { cwd: rig.sourceCwd, origin: 'subagent', parentSession: l2 } },
+      ctx: childAgent.ctx,
+    }
+    const l1Agent = agentHarness()
+    const l1Face = { id: l1, session: { id: l1, header: { cwd: rig.sourceCwd } }, ctx: l1Agent.ctx }
+    const goals = { creates: 0 }
+    const watcher = watcherHarness({
+      dshHomePath: homePathOf(rig.home),
+      workingDirectory: {
+        get: (session: { readonly id?: string } | undefined) =>
+          (session?.id === l1 ? rig.sourceCwd : rig.created.path),
+      },
+      goals: { get: () => undefined, create: () => { goals.creates += 1 } },
+      agents: { get: (id: string) => (id === l2 ? parentFace : id === child ? childFace : id === l1 ? l1Face : undefined) },
+    })
+    watchSessionGuards(watcher.ctx as never)
+    await watcher.created[0]!({ agent: parentFace })
+    await watcher.created[0]!({ agent: childFace })
+    await watcher.created[0]!({ agent: l1Face })
+    await quiet()
+
+    // ① L2：挂载真的发生在检出里，且动态状态块被装到 L2 会话上。
+    assert.ok(attachedSupervisorFor(l2, rig.runId) !== undefined, 'the L2 run must be restored in its checkout')
+    assert.ok(parentAgent.contexts.length >= 1, 'the L2 mount must install its dynamic state block')
+    assert.ok(parentAgent.guards.length >= 1, 'the L2 mount must install its tool guard')
+
+    // ② L1：规则卡按卡片记录的检出恢复（而不是按 header 的源仓）。
+    assert.ok(attachedL1For(l1) !== undefined, 'the L1 rule card must be restored')
+    assert.ok(
+      l1Agent.contexts.length + l1Agent.sections.length >= 1,
+      'the L1 mount must declare its frozen card again after a cold start',
+    )
+
+    // ③ 子会话：沿 parentSession 继承所属 L2 的边界护栏（上下文 + 工具护栏）。
+    assert.ok(childAgent.contexts.length >= 1, 'a child must inherit the boundary context')
+    assert.ok(childAgent.guards.length >= 1, 'a child must inherit the boundary tool guard')
+
+    // ④ 可诊断性：健康冷启不留任何「跳过恢复」的 warn。
+    assert.deepEqual(watcher.warns, [], 'a healthy cold start must not report a skipped restore')
+
+    // ⑤ 状态卡：目录在，就绝不能标成缺失（`undefined`，不是 `false`：字段是可选的）。
+    const summary = await findSupervisorRun(rig.created.path, l2, rig.home)
+    assert.ok(summary !== null, 'a live run must render its card')
+    assert.equal(summary.worktreeMissing, undefined, 'an existing checkout must not be flagged missing')
+  })
+
   test('N2.7 已 finalize 但检出被删：anchor.start 硬拒 directory is missing，零副作用且 run.json 逐字节不变', async () => {
     const ops = await bootChannel({ worktrees: true })
     const runId = 'req-n27'
@@ -1591,6 +1804,9 @@ async function mergeRejectCase(mode: 'dsh' | 'plugin', breakage: 'empty' | 'fore
 
   // 破坏检出：换成空目录软链 / 异仓软链。
   rmSync(checkout, { recursive: true, force: true })
+  let foreignRepo: string | undefined
+  let foreignRefsBefore = ''
+  let foreignStatusBefore = ''
   if (breakage === 'empty') {
     const target = tempRoot('req-n210-empty-')
     mkdirSync(target, { recursive: true })
@@ -1598,12 +1814,19 @@ async function mergeRejectCase(mode: 'dsh' | 'plugin', breakage: 'empty' | 'fore
   } else {
     const foreign = await gitRepo()
     symlinkSync(foreign, checkout, 'dir')
+    foreignRepo = foreign
+    // 异仓也是一个必须毫发无伤的受害仓：合并入口连它的 ref 都不许动。
+    foreignRefsBefore = await git(foreign, ['for-each-ref', '--format=%(refname) %(objectname)'])
+    foreignStatusBefore = await git(foreign, ['status', '--porcelain'])
   }
 
   const ledgerBefore = treeSnapshot(root)
   const targetHeadBefore = await git(ops.cwd, ['rev-parse', 'refs/heads/dev'])
   const sourceHeadBefore = await git(ops.cwd, ['rev-parse', `refs/heads/${sourceBranch}`])
 
+  // 先证明拦截器真的在工作：健康预览那一段必须已经记到 git 调用，
+  // 否则下面「写命令 0 次」可能只是「一条都没记到」。
+  assert.ok(gitCalls.log.length > 0, `the git interceptor must record real calls: ${JSON.stringify(gitCalls.log)}`)
   gitCalls.log.length = 0
 
   const preview = await ops.call({
@@ -1636,6 +1859,15 @@ async function mergeRejectCase(mode: 'dsh' | 'plugin', breakage: 'empty' | 'fore
   assert.equal(treeSnapshot(root), ledgerBefore, 'the run ledger changed during a refused merge')
   assert.equal(await git(ops.cwd, ['rev-parse', 'refs/heads/dev']), targetHeadBefore, 'target ref moved')
   assert.equal(await git(ops.cwd, ['rev-parse', `refs/heads/${sourceBranch}`]), sourceHeadBefore, 'source ref moved')
+  // 异仓也必须毫发无伤：一个把「坏软链」当成目标仓的实现在这里会动它的 ref。
+  if (foreignRepo !== undefined) {
+    assert.equal(
+      await git(foreignRepo, ['for-each-ref', '--format=%(refname) %(objectname)']),
+      foreignRefsBefore,
+      'the foreign repository must not be touched either',
+    )
+    assert.equal(await git(foreignRepo, ['status', '--porcelain']), foreignStatusBefore, 'the foreign worktree must stay clean')
+  }
   // 会话没有被搬进坏目录。
   assert.equal(ops.workingDirectorySets.every(entry => entry.path !== checkout), true)
 }

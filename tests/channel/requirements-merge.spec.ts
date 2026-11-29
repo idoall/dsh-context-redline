@@ -160,32 +160,84 @@ async function realAnswer(cwd: string, args: readonly string[]): Promise<GitResu
   }
 }
 
+interface RecordedCall {
+  readonly cwd: string
+  readonly argv: string[]
+}
+
 interface Recorder {
   readonly runner: GitRunner
   /** 每个被调用 argv 的副本（可变数组，测试里随调用增长）。 */
   readonly calls: string[][]
+  /** 同上，但连 `cwd` 一起记：`merge --abort` 必须在目标检出里执行，否则它在别处 abort 也能过。 */
+  readonly entries: RecordedCall[]
 }
 
-/** 记录每个 argv，然后真的执行它：只有真执行，白名单断言才有意义。 */
+/** 记录每个 argv（和 cwd），然后真的执行它：只有真执行，白名单断言才有意义。 */
 function recorder(): Recorder {
   const calls: string[][] = []
+  const entries: RecordedCall[] = []
   const runner: GitRunner = async (cwd, args) => {
     const argv = [...args]
     calls.push(argv)
+    entries.push({ cwd, argv })
     return await realAnswer(cwd, argv)
   }
-  return { runner, calls }
+  return { runner, calls, entries }
+}
+
+/**
+ * git 的全局前缀各自吃掉后面一个值，真实子命令在它们之后。
+ *
+ * 判据必须是「解析出的子命令」，不是 `argv[0]`：`-C <path> merge …`、`-c k=v merge …`、
+ * `--git-dir=<dir> merge …` 的 `argv[0]` 分别是 `-C` / `-c` / `--git-dir`，用 `argv[0]`
+ * 断零等于让一条禁令可以被一个前缀绕开（也等于让 `countOf` 数不到真实调用）。
+ */
+const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'])
+const GIT_GLOBAL_INLINE = ['--git-dir=', '--work-tree=', '--namespace=', '--exec-path=', '--config-env=']
+
+/** 真实子命令在 argv 里的位置；`undefined` = 这串参数里没有子命令。 */
+function subcommandIndex(argv: readonly string[]): number | undefined {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index] ?? ''
+    if (GIT_GLOBAL_WITH_VALUE.has(arg)) { index += 1; continue }
+    if (GIT_GLOBAL_INLINE.some(prefix => arg.startsWith(prefix))) continue
+    if (arg.startsWith('-')) continue
+    return index
+  }
+  return undefined
+}
+
+/**
+ * 一行 `PATH` 垫片日志（`<cwd>\t<argv 拼成一行>`）里真正执行的子命令。
+ *
+ * 垫片只能把 argv 用空格拼起来，所以这里只取「第一个非选项 token」——它正好是 git 的子命令，
+ * 后面紧跟着的 `-m <commit message>`（含空格）不会影响判定。
+ */
+function recordedSubcommandOf(line: string): string | undefined {
+  const tab = line.indexOf('\t')
+  if (tab < 0) return undefined
+  const args = line.slice(tab + 1).split(/\s+/).filter(token => token !== '')
+  const index = subcommandIndex(args)
+  return index === undefined ? undefined : args[index]
 }
 
 /** 会改 ref / 索引 / 检出的子命令：拒绝时必须一次都没有。 */
 const WRITE_SUBCOMMANDS = new Set(['add', 'branch', 'checkout', 'commit', 'commit-tree', 'fetch', 'merge', 'push', 'rebase', 'reset', 'restore', 'switch', 'tag', 'update-index', 'update-ref'])
 
 function writeCalls(calls: readonly (readonly string[])[]): string[] {
-  return calls.filter(argv => WRITE_SUBCOMMANDS.has(argv[0] ?? '')).map(argv => argv.join(' '))
+  return calls.filter(argv => {
+    const index = subcommandIndex(argv)
+    return index !== undefined && WRITE_SUBCOMMANDS.has(argv[index] ?? '')
+  }).map(argv => argv.join(' '))
 }
 
 function countOf(calls: readonly (readonly string[])[], first: string, second?: string): number {
-  return calls.filter(argv => argv[0] === first && (second === undefined || argv[1] === second)).length
+  return calls.filter(argv => {
+    const index = subcommandIndex(argv)
+    if (index === undefined || argv[index] !== first) return false
+    return second === undefined || argv[index + 1] === second
+  }).length
 }
 
 // ── 台账夹具（真实 tasks.json / run.json，经插件自己的 store 写入） ───────────
@@ -391,7 +443,10 @@ function notFound(): Error & { code: string } {
 }
 
 /** Boot the real entry; every host service the channel touches is a recording fake. */
-async function boot(): Promise<ChannelOps> {
+async function boot(options: {
+  /** An OPEN turn: every merge entry point must refuse to act inside one. */
+  readonly turnOpen?: boolean
+} = {}): Promise<ChannelOps> {
   const root = await tempRoot('boot')
   const home = join(root, 'home')
   mkdirSync(home, { recursive: true })
@@ -435,8 +490,12 @@ async function boot(): Promise<ChannelOps> {
   }
 
   ctx.provide('sessionQuery', {
-    // 已关闭的轮次：每个合并 op 都要求轮次边界。
-    async listEvents() { return [{ type: 'turn/start' }, { type: 'turn/end' }] },
+    // 已关闭的轮次（默认）：每个合并 op 都要求轮次边界。`turnOpen` 是反面的输入。
+    async listEvents() {
+      return options.turnOpen === true
+        ? [{ type: 'turn/start' }]
+        : [{ type: 'turn/start' }, { type: 'turn/end' }]
+    },
     async readSurface(id: string) {
       if (id !== sessionId) throw notFound()
       return { session: { id }, inheritedEventCount: 0, capturedThroughSeq: 0, events: [] }
@@ -593,8 +652,11 @@ function planBody(ops: ChannelOps, over: Record<string, unknown> = {}): Record<s
 }
 
 /** 一条完成的真实 run：真实检出 + 真实提交 + 已完工台账。 */
-const channelMergeFixture = async (label: string): Promise<ChannelOps & { readonly runId: string; readonly sourceBranch: string; readonly runCwd: string; readonly runRoot: string; readonly devWorktree: string }> => {
-  const ops = await boot()
+const channelMergeFixture = async (
+  label: string,
+  options: { readonly turnOpen?: boolean } = {},
+): Promise<ChannelOps & { readonly runId: string; readonly sourceBranch: string; readonly runCwd: string; readonly runRoot: string; readonly devWorktree: string }> => {
+  const ops = await boot(options)
   const devWorktree = join(ops.root, 'wt-dev')
   await git(ops.cwd, 'worktree', 'add', '-q', devWorktree, 'dev')
   const runId = `req-${label}`
@@ -690,6 +752,32 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
       assert.equal(withoutToken.code, REDLINE_ERROR.badRequest, withoutToken.message)
       assert.match(withoutToken.message, /token/i)
 
+      // 「缺」还有两种更常见的写法，判定表 §4.5-3 的措辞是「缺 `confirm: 'merge'` 或
+      // 缺 `mergeToken` → 立即 badRequest」：一个存在但**不是** `merge` 的确认词，和
+      // 一个只有空格的令牌，都不是确认。只测「键不存在」时，一个把任意非空字符串当成
+      // 确认、把空白令牌当成令牌的实现会全绿。
+      const wrongConfirm = failureOf(await ops.call({
+        op: 'guard.merge.apply',
+        sessionId: ops.sessionId,
+        runId: 'req-n31',
+        targetBranch: 'dev',
+        mergeToken: 'a-preview-token',
+        confirm: 'yes',
+      }))
+      assert.equal(wrongConfirm.code, REDLINE_ERROR.badRequest, wrongConfirm.message)
+      assert.match(wrongConfirm.message, /confirmation/i)
+
+      const blankToken = failureOf(await ops.call({
+        op: 'guard.merge.apply',
+        sessionId: ops.sessionId,
+        runId: 'req-n31',
+        targetBranch: 'dev',
+        mergeToken: '   ',
+        confirm: 'merge',
+      }))
+      assert.equal(blankToken.code, REDLINE_ERROR.badRequest, blankToken.message)
+      assert.match(blankToken.message, /token/i)
+
       assert.equal((await calls()).length, baseline, 'the confirmation gate must run before any git process')
     })
   })
@@ -697,47 +785,117 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
   /**
    * 格 N3.2 — 可观测期望：`completed` / 全任务 DONE / 有 worktree / 有 branch 四项缺一即拒绝，
    * 且拒绝发生在第一次写调用之前。
+   *
+   * 判据必须精确到 `reasonCode`（`not-completed` / `no-worktree`），不是 `!== 'ready'`：
+   * 后者会被「一律回 not-completed」的实现骗过。归属（`ownershipGate`）与轮次
+   * （`anchorGate`）是 §4.5-1 第一条硬前置，只在通道层存在，所以单独走 RPC。
    */
   it('N3.2 准入四项缺一即拒绝（未 completed / 任务非 DONE / 无 worktree / 无 branch），git 写 0 次', async () => {
-    // ① 未 completed（正例见 N3.6/N3.10：同样形状改回 completed 即 canMerge:true）
-    const notCompleted = await branchAFixture('n32a')
-    await patchState(notCompleted.runRoot, state => ({ ...state, status: 'active' }))
-    const a = await previewRunMerge(previewInputOf(notCompleted))
-    assert.equal(a.canMerge, false, 'a run that is not completed has nothing to merge')
-    assert.notEqual(a.reasonCode, 'ready')
-    assert.deepEqual(writeCalls(notCompleted.recorder.calls), [])
+    // 判定表把四类归到两个 code：前两项是「还没完工」，后两项是「没有可合并的工作树」。
+    const engineCases: {
+      readonly slug: string
+      readonly code: 'not-completed' | 'no-worktree'
+      readonly patch: (state: GuardState) => GuardState
+      readonly patchMeta?: (meta: RunMeta) => RunMeta
+    }[] = [
+      {
+        slug: 'n32a-not-completed',
+        code: 'not-completed',
+        patch: state => ({ ...state, status: 'active' }),
+      },
+      {
+        slug: 'n32b-task-todo',
+        code: 'not-completed',
+        patch: state => ({
+          ...state,
+          tasks: state.tasks.map((task, index) => index === 0 ? { ...task, status: 'TODO' as const } : task),
+        }),
+      },
+      // 追加：状态是 completed 但记录里 phase 还不是 completed —— §4.5-1 要求两者同时成立。
+      {
+        slug: 'n32c-phase-running',
+        code: 'not-completed',
+        patch: state => state,
+        patchMeta: meta => ({ ...meta, phase: 'running' }),
+      },
+      // 追加：`tasks.length > 0` 是硬前置；空任务表没有「全部 DONE」可言。
+      {
+        slug: 'n32d-no-tasks',
+        code: 'not-completed',
+        patch: state => ({ ...state, tasks: [], activeTaskIds: [] }),
+      },
+      {
+        slug: 'n32e-no-worktree',
+        code: 'no-worktree',
+        patch: state => ({ ...state, worktree: { ...state.worktree, enabled: false } }),
+      },
+      {
+        slug: 'n32f-empty-branch',
+        code: 'no-worktree',
+        patch: state => ({ ...state, worktree: { ...state.worktree, branch: '' } }),
+      },
+    ]
 
-    // ② 有任务不是 DONE
-    const unfinished = await branchAFixture('n32b')
-    await patchState(unfinished.runRoot, state => ({
-      ...state,
-      tasks: state.tasks.map((task, index) => index === 0 ? { ...task, status: 'TODO' as const } : task),
+    for (const item of engineCases) {
+      const fixture = await branchAFixture(item.slug)
+      await patchState(fixture.runRoot, item.patch)
+      if (item.patchMeta !== undefined) await patchMeta(fixture.runRoot, item.patchMeta)
+      await fixture.recorder.calls.splice(0)
+
+      const preview = await previewRunMerge(previewInputOf(fixture))
+      assert.equal(preview.canMerge, false, `${item.slug}: nothing to merge`)
+      assert.equal(preview.reasonCode, item.code, `${item.slug}: ${preview.reason ?? ''}`)
+      assert.deepEqual(writeCalls(fixture.recorder.calls), [], `${item.slug}: a refused preview writes nothing`)
+
+      // 跨入口一致：同一条台账、同一个目标，apply 必须给出**同一个** code 且同样零写。
+      const applied = await applyRunMerge({ ...applyInputOf(fixture, preview), mergeToken: 'not-a-preview-token' })
+      assert.equal(applied.ok, false, `${item.slug}: apply must refuse too`)
+      const refusedApply = applied as Extract<MergeApplyResult, { ok: false }>
+      assert.equal(refusedApply.reasonCode, item.code, `${item.slug}: apply said ${refusedApply.reasonCode} (${refusedApply.message})`)
+      assert.deepEqual(writeCalls(fixture.recorder.calls), [], `${item.slug}: a refused apply writes nothing`)
+    }
+
+    // ⑤ 归属闸门（`ownershipGate`，§4.5-1 第一条）：台账属于另一个会话。
+    //    先证明同一夹具本来是 ready，否则「这条通道一律拒绝」也能过。
+    const foreignOps = await channelMergeFixture('n32-owner')
+    const healthy = valueOf(await foreignOps.call({
+      op: 'guard.merge.preview', sessionId: foreignOps.sessionId, runId: foreignOps.runId, targetBranch: 'dev',
+    })) as unknown as MergePreview
+    assert.equal(healthy.canMerge, true, healthy.reason ?? 'the ownership fixture must be mergeable first')
+    const devBefore = await branchSha(foreignOps.cwd, 'dev')
+    await patchMeta(foreignOps.runRoot, meta => ({ ...meta, sessionId: 'another-session' }))
+    const foreignPreview = failureOf(await foreignOps.call({
+      op: 'guard.merge.preview', sessionId: foreignOps.sessionId, runId: foreignOps.runId, targetBranch: 'dev',
     }))
-    const b = await previewRunMerge(previewInputOf(unfinished))
-    assert.equal(b.canMerge, false, 'a run with an unfinished task must not merge')
-    assert.notEqual(b.reasonCode, 'ready')
-    assert.deepEqual(writeCalls(unfinished.recorder.calls), [])
+    assert.equal(foreignPreview.code, REDLINE_ERROR.badRequest, foreignPreview.message)
+    const foreignApply = failureOf(await foreignOps.call({
+      op: 'guard.merge.apply', sessionId: foreignOps.sessionId, runId: foreignOps.runId, targetBranch: 'dev',
+      mergeToken: healthy.mergeToken, confirm: 'merge',
+    }))
+    assert.equal(foreignApply.code, REDLINE_ERROR.badRequest, foreignApply.message)
+    assert.equal(await branchSha(foreignOps.cwd, 'dev'), devBefore, 'an unowned run must not move the target ref')
 
-    // ③ 没有 worktree
-    const noWorktree = await branchAFixture('n32c')
-    await patchState(noWorktree.runRoot, state => ({ ...state, worktree: { ...state.worktree, enabled: false } }))
-    const c = await previewRunMerge(previewInputOf(noWorktree))
-    assert.equal(c.canMerge, false, 'a run without an isolated worktree has no branch to merge')
-    assert.notEqual(c.reasonCode, 'ready')
-    assert.deepEqual(writeCalls(noWorktree.recorder.calls), [])
-
-    // ④ 有 worktree 但没有 branch
-    const noBranch = await branchAFixture('n32d')
-    await patchState(noBranch.runRoot, state => ({ ...state, worktree: { ...state.worktree, branch: '' } }))
-    const d = await previewRunMerge(previewInputOf(noBranch))
-    assert.equal(d.canMerge, false, 'a run with no recorded branch has nothing to merge')
-    assert.notEqual(d.reasonCode, 'ready')
-    assert.deepEqual(writeCalls(noBranch.recorder.calls), [])
+    // ⑥ 开轮次闸门（`anchorGate`，§4.5-1 第一条）：合并必须落在轮次边界上。
+    const busyOps = await channelMergeFixture('n32-turn', { turnOpen: true })
+    const busyDevBefore = await branchSha(busyOps.cwd, 'dev')
+    const busyPreview = failureOf(await busyOps.call({
+      op: 'guard.merge.preview', sessionId: busyOps.sessionId, runId: busyOps.runId, targetBranch: 'dev',
+    }))
+    assert.equal(busyPreview.code, REDLINE_ERROR.turnOpen, busyPreview.message)
+    const busyApply = failureOf(await busyOps.call({
+      op: 'guard.merge.apply', sessionId: busyOps.sessionId, runId: busyOps.runId, targetBranch: 'dev',
+      mergeToken: 'a-preview-token', confirm: 'merge',
+    }))
+    assert.equal(busyApply.code, REDLINE_ERROR.turnOpen, busyApply.message)
+    assert.equal(await branchSha(busyOps.cwd, 'dev'), busyDevBefore, 'an open turn must not move the target ref')
   })
 
   /**
    * 格 N3.3 — 可观测期望：四类非法目标（非法 ref、等于源分支、`guard/` 前缀、不是本仓存在的
    * 本地分支）全部拒绝；同时合法的 `dev` 在这一格里必须仍是 ready（否则「一律拒绝」也会绿）。
+   *
+   * 判据精确到 `invalid-target`：判定表把四类非法输入归到这一个 code，`!== 'ready'` 会让
+   * 「一律回 not-completed」通过。
    */
   it('N3.3 targetBranch 四类非法全部拒绝，git 写 0 次；合法 dev 同时为 ready', async () => {
     const fixture = await branchAFixture('n33')
@@ -751,8 +909,18 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
     for (const item of cases) {
       const preview = await previewRunMerge(previewInputOf(fixture, item.target))
       assert.equal(preview.canMerge, false, `${item.label} must be refused`)
-      assert.notEqual(preview.reasonCode, 'ready', `${item.label} must not be ready`)
+      assert.equal(preview.reasonCode, 'invalid-target', `${item.label}: ${preview.reason ?? ''}`)
+      // 跨入口一致（同一条台账、同一个目标）：apply 也必须回 invalid-target，且零写。
+      const applied = await applyRunMerge({ ...applyInputOf(fixture, preview, item.target), mergeToken: 'not-a-preview-token' })
+      assert.equal(applied.ok, false, `${item.label}: apply must refuse too`)
+      assert.equal(
+        (applied as Extract<MergeApplyResult, { ok: false }>).reasonCode,
+        'invalid-target',
+        `${item.label}: apply said ${(applied as Extract<MergeApplyResult, { ok: false }>).reasonCode}`,
+      )
     }
+    assert.deepEqual(writeCalls(fixture.recorder.calls), [], 'refusing an illegal target writes nothing')
+
     // 同一夹具上的合法目标仍要放行：拒绝不是靠「全都拒绝」得到的。
     const ready = await previewRunMerge(previewInputOf(fixture, 'dev'))
     assert.equal(ready.canMerge, true, ready.reason ?? 'a legal local dev branch must be mergeable')
@@ -763,7 +931,10 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
     assert.equal(await branchExists(mainOnly.repo, 'dev'), false, 'this fixture must not have a dev branch')
     const missing = await previewRunMerge(previewInputOf(mainOnly, 'dev'))
     assert.equal(missing.canMerge, false, 'a target branch that does not exist locally must be refused')
-    assert.notEqual(missing.reasonCode, 'ready')
+    assert.equal(missing.reasonCode, 'invalid-target', missing.reason ?? '')
+    const missingApply = await applyRunMerge({ ...applyInputOf(mainOnly, missing, 'dev'), mergeToken: 'not-a-preview-token' })
+    assert.equal(missingApply.ok, false)
+    assert.equal((missingApply as Extract<MergeApplyResult, { ok: false }>).reasonCode, 'invalid-target')
 
     assert.deepEqual(writeCalls(mainOnly.recorder.calls), [])
   })
@@ -931,18 +1102,38 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
    * 格 N3.9 — 可观测期望：分支 A 用**锁定的提交**合并；`merge` 失败 → `merge --abort` 且恢复
    * 后 `git status` 干净、无 `MERGE_HEAD`、不写 `run.merged`；恢复无法验证时消息必须含
    * `could not be restored clean`，不得声称已恢复。
+   *
+   * 失败必须是**真的**：让 runner 直接回 `{code:1}` 不会在磁盘上留下任何东西，于是
+   * 「abort 后干净」是一条空断言（本来就是干净的），也验证不了 abort 的 cwd。这里装一个
+   * 真实的 `pre-merge-commit` hook 让它退出 1：git 会真的留下 `MERGE_HEAD` 与已暂存的
+   * 改动，只有真的 `git -C <目标检出> merge --abort` 能把逐字节状态还回来。
    */
   it('N3.9 分支 A 用锁定提交合并；失败即 abort 并验证恢复，无法验证时不得声称已恢复', async () => {
-    // ① 可验证的恢复。
+    // ① 可验证的恢复：真实 hook 拒绝，磁盘上真的留下中间态。
     const fixture = await branchAFixture('n39')
-    const calls: string[][] = []
+    const mergeHeadPath = (await git(fixture.devWorktree, 'rev-parse', '--git-path', 'MERGE_HEAD')).trim()
+    const mergeHead = resolve(fixture.devWorktree, mergeHeadPath)
+    assert.equal(existsSync(mergeHead), false, 'the fixture must start without a merge in progress')
+    // hooks 在 common dir（linked worktree 的 `.git` 是一个文件）。
+    const hook = join(fixture.repo, '.git', 'hooks', 'pre-merge-commit')
+    writeFileSync(hook, '#!/bin/sh\necho "police: refusing merge commit" >&2\nexit 1\n')
+    chmodSync(hook, 0o755)
+    const before = await snapshot(fixture.devWorktree)
+
+    /** 引擎跑完 `merge` 之后、`merge --abort` 之前，磁盘上到底有什么。 */
+    let residue: { readonly mergeHead: boolean; readonly status: string } | undefined
     const runner: GitRunner = async (cwd, args) => {
       const argv = [...args]
-      calls.push(argv)
-      if (argv[0] === 'merge' && !argv.includes('--abort')) {
-        return { code: 1, stdout: '', stderr: 'simulated hook refusal' }
+      fixture.recorder.calls.push(argv)
+      fixture.recorder.entries.push({ cwd, argv })
+      const answer = await realAnswer(cwd, argv)
+      if (argv[0] === 'merge' && !argv.includes('--abort') && residue === undefined) {
+        residue = {
+          mergeHead: existsSync(mergeHead),
+          status: (await git(cwd, 'status', '--porcelain')).trim(),
+        }
       }
-      return await realAnswer(cwd, argv)
+      return answer
     }
     const fixturePreview = await previewRunMerge({ ...previewInputOf(fixture), gitRun: runner })
     assert.equal(fixturePreview.canMerge, true, fixturePreview.reason ?? '')
@@ -952,17 +1143,27 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
     assert.match(failed.message, /restored/i, failed.message)
     assert.doesNotMatch(failed.message, /could not be restored clean/)
 
+    // 前提（少一条这句就退化成空断言）：失败真的在磁盘上留下了 git 中间态。
+    assert.ok(residue !== undefined, 'the merge attempt must have been observed')
+    assert.equal(residue.mergeHead, true, 'a refused merge commit leaves MERGE_HEAD behind; without it the abort assertions are vacuous')
+    assert.notEqual(residue.status, '', 'a refused merge commit leaves staged changes behind; without them the abort assertions are vacuous')
+
     // 用的是锁定的提交，不是可变分支名。
-    const mergeArgv = calls.find(argv => argv[0] === 'merge' && !argv.includes('--abort'))
+    const mergeArgv = fixture.recorder.calls.find(argv => argv[0] === 'merge' && !argv.includes('--abort'))
     assert.ok(mergeArgv !== undefined, 'the merge command must have been attempted')
     assert.equal(mergeArgv?.at(-1), fixturePreview.sourceHeadSha, 'branch A must merge the locked commit id')
     assert.notEqual(mergeArgv?.at(-1), fixture.sourceBranch)
-    assert.ok(calls.some(argv => argv[0] === 'merge' && argv.includes('--abort')), 'a failed merge must abort')
 
-    // 恢复后的判据是事实，不是退出码：status 干净、无 MERGE_HEAD、HEAD 仍是目标提交。
+    // abort 必须在**目标检出**里执行：在别的目录 abort 只会报「没有可中止的合并」，
+    // 「恢复干净」就成了巧合（残留本来就不在那里）。
+    const abortEntry = fixture.recorder.entries.find(entry => entry.argv[0] === 'merge' && entry.argv.includes('--abort'))
+    assert.ok(abortEntry !== undefined, 'a failed merge must abort')
+    assert.equal(abortEntry?.cwd, fixture.devWorktree, 'merge --abort must run in the target checkout')
+
+    // 恢复后的判据是事实，不是退出码：逐字节回到失败前（status + 每个文件哈希）。
+    assert.deepEqual(await snapshot(fixture.devWorktree), before, 'the target checkout must be byte-identical again')
     assert.equal((await git(fixture.devWorktree, 'status', '--porcelain')).trim(), '', 'the target checkout must be clean again')
-    const mergeHeadPath = (await git(fixture.devWorktree, 'rev-parse', '--git-path', 'MERGE_HEAD')).trim()
-    assert.equal(existsSync(resolve(fixture.devWorktree, mergeHeadPath)), false, 'no MERGE_HEAD may survive the abort')
+    assert.equal(existsSync(mergeHead), false, 'no MERGE_HEAD may survive the abort')
     assert.equal(await headOf(fixture.devWorktree), fixturePreview.targetHeadSha, 'the checkout must be back at the target commit')
     const stateAfterFailure = await readStateFile(fixture.runRoot)
     assert.equal(stateAfterFailure.merged, undefined, 'a failed merge must not be audited')
@@ -1060,6 +1261,135 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
     assert.equal(all.filter(argv => argv[0] === 'worktree' && argv.includes('remove')).length, 0, 'worktree remove must never be called')
     assert.equal(all.filter(argv => argv[0] === 'worktree' && argv.includes('add')).length, 0, 'worktree add must never be called')
     assert.equal(all.filter(argv => argv[0] === 'worktree' && argv.includes('prune')).length, 0)
+  })
+
+  /**
+   * 格 N3.11+ — 同一条禁令，换一条**不经过注入 runner**的路径。
+   *
+   * 引擎侧的记录器看不到通道自己 `execFile` 出来的 git 进程，所以「通道没有任何禁用命令」
+   * 需要一个真正的前缀：`PATH` 上的 git 垫片。这条用例把「预览 → 失败（令牌过期）→
+   * 再预览 → 成功」全跑一遍，证明通道的每一条路径都没偷偷 push/checkout/branch。
+   */
+  it('N3.11+ 通道全路径（预览 + 失败 + 合并）经 PATH 垫片：禁用子命令恒 0 次', async () => {
+    const ops = await channelMergeFixture('n311plus')
+    await withGitRecorder(ops.root, async calls => {
+      const preview = valueOf(await ops.call({
+        op: 'guard.merge.preview', sessionId: ops.sessionId, runId: ops.runId, targetBranch: 'dev',
+      })) as unknown as MergePreview
+      assert.equal(preview.canMerge, true, preview.reason ?? '')
+      const targetBefore = await branchSha(ops.cwd, 'dev')
+
+      // 失败路径：预览之后源分支被推进，令牌作废 —— 通道必须拒，且不写。
+      const moved = await commitFile(ops.runCwd, 'late.txt', 'late\n', 'commit after the preview')
+      const refused = failureOf(await ops.call({
+        op: 'guard.merge.apply', sessionId: ops.sessionId, runId: ops.runId, targetBranch: 'dev',
+        mergeToken: preview.mergeToken, confirm: 'merge',
+      }))
+      assert.equal(refused.code, REDLINE_ERROR.conflict, refused.message)
+      assert.equal(await branchSha(ops.cwd, 'dev'), targetBefore, 'the refused attempt must not move the target')
+
+      // 成功路径：重新预览（现在看得到新提交）后真的合并。
+      const again = valueOf(await ops.call({
+        op: 'guard.merge.preview', sessionId: ops.sessionId, runId: ops.runId, targetBranch: 'dev',
+      })) as unknown as MergePreview
+      assert.equal(again.sourceHeadSha, moved, 'the new preview sees the moved source')
+      assert.equal(again.canMerge, true, again.reason ?? '')
+      const applied = valueOf(await ops.call({
+        op: 'guard.merge.apply', sessionId: ops.sessionId, runId: ops.runId, targetBranch: 'dev',
+        mergeToken: again.mergeToken, confirm: 'merge',
+      })) as unknown as Record<string, unknown>
+      const mergeSha = String(applied.mergeSha ?? '')
+      assert.notEqual(mergeSha, '', 'the successful path really merged')
+
+      // 记录器有效性：垫片真的看到了通道 spawn 的 git，且真的走到 merge。
+      const lines = await calls()
+      assert.ok(lines.length > 0, 'the shim must record the channel git processes')
+      const seen = lines.map(recordedSubcommandOf).filter((name): name is string => name !== undefined)
+      assert.ok(seen.includes('merge-tree'), `the zero-write pre-check must be recorded: ${JSON.stringify(seen.slice(0, 20))}`)
+      assert.ok(seen.includes('merge'), `the successful --no-ff merge must be recorded: ${JSON.stringify(seen.slice(0, 20))}`)
+      assert.ok(seen.includes('status'), 'the dirty scans must be recorded')
+
+      for (const forbidden of ['push', 'tag', 'reset', 'clean', 'checkout', 'branch']) {
+        assert.equal(seen.filter(name => name === forbidden).length, 0, `${forbidden} must never be called on the channel path`)
+      }
+      // `worktree remove/add/prune` 同样恒 0：垫片行只保留子命令，所以按行原文判断。
+      for (const line of lines) {
+        const args = line.slice(line.indexOf('\t') + 1).split(/\s+/).filter(token => token !== '')
+        const index = subcommandIndex(args)
+        if (index === undefined || args[index] !== 'worktree') continue
+        assert.equal(
+          ['remove', 'add', 'prune'].some(word => args.includes(word)),
+          false,
+          `worktree remove/add/prune must never be called on the channel path: ${line}`,
+        )
+      }
+    })
+  })
+
+  /**
+   * 格 N3.12+ — 跨入口一致 + 审计：通道层 `guard.merge.apply` 的**成功**正例。
+   *
+   * 需求 §4.5-3 的返回值是 `{ mergeSha, sourceBranch, targetBranch, targetWorktreePath }` 并
+   * 落盘 `state.merged` / `run.merged`。本文件的另外三次 apply 全都是失败预期，只测失败时
+   * 一个「通道层永远回错误」的实现会全绿。
+   */
+  it('N3.12+ 通道 guard.merge.apply 成功：mergeSha=目标新 HEAD、state/run 落盘、preview 与预览一致', async () => {
+    const ops = await channelMergeFixture('n312plus')
+    const targetBefore = await branchSha(ops.cwd, 'dev')
+    const preview = valueOf(await ops.call({
+      op: 'guard.merge.preview', sessionId: ops.sessionId, runId: ops.runId, targetBranch: 'dev',
+    })) as unknown as MergePreview
+    assert.equal(preview.canMerge, true, preview.reason ?? '')
+    assert.equal(preview.targetHeadSha, targetBefore)
+    assert.equal(preview.targetWorktreePath, ops.devWorktree, 'dev is checked out in the second worktree')
+
+    const applied = valueOf(await ops.call({
+      op: 'guard.merge.apply', sessionId: ops.sessionId, runId: ops.runId, targetBranch: 'dev',
+      mergeToken: preview.mergeToken, confirm: 'merge',
+    })) as unknown as Record<string, unknown> & { readonly preview?: MergePreview }
+
+    // ① 返回契约（§4.5-3）。
+    const mergeSha = String(applied.mergeSha ?? '')
+    assert.notEqual(mergeSha, '', 'a successful merge must answer with its merge commit')
+    assert.equal(applied.sourceBranch, preview.sourceBranch)
+    assert.equal(applied.targetBranch, 'dev')
+    assert.equal(applied.targetWorktreePath, ops.devWorktree)
+
+    // ② `mergeSha` 就是目标分支的新 HEAD，且是一个双亲的 `--no-ff` 合并提交。
+    const targetAfter = await branchSha(ops.cwd, 'dev')
+    assert.notEqual(targetAfter, targetBefore, 'the target ref must move forward')
+    assert.equal(targetAfter, mergeSha, 'the target branch must now point at mergeSha')
+    assert.equal(await headOf(ops.devWorktree), mergeSha, 'the checked-out target worktree is at mergeSha')
+    assert.deepEqual(
+      await parentsOf(ops.cwd, mergeSha),
+      [targetBefore, preview.sourceHeadSha],
+      'a real --no-ff merge of the reviewed pair',
+    )
+
+    // ③ 落盘审计：`state.merged` + `state.jsonl` 的 `run.merged`。
+    const state = await readStateFile(ops.runRoot)
+    const merged = state.merged as NonNullable<GuardState['merged']>
+    assert.ok(merged !== undefined, 'a successful channel merge must be audited on disk')
+    assert.deepEqual(
+      { from: merged.from, fromSha: merged.fromSha, to: merged.to, toSha: merged.toSha, mergeSha: merged.mergeSha },
+      {
+        from: preview.sourceBranch,
+        fromSha: preview.sourceHeadSha,
+        to: 'dev',
+        toSha: preview.targetHeadSha,
+        mergeSha,
+      },
+    )
+    const mergedEvents = (await readEventsIfAny(ops.runRoot)).filter(event => event.type === 'run.merged')
+    assert.equal(mergedEvents.length, 1, 'exactly one run.merged event')
+    assert.equal(mergedEvents[0]!.mergeSha, mergeSha)
+
+    // ④ 返回的 preview 就是人工审阅的那一份（同一对提交、同一个令牌）。
+    assert.ok(applied.preview !== undefined, 'apply must return the preview it acted on')
+    const echoed = applied.preview as MergePreview
+    for (const key of ['canMerge', 'reasonCode', 'sourceBranch', 'sourceHeadSha', 'targetBranch', 'targetHeadSha', 'mergeToken'] as const) {
+      assert.deepEqual(echoed[key], preview[key], `apply preview.${key} must match the reviewed preview`)
+    }
   })
 
   /**

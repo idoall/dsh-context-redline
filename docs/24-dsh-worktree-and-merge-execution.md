@@ -334,9 +334,12 @@ pnpm pack --dry-run
 |---|---|---|---|
 | N2.1 | 7 步原子顺序 | 正常 L2 + dsh | 调用序 `preset → create → finalize → attach → followup → goal`；`attach.cwd === created.path` |
 | N2.2 | `worktrees.create` 失败 → `setup-failed(step:'worktree')`，绝不发首条消息/激活 goal/挂督导 | create 抛任意 `WORKTREE_*` | `run.json.phase=setup-failed` + `failedStep=worktree`；`followup`=0、`goals.create`=0、`attach`=0 |
-| N2.3 | 重试不重复创建 | create 成功后再调一次 | `worktrees.create` 总数恒 1 |
+| N2.3 | 重试不重复创建，且**复用不得重跑第 5 步**（`§4.3` 第 4 步「直接复用」） | create 成功后再调一次 | `worktrees.create` 总数恒 1 |
+| N2.3+ | 复用已 finalize 的台账时，`state.jsonl` **不追写**第二条 `worktree.created` | 台账 `pending:false` + 检出在 | `worktree.created` 事件数恒 1 |
+| N2.3# | 复用检出时**不得重算** `baselineDirty`（否则 run 自己的改动被洗成「基线脏」，弱化 scope 审计） | 同上，且检出里有该 run 自己的未提交改动 | `tasks.json` 的 `baselineDirty` 与复用前逐字节相同 |
+| N2.3* | 会话日志复用（`worktrees.create` 成功但 finalize 没跑完）**必须补跑**第 5 步 | 日志有 `plugin:worktree/created`、台账仍 `worktreePending:true` | 补跑 1 次 finalize；`worktreePending:false`；事件恰 1 条 |
 | N2.4 | 复用已存在检出时必须把会话搬进去 | 台账 `pending:false` + 检出在、活会话在源仓 | `workingDirectory.set` 恰 1 次且参数=检出；`followup` 1 次 |
-| N2.5 | 复用判定必须是「仍在 + 仍是 git 检出 + 仍是本仓」 | 检出：①被删 ②指向空目录的软链 ③指向异仓的软链 | 三种都不复用（建新树），且绝不把会话搬进坏目录 |
+| N2.5 | 复用判定必须是「仍在 + 仍是 git 检出 + 仍是本仓」 | 检出：①被删 ②指向空目录的软链 ③指向异仓的软链 | 三种都不复用（建新树），且绝不把会话搬进坏目录。**分层前提**：本格针对 `control.start` 的**恢复/重试层**（还能建新树兜底）；`N2.7/N2.8` 针对 `anchor.start` 的**通道入口层**（无兜底，只能硬拒）——两个入口对同一磁盘状态的动作不同是设计，不是矛盾 |
 | N2.6 | 冷启按 `effectiveCwd` 恢复；目录缺失绝不回落源仓执行 | L2/L1/子会话 + 检出被删 | 挂载 0 次、`goals.create` 0 次；状态卡 `worktreeMissing:true` |
 | N2.7 | 已 finalize 但检出被删 → 硬拒且零副作用 | `anchor.start` + 该 runId | `badRequest`「directory is missing」；会话 0、建树 0、台账字节不变 |
 | N2.8 | 已 finalize 但检出被换成异仓 → 硬拒 | 同上 + 软链指向异仓 | `badRequest`「another repository」；同上零副作用 |
@@ -391,6 +394,8 @@ pnpm pack --dry-run
 | N6.1 | 未勾选 → 灰 | `worktree` 缺省 | `level:'gray'` |
 | N6.2 | `worktreeFrom` 不存在或非法 → 红 + 给出可选本地分支 | 非法 ref | `level:'red'`；`fix` 含本地分支清单 |
 | N6.3 | `guard/<runId>` 已存在且属于**别的**运行 → 红 | 孤儿同名分支 | `level:'red'`「已被别的运行占用」 |
+| N6.3a | dsh 模式仍 `worktreePending:true`（尚未建树）时同名分支存在 → 红（`worktrees.create` 必撞 `WORKTREE_ALREADY_EXISTS`） | pending run + 同名分支 | `level:'red'` |
+| N6.3b | 已绑定 `sessionId`（已挂载或已完工）的 run 撞同名分支 → 红 | 已挂载/完工 run + 同名分支 | `level:'red'` |
 | N6.4 | `guard/<runId>` 属于**本次待发车**的 run（plugin 已建分支 / 已 finalize 且检出在）→ 不因「已存在」报红 | 本 run 自己的分支 | 绿/黄（按服务） |
 | N6.5 | 已 finalize 但检出被删/异仓 → 红 | 两种破坏 | `red`，文案分别含「目录已缺失」「另一个仓库」（分支在不在都要报） |
 | N6.6 | 服务可用 → 绿；不可用 → 黄 | 两种宿主 | 绿/黄对应 |
@@ -407,6 +412,11 @@ pnpm pack --dry-run
 | R3 | `mergeSectionOf` 额外要求 `worktreeMode === 'dsh' \| 'plugin'`，`§4.6-2` 没有这个条件；于是「有 `worktreeBranch`、无 `worktreeMode`」的老台账永远拿不到合并入口 | 实现不符需求 | 去掉硬闸门，`worktreeMode` 缺失按 `§4.2` 解释为 `plugin` |
 | R4 | 需求表述歧义：N5.1「L1/L2 共用」与 `§4.6-1` 标题「迁移弹窗 L2」冲突 | 判定表不够精确 | 已把 N5.1 改写为「共用控件 + 迁移弹窗仅 L2」（见上文） |
 | R5 | 需求表述歧义：N5.5 是否隐含 `worktreeMode` | 判定表不够精确 | 已把 N5.5 改写为显式禁止该隐含条件（见上文） |
+
+| R6 | `finalizeDshWorktreeRun` 按 `runId` 在共享 `plugin-data` 里定位台账时未传 `workspace`（`ownedBy` 恒真），会找到**另一个仓库**的同名台账并改写它的 `workspace`/`sourceWorkspace`、给它追写 `worktree.created` | 实现不符需求（`docs/23` §2.2-3「跨仓 run 一律硬拒」；写坏别人的台账不可逆） | finalize 与 `markSetupFailed` 都加 `gitCommonDir` 归属门：不归属即不写 |
+| R7 | `reusableDshWorktree` 用「同一个目录」判定台账归属；源会话目录是仓库子目录或另一棵 worktree 时判不出，退回会话日志分支 → 重复 finalize，R1/R2 复发 | 实现不符需求（`§1.2 R4` 明确要支持子目录/多 worktree） | 归属升级为 `gitCommonDir` 同仓比较；新增 R3/R4/R5/R6 四条回归 |
+| R8 | `docs/23` §4.5-3 写 `guard.merge.apply` 返回「更新后的 `SupervisorStatusSummary` + 四个字段」；实现返回 `{ mergeSha, sourceBranch, targetBranch, targetWorktreePath?, preview }`，摘要靠客户端 `onRefresh()` 重读 | 实现与合同文本有偏差，但语义等价（客户端确实刷新了） | 记录为已知偏差，不改合同文本 |
+| R9 | `docs/23` M3-2 字面规定「`worktrees` 服务不可用 → `yellow`」；实现对「L1 + 无服务」给红并禁用复选框（L1 无台账、不能回落 `.guard/worktrees`，黄灯会承诺做不到的事） | 已裁决：偏差成立 | 记录为已知偏差，由 N6.6（L2 仍黄）与 N5.4 双向约束 |
 
 > 方法学结论（写进本节是为了下次照做）：这三份测试的价值不只在「抓到 4 个缺陷」，更在于**证明 42 格确实成立**——此前那 42 格只能靠人反复读代码来相信。按实现写测试做不到这一点：实现漏掉的格子，测试也会一起漏掉。
 

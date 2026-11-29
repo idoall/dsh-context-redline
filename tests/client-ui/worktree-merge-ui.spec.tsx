@@ -846,6 +846,43 @@ describe('W11 · 完工合并确认区', () => {
     assert.equal(text(plain), DICT_EN['merge.copyOnly'])
     await single.unmount()
   })
+
+  // R5 P1-7 · 合并区的准入只有 `docs/23` §4.6-2 第 2 条列出的那几个，但两个「空壳」
+  // 能透传上来：
+  //   ① `worktreeBranch` 是**空串**（`redlineChannel` 不对这个字段做 `nonEmptyString`，
+  //      老宿主/半写坏的回答可以给 `''`），旧判据只挡 `undefined`；
+  //   ② L1 的伪 run 只能靠 `guardTier` 认（`l1SummaryOf` 给的是 `l1:` 前缀 runId），
+  //      缺 `guardTier` 的 L1 回答会漏进来。
+  // 正例同时钉住「缺 `worktreeMode` ≠ 不能合并」（§4.2：历史行为解释为 `plugin`）。
+  test('⑯b 空串分支与 l1: 前缀都不给合并区，缺 worktreeMode 的普通 L2 仍渲染', async () => {
+    const stubs = mergeHarness()
+
+    const blank = await mountMergeArea(summaryOf({ worktreeBranch: '' }), stubs)
+    assert.equal(byTestId(blank.container, 'merge-section'), null, 'an empty branch is not a branch')
+    assert.equal(queryAll(blank.container, 'button').length, 0, 'and it gets no merge button either')
+    await blank.unmount()
+
+    const absent = await mountMergeArea(summaryOf({ worktreeBranch: undefined }), stubs)
+    assert.equal(byTestId(absent.container, 'merge-section'), null, 'a missing branch is still no branch')
+    await absent.unmount()
+
+    // 双保险：宿主用 `l1:` 前缀标 L1 伪 run（`src/host/redline-channel.ts`），客户端
+    // 不再只靠 `guardTier` —— 一个漏掉档位的 L1 摘要也必须被挡住。
+    const l1Shaped = await mountMergeArea(summaryOf({
+      runId: 'l1:abcd1234', guardTier: undefined, worktreeMode: undefined,
+    }), stubs)
+    assert.equal(byTestId(l1Shaped.container, 'merge-section'), null, 'an l1: runId never gets the merge area')
+    assert.equal(queryAll(l1Shaped.container, 'button').length, 0)
+    await l1Shaped.unmount()
+
+    // 正例：老台账没有 `worktreeMode`，但分支非空、档位是 `supervised` —— 必须渲染
+    // （否则这条负例只是「组件永远不画」的空转）。
+    const legacy = await mountMergeArea(summaryOf({ worktreeMode: undefined }), mergeHarness())
+    assert.ok(byTestId(legacy.container, 'merge-section') !== null, 'a missing worktreeMode means plugin, not "no merge"')
+    await legacy.unmount()
+
+    assert.equal(stubs.previews.length, 0, 'none of the refused summaries may even preview')
+  })
 })
 
 // M6-4 · P1-2 的回归：`asked = sessionId` 只是把渲染时常量改了个名，`.then()` 里

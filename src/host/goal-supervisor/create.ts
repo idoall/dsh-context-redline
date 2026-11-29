@@ -39,7 +39,7 @@ import {
   WORKSPACE_IGNORED_EXCLUDE,
 } from './run-location'
 import type { StorageMode } from './run-location'
-import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, hasGit, headCommit, normalizeScopePath } from './git'
+import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, gitCommonDir, hasGit, headCommit, normalizeScopePath } from './git'
 import { isBroadScopePath, isSafeScopePath } from './scope'
 import { shellishProbeArg } from './probes'
 import { notesSnapshot } from './evidence'
@@ -736,6 +736,50 @@ export interface FinalizeDshWorktreeInput {
 }
 
 /**
+ * The path a ledger records as its owner: the repository root once `finalize` has
+ * run (`sourceWorkspace`), and the SOURCE directory before it (`workspace`).
+ *
+ * `''` means "this record claims no owner" — every ledger that is not
+ * `plugin-data` is written that way (`prepareGuardRun` only records `workspace`
+ * in the plugin-owned layout, because only that layout is shared by every
+ * project), and a `run.json` from a build before that field existed looks the
+ * same. Callers must not read `''` as "mine"; they must read it as "unproved",
+ * and decide with the layout instead.
+ */
+function ledgerOwnerOf(meta: RunMeta): string {
+  const source = meta.sourceWorkspace
+  if (typeof source === 'string' && source !== '') return source
+  const workspace = meta.workspace
+  return typeof workspace === 'string' && workspace !== '' ? workspace : ''
+}
+
+/**
+ * True only when `owner` and `checkout` are provably one git REPOSITORY.
+ *
+ * Plugin data is ONE directory shared by every project, so a same-named run of
+ * another checkout is not this run, and the only honest question is "is this the
+ * same repository" — never "the same directory" (`docs/23` §1.2 R4): a live
+ * session may sit in a subdirectory of the project or in another linked
+ * checkout, and `finalize` has already rewritten both path fields to the host's
+ * spellings.
+ *
+ * `git rev-parse --git-common-dir` is the same positive proof `ownedByRepoOf`
+ * and `checkoutUsability` use: the main checkout and every linked worktree of
+ * one repository share ONE common directory, and two unrelated repositories
+ * never do. Either side answering `null` (not a git checkout, git missing, a
+ * directory that has since been deleted) is "not proved" — an ownership claim
+ * needs proof, never a guess.
+ */
+async function sameRepositoryOf(owner: string, checkout: string): Promise<boolean> {
+  if (owner === '' || checkout === '') return false
+  const own = await gitCommonDir(owner)
+  if (own === null) return false
+  const other = await gitCommonDir(checkout)
+  if (other === null) return false
+  return own === other
+}
+
+/**
  * Point a prepared `'dsh'` run at the checkout the host really created.
  *
  * This is the ONLY place the four host fields are trusted, and the only place a
@@ -760,6 +804,33 @@ export async function finalizeDshWorktreeRun(input: FinalizeDshWorktreeInput): P
   // result; a plugin-mode ledger pointed at some other checkout would silently
   // move the run (and its scope audit) somewhere it never agreed to work.
   if (state.worktree.mode !== 'dsh') throw new Error('supervisor run was not prepared for a dsh worktree')
+
+  // ── Ownership BEFORE any write ───────────────────────────────────────────
+  // `locateRunRoot` is called above WITHOUT a `workspace`, and that is not an
+  // oversight: this run's own `workspace` may still name the SOURCE directory
+  // (the crash window between `worktrees.create` and this call), or the checkout
+  // whose subtree the session sat in. Neither spelling equals
+  // `created.repositoryRoot`, so a directory comparison would refuse the very
+  // write-back this function exists for.
+  //
+  // The price of that freedom is that a same-named ledger of ANOTHER project in
+  // the shared plugin-data directory is found too. Writing it here was a real
+  // cross-repository corruption: the other run's `workspace`/`sourceWorkspace`
+  // were moved onto THIS checkout and its append-only `state.jsonl` gained a
+  // `worktree.created` it never created. So ownership is proved from the ledger
+  // itself, before the first byte is written.
+  //
+  // A ledger that records no owner can only be trusted when it is NOT in plugin
+  // data: the two in-workspace layouts are rooted at the repository the caller
+  // named, so the file's own location is the proof (and historical ledgers there
+  // never recorded one).
+  const owner = ledgerOwnerOf(meta)
+  const owned = owner === ''
+    ? located.mode !== 'plugin-data'
+    : await sameRepositoryOf(owner, input.created.repositoryRoot)
+  if (!owned) {
+    throw new Error(`the ledger ${input.runId} belongs to another repository; refusing to finalize it`)
+  }
 
   const at = input.now ?? Date.now()
   const from = state.worktree.from
@@ -896,6 +967,17 @@ export async function markFirstMessageDelivered(cwd: string, runId: string, home
  * completed write, and a caller that equated "did not throw" with "recorded"
  * reported a diagnosis that was never written. A caller that only needs the side
  * effect can ignore the value; a caller that REPORTS what happened cannot.
+ *
+ * `false` also answers the OTHER way this write must not land: the located
+ * ledger belongs to another repository (see {@link sameRepositoryOf}). That is
+ * the same defect class `finalizeDshWorktreeRun` refuses before writing — a
+ * same-named run in the shared plugin-data directory — and closing only the
+ * finalize path would leave this write as the way in: `runStoreFor` asks
+ * `locateRunRoot` with `workspace: cwd`, which is a DIRECTORY comparison, and it
+ * answers "yes" for a ledger that records no workspace at all (the two
+ * in-workspace layouts never do, and neither does a `run.json` from a build
+ * before that field existed). Somebody else's run would then be relabelled
+ * `setup-failed` with an appended `setup.failed` event.
  */
 export async function markSetupFailed(
   cwd: string,
@@ -904,7 +986,22 @@ export async function markSetupFailed(
   message: string,
   home?: string | null,
 ): Promise<boolean> {
-  const store = await runStoreFor(cwd, runId, home)
+  // The layout matters here, so this locates directly instead of `runStoreFor`:
+  // an ownerless ledger is trustworthy only when it is NOT the shared layout.
+  const located = await locateRunRoot({ cwd, runId, home, workspace: cwd })
+  const store = new GuardStore(located?.root ?? join(cwd, 'docs', 'guard', runId))
+  const meta = await store.readMeta()
+  if (meta === null) return false
+  const owner = ledgerOwnerOf(meta)
+  if (located?.mode === 'plugin-data'
+    && (owner === '' || !await sameRepositoryOf(owner, cwd))) {
+    return false
+  }
+  // Outside plugin data the ledger's own path is the ownership proof (it lives
+  // under the directory this caller named), and a located plugin-data ledger that
+  // records an owner proved it above. Everything else keeps the historical path
+  // below, which cannot resurrect a missing record: `updateMeta` answers `null`
+  // when `run.json` is gone.
   const updated = await store.updateMeta(meta => ({
     ...meta,
     phase: 'setup-failed',

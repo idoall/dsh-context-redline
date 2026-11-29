@@ -552,7 +552,11 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
   const suggestedActionId = boundedString(bag.suggestedActionId)
   const trajectory = supervisorTrajectoryOf(bag.trajectory)
   // W10 · 工作树与合并五件：逐字段重新证明，缺省就是"老宿主没有这个能力"，
-  // 界面据此不画选项/不画合并区，而不是拿一个猜出来的值渲染。
+  // 界面据此不画选项，而不是拿一个猜出来的值渲染。
+  //
+  // 唯一例外是 `worktreeMode`：缺 `worktreeMode` 按 `docs/23` §4.2 解释为
+  // `plugin`，**不阻止渲染**；这条 run 能不能合并由 `guard.merge.*` 的能力
+  // （`mergeTargets` / `merged` 是否可用）决定，而不是由"少一个可选字段"决定。
   const worktreeMode: SupervisorSummary['worktreeMode'] = bag.worktreeMode === 'dsh'
     ? 'dsh'
     : bag.worktreeMode === 'plugin' ? 'plugin' : undefined

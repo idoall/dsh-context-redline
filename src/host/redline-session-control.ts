@@ -5,7 +5,7 @@ import { realpath } from 'node:fs/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { attachSupervisor, armSupervisorGoal } from './goal-supervisor/attach'
 import { finalizeDshWorktreeRun, markSetupFailed } from './goal-supervisor/create'
-import { checkoutUsability } from './goal-supervisor/git'
+import { checkoutUsability, gitCommonDir } from './goal-supervisor/git'
 import { harnessHomeOf, locateRunRoot } from './goal-supervisor/run-location'
 import { GuardStore } from './goal-supervisor/store'
 import type { RunMeta } from './goal-supervisor/schema'
@@ -325,6 +325,39 @@ async function sameDirectory(recorded: string | undefined, expected: string): Pr
   }
 }
 
+/**
+ * True when both directories are checkouts of the SAME repository.
+ *
+ * "Same directory" is the wrong question for ledger ownership (`docs/23` §1.2
+ * R4). A live session may sit in a SUBDIRECTORY of the project or in another
+ * linked checkout of it, and `finalizeDshWorktreeRun` rewrites the ledger's two
+ * path fields to the host's answers — `workspace` becomes the checkout and
+ * `sourceWorkspace` the repository root. Neither is ever the source directory
+ * again, so a literal comparison silently answered "not mine" for a run whose
+ * own checkout was right there: the retry then fell through to the session-log
+ * branch, Step 5 ran a second time and re-appended `worktree.created` while
+ * laundering the run's own edits into `baselineDirty` (the exact R1/R2 relapse
+ * this replaced).
+ *
+ * `git rev-parse --git-common-dir` is the cheapest POSITIVE proof of "one
+ * repository": the main checkout and every linked worktree of a repository share
+ * ONE common git directory, and two unrelated repositories never do. A
+ * subdirectory answers with its repository's common directory, which is the
+ * whole point.
+ *
+ * Fail-closed on purpose: either side being unresolvable (`null` — not a git
+ * checkout, git missing, an unreadable directory) answers `false`. Ownership is
+ * a claim, and a claim needs proof, never a guess.
+ */
+async function ownedByRepoOf(left: string, right: string): Promise<boolean> {
+  if (left === '' || right === '') return false
+  const own = await gitCommonDir(left)
+  if (own === null) return false
+  const other = await gitCommonDir(right)
+  if (other === null) return false
+  return own === other
+}
+
 /** The one wording a host without the directory service gets, on every path. */
 const NO_WORKING_DIRECTORY_SERVICE = 'the host exposes no working-directory service'
 
@@ -389,10 +422,24 @@ async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<Reusab
       const repositoryRoot = state?.worktree.repositoryRoot
       // Ownership is part of the answer: plugin data is shared by every project,
       // so a same-named run of ANOTHER checkout is not this run.
-      const owned = meta !== null && state !== null
+      //
+      // And it is "the same REPOSITORY", not "the same directory": the source
+      // session may sit in a subdirectory of the project or in another linked
+      // checkout of it (`docs/23` §1.2 R4), while `finalize` has already rewritten
+      // both path fields to the host's spellings. `sourceWorkspace` is probed
+      // first because that IS the repository root once finalize ran; before it
+      // ran, both fields hold the source directory, so either spelling answers
+      // the same repository.
+      //
+      // Loosening it to "any repository" would be a different defect: a
+      // same-named run of another project would then be adopted as this run's
+      // own checkout (see test `W04-R5`).
+      const runIdOk = meta !== null && state !== null
         && meta.runId === input.runId && state.runId === input.runId
-        && (await sameDirectory(meta.workspace, input.sourceCwd)
-          || await sameDirectory(meta.sourceWorkspace, input.sourceCwd))
+      const ownedRoot = (typeof meta?.sourceWorkspace === 'string' && meta.sourceWorkspace !== ''
+        ? meta.sourceWorkspace
+        : meta?.workspace) ?? ''
+      const owned = runIdOk && await ownedByRepoOf(ownedRoot, input.sourceCwd)
       const named = input.name === undefined || input.name === ''
         || (typeof branch === 'string' && branch === input.name)
       if (owned && named && state.worktree.pending === false
@@ -415,9 +462,22 @@ async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<Reusab
         // leaves `pending: false` next to `worktreePending: true`; treating that
         // as complete would strand the run in "preparing" forever, so the
         // repair path (run Step 5 again) is the honest answer there.
+        //
+        // Those two flags are not enough on their own either: a hand-edited
+        // `run.json` can say `worktreePending: false` while `workspace` still
+        // names the SOURCE project, because finalize is the only writer that moves
+        // both. Requiring `setup.worktree === true` AND `workspace === the recorded
+        // checkout` closes that gap without weakening anything — the honest path
+        // through `finalizeDshWorktreeRun` has always written exactly that pair.
         return {
           created: { path, branch, baseCommit, repositoryRoot },
-          alreadyFinalized: state.worktree.mode === 'dsh' && meta.worktreePending === false,
+          // `setup` is required by the TYPE, but `readMeta` only parses JSON: a
+          // hand-edited or half-written `run.json` can omit it, so the proof is
+          // re-read as a value instead of trusted through the type.
+          alreadyFinalized: state.worktree.mode === 'dsh'
+            && meta.worktreePending === false
+            && (meta.setup as RunMeta['setup'] | undefined)?.worktree === true
+            && await sameDirectory(meta.workspace, path),
         }
       }
     }

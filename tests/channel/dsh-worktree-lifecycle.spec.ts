@@ -21,8 +21,9 @@
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -82,6 +83,38 @@ async function headSha(cwd: string): Promise<string> {
   return (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
 }
 
+/**
+ * The directory a live session's header really names (`docs/23` §1.2 R4).
+ *
+ * `'root'` is the repository top, which is what every earlier fixture used. A real
+ * session is not obliged to sit there: the operator may have opened a SUBDIRECTORY
+ * of the project, or another `git worktree` checkout of the SAME repository. Both
+ * spellings are supported scenarios, and both used to break the ledger ownership
+ * proof (it compared the run's checkout against the source directory literally).
+ */
+async function sourceCwdOf(
+  repoRoot: string,
+  kind: 'root' | 'subdir' | 'linked',
+): Promise<string> {
+  if (kind === 'root') return repoRoot
+  if (kind === 'subdir') {
+    // A directory that really exists inside the repository, with a tracked file:
+    // `git status` and `git rev-parse` must answer from here, not only from the top.
+    const nested = join(repoRoot, 'packages', 'inner', 'src')
+    await mkdir(nested, { recursive: true })
+    await writeFile(join(nested, 'index.ts'), 'export const inSubdir = 1\n')
+    await run('git', ['add', '.'], { cwd: repoRoot })
+    await run('git', ['commit', '-qm', 'subdir'], { cwd: repoRoot })
+    return nested
+  }
+  // A real linked checkout of the same repository: same `--git-common-dir`, a
+  // different working directory and a different `--show-toplevel`.
+  const base = await tempRoot('w04-linked-')
+  const checkout = join(base, 'checkout')
+  await run('git', ['worktree', 'add', '-q', '--detach', checkout, 'HEAD'], { cwd: repoRoot })
+  return checkout
+}
+
 async function readJson<T>(path: string): Promise<T> {
   return JSON.parse(await readFile(path, 'utf8')) as T
 }
@@ -99,6 +132,16 @@ async function createdEventCount(root: string): Promise<number> {
     .filter(line => line.trim() !== '')
     .filter((line) => (JSON.parse(line) as { type?: string }).type === 'worktree.created')
     .length
+}
+
+/**
+ * SHA-256 of one file, byte for byte.
+ *
+ * The R6 defect is a WRITE to somebody else's ledger, so "unchanged" has to be
+ * stronger than "it still parses": a reformatted `run.json` is a rewrite too.
+ */
+async function sha256Of(path: string): Promise<string> {
+  return createHash('sha256').update(await readFile(path)).digest('hex')
 }
 
 const CARD = {
@@ -180,10 +223,38 @@ interface RigKnobs {
    * "recorded" from "there was no ledger left to record into".
    */
   readonly dropLedgerOnMark?: boolean
+  /**
+   * Which directory the source session really sits in (`docs/23` §1.2 R4).
+   *
+   * `'root'` (the default) is the repository top. `'subdir'` is a real
+   * SUBDIRECTORY of it, `'linked'` another `git worktree` checkout of the SAME
+   * repository. The last two are spellings a live session really has, and the
+   * ones the ledger ownership proof has to survive.
+   */
+  readonly sourceKind?: 'root' | 'subdir' | 'linked'
+  /** Reuse an existing repository instead of a fresh one. */
+  readonly repoRoot?: string
+  /**
+   * Reuse an existing harness home.
+   *
+   * Plugin data is shared by every project, so a home may already hold a run of
+   * ANOTHER repository under the same id — which is exactly what the ownership
+   * proof must refuse.
+   */
+  readonly home?: string
+  /**
+   * An already-prepared, already-finalized ledger: skip `prepareGuardRun`.
+   *
+   * Building one is `prepareGuardRun` + `finalizeDshWorktreeRun`, both real; the
+   * rig only stops writing a SECOND ledger for a run id that already has one.
+   */
+  readonly ledger?: { readonly runId: string; readonly root: string; readonly branch: string }
 }
 
 interface Rig {
   readonly sourceCwd: string
+  /** The repository top: what a DSH host reports as `created.repositoryRoot`. */
+  readonly repoRoot: string
   readonly home: string
   readonly runWorktree: string
   readonly ledger: { readonly runId: string; readonly root: string; readonly branch: string }
@@ -214,16 +285,19 @@ interface Rig {
 }
 
 async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
-  const sourceCwd = await gitRepo()
-  const home = await tempRoot('w04-home-')
+  const repoRoot = knobs.repoRoot ?? await gitRepo()
+  const sourceCwd = await sourceCwdOf(repoRoot, knobs.sourceKind ?? 'root')
+  const home = knobs.home ?? await tempRoot('w04-home-')
   const pool = await tempRoot('w04-pool-')
   const runWorktree = await tempRoot('w04-run-')
-  const prepared = await prepareGuardRun(sourceCwd, {
-    ...CARD,
-    worktree: true,
-    worktreeMode: 'dsh',
-    dshHome: home,
-  })
+  const prepared: { runId: string; root: string; worktreeBranch?: string } = knobs.ledger === undefined
+    ? await prepareGuardRun(sourceCwd, {
+      ...CARD,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+    })
+    : { runId: knobs.ledger.runId, root: knobs.ledger.root, worktreeBranch: knobs.ledger.branch }
   const branch = prepared.worktreeBranch ?? `guard/${prepared.runId}`
   const carrierId = 'carrier-w04'
 
@@ -278,7 +352,10 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       if (knobs.createError !== undefined) {
         throw Object.assign(new Error('worktree already exists'), { code: knobs.createError })
       }
-      const created = await createHostWorktree(sourceCwd, pool, request?.name ?? 'dsh-generated-1', request?.from)
+      // The host creates its checkout from the REPOSITORY, the way it reports
+      // `created.repositoryRoot`: the source session may sit in a subdirectory or
+      // in another linked checkout of the same repository.
+      const created = await createHostWorktree(repoRoot, pool, request?.name ?? 'dsh-generated-1', request?.from)
       createdPath = created.path
       records.push(created)
       return created
@@ -432,6 +509,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
 
   return {
     sourceCwd,
+    repoRoot,
     home,
     runWorktree,
     ledger: { runId: prepared.runId, root: prepared.root, branch },
@@ -674,6 +752,357 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     assert.equal(await createdEventCount(rig.ledger.root), 1, 'the crash window costs exactly one worktree.created')
     assert.equal((await rig.meta())?.worktreePending, false, 'run.json is settled by the recovery')
     assert.equal((await rig.state())?.worktree.pending, false, 'tasks.json is settled by the recovery')
+  })
+
+  /**
+   * The shared body of R3/R4: a real retry from a source directory whose only
+   * thing in common with the ledger's checkout is the REPOSITORY.
+   *
+   * `finalizeDshWorktreeRun` rewrites `run.json.workspace` to the checkout and
+   * `run.json.sourceWorkspace` to the repository root, so the old "same
+   * directory" ownership proof can never hold again for a source session that
+   * sits in a subdirectory or in another linked checkout — neither of the two
+   * recorded spellings equals the source directory. The retry then fell through
+   * to the session-log branch (which always answers `alreadyFinalized: false`)
+   * and Step 5 ran a second time: a second `worktree.created` (R1) and the run's
+   * own edits laundered into `baselineDirty` (R2), verbatim.
+   */
+  async function assertLedgerReuseAcross(kind: 'subdir' | 'linked', requestId: string): Promise<void> {
+    const rig = await makeRig({ sourceKind: kind })
+    assert.notEqual(rig.sourceCwd, rig.repoRoot, 'the fixture must really live away from the repository top')
+
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(rig.finalizeCalls.length, 1, 'a brand-new checkout is finalized exactly once')
+    assert.equal(await createdEventCount(rig.ledger.root), 1)
+    // The ledger now names the checkout, and the source REPOSITORY — never the
+    // source directory this session was started from.
+    const finalized = await rig.meta()
+    assert.equal(finalized?.workspace, rig.createdPath)
+    assert.equal(finalized?.sourceWorkspace, rig.repoRoot)
+
+    // The run's own edit inside the checkout: recomputing the baseline would
+    // absorb it as "dirty before we started" (R2).
+    await writeFile(join(rig.createdPath, 'README.md'), 'the run changed this file\n')
+    const tasksPath = join(rig.ledger.root, 'tasks.json')
+    const before = await readFile(tasksPath, 'utf8')
+
+    const second = await rig.start(dshRequest(rig, { promptRequestId: requestId }))
+    if (!second.ok) assert.fail(`retry failed: ${second.cause}`)
+
+    assert.equal(rig.createCount, 1, 'the checkout this run already owns is reused, never re-created')
+    assert.equal(rig.finalizeCalls.length, 1, 'the ledger still owns this checkout: Step 5 stays skipped')
+    assert.equal(await createdEventCount(rig.ledger.root), 1, 'exactly one worktree.created survives the reuse')
+    assert.equal(
+      await readFile(tasksPath, 'utf8'),
+      before,
+      'Step 5 is skipped, so the run ledger is not rewritten at all',
+    )
+  }
+
+  // R4（`docs/23` §1.2）· 源会话目录是**仓库子目录**：这是现场最常见的形状（人在
+  // 子项目里开会话），而归属判据当时要求「与台账记录的某个路径是同一个目录」。
+  test('W04-R3 源目录是仓库子目录时，复用仍按台账判定（不重复 finalize）', async () => {
+    await assertLedgerReuseAcross('subdir', 'prompt-w04-subdir-reuse')
+  })
+
+  // R4 · 源会话目录是**同仓另一棵 worktree** 的检出：共享 `--git-common-dir`，
+  // 但 top-level 不同。只比目录同样会漏，按仓库比才对。
+  test('W04-R4 源目录是另一个 worktree 时，同样按台账判定', async () => {
+    await assertLedgerReuseAcross('linked', 'prompt-w04-linked-reuse')
+  })
+
+  // 反例：判据从「同一个目录」放宽到「同一个仓库」，**不能**因此放宽成「任意
+  // 仓库」。插件数据是所有项目共用的一份目录，所以一个同名的 run 完全可能属于
+  // 另一个仓库；把它当成自己的，就会把本仓会话搬进别人的活动里、并跳过它欠着的
+  // 第 5 步。
+  //
+  // 夹具形状是刻意的：异仓台账记录的那棵检出**属于本仓**（真实 `git worktree`
+  // 检出）。否则 `checkoutUsability` 会先把它判成 `'foreign'`，用例就算没有归属
+  // 判据也能通过 —— 那样的负例只测到另一个更弱的门（`guard-merge-channel` ⑤ 的
+  // 同一条教训：判据必须在唯一能拦住它的地方被测）。
+  test('W04-R5 异仓同名 run 绝不被当成自己的', async () => {
+    const home = await tempRoot('w04-home-')
+    const runId = 'run-w04-r5-foreign'
+    const foreignRepo = await gitRepo()
+    const foreignLedger = await prepareGuardRun(foreignRepo, {
+      ...CARD,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId,
+    })
+
+    const localRepo = await gitRepo()
+    const hijackable = join(await tempRoot('w04-r5-pool-'), 'checkout')
+    await run('git', ['worktree', 'add', '-q', '--detach', hijackable, 'HEAD'], { cwd: localRepo })
+    // The foreign run finalizes "its" checkout — a directory `git` attributes to
+    // THIS repository, which is the only shape where the ownership proof is the
+    // last line of defence.
+    await finalizeDshWorktreeRun({
+      home,
+      runId,
+      created: {
+        path: hijackable,
+        branch: `guard/${runId}`,
+        baseCommit: await headSha(localRepo),
+        repositoryRoot: foreignRepo,
+      },
+    })
+    const foreignMeta = await readJson<RunMeta>(join(foreignLedger.root, 'run.json'))
+    assert.equal(foreignMeta.sourceWorkspace, foreignRepo, 'the ledger in the shared home belongs to ANOTHER repository')
+    assert.equal(foreignMeta.worktreePending, false, 'and it really is finalized, so only ownership can refuse it')
+
+    const rig = await makeRig({
+      repoRoot: localRepo,
+      home,
+      ledger: { runId, root: foreignLedger.root, branch: `guard/${runId}` },
+    })
+    const result = await rig.start(dshRequest(rig))
+
+    assert.equal(rig.createCount, 1, 'a same-named run of another repository is not this run: a checkout is created')
+    assert.equal(rig.worktreeRequests.length, 1)
+    assert.equal(rig.worktreeRequests[0].name, `guard/${runId}`)
+    assert.equal(rig.workingDirectorySets.length, 0, 'zero moves: a freshly created checkout is entered by the host')
+    assert.notEqual(rig.createdPath, hijackable, "the foreign ledger's checkout is never adopted")
+
+    // Step 5 then has nothing of ITS OWN to finalize: the only ledger in the shared
+    // home belongs to another repository. It must refuse rather than adopt it —
+    // so the run reports a structured failure (R6 pins the byte-level half).
+    //
+    // This assertion used to be `result.ok === true`, and that expectation was
+    // reachable ONLY by rewriting the foreign ledger: `finalizeDshWorktreeRun`
+    // located it through `locateRunRoot({ cwd: created.repositoryRoot, runId, home })`
+    // (no `workspace`, so `ownedBy` answered true), moved its two path fields onto
+    // this checkout and appended a `worktree.created` to its append-only stream.
+    // Removing that write is what makes this start fail, and failing is the honest
+    // outcome: nothing of this repository's run was ever written.
+    assert.equal(result.ok, false, 'there is no ledger of THIS repository to finalize')
+    if (result.ok) assert.fail('a foreign-ledger-only home must not report a successful start')
+    assert.match(result.cause, /^worktree-finalize-failed:/)
+    assert.match(result.cause, /another repository/)
+    assert.equal(rig.calls.filter(call => call === 'followup').length, 0, 'no first message')
+    assert.equal(rig.goalCount, 0, 'and no goal')
+  })
+
+  /**
+   * W04-R6 · 第 5 步的归属门：**另一个仓库的同名台账，一个字节都不许被改写**。
+   *
+   * R5 只钉住了「复用」那一半：`reusableDshWorktree` 认出了异仓台账，于是走「新建
+   * 检出不复用」。但 Step 5 的 `finalizeDshWorktreeRun({ home, runId, created })`
+   * 内部用 `locateRunRoot({ cwd: created.repositoryRoot, runId, home })` 定位台账，
+   * **不传 `workspace`**（`ownedBy` 因此恒真），而 plugin-data 是所有项目共用的一份
+   * 目录 —— 于是它找到了**另一个仓库**的同名 run，把那条 run 的
+   * `workspace`/`sourceWorkspace` 改成本仓刚建的检出，并给它的 append-only
+   * `state.jsonl` 追写一条 `worktree.created`。取证输出：
+   *
+   *   {"workspace":"…/w04-pool-…/guard-run-w04-r5-foreign",
+   *    "sourceWorkspace":"…/w04-repo-…","setupWorktree":true,"events":2}
+   *
+   * 这是**跨仓写坏别人的台账**：别人的 run 从此指着本仓的检出，事件流里多出一条
+   * 它从未创建过的 `worktree.created`。所以归属必须在**写任何东西之前**先证明，
+   * 判据是「同一个仓库」（`git rev-parse --git-common-dir`），不是「同一个目录」。
+   *
+   * 失败阶段说明（写在这里，供断言对照）：归属判定发生在 Step 5，所以本仓的会话
+   * 与检出**已经**建好（`agents.create` 1 次、`worktrees.create` 1 次），但绝不发首条
+   * 消息、绝不激活 goal、绝不挂督导，也绝不在本仓凭空造一份台账。
+   */
+  test('W04-R6 异仓同名台账在 Step 5 绝不被改写', async () => {
+    const home = await tempRoot('w04-r6-home-')
+    const runId = 'run-w04-r6-foreign'
+
+    // 1) 一条真实、已完工的**异仓**台账（真实 `prepareGuardRun` + 真实 `finalize`）。
+    const foreignRepo = await gitRepo()
+    const foreignLedger = await prepareGuardRun(foreignRepo, {
+      ...CARD,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId,
+    })
+    const foreignCheckout = await createHostWorktree(
+      foreignRepo,
+      await tempRoot('w04-r6-foreign-pool-'),
+      `guard/${runId}`,
+      undefined,
+    )
+    await finalizeDshWorktreeRun({ home, runId, created: foreignCheckout })
+    assert.equal(
+      (await readJson<RunMeta>(join(foreignLedger.root, 'run.json'))).sourceWorkspace,
+      foreignRepo,
+      'the shared home really holds a run of ANOTHER repository',
+    )
+
+    const foreignMetaPath = join(foreignLedger.root, 'run.json')
+    const foreignEventsPath = join(foreignLedger.root, 'state.jsonl')
+    const beforeMeta = await readFile(foreignMetaPath, 'utf8')
+    const beforeSha = { meta: await sha256Of(foreignMetaPath), events: await sha256Of(foreignEventsPath) }
+    const beforeEvents = await createdEventCount(foreignLedger.root)
+    assert.equal(beforeEvents, 1, 'the foreign ledger finalized exactly once, on its own checkout')
+
+    // 2) 本仓用**同一个 runId** 开工：plugin-data 里那一条属于别人，所以必须新建检出。
+    const localRepo = await gitRepo()
+    const rig = await makeRig({
+      repoRoot: localRepo,
+      home,
+      ledger: { runId, root: foreignLedger.root, branch: `guard/${runId}` },
+    })
+    const result = await rig.start(dshRequest(rig))
+
+    // 3) 结构化失败：调用方必须能一眼看出这是「异仓台账」，而不是缺台账/缺权限。
+    assert.equal(result.ok, false, "another repository's ledger must never be finalized by this one")
+    if (result.ok) assert.fail('a foreign ledger must not be rewritten as if it were ours')
+    assert.match(result.cause, /^worktree-finalize-failed:/)
+    assert.match(result.cause, /another repository/)
+    assert.match(result.cause, new RegExp(runId))
+
+    // 4) 那条异仓台账**逐字节**未变（`run.json` 与 append-only 的 `state.jsonl` 都是）。
+    assert.equal(await readFile(foreignMetaPath, 'utf8'), beforeMeta, "another repository's run.json is not rewritten")
+    assert.equal(await sha256Of(foreignMetaPath), beforeSha.meta, 'the foreign run.json keeps its exact bytes')
+    assert.equal(await sha256Of(foreignEventsPath), beforeSha.events, 'and so does its append-only state.jsonl')
+    assert.equal(await createdEventCount(foreignLedger.root), beforeEvents, 'no worktree.created is appended to it')
+    const foreignAfter = await readJson<RunMeta>(foreignMetaPath)
+    assert.equal(foreignAfter.workspace, foreignCheckout.path, 'it still points at ITS OWN checkout')
+    assert.equal(foreignAfter.sourceWorkspace, foreignRepo, 'and at ITS OWN repository')
+    assert.notEqual(foreignAfter.setup.failedStep, 'worktree', 'a foreign ledger is never relabelled as OUR failed setup')
+
+    // 5) 本仓没有半途开工：失败发生在 Step 5，所以会话与检出已建，但零首消息、
+    //    零 goal、零督导、也没有在本仓凭空写一份台账。
+    assert.equal(rig.createCount, 1, 'the ownership refusal is at step 5: the host checkout already exists')
+    assert.equal(rig.agentCreates.length, 1, 'the session itself was created before step 5 (see comment above)')
+    assert.equal(rig.calls.filter(call => call === 'followup').length, 0, 'the first message is never delivered')
+    assert.equal(rig.goalCount, 0, 'and no goal is armed')
+    assert.deepEqual(rig.attachCalls, [], 'the supervisor is never bound to a half-prepared run')
+    assert.equal(
+      existsSync(join(rig.sourceCwd, 'docs', 'guard', runId)),
+      false,
+      'no ledger is invented in this repository either',
+    )
+  })
+
+  /**
+   * W04-R6b · 同一条缺陷的**第二条路径**：`markSetupFailed` 自己定位台账。
+   *
+   * Step 5 的 catch 分支会 `markSetupFailedOf(headerCwd, runId, 'worktree', …)`，
+   * 而 `markSetupFailed` 内部的 `runStoreFor` 用 `locateRunRoot({ cwd, runId, home,
+   * workspace: cwd })` 定位 —— 那条 `workspace` 在**同一目录**意义上是对的，但对
+   * 「共用一份 plugin-data」这件事没有证明力：一条 `run.json` 里没有 `workspace`
+   * 的台账（`prepareGuardRun` 只在 plugin-data 布局写这个字段，旧版本与手工台账都
+   * 可能没有）会让 `ownedBy` 直接判真，于是「不写异仓台账」的承诺从这条路径破掉：
+   * 别人的 run 会被改成 `setup-failed`，并追写一条 `setup.failed`。
+   *
+   * 所以归属门必须在**写入口**上，和 `finalizeDshWorktreeRun` 用同一条判据。
+   */
+  test('W04-R6b markSetupFailed 绝不写异仓台账（共用 plugin-data，无 workspace 字段）', async () => {
+    const home = await tempRoot('w04-r6b-home-')
+    const runId = 'run-w04-r6b-foreign'
+    const foreignRepo = await gitRepo()
+    const foreignLedger = await prepareGuardRun(foreignRepo, {
+      ...CARD,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId,
+    })
+    // The pre-`workspace` ledger shape: a build (or a hand edit) that recorded the
+    // phase and the setup flags but not the owning workspace. `ownedBy` answers
+    // "yes" for it from ANY directory, which is the hole this gate closes.
+    const metaPath = join(foreignLedger.root, 'run.json')
+    const stripped = JSON.parse(await readFile(metaPath, 'utf8')) as Record<string, unknown>
+    assert.equal(typeof stripped.workspace, 'string', 'plugin-data ledgers normally record their owner')
+    delete stripped.workspace
+    await writeFile(metaPath, `${JSON.stringify(stripped, null, 2)}\n`, 'utf8')
+    const before = { meta: await sha256Of(metaPath), events: await sha256Of(join(foreignLedger.root, 'state.jsonl')) }
+
+    const localRepo = await gitRepo()
+    assert.equal(
+      await markSetupFailed(localRepo, runId, 'worktree', 'worktrees.create failed: WORKTREE_TIMEOUT', home),
+      false,
+      'a ledger owned by another repository is not written, and false says so',
+    )
+
+    assert.equal(await sha256Of(metaPath), before.meta, "another repository's run.json keeps its exact bytes")
+    assert.equal(
+      await sha256Of(join(foreignLedger.root, 'state.jsonl')),
+      before.events,
+      'and nothing is appended to its append-only event stream',
+    )
+    const after = JSON.parse(await readFile(metaPath, 'utf8')) as RunMeta
+    assert.notEqual(after.phase, 'setup-failed', 'the foreign run is never relabelled')
+    assert.equal(after.setup.failedStep, undefined, 'and no failed step is invented for it')
+  })
+
+  /**
+   * W04-R6c · 归属门的**另一半**：本仓 `docs/guard` 里的历史台账（不记录 owner）照常
+   * 可以 finalize。
+   *
+   * 这条用例守的是门的形状，不是门本身。`prepareGuardRun` 只在 `plugin-data` 布局里
+   * 写 `workspace`（那是唯一被所有项目共用的一份目录），所以 `legacy-docs` 与
+   * `workspace-ignored` 的台账永远是「没有 owner」（`prepareGuardRun` 甚至不允许
+   * `'dsh'` 模式落在 plugin-data 之外，下面的台账按仓库自己的文档化形状**搬**过去：
+   * 一次历史迁移把 run 放进检出自己的 `docs/guard`）。若把「没有 owner」直接判成
+   * 「异仓」，一次收紧就会让所有历史 run 再也无法回写 —— 那不是修复，是把另一批
+   * 运行弄坏。判据因此按**布局**分：in-workspace 的台账，文件自己的位置就是归属证明。
+   */
+  test('W04-R6c 本仓 docs/guard 的历史台账（无 owner 字段）仍可 finalize', async () => {
+    const repo = await gitRepo()
+    const home = await tempRoot('w04-r6c-home-')
+    const prepared = await prepareGuardRun(repo, {
+      ...CARD,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+    })
+    // The documented historical shape: the plugin-owned ledger relocated into the
+    // project's own `docs/guard`, with the plugin-data owner field dropped.
+    const legacyRoot = join(repo, 'docs', 'guard', prepared.runId)
+    await cp(prepared.root, legacyRoot, { recursive: true })
+    const legacyMetaPath = join(legacyRoot, 'run.json')
+    const relocated = JSON.parse(await readFile(legacyMetaPath, 'utf8')) as Record<string, unknown>
+    delete relocated.workspace
+    delete relocated.storageMode
+    await writeFile(legacyMetaPath, `${JSON.stringify(relocated, null, 2)}\n`, 'utf8')
+    assert.equal((await readJson<RunMeta>(legacyMetaPath)).workspace, undefined, 'a legacy ledger claims no owner')
+
+    const checkout = await createHostWorktree(repo, await tempRoot('w04-r6c-pool-'), `guard/${prepared.runId}`, undefined)
+    const { root } = await finalizeDshWorktreeRun({ home: null, runId: prepared.runId, created: checkout })
+    assert.equal(root, legacyRoot, 'the in-workspace ledger is found by its layout, not by an owner field')
+
+    const meta = await readJson<RunMeta>(join(root, 'run.json'))
+    assert.equal(meta.workspace, checkout.path, 'the historical ledger is still pointed at its own checkout')
+    assert.equal(meta.sourceWorkspace, repo)
+    assert.equal(await createdEventCount(root), 1)
+  })
+
+  // P2-2 · `worktreePending: false` 一个人说不了算。它有两个合法的写者
+  // （`finalize` 先写 `tasks.json` 再写 `run.json`，中间崩了就是 `pending:false` +
+  // `worktreePending:true`），也可能被人手改出来：把 `workspace` 留在源仓、只把
+  // `worktreePending` 改成 `false`，旧判据就当「第 5 步已经跑完」而跳过回写 ——
+  // 台账从此指着源仓，而会话在检出里开工。
+  test('W04-P2 手改 run.json 谎称已 finalize（workspace 还在源仓）时必须补跑第 5 步', async () => {
+    const rig = await makeRig()
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(rig.finalizeCalls.length, 1)
+
+    // The hand edit: `pending: false` + `worktreePending: false`, but the ledger
+    // still names the SOURCE project and carries no `setup.worktree` proof.
+    const metaPath = join(rig.ledger.root, 'run.json')
+    const honest = await readJson<RunMeta>(metaPath)
+    const { worktree: _setupWorktree, ...setupWithoutWorktree } = honest.setup
+    await writeFile(metaPath, `${JSON.stringify({
+      ...honest,
+      workspace: rig.sourceCwd,
+      setup: setupWithoutWorktree,
+    }, null, 2)}\n`, 'utf8')
+
+    const second = await rig.start(dshRequest(rig, { promptRequestId: 'prompt-w04-forged-finalize' }))
+    if (!second.ok) assert.fail(`retry failed: ${second.cause}`)
+
+    assert.equal(rig.createCount, 1, 'the checkout is still reused: only the write-back is owed')
+    assert.equal(rig.finalizeCalls.length, 2, 'a forged "already finalized" must not skip Step 5')
+    assert.equal((await rig.meta())?.workspace, rig.createdPath, 'and the ledger is repaired to name the checkout')
+    assert.equal((await rig.meta())?.setup.worktree, true, 'with the honest proof the real finalize wrote')
   })
 
   test('W04-2 finalize 恰好一次，且透传 home / runId / created', async () => {

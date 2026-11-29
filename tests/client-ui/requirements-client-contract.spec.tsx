@@ -195,6 +195,22 @@ describe('N5.1 · 工作树选项 L1/L2 共用，L0 不显示', () => {
     assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, '迁移 L2 是这一格里真正的放行正例')
     await m.unmount()
   })
+
+  test('N5.1d 迁移弹窗 L1（side-eval）同样不许渲染工作树行（判定表：迁移弹窗仅 L2）', async () => {
+    // 判定表 §8.5 N5.1 把两件事写在一起：「创建弹窗 L1、L2 有；迁移弹窗**仅 L2** 有」。
+    // 只测 L0 与 L2 时，一个「除了 L0 都渲染」的实现会全绿 —— 迁移链路上的 L1 没有台账，
+    // 勾了也建不出工作树，这个开关在那里比没有更糟。
+    const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }) })
+    const dialog = await openChildDialog(m)
+    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="side-eval"]'), 60)
+    await settle(80)
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 0, '迁移 L1 不许出现工作树行')
+    assert.ok(
+      dialog.querySelector('[data-redline-anchor-supervisor-worktree]') === null,
+      '迁移 L1 不许出现工作树复选框',
+    )
+    await m.unmount()
+  })
 })
 
 describe('N5.2 · 文案随 worktreeServiceAvailable 切换', () => {
@@ -340,6 +356,54 @@ describe('N5.3 · 基础分支下拉与 worktreeFrom 回传', () => {
     const body = anchors[0]?.[1] as Record<string, unknown>
     assert.equal(body.worktree, true)
     assert.equal(body.worktreeFrom, 'main', '显式改基础分支后必须发 worktreeFrom')
+    await m.unmount()
+  })
+
+  test('N5.3c2 迁移弹窗 L2 选 main → prepareGuard 带 worktreeFrom:main（§4.6-1 迁移链路）', async () => {
+    // 迁移链路的基础分支有两个出口：台账（`guard.prepare`）和发车（`carrier.start`）。
+    // 只测创建弹窗时，「迁移链路上永远不发 worktreeFrom」会全绿 —— 而迁移 L2 的台账
+    // 恰恰是靠这个字段决定检出从哪条分支开。
+    const prepares: GuardPrepareInput[] = []
+    const m = await openCard({
+      readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }),
+      prepareGuard: (input) => {
+        prepares.push(input)
+        return Promise.resolve({
+          ok: true as const,
+          value: { runId: 'run-n5', root: '/repo/.guard/runs/run-n5', files: ['tasks.json'] },
+        })
+      },
+    })
+    const dialog = await openChildDialog(m)
+    await settle(60)
+    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="supervised"]'), 60)
+    await settle(60)
+    await setArea(dialog, '[data-redline-child-goal]', '目标 A')
+    await setArea(dialog, '[data-redline-child-acceptance]', '验收 A')
+    await setArea(dialog, '[data-redline-child-discipline]', '纪律 A')
+    await setArea(dialog, '[data-redline-child-tasks]', 'T1 | 落盘 | 文件存在 | src/**')
+    await settle(60)
+
+    const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
+    // 迁移 L2 不默认勾工作树：人必须显式选择（默认值本身也是需求的一部分）。
+    assert.equal(box.checked, false, '迁移弹窗默认不勾工作树')
+    await click(box, 40)
+    await settle(60)
+    const picker = byTestId<HTMLSelectElement>(dialog, 'anchor-worktree-from')
+    assert.ok(picker !== null, '勾上之后必须有基础分支选择器')
+    assert.equal(picker!.value, 'dev', '默认值仍是当前分支')
+    await act(async () => {
+      picker!.value = 'main'
+      picker!.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await settle(60)
+
+    await click(query<HTMLButtonElement>(dialog, '[data-redline-child-prepare]'), 120)
+    assert.ok(prepares.length >= 1, '迁移 L2 必须先准备台账')
+    const last = prepares.at(-1)!
+    assert.equal(last.worktree, true, '勾了就真的要求台账建工作树')
+    assert.equal(last.worktreeFrom, 'main', '显式选 main 必须进台账 body：' + JSON.stringify(last))
+    assert.equal(last.worktreeMode, 'dsh', '服务可用时台账模式由服务探测决定')
     await m.unmount()
   })
 })
@@ -566,6 +630,30 @@ describe('N5.5 · 合并区准入', () => {
     assert.ok(byTestId(m.container, 'merge-section') === null, '工作树不在时不许给合并入口')
     await m.unmount()
   })
+
+  test('N5.5f worktreeBranch 缺失 → 不渲染（判定表把 worktreeBranch 列为准入条件）', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf({ worktreeBranch: undefined }), stubs)
+    assert.ok(byTestId(m.container, 'merge-section') === null, '没有源分支就没有可合并的东西')
+    assert.equal(queryAll(m.container, 'button').length, 0)
+    await m.unmount()
+  })
+
+  test('N5.5g worktreeBranch 是空串 → 不渲染（空串不是分支）', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf({ worktreeBranch: '' }), stubs)
+    assert.ok(byTestId(m.container, 'merge-section') === null, '空串不能被当成「有分支」')
+    assert.equal(queryAll(m.container, 'button').length, 0)
+    await m.unmount()
+  })
+
+  test('N5.5h guardTier:none（L0）→ 不渲染（非 L1 条件不等于「除 L1 以外都渲染」）', async () => {
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf({ guardTier: 'none' }), stubs)
+    assert.ok(byTestId(m.container, 'merge-section') === null, 'L0 没有 run，就没有合并上下文')
+    assert.equal(queryAll(m.container, 'button').length, 0)
+    await m.unmount()
+  })
 })
 
 describe('N5.6 · 未点确认绝不 apply；取消零写', () => {
@@ -596,6 +684,64 @@ describe('N5.6 · 未点确认绝不 apply；取消零写', () => {
     assert.ok(byTestId(m.container, 'merge-section-note') === null, '取消后不留提示')
     assert.ok(byTestId(m.container, 'merge-apply-error') === null)
     assert.ok(byTestId(m.container, 'merge-applied-badge') === null)
+    await m.unmount()
+  })
+
+  test('N5.6c canMerge:false（冲突）→ 确认按钮禁用、冲突文件逐条渲染、声明仍在、apply 0 次', async () => {
+    // `docs/23` §4.6-2 第 2 条：仅当 `canMerge === true` 才启用「确认本地合并」，
+    // 冲突时要**逐条**列出文件。只测 canMerge:true 时，一个「永远可点」的实现全绿。
+    const stubs = mergeHarness({
+      preview: sessionId => Promise.resolve({
+        ok: true as const,
+        value: {
+          sessionId,
+          preview: previewOf({ canMerge: false, reasonCode: 'conflict', conflictFiles: ['f.txt'] }),
+        },
+      }),
+    })
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    assert.equal(stubs.previews.length, 1, '点目标分支仍只读预览一次')
+
+    const confirm = confirmButton(m.container)
+    assert.ok(confirm !== null, '拒绝态也要给出确认弹窗（人必须看见原因）')
+    assert.equal(confirm.disabled, true, 'canMerge:false 时「确认本地合并」必须禁用')
+
+    const files = byTestId(m.container, 'merge-conflict-files')
+    assert.ok(files !== null, '冲突必须逐条列出文件')
+    const items = [...m.container.querySelectorAll<HTMLElement>('[data-redline-merge-conflict]')].map(node => text(node))
+    assert.deepEqual(items, ['f.txt'], '冲突文件必须逐个渲染，而不是一句「有冲突」')
+    assert.ok(byTestId(m.container, 'merge-declaration') !== null, '合并声明在任何状态下都必须可见')
+    // 状态行自己也要说清 reason（否则人只看到红灯不知道是冲突还是脏树）。
+    const status = byTestId(m.container, 'merge-status')
+    assert.ok(status !== null)
+    assert.equal(status?.getAttribute('data-merge-reason'), 'conflict')
+
+    // 禁用的按钮点不动：仍然零写入。
+    await click(confirm, 40)
+    assert.equal(stubs.applies.length, 0, '被禁用的确认按钮绝不许触发 apply')
+    await m.unmount()
+  })
+
+  test('N5.6d 点确认 → applyMerge 实参精确为 {runId,targetBranch,mergeToken}（不含 confirm）', async () => {
+    // 断言强度：只数「调用了一次」时，一个多塞了 `confirm`、或把 `targetBranch` 写成
+    // 别的东西的实现也能过。确认词是宿主固定常量，客户端不许自称「已确认」。
+    const stubs = mergeHarness()
+    const m = await mountMergeArea(summaryOf(), stubs)
+    await click(targetButton(m.container, 'dev'), 60)
+    await click(confirmButton(m.container), 60)
+    assert.equal(stubs.applies.length, 1, '确认后恰好一次 apply')
+    assert.equal(stubs.applies[0]!.sessionId, 'session-merge')
+    assert.deepEqual(
+      Object.keys(stubs.applies[0]!.input).sort(),
+      ['mergeToken', 'runId', 'targetBranch'],
+      'body 只许有三个字段：' + JSON.stringify(stubs.applies[0]!.input),
+    )
+    assert.deepEqual(stubs.applies[0]!.input, {
+      runId: 'run-n5',
+      targetBranch: 'dev',
+      mergeToken: 'tok-n5',
+    })
     await m.unmount()
   })
 })

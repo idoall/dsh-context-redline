@@ -209,12 +209,24 @@ function mergeStatusOf(code: MergeReasonCode): MergeStatusView {
  * 没有 `worktreeMode`」的老台账永远拿不到合并入口 —— 而没有这个字段并不说明
  * 这条 run 不能合并（§4.2：历史行为解释为 `plugin`）。用「少一个可选字段」
  * 悄悄藏掉入口，等于让一条真实可合并的检出无路可走。
+ *
+ * 「有 `worktreeBranch`」必须按**内容**判，不能按 `undefined` 判：宿主把这个字段
+ * 原样透传（`redlineChannel` 的 `supervisorSummaryOf` 不对它做 `nonEmptyString`），
+ * 所以 `''` 也能来到这里，而一个空分支名既不是分支也不是可合并的目标。
+ *
+ * L1 同理要两条判据：档位是权威（`side-eval` / `none`），但 `l1:` 前缀的伪 runId
+ * 是宿主自己的标记（`l1SummaryOf`），一条漏掉档位的 L1 摘要也必须被挡住 —— 宿主
+ * 与客户端各挡一次，谁也挡不住的时候才轮到这个字段。
  */
 export function mergeSectionOf(summary: WorktreeMergeSummary): boolean {
   if (summary.status !== 'completed') return false
   if (summary.worktreeMissing === true) return false
-  if (summary.worktreeBranch === undefined) return false
+  // Absent, empty AND whitespace-only are all "no branch to merge".
+  if (typeof summary.worktreeBranch !== 'string' || summary.worktreeBranch.trim() === '') return false
   if (summary.guardTier === 'side-eval' || summary.guardTier === 'none') return false
+  // The host marks an L1 rule-only sub-run with an `l1:` pseudo run id; a summary
+  // that lost its `guardTier` on the way here still must not get a merge entry.
+  if (typeof summary.runId === 'string' && summary.runId.startsWith('l1:')) return false
   return true
 }
 

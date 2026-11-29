@@ -18,7 +18,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -77,8 +77,12 @@ interface Ops {
   readonly home: string
   /** The source project: a real repository with `main` checked out and a `dev` branch. */
   readonly cwd: string
+  /** The live source session (so a cell can ask the session instead of passing `cwd`). */
+  readonly sessionId: string
   /** Every `worktrees.create` the plugin attempted through the host service. */
   readonly worktreeCreates: string[]
+  /** The live session's effective directory (what `workingDirectory.get` answers). */
+  readonly live: { cwd: string | undefined }
   call(body: Record<string, unknown>): Promise<Record<string, unknown>>
 }
 
@@ -112,6 +116,7 @@ async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops
   const cwd = await gitRepo(root)
   const routes: CapturedRoute[] = []
   const worktreeCreates: string[] = []
+  const live: { cwd: string | undefined } = { cwd: undefined }
 
   const ctx = new Context()
   ctx.provide('connection', {
@@ -160,7 +165,7 @@ async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops
     get() { return undefined },
     async create(path: string) { return { id: 'ws-new', path } },
   })
-  ctx.provide('workingDirectory', { get: () => undefined, async set() { return undefined } })
+  ctx.provide('workingDirectory', { get: () => live.cwd, async set() { return undefined } })
   ctx.provide('sessionTitle', { rename() { return undefined } })
   ctx.provide('systemPrompt', {
     context() { return () => {} },
@@ -200,7 +205,9 @@ async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops
     root,
     home,
     cwd,
+    sessionId,
     worktreeCreates,
+    live,
     async call(body: Record<string, unknown>) {
       const response = await channel.fetch(new Request(`http://dsh.test${REDLINE_CHANNEL_ROUTE}`, {
         method: 'POST',
@@ -228,18 +235,53 @@ function checkOf(report: PreflightReport, id = 'worktree.service'): PreflightChe
   return check
 }
 
-/** One `guard.preflight` call whose only interest is the seventh check. */
+/**
+ * One `guard.preflight` call whose only interest is the seventh check.
+ *
+ * `omitCwd` asks the SESSION the question (no explicit `cwd`), which is the shape a
+ * live worktree run has: the header names the source project while
+ * `workingDirectory` has already moved the session into its checkout.
+ */
 async function worktreeCheck(
   ops: Ops,
-  input: { readonly worktree?: boolean; readonly worktreeFrom?: string; readonly runId?: string },
+  input: {
+    readonly worktree?: boolean
+    readonly worktreeFrom?: string
+    readonly runId?: string
+    readonly guardTier?: string
+    readonly omitCwd?: boolean
+  },
 ): Promise<PreflightCheck> {
+  const { omitCwd, ...rest } = input
   return checkOf(reportOf(await ops.call({
     op: 'guard.preflight',
-    cwd: ops.cwd,
+    ...(omitCwd === true ? { sessionId: ops.sessionId } : { cwd: ops.cwd }),
     tasks: [{ id: 'T1', scope: ['src'] }],
     acceptance: '所有任务 DONE',
-    ...input,
+    ...rest,
   })))
+}
+
+/** Edit `run.json` in place (the shape a mount or a hand edit leaves behind). */
+function patchRunMeta(runRoot: string, patch: (meta: Record<string, unknown>) => Record<string, unknown>): void {
+  const path = join(runRoot, 'run.json')
+  const meta = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+  writeFileSync(path, JSON.stringify(patch(meta), null, 2))
+}
+
+/** A real, second repository with one commit and a `dev` branch (same style as `gitRepo`). */
+async function secondRepo(root: string, name: string): Promise<string> {
+  const cwd = join(root, name)
+  mkdirSync(join(cwd, 'src'), { recursive: true })
+  await git(cwd, 'init', '-q', '-b', 'main')
+  await git(cwd, 'config', 'user.email', 'n6@test')
+  await git(cwd, 'config', 'user.name', 'n6')
+  await git(cwd, 'config', 'commit.gpgsign', 'false')
+  writeFileSync(join(cwd, 'README.md'), `${name}\n`)
+  await git(cwd, 'add', '.')
+  await git(cwd, 'commit', '-qm', `${name} base`)
+  await git(cwd, 'branch', 'dev')
+  return cwd
 }
 
 // ── run fixtures: real ledgers, real checkouts ──────────────────────────────
@@ -428,15 +470,73 @@ describe('N6.3 · 孤儿 guard/<runId>（本仓无台账）→ red 占用', () =
     assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
   })
 
-  test('N6.3b 分支在、台账在别处（另一仓的同名 run）：本仓仍按占用报红', async () => {
+  test('N6.3b 分支在、同名台账属于另一个真实仓库（共享同一个 home）：本仓仍按占用报红', async () => {
     const ops = await boot({ worktrees: true })
-    const run = await dshRun(ops, 'other-repo-run')
-    // 同一个 runId 的分支还在本仓，但本仓台账被移走：孤儿分支。
-    rmSync(run.runRoot, { recursive: true, force: true })
-    assert.ok(await gitOk(ops.cwd, 'rev-parse', '--verify', `refs/heads/guard/${run.runId}`))
-    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: run.runId })
+    const runId = '20261130-other-repo'
+    // 本仓真实事实：这个名字的分支已经存在。
+    await git(ops.cwd, 'branch', `guard/${runId}`)
+    // 另一个真实 git 仓为**同一个 runId** 准备了台账，落在同一个 home 的 plugin-data 里
+    // （plugin-data 是全局目录，runId 是唯一的隔离键）。
+    const other = await secondRepo(ops.root, 'other-repo')
+    const foreignRoot = (await prepareGuardRun(other, {
+      goal: '另一个仓库的同名运行',
+      acceptance: '所有任务 DONE',
+      discipline: '不属于本仓',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'plugin',
+      dshHome: ops.home,
+      storageMode: 'plugin-data',
+      runId,
+    })).root
+    assert.ok(existsSync(join(foreignRoot, 'run.json')), 'the foreign ledger must really be on disk')
+    assert.ok(await gitOk(other, 'rev-parse', '--verify', `refs/heads/guard/${runId}`), 'the foreign repo really made its own branch')
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes(`guard/${runId}`), check.detail)
+    // 判据是「这个分支属于**本仓**的哪个运行」，不是「有没有一条同 id 的台账」。
+    assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
+  })
+
+  test('N6.3a2 dsh run 仍 worktreePending:true（宿主尚未建树）+ 同名分支已存在 → 红', async () => {
+    // `worktrees.create` 一定会撞 `WORKTREE_ALREADY_EXISTS`：pending 的 dsh run 根本不该
+    // 有一个已存在的同名分支，出现了就是别人的。
+    const ops = await boot({ worktrees: true })
+    const runId = '20261130-pending-collision'
+    const root = (await prepareGuardRun(ops.cwd, {
+      goal: '把工作树预检收口',
+      acceptance: '所有任务 DONE',
+      discipline: '只改预检，不建分支',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'dsh',
+      worktreeFrom: 'dev',
+      dshHome: ops.home,
+      storageMode: 'plugin-data',
+      runId,
+    })).root
+    const meta = JSON.parse(readFileSync(join(root, 'run.json'), 'utf8')) as { worktreePending?: boolean }
+    assert.equal(meta.worktreePending, true, 'this fixture must be the pending shape')
+    await git(ops.cwd, 'branch', `guard/${runId}`)
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId })
     assert.equal(check.level, 'red', JSON.stringify(check))
     assert.ok(check.detail.includes('已被别的运行占用'), check.detail)
+  })
+
+  test('N6.3c 已绑定 sessionId（已挂载/已完工）的 run 撞同名分支 → 红', async () => {
+    // 已经挂载过的 run 不能再被当成「本次待发车」的 run：它的分支属于一个已经存在的
+    // 会话，再发一次车只会得到一个没有台账的孤儿检出。
+    const ops = await boot({ worktrees: true })
+    const run = await dshRun(ops, 'mounted-collision')
+    const before = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: run.runId })
+    assert.equal(before.level, 'green', JSON.stringify(before), 'the same run without a session is its own run (positive control)')
+
+    patchRunMeta(run.runRoot, meta => ({ ...meta, sessionId: 'session-already-mounted' }))
+    const after = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: run.runId })
+    assert.equal(after.level, 'red', JSON.stringify(after))
+    assert.ok(after.detail.includes('已被别的运行占用'), after.detail)
   })
 })
 
@@ -525,6 +625,51 @@ describe('N6.5 · 已 finalize 但检出被删/被换成异仓 → red（分支�
     assert.equal(check.level, 'red', JSON.stringify(check))
     assert.ok(check.detail.includes('另一个仓库'), check.detail)
   })
+
+  test('N6.5e 活会话（sessionId + workingDirectory=检出）+ 检出换异仓 → red（ownerCwd 不得自比）', async () => {
+    // 活的工作树 run 有两个目录：header 停在源仓，`workingDirectory` 已经把会话搬进检出。
+    // 问「这还是本仓的检出吗」必须用 header，用会话当前目录就是拿检出和它自己比，
+    // 任何异仓都会被判成 `ok`（灰/绿），指向一个无法发车的 run。
+    const ops = await boot({ worktrees: true })
+    const run = await dshRun(ops, 'live-foreign')
+    // 正例：同一条会话、同一个检出，未破坏时不能是红灯。
+    // （这一格只问「这还是不是本仓的检出」：显式 `worktreeFrom` 会在坏检出里先撞上
+    //   N6.2 的基础分支检查，掩盖本格要看的归属结论。）
+    ops.live.cwd = run.runCwd
+    const healthy = await worktreeCheck(ops, { worktree: true, runId: run.runId, omitCwd: true })
+    assert.equal(healthy.level, 'green', JSON.stringify(healthy))
+
+    await replaceWithForeignCheckout(ops, run.runCwd)
+    ops.live.cwd = run.runCwd
+    const check = await worktreeCheck(ops, { worktree: true, runId: run.runId, omitCwd: true })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('另一个仓库'), check.detail)
+  })
+
+  test('N6.5f plugin 模式的检出被删 → 仍 red「目录已缺失」', async () => {
+    // 兼容模式的检出同样属于一个 run：删掉它，发车就只剩「没有台账的孤儿分支」。
+    const ops = await boot({ worktrees: false })
+    const run = await pluginRun(ops, 'plugin-gone')
+    rmSync(run.runCwd, { recursive: true, force: true })
+    assert.equal(existsSync(run.runCwd), false, 'the plugin checkout must really be gone')
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: run.runId })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('目录已缺失'), check.detail)
+  })
+
+  test('N6.5g 检出被换成指向空目录的软链 → 仍 red「目录已缺失」', async () => {
+    // 一个目录存在但里面没有 `.git`，不是「仍在」，而是比删除更糟的假象。
+    const ops = await boot({ worktrees: true })
+    const run = await dshRun(ops, 'empty-link')
+    rmSync(run.runCwd, { recursive: true, force: true })
+    const empty = join(ops.root, 'empty-target')
+    mkdirSync(empty, { recursive: true })
+    symlinkSync(empty, run.runCwd, 'dir')
+    assert.equal(existsSync(run.runCwd), true, 'the directory name resolves (that is the trap)')
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: run.runId })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('目录已缺失'), check.detail)
+  })
 })
 
 // ── N6.6 ────────────────────────────────────────────────────────────────────
@@ -551,6 +696,51 @@ describe('N6.6 · 服务可用 → 绿；不可用 → 黄', () => {
     await git(ops.cwd, 'branch', `guard/${orphan}`)
     const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: orphan })
     assert.equal(check.level, 'red', JSON.stringify(check))
+  })
+})
+
+// ── N5.4 · 无服务时 L1 不得承诺工作树（判定表要求「复选框禁用 + preflight 红」）──
+//
+// 判定表第 5 行（`docs/24` §8.5）的两半：客户端那一半在
+// `requirements-client-contract.spec.tsx`（复选框禁用 + 说明），preflight 这一半只能在
+// 这里测 —— 一个只在 UI 上禁用、宿主仍然放行的实现会让发车在半路失败。
+
+describe('N5.4 · 无服务时 L1 的 preflight 必须红（同一条件 L2 仍是 yellow）', () => {
+  test('N5.4d L1（guardTier:side-eval）+ 勾 worktree + 无服务 → red，并给出修复', async () => {
+    const ops = await boot({ worktrees: false })
+    const check = await worktreeCheck(ops, {
+      worktree: true,
+      guardTier: 'side-eval',
+      runId: '20261130-l1-noservice',
+    })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    const fix = check.fix ?? ''
+    assert.notEqual(fix.trim(), '', 'a red light must say what to repair: ' + JSON.stringify(check))
+    assert.ok(
+      fix.includes('dsh-experimental-worktree') || check.detail.includes('原生工作树'),
+      'the repair must name the host service: ' + JSON.stringify(check),
+    )
+  })
+
+  test('N5.4e 对照：同一宿主、同一勾选，L2（supervised）仍是 yellow —— 红灯只属于 L1', async () => {
+    const ops = await boot({ worktrees: false })
+    const check = await worktreeCheck(ops, {
+      worktree: true,
+      guardTier: 'supervised',
+      runId: '20261130-l2-noservice',
+    })
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok(check.detail.includes('.guard/worktrees'), check.detail)
+  })
+
+  test('N5.4f 对照：服务可用时 L1 不是 red（否则「L1 一律红」也能过 N5.4d）', async () => {
+    const ops = await boot({ worktrees: true })
+    const check = await worktreeCheck(ops, {
+      worktree: true,
+      guardTier: 'side-eval',
+      runId: '20261130-l1-service',
+    })
+    assert.equal(check.level, 'green', JSON.stringify(check))
   })
 })
 
