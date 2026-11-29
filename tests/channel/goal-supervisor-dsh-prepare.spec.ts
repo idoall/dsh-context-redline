@@ -592,7 +592,14 @@ describe('dsh worktree prepare (W03)', () => {
       runId: '20261129-dsh-fail',
     })
 
-    await markSetupFailed(cwd, prepared.runId, 'worktree', 'worktrees.create failed: WORKTREE_TIMEOUT', home)
+    // R5 · The answer is the EVIDENCE, not decoration: `true` means the record was
+    // rewritten, and the caller that reports "the diagnosis is on disk" must have
+    // exactly that value (a silent `undefined` made a no-op look like a write).
+    assert.equal(
+      await markSetupFailed(cwd, prepared.runId, 'worktree', 'worktrees.create failed: WORKTREE_TIMEOUT', home),
+      true,
+      'a written setup failure answers true',
+    )
 
     const meta = await metaOf(prepared.root)
     assert.equal(meta.phase, 'setup-failed')
@@ -605,5 +612,30 @@ describe('dsh worktree prepare (W03)', () => {
     assert.equal(last.message, 'worktrees.create failed: WORKTREE_TIMEOUT')
     // Still zero plugin-owned checkouts in the source project.
     assert.equal(existsSync(join(cwd, '.guard')), false)
+  })
+
+  // …and the TOCTOU window answers `false` instead of throwing or looking like a
+  // write: nothing was written, and the caller must be able to say so.
+  test('markSetupFailed answers false when the record is gone (nothing was written)', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-fail-gone',
+    })
+    await rm(join(prepared.root, 'run.json'))
+
+    assert.equal(
+      await markSetupFailed(cwd, prepared.runId, 'worktree', 'worktrees.create failed: WORKTREE_TIMEOUT', home),
+      false,
+      'a missing record is "not written", never a silent success',
+    )
+    assert.equal(existsSync(join(prepared.root, 'run.json')), false, 'and the call did not resurrect it')
+    // No `setup.failed` event may be invented for a write that never landed.
+    const events = await eventsOf(prepared.root)
+    assert.equal(events.filter(event => event.type === 'setup.failed').length, 0)
   })
 })

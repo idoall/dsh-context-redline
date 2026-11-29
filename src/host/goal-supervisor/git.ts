@@ -8,9 +8,9 @@
 
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
 import { sanitizeRefSegment } from './run-id'
 
@@ -53,6 +53,88 @@ export async function hasGit(cwd: string, runner?: GitRunner): Promise<boolean> 
 export async function headCommit(cwd: string): Promise<string | null> {
   const result = await run(cwd, ['rev-parse', 'HEAD'])
   return result.code === 0 ? result.stdout.trim() : null
+}
+
+/**
+ * Resolved `git rev-parse --git-common-dir` of one directory, or `null`.
+ *
+ * "Same repository" is not a string comparison of paths. The main checkout and
+ * every linked worktree of one repository share ONE common git directory, while
+ * two unrelated repositories never do — so resolving that answer is the cheapest
+ * POSITIVE proof that a directory is still a checkout of the repository the
+ * caller already knows about.
+ *
+ * git may answer relatively (`./.git` in the main checkout, or a path named by
+ * the worktree's own `.git` file), so the answer is resolved against `cwd` and
+ * then `realpath`ed: `/var/…` and `/private/var/…` are one directory on macOS,
+ * and a caller comparing spellings would otherwise call one repository two.
+ *
+ * A non-zero exit, an empty answer and any throw are all `null`: "not provable"
+ * is never allowed to become "yes".
+ */
+export async function gitCommonDir(cwd: string, runner?: GitRunner): Promise<string | null> {
+  const exec = runner ?? run
+  try {
+    const result = await exec(cwd, ['rev-parse', '--git-common-dir'])
+    if (result.code !== 0) return null
+    const out = result.stdout.trim()
+    if (out === '') return null
+    return await realpath(resolve(cwd, out))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The three answers {@link checkoutUsability} may give about one directory.
+ *
+ * Declared next to the probe (not in the channel) because three callers share it
+ * — `anchor.start`, the session controller's Step 4 reuse test and the merge
+ * pre-flight — and two different verdicts for one damaged directory was the
+ * defect: the pre-flight promised a dispatch the start then refused.
+ */
+export type CheckoutUsability = 'ok' | 'missing' | 'foreign'
+
+/**
+ * Whether `checkout` is still the usable checkout a DSH run promised.
+ *
+ *   · `'ok'`      — a real directory, a git checkout, and the SAME repository as
+ *                   `ownerCwd` (the run's own repository).
+ *   · `'missing'` — gone, not a directory, no longer a git checkout, or the two
+ *                   repositories cannot be proven equal.
+ *   · `'foreign'` — a real git checkout of a DIFFERENT repository: the run's path
+ *                   was replaced (typically a retargeted symlink), which is a
+ *                   repair the human can still perform, and never the same thing
+ *                   as "somebody else owns the branch".
+ *
+ * `stat` alone is not enough on purpose. It FOLLOWS symlinks, so a link to a
+ * scratch directory satisfied every "the checkout is still there" question while
+ * the session was about to be moved into a directory with no git, no scope audit
+ * and no checkpoint — and a link to somebody else's checkout satisfied the
+ * weaker "it is a git checkout" test that the DSH branch used to accept.
+ *
+ * The check order is the contract: existence, then "is a checkout", and only then
+ * the repository identity, so each failure answers the most concrete diagnosis.
+ */
+export async function checkoutUsability(ownerCwd: string, checkout: string): Promise<CheckoutUsability> {
+  let resolved: string
+  try {
+    resolved = await realpath(checkout)
+    if (!(await stat(resolved)).isDirectory()) return 'missing'
+  } catch {
+    return 'missing'
+  }
+  // A directory without `.git` is not a checkout at all: for a run that promised
+  // one it is exactly as unusable as a deleted directory.
+  try {
+    await access(join(resolved, '.git'))
+  } catch {
+    return 'missing'
+  }
+  const own = await gitCommonDir(resolved)
+  const owner = await gitCommonDir(ownerCwd)
+  if (own === null || owner === null) return 'missing'
+  return own === owner ? 'ok' : 'foreign'
 }
 
 /** True when the path belongs to the run's own ledger directory. */

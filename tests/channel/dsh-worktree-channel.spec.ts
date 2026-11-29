@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -680,6 +680,93 @@ describe('W05 · 已建树的 DSH run 可从源会话幂等重开（docs/23 §4.
     assert.equal(existsSync(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor')), false, 'attachSupervisor 0 次')
     const meta = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as RunMeta
     assert.equal(meta.workspace, checkout, '台账没有被这次失败改写')
+    assert.equal(meta.sessionId, undefined)
+  })
+
+  // R5 P1-1 · L3 修掉了「目录被删」，但判据仍然是 `stat()`，而 `stat` **跟随软链**：
+  // 把台账记录的检出换成一个指向 `/tmp/scratch` 这类**非 git 目录**的符号链接，
+  // `isDirectoryPath` 照样答「在」。于是发车链路完整走完：Step 4b 把会话
+  // `workingDirectory` 切进该目录，Step 5 的 `changedPaths` 对非 git 目录**静默**
+  // 返回 `[]`（不报错），Step 6 把 `run.json` 永久写成 `phase:'running'` 并绑定
+  // `sessionId`，Step 7 发出首条消息 —— 模型在一个没有 git、没有 scope 审计、没有
+  // checkpoint/rollback 的目录里自主运行，而这个 run 的台账再也打不开。
+  // 发车前必须硬拒，且零会话、零建树、台账逐字节不变。
+  test('检出被换成指向非 git 目录的软链时，anchor.start 硬拒且零副作用', async () => {
+    const ops = await boot({ worktrees: true })
+    const prepared = await preparedRun(ops, ops.cwd, 'run-w05-linked-scratch', {
+      worktree: true, worktreeMode: 'dsh',
+    })
+    const checkout = await linkedWorktree(ops.cwd, 'linked-scratch', 'guard/run-w05-linked-scratch')
+    await finalizeDshWorktreeRun({
+      home: ops.home,
+      runId: 'run-w05-linked-scratch',
+      created: {
+        path: checkout,
+        branch: 'guard/run-w05-linked-scratch',
+        baseCommit: await headSha(ops.cwd),
+        repositoryRoot: ops.cwd,
+      },
+    })
+    // A real directory, really not a checkout: `stat` follows the link and says
+    // "is a directory", which is exactly what the old predicate asked.
+    const scratch = join(tempRoot('w05-scratch-'), 'plain')
+    mkdirSync(scratch, { recursive: true })
+    rmSync(checkout, { recursive: true, force: true })
+    symlinkSync(scratch, checkout, 'dir')
+    assert.equal(statSync(checkout).isDirectory(), true, 'stat follows the link: the old check read "alive"')
+    assert.equal(existsSync(join(checkout, '.git')), false, 'and the target is not a git checkout')
+
+    const metaPath = join(prepared.root, 'run.json')
+    const before = readFileSync(metaPath)
+
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-w05-linked-scratch', guardTier: 'supervised', guardRunId: 'run-w05-linked-scratch',
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.equal(
+      refused.message,
+      'the run worktree directory is missing; restore or archive this run before starting it again',
+    )
+    assert.equal(ops.creates.length, 0, 'never open the session in the source project instead')
+    assert.equal(ops.worktreeRequests.length, 0, 'never create a second checkout for a live run id')
+    assert.equal(existsSync(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor')), false, 'attachSupervisor 0 次')
+    assert.deepEqual(readFileSync(metaPath), before, 'the ledger is byte-identical: no phase, no sessionId')
+    const meta = JSON.parse(before.toString('utf8')) as RunMeta
+    assert.notEqual(meta.phase, 'running', 'the run was never marked as working')
+    assert.equal(meta.sessionId, undefined)
+  })
+
+  // …and the other half of the same defect: a link to ANOTHER repository's real
+  // checkout passes "there is a `.git` here" too. It is not "missing" (there is
+  // nothing to restore by recreating), so it gets its own wording — and the same
+  // zero-side-effect refusal.
+  test('检出被换成指向另一个仓库的软链时，anchor.start 用另一句文案硬拒', async () => {
+    const ops = await boot({ worktrees: true })
+    const runId = 'run-w05-linked-foreign'
+    const prepared = await preparedRun(ops, ops.cwd, runId, { worktree: true, worktreeMode: 'dsh' })
+    const checkout = await linkedWorktree(ops.cwd, 'linked-foreign', `guard/${runId}`)
+    await finalizeDshWorktreeRun({
+      home: ops.home,
+      runId,
+      created: { path: checkout, branch: `guard/${runId}`, baseCommit: await headSha(ops.cwd), repositoryRoot: ops.cwd },
+    })
+    const foreign = await gitRepo()
+    rmSync(checkout, { recursive: true, force: true })
+    symlinkSync(foreign, checkout, 'dir')
+    assert.equal(existsSync(join(checkout, '.git')), true, 'the link target really is a git checkout')
+
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-w05-linked-foreign', guardTier: 'supervised', guardRunId: runId,
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.equal(
+      refused.message,
+      'the run worktree belongs to another repository; restore it before starting this run again',
+    )
+    assert.equal(ops.creates.length, 0, 'no session may be opened on another repository')
+    assert.equal(ops.worktreeRequests.length, 0, 'and no second checkout may be created')
+    const meta = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as RunMeta
+    assert.notEqual(meta.phase, 'running')
     assert.equal(meta.sessionId, undefined)
   })
 })

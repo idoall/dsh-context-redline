@@ -1,10 +1,11 @@
 /** Public-service bridge for ordinary zero-history root carrier sessions. */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { realpath, stat } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { attachSupervisor, armSupervisorGoal } from './goal-supervisor/attach'
 import { finalizeDshWorktreeRun, markSetupFailed } from './goal-supervisor/create'
+import { checkoutUsability } from './goal-supervisor/git'
 import { harnessHomeOf, locateRunRoot } from './goal-supervisor/run-location'
 import { GuardStore } from './goal-supervisor/store'
 import type { RunMeta } from './goal-supervisor/schema'
@@ -306,15 +307,6 @@ function failureCause(error: unknown): string {
   return codeOf(error) ?? (error instanceof Error ? error.message : String(error))
 }
 
-/** True when `path` is an existing directory (a checkout, not a stray file). */
-async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory()
-  } catch {
-    return false
-  }
-}
-
 /**
  * True when two spellings name the same directory.
  *
@@ -387,7 +379,16 @@ async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<DshCre
         && typeof branch === 'string' && branch !== ''
         && typeof baseCommit === 'string' && baseCommit !== ''
         && typeof repositoryRoot === 'string' && repositoryRoot !== ''
-        && await isDirectory(path)) {
+        // A directory that merely EXISTS is not a reusable checkout: `stat`
+        // follows symlinks, so a link to a scratch directory (or to another
+        // repository's checkout) used to pass here, the host was never asked for
+        // a fresh tree, and Step 4b moved the session into a directory with no
+        // git, no scope audit and no checkpoint. Reuse therefore needs the whole
+        // proof: a real directory, a git checkout, and THIS run's repository.
+        //
+        // An unusable checkout is not a failure here — it is "cannot reuse", and
+        // creating a fresh tree (the caller's fallback) is the correct repair.
+        && await checkoutUsability(input.sourceCwd, path) === 'ok') {
         return { path, branch, baseCommit, repositoryRoot }
       }
     }
@@ -395,7 +396,10 @@ async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<DshCre
   const wanted = input.name
   for (const record of await readSessionCreatedWorktrees(input.ctx, input.carrierId)) {
     if (wanted !== undefined && wanted !== '' && record.branch !== wanted) continue
-    if (!await isDirectory(record.path)) continue
+    // Same proof as the ledger branch: the session log names a checkout the host
+    // once created, and a link that no longer leads to this run's repository is
+    // not that checkout any more.
+    if (await checkoutUsability(input.sourceCwd, record.path) !== 'ok') continue
     return record
   }
   return undefined
@@ -743,8 +747,12 @@ export function createRedlineSessionControl(
             if (guardRunId === undefined) return { target: { phase: null, cwd: null }, wrote: null }
             const target = await setupFailureTargetOf(guardRunId, reusable.path, headerCwd, home)
             if (target.cwd !== null && target.phase !== null && SETUP_FAILURE_MARKABLE.has(target.phase)) {
+              // `markSetupFailed` ANSWERS whether it wrote: `false` is the TOCTOU
+              // window (the record was found by the phase probe and was gone when
+              // the write ran). `then(() => true)` used to report that window as a
+              // saved diagnosis, which is exactly the lie this branch exists to
+              // prevent — "did not throw" is not "recorded".
               const wrote = await markSetupFailedOf(target.cwd, guardRunId, 'worktree', message, home)
-                .then(() => true)
                 .catch(() => false)
               return { target, wrote }
             }

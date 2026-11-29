@@ -886,14 +886,24 @@ export async function markFirstMessageDelivered(cwd: string, runId: string, home
     : { ...meta, setup: { ...meta.setup, firstMessage: true }, updatedAt: Date.now() })
 }
 
-/** Mark a prepared-but-unmounted run as failed so the caller can report why. */
+/**
+ * Mark a prepared-but-unmounted run as failed so the caller can report why.
+ *
+ * The answer is `true` only when the record was really rewritten. `false` means
+ * the ledger was not there any more: the caller located it (to decide whether the
+ * phase may be relabelled), and `run.json` vanished before this write — the
+ * classic TOCTOU window. Returning nothing made that indistinguishable from a
+ * completed write, and a caller that equated "did not throw" with "recorded"
+ * reported a diagnosis that was never written. A caller that only needs the side
+ * effect can ignore the value; a caller that REPORTS what happened cannot.
+ */
 export async function markSetupFailed(
   cwd: string,
   runId: string,
   step: 'goal' | 'anchors' | 'guard' | 'firstMessage' | 'worktree',
   message: string,
   home?: string | null,
-): Promise<void> {
+): Promise<boolean> {
   const store = await runStoreFor(cwd, runId, home)
   const updated = await store.updateMeta(meta => ({
     ...meta,
@@ -901,6 +911,7 @@ export async function markSetupFailed(
     setup: { ...meta.setup, failedStep: step, errorMessage: message.slice(0, 500) },
     updatedAt: Date.now(),
   }))
-  if (updated === null) return
+  if (updated === null) return false
   await store.appendEvents([{ type: 'setup.failed', at: Date.now(), step, message: message.slice(0, 500) }])
+  return true
 }

@@ -22,7 +22,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -148,6 +148,14 @@ interface RigKnobs {
    * land behaves (read-only store, full disk, a rejected rename).
    */
   readonly markSetupFailedError?: string
+  /**
+   * Removes `run.json` AFTER the phase probe read it and BEFORE the write runs.
+   *
+   * That is the TOCTOU window `markSetupFailed` has to answer honestly: the call
+   * does not throw, it simply writes nothing, so only its RETURN VALUE can tell
+   * "recorded" from "there was no ledger left to record into".
+   */
+  readonly dropLedgerOnMark?: boolean
 }
 
 interface Rig {
@@ -378,7 +386,10 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       calls.push(`failed:${step}`)
       failureCalls.push({ cwd, runId, step, message })
       if (knobs.markSetupFailedError !== undefined) throw new Error(knobs.markSetupFailedError)
-      await markSetupFailed(cwd, runId, step, message, homePath)
+      if (knobs.dropLedgerOnMark === true) await rm(join(prepared.root, 'run.json'), { force: true })
+      // The answer travels verbatim: `false` means "the ledger was gone, nothing
+      // was written", which the caller must be able to tell apart from "written".
+      return await markSetupFailed(cwd, runId, step, message, homePath)
     },
   }
 
@@ -903,6 +914,32 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     assert.notEqual(meta?.phase, 'setup-failed', 'a failed write must not look like a recorded one')
   })
 
+  // R5 P2 · A5 把「写入抛错」和「已写」分开了，但 `markSetupFailed` 还有第二种沉默：
+  // TOCTOU 下 `updateMeta` 返回 `null`（`run.json` 在 phase 探测之后消失），当前实现
+  // 直接 `return`。调用方当时用「调用没抛错」判断 `wrote`，于是这次**什么都没写**的
+  // 调用被记成 `wrote: true`——假成功。只有返回值能区分这两件事。
+  test('W04-4o setup-failed 写入时台账已消失（TOCTOU）：明说没落盘，不假装已记录', async () => {
+    const rig = await makeRig({
+      dropWorkingDirectorySet: true,
+      stubFinalize: true,
+      dropLedgerOnMark: true,
+    })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+
+    const second = await rig.start(dshRequest(rig))
+    assert.equal(second.ok, false, 'a failed setup never reports success')
+    if (second.ok) return
+    assert.equal(
+      second.cause,
+      'working-directory-failed:the host exposes no working-directory service; setup-failed write failed',
+    )
+    // The write really was attempted on a ledger the probe had just read: this is
+    // neither "no ledger could be found" nor "the phase may not be relabelled".
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    assert.equal(existsSync(join(rig.ledger.root, 'run.json')), false, 'the ledger really is gone')
+  })
+
   test('W04-5 无 dshWorktree：零行为变化（零 create、一次 set、setup 内 attach、preset 在末尾）', async () => {
     const rig = await makeRig()
     const result = await rig.start({
@@ -1030,6 +1067,56 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     assert.equal(rig.createCount, 2)
     assert.match(recovered.cause, /^worktree-create-failed:/)
     assert.equal(rig.calls.filter(call => call === 'followup').length, 1, 'no second first-message')
+  })
+
+  // R5 P1-1 · 台账说 `pending:false`、目录 `stat` 也「在」，但那条目录已经被换成指向
+  // 一个**非 git 目录**的软链。旧判据是 `isDirectory(path)`（`stat` 跟随软链），于是
+  // 这条检出被当成「可复用」：宿主这次什么都不做，Step 4b 把会话搬进那个没有 git 的
+  // 目录，Step 5 的 `changedPaths` 静默返回 `[]`，Step 6 把督导绑在一棵假树上。
+  //
+  // 复用是不可逆的（台账随后被 finalize 改写成那棵假树），所以这里必须**不复用**、
+  // 继续往下走创建新检出 —— 建新树是这条路径的正确兜底，失败才是错的。为了让断言
+  // 只测量「是否复用」这一件事，夹具把旧分支一并释放（否则宿主建树会撞同名分支）。
+  test('W04-11b 台账记录的检出被换成指向非 git 目录的软链：绝不复用，改为一棵新检出', async () => {
+    const rig = await makeRig()
+    // 一棵真实检出，但放在宿主池之外：宿主接下来要建的那条路径仍是**空的**，
+    // 所以「新建」与「复用」在路径上可区分。
+    const earlier = join(await tempRoot('w04-earlier-'), 'checkout')
+    await run('git', ['worktree', 'add', '-q', '-b', rig.ledger.branch, earlier], { cwd: rig.sourceCwd })
+    await finalizeDshWorktreeRun({
+      home: rig.home,
+      runId: rig.ledger.runId,
+      created: {
+        path: earlier,
+        branch: rig.ledger.branch,
+        baseCommit: await headSha(rig.sourceCwd),
+        repositoryRoot: rig.sourceCwd,
+      },
+    })
+    assert.equal((await rig.state())?.worktree.pending, false, 'the ledger offers this checkout for reuse')
+
+    // 人（或一次搬迁）把那条检出换成了指向普通目录的软链。
+    const scratch = await tempRoot('w04-scratch-')
+    await rm(earlier, { recursive: true, force: true })
+    await symlink(scratch, earlier, 'dir')
+    assert.equal((await stat(earlier)).isDirectory(), true, 'stat follows the link: the old check read "reusable"')
+    assert.equal(existsSync(join(earlier, '.git')), false, 'and the target is not a git checkout')
+    // 只释放分支：本用例测量的是「复用与否」，不是分支冲突。
+    await run('git', ['worktree', 'prune'], { cwd: rig.sourceCwd })
+    await run('git', ['branch', '-D', rig.ledger.branch], { cwd: rig.sourceCwd })
+
+    const result = await rig.start(dshRequest(rig))
+    if (!result.ok) assert.fail(`a fresh checkout must be created instead of reusing a linked directory: ${result.cause}`)
+
+    assert.equal(rig.worktreeRequests.length, 1, 'the host is asked for a fresh checkout instead of reusing the link')
+    assert.equal(rig.createdPath, result.createdWorktree?.path)
+    assert.notEqual(rig.createdPath, earlier, 'the run is moved to a NEW checkout, never into the linked directory')
+    assert.equal(existsSync(join(rig.createdPath, '.git')), true, 'and that new checkout really is a git checkout')
+    assert.equal(rig.workingDirectorySets.length, 0, 'a freshly created checkout is entered by the host, never twice')
+    assert.equal(rig.finalizeCalls.length, 1, 'the ledger is finalized against the new checkout exactly once')
+    assert.equal(rig.finalizeCalls[0].created.path, rig.createdPath)
+    assert.equal((await rig.state())?.worktree.path, rig.createdPath, 'the ledger follows the new checkout')
+    assert.equal(rig.attachCalls.at(-1)?.cwd, rig.createdPath, 'the supervisor binds the new checkout')
   })
 
   test('W04-12 run-location.harnessHomeOf 的三种边界：抛错的 registry / 空串与纯空白 / 需要 trim', () => {

@@ -82,7 +82,7 @@ import {
   isSafeBaseBranchRef,
   readSessionCreatedWorktrees,
 } from './dsh-worktree'
-import { hasGit, hasRef, repoFacts } from './goal-supervisor/git'
+import { checkoutUsability, hasGit, hasRef, repoFacts, type CheckoutUsability } from './goal-supervisor/git'
 import { applyRunMerge, previewRunMerge } from './goal-supervisor/merge'
 import { SAFE_RUN_ID as SAFE_RUN_ID_OF_RUN } from './goal-supervisor/run-id'
 import { routeLabel } from './goal-supervisor/evaluator'
@@ -1088,21 +1088,46 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
       if (!probed.missing) return fail(REDLINE_ERROR.internal, probed.message)
     } else if (probed.meta.worktreeMode === 'dsh') {
       const pending = probed.meta.worktreePending === true
-      // A created checkout must still be on disk: a deleted/archived one must
-      // never let the session start in the source project instead, and must
-      // never make `control.start` create a second checkout for the same run.
-      const checkoutAlive = !pending && probed.path !== undefined && await isDirectoryPath(probed.path)
+      // A created checkout must still be USABLE — not merely present.
+      //
+      // `stat` FOLLOWS symlinks, so a link to a scratch directory satisfied the
+      // old "the directory is there" test and the start ran to completion: Step 4b
+      // moved the session's `workingDirectory` into that directory, Step 5's
+      // `changedPaths` silently answered `[]` for a non-git tree (no error at all),
+      // Step 6 bound `run.json` to the session with `phase: 'running'`, and Step 7
+      // sent the first message — a run with no git, no scope audit and no
+      // checkpoint/rollback, whose ledger can never be opened again.
+      //
+      // `checkoutUsability` answers the whole question at once: a real directory,
+      // a git checkout, and the SAME repository as the one this run belongs to
+      // (`sourceWorkspace`, the field `finalizeDshWorktreeRun` froze; the source
+      // project is the fallback for a ledger that never recorded one).
+      const usability: CheckoutUsability | null = pending
+        ? null
+        : probed.path === undefined
+          ? 'missing'
+          : await checkoutUsability(probed.meta.sourceWorkspace ?? sourceCwd, probed.path)
       // The ledger names the checkout, so "the directory is gone" is a fact — not
       // the "run is missing" the historical plugin probe would answer a few lines
       // below. Saying it here keeps the diagnosis actionable (restore or archive)
       // and never falls through into a path that could start in the source repo.
-      if (!pending && !checkoutAlive) {
+      if (usability === 'missing') {
         return fail(
           REDLINE_ERROR.badRequest,
           'the run worktree directory is missing; restore or archive this run before starting it again',
         )
       }
-      if (pending || checkoutAlive) {
+      // A real checkout of ANOTHER repository is neither this run's checkout nor a
+      // missing directory: a retargeted symlink has to be put back, so the repair
+      // names restoring rather than recreating. Both refusals are decided BEFORE
+      // any session, `worktrees.create` or ledger write.
+      if (usability === 'foreign') {
+        return fail(
+          REDLINE_ERROR.badRequest,
+          'the run worktree belongs to another repository; restore it before starting this run again',
+        )
+      }
+      if (pending || usability === 'ok') {
         dshWorktree = probed.worktree ?? { name: `guard/${guardRunId}` }
         probedStore = new GuardStore(probed.root)
         ledgerCwd = probed.path
@@ -3571,11 +3596,24 @@ async function baseRefExists(cwd: string, ref: string): Promise<boolean> {
  *
  * `'damaged'` is a fourth answer for the same reason: a ledger whose `tasks.json`
  * is missing (or which never recorded a checkout path) cannot say WHERE the run
- * would work, so neither "reusable" nor "belongs to somebody else" is true. It is
- * repairable with the SAME run id (`guard.prepare` rewrites the ledger), which is
- * exactly what the red light has to name.
+ * would work, so neither "reusable" nor "belongs to somebody else" is true. The
+ * ledger file itself has to be restored (or the run archived) — no public entry
+ * point can rewrite it under the same id, which is exactly what the red light now
+ * names.
+ *
+ * `'foreign'` is the fifth: the recorded path is a real git checkout, but of a
+ * DIFFERENT repository (a retargeted symlink). "There is a `.git` here" is not
+ * proof — only the common git directory is — and collapsing this into `'own'`
+ * (the old reading) promised a dispatch `anchor.start` then refused, while
+ * collapsing it into `'gone'` would tell the human to "restore a missing
+ * directory" that is in fact present and foreign.
+ *
+ * Priority when several ledgers answer at once:
+ * `own` > `foreign` > `gone` > `damaged` > `no`. `foreign` outranks `gone`
+ * because it is the more serious and more concrete finding: the path is occupied
+ * by somebody else's repository, which no recreation may overwrite.
  */
-type PendingBranchOwnership = 'own' | 'gone' | 'damaged' | 'no'
+type PendingBranchOwnership = 'own' | 'gone' | 'foreign' | 'damaged' | 'no'
 
 /**
  * What ONE ledger says about `guard/<runId>`.
@@ -3614,25 +3652,21 @@ async function ledgerOwnsPendingBranch(ledgerRoot: string, cwd: string, runId: s
     // therefore `'damaged'`, never a reusable run.
     const checkout = state?.worktree.path
     if (typeof checkout !== 'string' || checkout === '') return 'damaged'
-    if (!(await isDirectoryPath(checkout))) return 'gone'
     // `stat` FOLLOWS symlinks, so "the directory exists" is not yet "this is still
     // the run's checkout": a link to an arbitrary directory (a scratch dir, a
-    // foreign project) satisfied it. A DSH checkout lives in the pool
-    // (`.agents/worktrees`), which is a different root than the source
-    // repository, so the boundary is NOT equality with an anchor: the resolved
-    // target only has to prove it is still a git checkout.
-    let resolved: string
-    try {
-      resolved = await realpath(checkout)
-    } catch {
-      return 'gone'
-    }
-    try {
-      await access(join(resolved, '.git'))
-    } catch {
-      return 'gone'
-    }
-    return 'own'
+    // foreign project) satisfied it, and so did a link to another repository's
+    // checkout — `.git` exists there too. A DSH checkout lives in the pool
+    // (`.agents/worktrees`), which is a different root than the source repository,
+    // so the boundary is NOT equality with an anchor; what has to be proven is
+    // that the resolved target is a git checkout of THIS run's repository.
+    //
+    // `checkoutUsability` is the one predicate three call sites share (here,
+    // `anchor.start` and the session controller's Step 4 reuse test). Two
+    // different verdicts for one damaged directory was the defect: the pre-flight
+    // promised a dispatch the start then refused.
+    const usability = await checkoutUsability(meta.sourceWorkspace ?? cwd, checkout)
+    if (usability === 'foreign') return 'foreign'
+    return usability === 'ok' ? 'own' : 'gone'
   }
   // A plugin run's branch belongs to its checkout, so that checkout has to still
   // exist AND be this repository's own `<cwd>/.guard/worktrees/<runId>`.
@@ -3691,15 +3725,18 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
   const home = dshHomeOf(ctx)
   // A box, not a `let`: the probe helper below assigns it, and a captured
   // primitive would be narrowed to "never true" by the flow analysis.
-  const seen = { gone: false, damaged: false }
+  const seen = { foreign: false, gone: false, damaged: false }
   /**
-   * The best answer below `'own'`: a removed checkout is named concretely, a
-   * damaged ledger is still better than blaming another run for this branch.
+   * The best answer below `'own'`, in the documented priority order: a checkout
+   * replaced by another repository is the most serious finding, a removed
+   * checkout is named concretely, and a damaged ledger is still better than
+   * blaming another run for this branch.
    */
-  const laterAnswerOf = (gone: boolean, damaged: boolean): PendingBranchOwnership =>
-    gone ? 'gone' : damaged ? 'damaged' : 'no'
+  const laterAnswerOf = (): PendingBranchOwnership =>
+    seen.foreign ? 'foreign' : seen.gone ? 'gone' : seen.damaged ? 'damaged' : 'no'
   const handle = (ownership: PendingBranchOwnership): PendingBranchOwnership | null => {
     if (ownership === 'own') return 'own'
+    if (ownership === 'foreign') seen.foreign = true
     if (ownership === 'gone') seen.gone = true
     if (ownership === 'damaged') seen.damaged = true
     return null
@@ -3750,8 +3787,13 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
     if (read.ok && read.meta !== null && read.meta.worktreeMode !== 'dsh'
       && typeof recorded === 'string' && recorded !== ''
       && (recorded === join(cwd, '.guard', 'worktrees', runId) || recorded === anchoredCheckout)) {
+      // Only `'gone'` can come back from here: this branch is the PLUGIN layout
+      // (`state.worktree.enabled === true` with a recorded path), and that path
+      // has four possible answers — `own`, `gone`, `no` and, since P1-2,
+      // `foreign`. `'damaged'` needs a DSH ledger whose `tasks.json` is missing,
+      // so handling it here was dead code that read like a live repair.
       const repair = await ledgerOwnsPendingBranch(pluginRoot, cwd, runId)
-      if (repair === 'gone' || repair === 'damaged') handle(repair)
+      if (repair === 'gone') handle(repair)
     }
   }
   // ② A ledger that lives INSIDE this repository's own checkout (a plugin run
@@ -3766,7 +3808,7 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
     // escape in its purest form — a foreign checkout that equals itself.
     const anchor = join(await realpath(cwd), '.guard', 'worktrees', runId)
     const resolvedCheckout = await realpath(checkout)
-    if (resolvedCheckout !== anchor) return laterAnswerOf(seen.gone, seen.damaged)
+    if (resolvedCheckout !== anchor) return laterAnswerOf()
     await access(join(resolvedCheckout, '.git'))
     for (const owner of new Set([resolvedCheckout, checkout])) {
       const located = await locateRunRoot({ cwd: owner, runId, home, workspace: owner })
@@ -3777,7 +3819,7 @@ async function ownPendingBranchOf(ctx: Context, cwd: string, runId: string): Pro
   } catch {
     // No checkout of that id in this repository: nothing to prove.
   }
-  return laterAnswerOf(seen.gone, seen.damaged)
+  return laterAnswerOf()
 }
 
 /**
@@ -3840,18 +3882,39 @@ async function preflightWorktreeCheck(
           fix: '恢复该工作树目录后重试，或归档/删除这个运行后重新生成 runId',
         }
       }
+      // The recorded path is a real git checkout, but of ANOTHER repository: the
+      // link was retargeted. `anchor.start` refuses that outright, so a green light
+      // here was a promise it could not keep, and "directory missing" would send
+      // the human looking for a directory that is present. Say what really
+      // happened, and name the repair that puts the ORIGINAL checkout back.
+      if (ownership === 'foreign') {
+        return {
+          id,
+          level: 'red',
+          title,
+          detail: '本 run 的工作树已被替换成另一个仓库的检出，请恢复原检出',
+          fix: '把该路径恢复为本仓的工作树，或归档该运行后重新生成 runId',
+        }
+      }
       // The ledger itself is damaged: `tasks.json` is missing, or it never recorded
       // where the run works. `anchor.start` reads ONLY `state.worktree.path`, so
       // promising a dispatch here was a green light for a start that must fail.
-      // Re-preparing the SAME run id rewrites the ledger, which is the repair the
-      // human can actually perform — "refresh the runId" would throw that away.
+      //
+      // The repair has to be one a human can actually perform. Re-preparing the
+      // same run id is NOT: from the source session `guard.prepare` answers "run
+      // already exists for another workspace" (the ledger now names the checkout),
+      // and from inside the checkout it writes `worktreePending: true` again with
+      // no public RPC left to finalize it — after which this very check answers
+      // `'no'` and `control.start` collides with WORKTREE_ALREADY_EXISTS. So the
+      // advice names the two things that really work: restore the ledger file, or
+      // archive the run and mint a new id.
       if (ownership === 'damaged') {
         return {
           id,
           level: 'red',
           title,
-          detail: '本 run 的台账已损坏（tasks.json 缺失或没有记录检出路径），请重新准备台账',
-          fix: '重新准备该运行的台账（guard.prepare 用同一个 runId 会重写目录）',
+          detail: '该运行的台账已损坏（tasks.json 缺失或没有记录检出路径），本次不能复用它',
+          fix: '恢复该运行的 tasks.json（从备份/state.jsonl 重建），或归档/删除这个运行后用新的 runId 重新准备',
         }
       }
       if (ownership !== 'own') {

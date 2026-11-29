@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, cpSync, realpathSync, symlinkSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -514,6 +514,17 @@ async function preparePluginRun(
   return { runId, checkout: join(ops.cwd, '.guard', 'worktrees', runId) }
 }
 
+/**
+ * The resolved common git directory of one checkout.
+ *
+ * "Same repository" is exactly this value: the main checkout and every linked
+ * worktree of one repository share it, while two unrelated repositories never do.
+ * The fixture proves itself with it before asking the pre-flight anything.
+ */
+async function commonDirOf(cwd: string): Promise<string> {
+  return await realpath(resolve(cwd, await git(cwd, 'rev-parse', '--git-common-dir')))
+}
+
 async function worktreeCheckOf(ops: Ops, runId: string): Promise<PreflightCheck> {
   return checkOf(reportOf(await ops.call({
     op: 'guard.preflight',
@@ -800,6 +811,8 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.equal(intact.level, 'green', JSON.stringify(intact))
 
     // The human (or a half-written sweep) loses the ledger's only source of truth.
+    // Its bytes are kept: restoring them is the repair asserted at the end.
+    const savedTasks = readFileSync(join(run.runRoot, 'tasks.json'))
     rmSync(join(run.runRoot, 'tasks.json'))
     assert.equal(existsSync(join(run.runRoot, 'tasks.json')), false)
     assert.ok(existsSync(run.runCwd), 'the checkout run.json.workspace names is still there')
@@ -808,11 +821,26 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.equal(check.level, 'red', JSON.stringify(check))
     assert.ok(check.detail.includes('台账已损坏'), check.detail)
     assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
-    assert.ok(String(check.fix ?? '').includes('guard.prepare'), String(check.fix))
+    // P2-1 · 修复指引必须是**真的能做到**的动作。旧 fix 写的是「guard.prepare 用同一个
+    // runId 会重写目录」，而那条路从任何公开入口都不通：从源会话调会被
+    // `run already exists for another workspace` 拒（台账现在属于检出），从检出内调
+    // 会把 `worktreePending` 写回 `true`、再没有公开 RPC 能 finalize，随后的 preflight
+    // 反而变 `'no'`、`control.start` 撞 `WORKTREE_ALREADY_EXISTS`。指引改成真实可行的
+    // 两条：恢复 tasks.json 文件本身，或归档/删除这个运行后换新 runId。
+    assert.equal(String(check.fix ?? '').includes('guard.prepare'), false, String(check.fix))
+    assert.ok(String(check.fix ?? '').includes('tasks.json'), String(check.fix))
+    assert.ok(String(check.fix ?? '').includes('state.jsonl'), String(check.fix))
+    assert.ok(String(check.fix ?? '').includes('归档'), String(check.fix))
 
-    // …and the repair the red light names really works with the SAME run id: the
-    // ledger is rewritten in place and the host re-attaches the same checkout.
-    await prepareGuardRun(run.runCwd, {
+    // …and here is the proof that the OLD advice was a dead end: re-preparing the
+    // same run id from the source session is refused, and the refusal writes
+    // nothing at all. This is the path a human really takes.
+    const metaPath = join(run.runRoot, 'run.json')
+    const metaBefore = readFileSync(metaPath)
+    const refused = failure(await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      task: '把分支占用判据修正',
       goal: '把分支占用判据修正',
       acceptance: '所有任务 DONE',
       discipline: '只改判据',
@@ -820,20 +848,16 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
       worktree: true,
       worktreeMode: 'dsh',
       worktreeFrom: 'dev',
-      dshHome: ops.home,
       runId: run.runId,
-    })
-    assert.ok(existsSync(join(run.runRoot, 'tasks.json')), 'preparing the same run id rewrites the ledger')
-    await finalizeDshWorktreeRun({
-      home: ops.home,
-      runId: run.runId,
-      created: {
-        path: run.runCwd,
-        branch: `guard/${run.runId}`,
-        baseCommit: await git(ops.cwd, 'rev-parse', 'dev'),
-        repositoryRoot: ops.cwd,
-      },
-    })
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.match(refused.message, /run already exists for another workspace/)
+    assert.deepEqual(readFileSync(metaPath), metaBefore, 'the refused prepare rewrote no byte of run.json')
+    assert.equal(existsSync(join(run.runRoot, 'tasks.json')), false, 'and it did not recreate the ledger')
+
+    // The repair the red light really names: put the ledger FILE back. Only that
+    // (never an internal helper) proves the self-heal the copy promises.
+    writeFileSync(join(run.runRoot, 'tasks.json'), savedTasks)
     const healed = await worktreeCheckOf(ops, run.runId)
     assert.equal(healed.level, 'green', JSON.stringify(healed))
   })
@@ -891,11 +915,15 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
   // R4 A3 · DSH 分支的存活检查用 `isDirectoryPath`（`stat`，**跟随软链**），于是
   // 「台账记录的检出」被换成指向任意目录的软链后仍然判「在」。这里钉两半：
   //   ① 指向一个**普通非 git 目录**的软链 → 必须 `'gone'`（红灯、可修复）；
-  //   ② 指向另一个**真实 git 检出**的软链 → 仍然允许 `'own'`。
-  // ② 是刻意的取舍：DSH 检出住在 `.agents/worktrees` 池里，与源仓不同根，所以
-  // 判据只能是「解析出来仍是一棵 git 检出」，不能是与某个锚定串相等 —— 宿主把
-  // 检出等价重挂（归档池搬迁、同一 commit 的另一棵 worktree）时，人应该还能发车。
-  test('⑩ DSH 检出被换成软链：指向普通目录报缺失，指向真实 git 检出仍允许', async () => {
+  //   ② 指向**同一仓库的另一棵真实 git worktree**的软链 → 仍然允许 `'own'`。
+  // ② 是刻意的取舍：DSH 检出住在宿主池里，与源仓不同根，所以判据不能是与某个锚定串
+  // 相等 —— 宿主把检出等价重挂（归档池搬迁、同一仓库的另一棵 worktree）时，人应该还
+  // 能发车。但「同一仓库」必须被真正证明（`git rev-parse --git-common-dir`），不能只
+  // 看「这里有没有 `.git`」：R5 P1-2 就是那条太弱的判据（见下面的 ⑩b/⑩c）。
+  //
+  // 旧断言错在②的软链目标：它用的是 `gitRepo()` 现造的**无关仓库**，然后断言 `green`。
+  // 那条断言把「异仓检出」写成了合法重挂，把缺陷固化成了契约。
+  test('⑩ DSH 检出被换成软链：指向普通目录报缺失，指向本仓的另一棵检出仍允许', async () => {
     const ops = await boot({ worktrees: true })
     const run = await finalizedDshRun(ops, 'symlinked-checkout')
     const intact = await worktreeCheckOf(ops, run.runId)
@@ -913,14 +941,70 @@ describe('guard.preflight · 本 run 自己的分支（P1-1 归属/阶段/模式
     assert.equal(linked.level, 'red', JSON.stringify(linked))
     assert.ok(linked.detail.includes('缺失'), linked.detail)
 
-    // ② …and a genuine re-mount onto another real checkout stays usable.
-    const other = await gitRepo(tempRoot('w09-remount-'))
+    // ② …and a genuine re-mount stays usable: a link to ANOTHER real worktree of
+    //    the SAME repository (an archive/pool move), which is what `green` means.
+    const remountRoot = tempRoot('w09-remount-')
+    const other = join(remountRoot, 'same-repo-checkout')
+    await git(ops.cwd, 'worktree', 'add', '-q', '-b', 'remount-same-repo', other, 'dev')
     rmSync(run.runCwd, { recursive: true, force: true })
     symlinkSync(other, run.runCwd, 'dir')
-    assert.equal(statSync(join(run.runCwd, '.git')).isDirectory(), true, 'the remount really is a git checkout')
+    assert.equal(existsSync(join(run.runCwd, '.git')), true, 'the remount really is a git checkout')
+    assert.equal(
+      await commonDirOf(other),
+      await commonDirOf(ops.cwd),
+      'and it really belongs to the SAME repository as the run',
+    )
     const remounted = await worktreeCheckOf(ops, run.runId)
     assert.equal(remounted.level, 'green', JSON.stringify(remounted))
     assert.ok(!remounted.detail.includes('缺失'), remounted.detail)
+  })
+
+  // R5 P1-2 · `.git` 存在还不够。软链指向**另一个仓库**的真实检出时那里也有 `.git`，
+  // 旧判据于是把它答成 `'own'`：preflight 判绿，`anchor.start` 随后拒绝发车 —— 发车前
+  // 的绿灯是谎话，而人看到的诊因是「可发车」。仓库身份只能由
+  // `git rev-parse --git-common-dir` 证明，不能靠「这里有 `.git`」。
+  test('⑩b DSH 检出被换成指向另一个仓库的软链 → 红灯并说清「另一个仓库」', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'foreign-repo-link')
+    const intact = await worktreeCheckOf(ops, run.runId)
+    assert.equal(intact.level, 'green', JSON.stringify(intact))
+
+    const foreign = await gitRepo(tempRoot('w09-foreign-'))
+    rmSync(run.runCwd, { recursive: true, force: true })
+    symlinkSync(foreign, run.runCwd, 'dir')
+    assert.equal(statSync(join(run.runCwd, '.git')).isDirectory(), true, 'the link target really is a git checkout')
+    assert.notEqual(
+      await commonDirOf(foreign),
+      await commonDirOf(ops.cwd),
+      'and it is a DIFFERENT repository',
+    )
+
+    const check = await worktreeCheckOf(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('另一个仓库'), check.detail)
+    assert.ok(!check.detail.includes('已被别的运行占用'), check.detail)
+    assert.ok(String(check.fix ?? '').includes('恢复'), String(check.fix))
+  })
+
+  // …and the branch of the foreign repository is irrelevant: even when the OTHER
+  // repository happens to own `guard/<runId>` as well, this run's branch never
+  // becomes startable again through that accident.
+  test('⑩c 异仓里恰好也有 guard/<runId> 分支时，同样不能为这个 run 背书', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await finalizedDshRun(ops, 'foreign-repo-same-branch')
+    const foreign = await gitRepo(tempRoot('w09-foreign-branch-'))
+    await git(foreign, 'branch', `guard/${run.runId}`)
+    assert.notEqual(
+      await git(foreign, 'branch', '--list', `guard/${run.runId}`),
+      '',
+      'the foreign repository really has the same-named branch',
+    )
+    rmSync(run.runCwd, { recursive: true, force: true })
+    symlinkSync(foreign, run.runCwd, 'dir')
+
+    const check = await worktreeCheckOf(ops, run.runId)
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('另一个仓库'), check.detail)
   })
 
   // R4 A2b · A2 的同一句话在**最常见的形状**里也得成立：plugin run 的台账住在
