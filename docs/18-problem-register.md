@@ -264,6 +264,20 @@ v4.1 合回 `dev` 之后，独立审查（Gemini 4 Neon，只读）对同一份�
 | DEV-37 · P0 | `<repoA>/.guard/worktrees/<runId>` 是指向 `<repoB>` 的软链（叶子软链，甚至把 `.guard` 或 `.guard/worktrees` 整个做成软链）时，`carrier.plan/start`、`anchor.start`、`guard.merge.*` 都会把会话切进**另一个仓库**执行督导与合并。另一面：检出被换成指向异仓或普通目录的软链、或台账被删时，preflight 仍报绿，而 `anchor.start` 硬拒。 | 归属判据用 `realpath(worktreesRoot)` 拼出期望路径后与候选比较——两边界都被软链解析到目标仓库，比较恒等；存活判据用 `stat`，跟随软链；preflight 与 `anchor.start` 各自维护一套「检出在哪」的真相。 | 四处判据统一锚定 `join(await realpath(sourceCwd), '.guard', 'worktrees', runId)`，`withinRepository` 不可解析即拒绝；新增共享 `checkoutUsability`（存在 → 是 git 检出 → `git rev-parse --git-common-dir` 同仓）供 `anchor.start`、`reusableDshWorktree`、preflight、`mergeRunTargetOf` 共用；preflight 不再用「分支是否存在」门控归属探测（`b1512cf`→`4a970fb`）。 | `dsh-worktree-channel.spec.ts` 叶子/父目录/`.guard` 三种软链对抗 + `anchor.start` 零副作用；`guard-merge-channel.spec.ts` ⑩/⑩b/⑩c/⑪/⑪b/⑪c/⑫；`W04-11b` 软链检出绝不复用。 | 已修复·现行（自动门禁） |
 | DEV-38 · P1 | 合并弹窗里点「仅复制命令」或「确认合并」后，在回答回来之前切到另一个会话：旧会话的预览会覆盖新会话的弹窗、旧会话的报错会挂到新卡片上、旧会话的合并命令会被写进剪贴板。 | 异步回调只比较发起时的闭包常量（`asked === asked` 恒真），没有代次概念；切会话时也不复位 `busy`/`applied`。 | `WorktreeMergeArea` 引入 `requestGenRef` 代次：切会话/切运行/关弹窗/卡片不可见/卸载全部作废在途请求；三处 `.then()` 补 `.catch()` 并把宿主原文透传（`b1512cf`→`c0b95b8`）。 | `tests/client-ui/worktree-merge-ui.spec.tsx` ⑰–㉗（含「卸载后到达的预览不许写剪贴板」「取消是清场」）。 | 已修复·现行（自动门禁） |
 
+### 2.12 v4.2 防偏移双 Skill、AST 索引与 L2 收敛补记（DEV-39–DEV-45）
+
+v4.2 做三件事：把「交接卡生成」与「执行期防偏移规程」拆成两个运行时技能、加一个只读 AST 符号索引、把产品面收敛到 L2。下面 7 条是过程中真实出现的问题——不是新功能，而是文案与事实分裂、工具在真实文件上漏抽、以及产品口径与界面不一致。
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| DEV-39 · P1 | 在 `typescript@7.0.2` 的仓库里按 `ts.createSourceFile` 写符号索引，运行期直接拿不到 API：根依赖的主入口只导出 `{ version, versionMajorMinor }`，工具在任何 TS7 仓库都启动不了。 | TS7 是原生（Go）重写，classic JS API 不再由主入口提供；仓库里的 `typescript@6.0.3` 只是 `ts-api-utils` 的 peer 解析，位于 `.pnpm` 虚拟 store。 | 三级 loader：根依赖可用就用 → 否则取 `.pnpm/typescript@*` 里最高且真带 `createSourceFile` 的版本 → 都没有就以 exit 1 报明确中文错误；**绝不退化成正则**（`723b7d4`）。 | `tests/channel/symbol-index.spec.ts`「a bare copy without classic TypeScript exits 1 with the Chinese AST-API error」；伪符号夹具（字符串/注释/模板串里的 `function fake()`）零命中。 | 已修复·现行（自动门禁） |
+| DEV-40 · P1 | 交接卡正文仍把 `.guard/worktrees/<runId>` 当默认工作树、缺基础分支与完工合并确认，并硬编码点名 `antigravity`/`agy`；新会话按卡执行就会落错池、也不会走人工合并。 | 卡片正文写于 v4.0；v4.1 把运行时默认迁到 DSH 原生池并加了完工确认，但只改了代码与规范，没改这张卡。 | 改 DSH 单池（`.agents/worktrees` + `worktrees.create`）、`worktreeFrom` 默认 HEAD、完工二次确认（仅本地 `--no-ff`、不 push、不打 tag、`canMerge === true` 才可点）、`.guard/worktrees` 只作无服务时的兼容回落；provider 改特征判据；补执行纪律四句与 `context-redline-execution` 指引，去重后 7555 字符（`d26a50c`）。 | `tests/channel/handoff-skill.spec.ts` 正例锁池/基础分支/合并边界，负例（先自检匹配器再断言零命中）锁 provider 点名与「默认 `.guard/worktrees`」邻近句式。 | 已修复·现行（自动门禁） |
+| DEV-41 · P1 | 符号索引在旗舰文件 `contextView.tsx` 上只报 `ContextViewBody`，其体内 `setDnaMode`/`toggleKind`/`load` 等 5 个具名 handler 全部漏掉：`makeContextView` 返回的是具名箭头函数，第二层才是真正干活的 handler。 | `collectNestedHandlers` 只在最外层函数体内扫，遇到任意 function-like 节点就返回，没有 depth 概念。 | 引入 `NESTED_MAX_DEPTH = 2`、JSON 增 `depth`、匿名回调透明、depth 3 硬性不扫（`723b7d4`）。 | 真实文件断言 `820-823` / `833-839` / `967-999` 为 depth 2 且 `container === 'ContextViewBody'`；depth-3 夹具负例；`confirmMerge` 仍为 depth 1（防回归）。 | 已修复·上线前（自动门禁） |
+| DEV-42 · P2 | 公共技能名可以被静默改名：测试只做 `assert.equal(skill.name, HANDOFF_SKILL_NAME)`，常量与断言一起改就全绿，而技能名是用户与文档都依赖的契约。 | 断言与被测常量同源，等于自己证明自己。 | 补字面量断言 `assert.equal(skill.name, 'context-redline-handoff', …)`（`d26a50c`）。 | 变异验证：把 `HANDOFF_SKILL_NAME` 改成 `'…-x'`，该断言立即变红。 | 已修复·现行（自动门禁） |
+| DEV-43 · P2 | 主机侧交接卡已改成特征判据，客户端两条 CLI 桥接警告仍写「派给 `agy` 子代理」（zh/en × 2 个 key，共 4 处），同一事实两套口径。 | 文案与判据分两处维护，改主机漏了客户端。 | 改为「多模态子代理 / a multimodal subagent」，保留「CLI 桥接型」原因（`71af198`）。 | `tests/client-logic/i18n-provider-copy.spec.ts`：先证明匹配器能命中旧文案，再断言双字典零命中，并断言判据句仍在。 | 已修复·现行（自动门禁） |
+| DEV-44 · P1 | 三档护栏与产品目的相反：新建带规则对话默认 L1（逐步人工验收）、迁移弹窗并列 L0/L1/L2；而产品要的是「人给目标 → 插件自己跑完 → 人只点一次合并」。用户明确：A（小任务直接做）与 B（L1 逐步验收）都不需要，只留 C。 | v4.0 引入三档时把 L1 定为默认推荐并写进交接卡；产品定位后来变了，界面与文案没跟着收敛。 | 带规则对话删掉督导勾选框、恒为 L2（任务表必填、七项默认展开）；迁移弹窗只留 L0/L2；交接卡只出 L2 全套；`GuardTier` 词表、旧 run 读取与合并人工确认全部不动（`55d82fa`、`57903a1`）。 | `tests/client-ui/child-card.spec.ts` 新 describe（无勾选框、`guard-tier` 恒 supervised、空任务表即禁用）；`guard-upgrade.spec.tsx`（radio 恰 `none`/`supervised`、默认 none、提交参数不含档位）；handoff spec（L2 唯一产品路径 + 「L1 默认推荐」负断言）。 | 已收敛·产品口径变更（兼容层保留） |
+| DEV-45 · P3 | 勾选框下线后 `.redline-anchor-toggle` 的样式规则失去使用者；`css-closure` 的反向清单只报告不判红，死样式会静默留下。 | 删 JSX 时没有同轮清样式。 | 删除该族 3 行（含注释与 `input[type='checkbox']` 子规则）；类计数 508 → 507（`55d82fa`）。 | `css-closure` 自足性仍绿 + `grep -rn "redline-anchor-toggle" src/` 零命中。 | 已修复·现行（css 自足性） |
+
 ## 3. 过程性教训
 
 这些不是产品代码缺陷，但都真实发生过，且比单个 bug 更容易复发。
@@ -276,6 +290,7 @@ v4.1 合回 `dev` 之后，独立审查（Gemini 4 Neon，只读）对同一份�
 | PR-04 · P2 | 用户截图显示统计卡是顶部整宽三行；助手断定“新 bundle 没被 GUI 载入”，让用户硬刷新/重启；实际 bundle 早已是新版，真正的问题是统计卡位置和 Tailwind 任意值未生成两个 bug。 | 没先 fetch 组合 bundle URL 验证服务端下发内容，就把自己的 bug 归因到用户环境。 | `0a0b9ee` 修两个真 bug；`docs/11` D60 记录验证方法。 | 已修复·现行（bug）；过程教训保留 |
 | PR-05 · P0 | 错形状夹具保护 P0 系统提示词空串；“read writes nothing”只做目录树/字节比对；“keep/dismiss/clear on incomplete”只测了 dismiss；manifest 的“dismiss 零变化”传入 `buildManifest` 从不读的字段，恒真；只读证明只覆盖插件数据目录。 | 红灯不是行为红灯；夹具不是真实形状；断言挑最容易绿的那条路径。 | `9ed47a5` 换真实形状夹具并加表驱动守卫；0.1.0 诊断线的 `docs/20` 对抗审查逐条改名/补断言/改真跨边界。 | 已修复·现行（范围受限） |
 | PR-06 · P1 | 自动化/fixture 全绿被写成“生产验证通过”；实际大内容 carrier 未验；0.1.0 诊断线的 `docs/20` 顶部仍写“生产验收待用户执行”，第 7 节却记录 2026-10-20 生产验证；0.1.0 诊断线的 `AGENTS.md` 仍写 production visual/manual acceptance outstanding。 | 状态行与证据段没有同一轮同步；fixture 与生产边界没有统一口径。 | 不擅自裁决；本文 §5 标为未决，建议由验收所有者确认后统一。 | 未决 |
+| PR-07 · P1 | 需求稿把「把交接卡与执行期防偏移拆成双运行时 Skill」写成用户已经冻结的目标；主会话据此向用户复述「你的任务书」，用户当场指出这不是他定的，是上一版需求自己加进去的。 | 需求稿的「冻结」没有回指原始对话；助手把需求侧的自我扩展当成用户决定，又在回报里二次传播。 | 当场更正归因并写入本节；产品面随后按用户指令收敛到 L2（`55d82fa`、`57903a1`）。 | 约定：需求稿里的「用户冻结 / 用户要求」必须能回指用户原话；回指不到就标「需求侧提案」，不得作为扩大产品面的依据。 | 约束（流程） |
 
 ## 4. 仍然有效的红线
 
@@ -311,7 +326,15 @@ v4.1 合回 `dev` 之后，独立审查（Gemini 4 Neon，只读）对同一份�
 9. **v4.1 工作树链路有两条「已知且刻意不修」的窄边界（第 6 轮复审裁决为可不修）。**
    - 历史 `plugin` 布局的检出被换成异仓软链时，红灯文案说「分支已被别的运行占用」而不是「另一个仓库」：DSH 分支有 `checkoutUsability` 能给出精确诊断，plugin 分支走的是字符串锚点，要同名诊断需再改一次判据。最坏后果是措辞不准，`anchor.start` 与 `guard.merge.*` 都在任何会话/建树/git 写之前硬拒，可逆、零副作用。
    - 仅传 `cwd`、无活会话、且台账缺 `sourceWorkspace` 的极老形状下，preflight 只能 fail-closed 报「已被别的运行占用」。生产链路有两个前提保证它不会出现：`finalizeDshWorktreeRun` 必写 `sourceWorkspace`，UI 始终带活 `sessionId`。
-   - 两条都**不是**「已通过」：它们是有记录、有触发路径、有裁决理由的保留项。
+  - 两条都**不是**「已通过」：它们是有记录、有触发路径、有裁决理由的保留项。
+
+10. **`docs/21` 与 `docs/23` 仍写「L1 默认推荐」。** `docs/21:287`（v4.0 规范）与 `docs/23:28`（v4.1 规范）是冻结历史原文，与 v4.2 的「L2 唯一执行路径」不一致。`docs/23` 属上一批禁改文件，`docs/21` 是历史合同；本文不擅自改合同正文。影响：只看旧规范的读者会误以为 L1 仍是默认路径。
+
+11. **7 个改动前就无引用的死 CSS 类未清理。** `redline-confirm-list`、`redline-confirm-item-title`、`redline-confirm-num`、`redline-cols`、`redline-orch-desc`、`redline-guard-alert-head`、`redline-stat-sub` 在 v4.2 之前就已无字面引用；`css-closure` 的反向清单只报告不判红。影响：样式表体积与理解成本，不是功能缺陷。
+
+12. **`7600` 是评审目标，不是 CI 口径。** `tests/channel/handoff-skill.spec.ts` 只断言 `<= 8400`（治理预算），正文实测 7553（`57903a1` 后）。影响：7553–8400 之间不会变红，靠评审把关；要让机器兜底需单独加一条目标断言。
+
+13. **符号索引依赖 pnpm store 里的 classic TypeScript。** 根依赖是 `typescript@7.0.2`（原生版，无 `createSourceFile`），`scripts/symbol-index.mjs` 回落到 `node_modules/.pnpm/typescript@6.0.3`。若某次依赖变更移除 TS6，工具会以 exit 1 明确报错（不会静默降级），但需要人工介入恢复。
 
 ## 6. 维护约定
 
