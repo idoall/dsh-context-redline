@@ -23,6 +23,7 @@
 - 评估调用统一到 `judge-runtime.ts`：`idleTimeoutMs` 30s + `totalTimeoutMs` 120s（旁路 20s / 45s），按失败码统一重试、降 effort 与切回退；`milestone` / `visual` 不再各自维护一套超时逻辑。
 - 督导存储默认从用户仓库迁到插件数据目录；`docs/guard/<runId>/` 只作为历史布局继续可读、可恢复、可回退。
 - 宿主续轮消息保持逐字节不变，`<supervisor_round_override>` 只追加在决策消息末尾，兼容 `goal-round-driver` 的 `validReservation` 校验。
+- **产品路径收敛到 L2（本批）**：界面与 `context-redline-handoff` 交接卡默认只出 L2 全套——人给目标 → 出卡 → 发车 → 合并确认；L1 规则护航不再作为产品路径，仅作为历史兼容层保留（旧规则卡、旧会话、旧卡片照旧可读 / 可恢复，不再推荐）；L0 一次性 / 短任务 / 纯迁移保留；L2 完工合并仍然必须人工确认（`canMerge === true`），不会自动合回。
 
 ### 修复 / Fixed
 

@@ -78,20 +78,46 @@ describe('context handoff skill (v4.1)', () => {
     assert.ok(skill.content.length <= 8400, 'the governance budget is 8400 characters')
   })
 
-  test('v4 documents the L0/L1/L2 guard tiers and where each one is written', () => {
+  test('v4 documents the tiers and keeps L2 as the only product path', () => {
     for (const label of ['L0 纯净新会话', 'L1 规则 + Side-Eval 护航', 'L2 全托管督导运行']) {
       assert.ok(content.includes(label), `missing tier label ${label}`)
     }
     for (const wire of ["'none'", "'side-eval'", "'supervised'"]) {
       assert.ok(content.includes(wire), `missing wire tier ${wire}`)
     }
-    assert.match(content, /L1 是带规则长任务的默认推荐/)
-    assert.ok(content.includes('新建带规则的对话'), 'L1 must name where the rule fields are written')
+    // One product path: the human states a goal, the card is L2-shaped, the run
+    // launches, and the merge is confirmed by a human.
+    assert.match(content, /\*\*唯一产品路径\*\*/, 'L2 is the single product path')
+    assert.ok(content.includes('人给目标 → 出卡 → 发车 → 合并确认'), 'the single path is stated end to end')
+    assert.match(content, /\*\*必须给运行参数\*\*/, 'L2 must demand run parameters')
+    assert.match(content, /L2[\s\S]{0,240}运行参数/, 'the run parameters belong to L2')
+    // L0 survives, but only for one-off work, short tasks and pure migration.
+    assert.match(content, /L0[\s\S]{0,200}一次性/, 'L0 is scoped to one-off work')
+    assert.match(content, /L0[\s\S]{0,200}短任务/, 'L0 keeps short tasks')
+    assert.ok(content.includes('纯迁移'), 'L0 keeps the pure-migration role')
     assert.ok(content.includes('开启普通新会话'), 'the migration entry point must be named')
-    assert.match(content, /L2[\s\S]{0,240}运行参数/, 'L2 must demand run parameters')
-    assert.match(content, /\*\*必须给运行参数\*\*/)
+    // L1 is compatibility only: old cards stay readable, but it is never the
+    // recommendation again.
+    assert.ok(content.includes('L1 仅为历史兼容保留，不再推荐'), 'L1 is compatibility-only, never the default')
+    assert.ok(content.includes('新建带规则的对话'), 'the rule-field dialog is still named')
     assert.ok(content.includes('正交'), 'the tier choice is orthogonal to whether context is migrated')
-    assert.ok(content.includes('正文默认按 L1 写'), 'the card body defaults to L1')
+    assert.ok(content.includes('正文默认按 L2 写'), 'the card body defaults to L2')
+    // The retired recommendation must never come back in any paraphrase. Each
+    // matcher first proves it recognizes the copy it forbids.
+    const retiredDefaults: { rule: RegExp; sample: string }[] = [
+      { rule: /L1 是带规则长任务的默认推荐/, sample: 'L1 是带规则长任务的默认推荐' },
+      { rule: /正文默认按 L1 写/, sample: '正文默认按 L1 写' },
+      { rule: /默认[^。\n]{0,12}L1/, sample: '迁移流程默认按 L1 写' },
+      { rule: /L1（规则护航的长任务）/, sample: '推荐：情况 A + L1（规则护航的长任务）' },
+    ]
+    for (const { rule, sample } of retiredDefaults) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `a retired L1 default is back: ${String(rule)}`)
+    }
+    // Character budgets (docs/23 §2.2-4): 8400 governance, 7600 target. Both
+    // read the live constant above, so neither can rot into decoration.
+    assert.ok(content.length <= 8400, 'the governance budget is 8400 characters')
+    assert.ok(content.length <= 7600, 'the review target is 7600 characters')
   })
 
   test('v4.1 documents the single DSH worktree pool and the base branch', () => {
@@ -160,8 +186,8 @@ describe('context handoff skill (v4.1)', () => {
 
   test('the supervised-run package keeps its table, probes, bounded claims and preflight', () => {
     for (const marker of [
-      '### 督导运行（可选 · 要勾选就先贴这一段）',
-      '让用户自己决定要不要勾选',
+      '### 督导运行（本卡默认档位 · 每次都贴这一段）',
+      '每次都给这一段：新建带规则的对话恒为 L2，迁移弹窗选 L2 时同样适用',
       '没有「只看不改」的档位',
       '选项建议',
       '任务ID | 标题 | 验收（分号分隔）| scope',
@@ -196,6 +222,16 @@ describe('context handoff skill (v4.1)', () => {
       '另一个仓库',
     ]) {
       assert.ok(content.includes(marker), `missing ${marker}`)
+    }
+    // The dialog is always L2 now, so the retired checkbox copy must be gone.
+    // Each matcher first proves it recognizes the copy it forbids.
+    const retiredCheckboxCopy: { rule: RegExp; sample: string }[] = [
+      { rule: /要勾选就先贴/, sample: '### 督导运行（可选 · 要勾选就先贴这一段）' },
+      { rule: /决定要不要勾选/, sample: '让用户自己决定要不要勾选；不勾选就直接忽略' },
+    ]
+    for (const { rule, sample } of retiredCheckboxCopy) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `retired checkbox copy is back: ${String(rule)}`)
     }
     assert.ok(!content.includes('只在用户要启用'), 'the supervisor block is always offered, the user decides')
     assert.ok(!content.includes('用户明确“通过”后才进入下一个'), 'no per-task user approval gate')
