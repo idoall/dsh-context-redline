@@ -280,12 +280,6 @@ interface AnchorDialogProps {
   readonly onClose: () => void
 }
 
-// The supervisor master toggle: a real <label> so the whole line is the hit area.
-const SUPERVISOR_TOGGLE_PROPS = {
-  className: 'redline-confirm-task-label redline-anchor-toggle',
-  'data-redline-anchor-supervisor-toggle': '1',
-}
-
 /** `"["provider","model"]"` (the picker's route key) → a request route. */
 function routeRequest(route: string, effort: string): { provider: string; model: string; reasoningEffort?: string } | undefined {
   if (route === '') return undefined
@@ -341,16 +335,24 @@ export interface GuardTierPickerProps {
   readonly t: ViewKit['t']
   /** Namespace for the radio `name` and the data attribute (two dialogs coexist). */
   readonly name: string
+  /**
+   * 这一处界面**允许选**的档位子集，默认就是冻结词表的三档。
+   *
+   * 收窄的是"可选集合"，不是词表：`'side-eval'` 仍然在 `shared/redline-guard-tier`
+   * 里，磁盘上的旧 run/旧会话照常解析、照常显示 —— 只是某些对话框不再提供它。
+   */
+  readonly tiers?: readonly GuardTier[]
   readonly disabled?: boolean
 }
 
 export function GuardTierPicker(props: GuardTierPickerProps): ReactElement {
+  const tiers = props.tiers ?? GUARD_TIERS
   return h('div', {
     className: 'redline-guard-tier-picker',
     role: 'radiogroup',
     'aria-label': props.t('guard.tier.label'),
     'data-redline-guard-tier-picker': props.name,
-  }, GUARD_TIERS.map(tier => h('label', {
+  }, tiers.map(tier => h('label', {
     key: tier,
     className: 'redline-guard-tier-option',
     'data-redline-guard-tier-option': tier,
@@ -368,6 +370,15 @@ export function GuardTierPicker(props: GuardTierPickerProps): ReactElement {
   h('span', { className: 'redline-guard-tier-name' }, props.t('guard.tier.' + tier + '.label')),
   h('span', { className: 'redline-guard-tier-hint' }, props.t('guard.tier.' + tier + '.hint')))))
 }
+
+/**
+ * 迁移弹窗允许选的档位：L0（老路径）+ L2（全托管督导运行）。
+ *
+ * L1 从界面移除（用户裁定：「L1 从界面移除，L2 成为唯一执行路径」），但**词表不动**：
+ * `'side-eval'` 仍在 `shared/redline-guard-tier` 里，旧 run 与旧会话读到的 L1 照常
+ * 展示。所以这里收窄的是"这张弹窗给不给选"，不是协议本身。
+ */
+export const MIGRATION_GUARD_TIERS: readonly GuardTier[] = Object.freeze(['none', 'supervised'])
 
 /**
  * 快捷探针模板（docs/21 §4.11 ③）：四个确定性命令，一行填进去。
@@ -567,10 +578,11 @@ export interface WorktreeOptionsProps {
   /**
    * True when this tier cannot honour the checkbox on this host.
    *
-   * An L1 rule session has no ledger of its own, so it can only be isolated
-   * through the host's native worktree service; without that service the
-   * `.guard/worktrees` fallback has nothing to attach to (the host refuses the
-   * start). Showing an enabled box there promises a run that cannot exist.
+   * Kept as the safety valve for any caller that cannot promise isolation. After
+   * L1 left the UI no caller passes it (L2 always has a real `.guard/worktrees`
+   * fallback), so nothing renders the disabled state today. It is NOT dead
+   * protocol: the reason string is the only honest way to explain a box that the
+   * host would refuse.
    */
   readonly disabled?: boolean
   /** The sentence that says WHY the box is unusable (shown only when disabled). */
@@ -578,7 +590,7 @@ export interface WorktreeOptionsProps {
 }
 
 /**
- * 工作树开关 + 基础分支选择器（L1 与 L2 共用，L0 不渲染这一块）。
+ * 工作树开关 + 基础分支选择器（带规则对话恒为 L2；迁移弹窗只在该档渲染）。
  *
  * 两个对话框（带规则对话 / 迁移弹窗）用的是同一个控件，所以「勾了会不会真的隔离」
  * 只有一个答案；文案按宿主是否提供 `worktrees` 服务切换，而不是按档位猜。
@@ -651,7 +663,6 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const [goalDirty, setGoalDirty] = useState(false)
   const [acceptance, setAcceptance] = useState('')
   const [discipline, setDiscipline] = useState(DEFAULT_DISCIPLINE)
-  const [supervisorEnabled, setSupervisorEnabled] = useState(false)
   const [supervisorTasks, setSupervisorTasks] = useState('')
   const [supervisorWorktree, setSupervisorWorktree] = useState(false)
   /** Repository facts read once per dialog open; `null` until they arrive. */
@@ -712,7 +723,9 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const supervisorScopeTasks: { id: string; scope: string[] }[] = []
   const supervisorPendingDeps: { lineNo: number; id: string; dep: string }[] = []
   let supervisorTasksErr: string | null = null
-  if (supervisorEnabled && supervisorLines.length === 0) {
+  // L2 是带规则对话的唯一执行路径（勾选框已下线）：任务表校验从打开第一秒就生效，
+  // 不是等人先点一个开关。
+  if (supervisorLines.length === 0) {
     supervisorTasksErr = t('anchor.supervisorTasksEmpty')
   }
   const splitCellList = (raw: string): string[] => raw
@@ -739,19 +752,19 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     const parts = splitTaskRow(line)
     const id = parts[0] ?? ''
     if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(id)) {
-      if (supervisorEnabled && supervisorTasksErr === null) {
+      if (supervisorTasksErr === null) {
         supervisorTasksErr = t('anchor.supervisorTaskBadId', { line: lineNo, sample: line.slice(0, 48) })
       }
       continue
     }
     if ((parts[1] ?? '') === '') {
-      if (supervisorEnabled && supervisorTasksErr === null) {
+      if (supervisorTasksErr === null) {
         supervisorTasksErr = t('anchor.supervisorTaskNoTitle', { line: lineNo })
       }
       continue
     }
     if (supervisorTaskIds.has(id)) {
-      if (supervisorEnabled && supervisorTasksErr === null) {
+      if (supervisorTasksErr === null) {
         supervisorTasksErr = t('anchor.supervisorTaskDupId', { line: lineNo, id })
       }
       continue
@@ -761,7 +774,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     supervisorScopeTasks.push({ id, scope: parts.length > 3 ? splitCellList(parts[3] ?? '') : [] })
     if (parts.length > 3) {
       for (const entry of splitCellList(parts[3] ?? '')) {
-        if (isBadScope(entry) && supervisorEnabled && supervisorTasksErr === null) {
+        if (isBadScope(entry) && supervisorTasksErr === null) {
           supervisorTasksErr = t('anchor.supervisorTaskBadScope', { line: lineNo, id, path: entry.slice(0, 64) })
         }
       }
@@ -770,7 +783,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       const deps = splitCellList(parts[4] ?? '')
       if (!(deps.length === 1 && noDepSentinel.test(deps[0] ?? ''))) {
         for (const dep of deps) {
-          if (dep === id && supervisorEnabled && supervisorTasksErr === null) {
+          if (dep === id && supervisorTasksErr === null) {
             supervisorTasksErr = t('anchor.supervisorTaskBadDep', { line: lineNo, id, dep })
           } else {
             supervisorPendingDeps.push({ lineNo, id, dep })
@@ -780,7 +793,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     }
   }
   for (const item of supervisorPendingDeps) {
-    if (!supervisorTaskIds.has(item.dep) && supervisorEnabled && supervisorTasksErr === null) {
+    if (!supervisorTaskIds.has(item.dep) && supervisorTasksErr === null) {
       supervisorTasksErr = t('anchor.supervisorTaskBadDep', { line: item.lineNo, id: item.id, dep: item.dep })
     }
   }
@@ -799,14 +812,14 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     const argv = command.join('|').trim().split(/\s+/).filter(token => token !== '')
     const id = taskId.trim()
     if (id === '' || argv.length === 0) {
-      if (supervisorEnabled && supervisorProbesErr === null) {
+      if (supervisorProbesErr === null) {
         supervisorProbesErr = t('anchor.supervisorProbeBadFormat', { line: lineNo, sample: line.slice(0, 48) })
       }
       supervisorProbeParsed.push({ id, cmd: '', args: [], ok: false })
       continue
     }
     if (!supervisorTaskIds.has(id)) {
-      if (supervisorEnabled && supervisorProbesErr === null) {
+      if (supervisorProbesErr === null) {
         supervisorProbesErr = t('anchor.supervisorProbeUnknownTask', { line: lineNo, id })
       }
       supervisorProbeParsed.push({ id, cmd: argv[0] ?? '', args: argv.slice(1), ok: false })
@@ -820,7 +833,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     ? undefined
     : supervisorScopeTasks[0]
   const firstSupervisorTaskId: string | null = firstTaskEntry === undefined ? null : firstTaskEntry.id
-  const supervisorValid = !supervisorEnabled || (supervisorTasksValid && supervisorProbesValid)
+  const supervisorValid = supervisorTasksValid && supervisorProbesValid
   const valid = [task, goal, acceptance, discipline].every(value => value.trim() !== '') && supervisorValid
 
   useEffect(() => {
@@ -830,7 +843,6 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     setGoalDirty(false)
     setAcceptance('')
     setDiscipline(DEFAULT_DISCIPLINE)
-    setSupervisorEnabled(false)
     setSupervisorTasks('')
     setSupervisorWorktree(false)
     setRepo(null)
@@ -886,13 +898,13 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   }, [props.open])
 
   // L2 defaults to an isolated checkout inside a git repository (an in-place run
-  // commits on the CURRENT branch); L1 keeps it off — a rule-only conversation
-  // stays zero-write until the human ticks the box themselves (`docs/23` §2.2).
+  // commits on the CURRENT branch). There is no L1 branch left: this dialog is
+  // always a supervised run, so the safe default always applies (`docs/23` §2.2).
   useEffect(() => {
-    if (!props.open || !supervisorEnabled) return
+    if (!props.open) return
     if (repo === null || !repo.isGit || worktreeTouched.current) return
     setSupervisorWorktree(true)
-  }, [props.open, repo, supervisorEnabled])
+  }, [props.open, repo])
 
   // Any supervisor input change invalidates the prepared directory: the ledger
   // must be rewritten from the card the human is actually looking at.
@@ -974,33 +986,16 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const selectedEvalModel = models.find(model => JSON.stringify([model.provider, model.model]) === supervisorEvalRoute)
   const refused = !valid || plan === null
   /**
-   * 这一轮是 L1 还是 L2（带规则对话没有 L0：锚点的意义就是规则）。督导勾选框是
-   * 唯一的开关 —— 界面上的档位行与发给宿主的档位永远同源。
+   * 这一轮恒为 L2（带规则对话没有 L0，L1 已从界面移除，且勾选框下线后没有第二个
+   * 取值）—— 界面上的档位行与发给宿主的档位仍然同源，只是不再有人能改它。
    */
-  const guardTier: GuardTier = supervisorEnabled ? 'supervised' : 'side-eval'
+  const guardTier: GuardTier = 'supervised'
   /**
    * 工作树意图的三份读数（同一个来源，界面与提交不会分叉）：
    * `worktreeMode` 由宿主的服务探测决定；`worktreeFrom` 只在人显式选了别的分支时存在。
    */
   const worktreeMode = worktreeModeOf(repo)
   const worktreeFrom = worktreeFromOf(worktreeBase, repo)
-  /**
-   * L1 + a host without the native worktree service = an unusable checkbox.
-   *
-   * An L1 rule session owns no ledger, so nothing can be mounted in a
-   * `.guard/worktrees/<runId>` checkout; the host refuses the start outright
-   * (`the host worktree service is unavailable; turn the option off`). L2 keeps
-   * the compatibility layout — its `.guard/worktrees` checkout is real.
-   */
-  const worktreeUnavailable = repo !== null && repo.isGit
-    && repo.worktreeServiceAvailable !== true
-    && guardTier === 'side-eval'
-  // A dead option must not stay ticked: the host would refuse the very start this
-  // row just explained, and the human would read the refusal as a bug.
-  useEffect(() => {
-    if (!props.open || !worktreeUnavailable) return
-    setSupervisorWorktree(false)
-  }, [props.open, worktreeUnavailable])
   /** 判官路由：显式评估模型优先，否则跟随执行模型（与真发车时的选择同一套）。 */
   const evaluatorForPreflight = selectedEvalModel !== undefined
     ? {
@@ -1018,21 +1013,19 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const preflightInput = (): GuardPreflightInput => {
     const fallback = routeRequest(evaluatorFallbackRoute, evaluatorFallbackEffort)
     return {
-      // 督导关掉时没有任务表/探针：如实传空表，让宿主把这两项标灰（跳过 ≠ 通过）。
-      tasks: supervisorEnabled ? supervisorScopeTasks : [],
-      probes: supervisorEnabled
-        ? supervisorProbeParsed.filter(probe => probe.ok).map(probe => ({ id: probe.id, cmd: probe.cmd, args: probe.args }))
-        : [],
+      // L2 恒开：任务表与探针永远是真的那两份，不会被静默换成空表（空表 = 跳过 ≠ 通过）。
+      tasks: supervisorScopeTasks,
+      probes: supervisorProbeParsed.filter(probe => probe.ok).map(probe => ({ id: probe.id, cmd: probe.cmd, args: probe.args })),
       ...(evaluatorForPreflight === undefined ? {} : { evaluator: evaluatorForPreflight }),
       ...(fallback === undefined ? {} : { evaluatorFallback: fallback }),
-      ...(supervisorEnabled ? { visualEnabled } : {}),
+      visualEnabled,
       acceptance,
       // 第 7 行 `worktree.service`（`docs/23` §4.6-1）：只读检查服务可用性与基础分支，
       // 已准备的 runId 也带上，让「`guard/<runId>` 已存在」能被指着说。
       ...(supervisorWorktree ? { worktree: true } : {}),
       ...(supervisorWorktree && worktreeFrom !== undefined ? { worktreeFrom } : {}),
       ...(preparedRunId.current === null ? {} : { runId: preparedRunId.current }),
-      // 档位也是体检输入：L1 没有台账，缺原生工作树服务时只能是红灯（U18）。
+      // 档位也是体检输入：这里恒为 L2（台账型），所以工作树服务不可用时走兼容布局。
       guardTier,
     }
   }
@@ -1121,97 +1114,96 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       ...(effort === '' ? {} : { reasoningEffort: effort }),
     }
     void (async () => {
-      let guardRunId: string | undefined
-      if (supervisorEnabled) {
-        if (activeRun !== null) {
-          guardRunId = activeRun.runId
-        } else {
-          setStage('preparing')
-          const selectedEvalModel = models.find(model => JSON.stringify([model.provider, model.model]) === supervisorEvalRoute)
-          const preparedAnswer = await props.prepareGuard({
-            task, goal, acceptance, discipline, tasks: supervisorTasks, worktree: supervisorWorktree,
-            // Which worktree implementation, and the base branch the human picked
-            // (`docs/23` §4.6-1). Omitted when the option is off, so the legacy
-            // in-place card keeps its exact shape.
-            ...(supervisorWorktree
-              ? {
-                worktreeMode,
-                ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
-              }
-              : {}),
-            ...(supervisorEnforce ? { enforcement: 'enforce' as const } : {}),
-            // "Follow the session model" plus an explicit level is still a
-            // concrete judge route: sending nothing would silently drop the
-            // level the human picked.
-            ...(selectedEvalModel === undefined
-              ? (selectedModel !== undefined && supervisorEvalEffort !== ''
-                ? {
-                  evaluator: {
-                    provider: selectedModel.provider,
-                    model: selectedModel.model,
-                    reasoningEffort: supervisorEvalEffort,
-                  },
-                }
-                : {})
-              : {
-                evaluator: {
-                  provider: selectedEvalModel.provider,
-                  model: selectedEvalModel.model,
-                  ...(supervisorEvalEffort === '' ? {} : { reasoningEffort: supervisorEvalEffort }),
-                },
-              }),
-            ...(routeRequest(route, effort) === undefined ? {} : { executor: routeRequest(route, effort) }),
-            ...(routeRequest(executorFallbackRoute, executorFallbackEffort) === undefined
-              ? {}
-              : { executorFallback: routeRequest(executorFallbackRoute, executorFallbackEffort) }),
-            ...(routeRequest(evaluatorFallbackRoute, evaluatorFallbackEffort) === undefined
-              ? {}
-              : { evaluatorFallback: routeRequest(evaluatorFallbackRoute, evaluatorFallbackEffort) }),
-            ...(visualEnabled
-              ? {
-                visual: {
-                  enabled: true as const,
-                  ...(routeRequest(visualRoute, visualEffort) === undefined ? {} : { route: routeRequest(visualRoute, visualEffort) }),
-                  ...(routeRequest(visualFallbackRoute, visualFallbackEffort) === undefined
-                    ? {}
-                    : { fallback: routeRequest(visualFallbackRoute, visualFallbackEffort) }),
-                },
-              }
-              : {}),
-            ...(supervisorProbeDefs.length === 0 ? {} : { probes: supervisorProbeDefs }),
-            ...(preparedRunId.current === null ? {} : { runId: preparedRunId.current }),
-          })
-          if (!preparedAnswer.ok) {
-            setBusy(false)
-            setStage('idle')
-            // A remembered run id that can no longer be prepared (it already
-            // owns a mounted session) must not trap every later retry. The
-            // operation id is reset with it: a fresh run id needs a fresh
-            // carrier id, or the retry resumes the half-created session and
-            // skips the supervisor mount entirely.
-            if (/already exists/i.test(preparedAnswer.message)) {
-              preparedRunId.current = null
-              operationId.current = randomUuid()
+      // L2 是唯一执行路径：准备台账这一段**总是**跑，所以走完它一定有一个 runId。
+      let guardRunId: string
+      if (activeRun !== null) {
+        guardRunId = activeRun.runId
+      } else {
+        setStage('preparing')
+        const selectedEvalModel = models.find(model => JSON.stringify([model.provider, model.model]) === supervisorEvalRoute)
+        const preparedAnswer = await props.prepareGuard({
+          task, goal, acceptance, discipline, tasks: supervisorTasks, worktree: supervisorWorktree,
+          // Which worktree implementation, and the base branch the human picked
+          // (`docs/23` §4.6-1). Omitted when the option is off, so the legacy
+          // in-place card keeps its exact shape.
+          ...(supervisorWorktree
+            ? {
+              worktreeMode,
+              ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
             }
-            setError({ code: preparedAnswer.code, message: preparedAnswer.message })
-            return
+            : {}),
+          ...(supervisorEnforce ? { enforcement: 'enforce' as const } : {}),
+          // "Follow the session model" plus an explicit level is still a
+          // concrete judge route: sending nothing would silently drop the
+          // level the human picked.
+          ...(selectedEvalModel === undefined
+            ? (selectedModel !== undefined && supervisorEvalEffort !== ''
+              ? {
+                evaluator: {
+                  provider: selectedModel.provider,
+                  model: selectedModel.model,
+                  reasoningEffort: supervisorEvalEffort,
+                },
+              }
+              : {})
+            : {
+              evaluator: {
+                provider: selectedEvalModel.provider,
+                model: selectedEvalModel.model,
+                ...(supervisorEvalEffort === '' ? {} : { reasoningEffort: supervisorEvalEffort }),
+              },
+            }),
+          ...(routeRequest(route, effort) === undefined ? {} : { executor: routeRequest(route, effort) }),
+          ...(routeRequest(executorFallbackRoute, executorFallbackEffort) === undefined
+            ? {}
+            : { executorFallback: routeRequest(executorFallbackRoute, executorFallbackEffort) }),
+          ...(routeRequest(evaluatorFallbackRoute, evaluatorFallbackEffort) === undefined
+            ? {}
+            : { evaluatorFallback: routeRequest(evaluatorFallbackRoute, evaluatorFallbackEffort) }),
+          ...(visualEnabled
+            ? {
+              visual: {
+                enabled: true as const,
+                ...(routeRequest(visualRoute, visualEffort) === undefined ? {} : { route: routeRequest(visualRoute, visualEffort) }),
+                ...(routeRequest(visualFallbackRoute, visualFallbackEffort) === undefined
+                  ? {}
+                  : { fallback: routeRequest(visualFallbackRoute, visualFallbackEffort) }),
+              },
+            }
+            : {}),
+          ...(supervisorProbeDefs.length === 0 ? {} : { probes: supervisorProbeDefs }),
+          ...(preparedRunId.current === null ? {} : { runId: preparedRunId.current }),
+        })
+        if (!preparedAnswer.ok) {
+          setBusy(false)
+          setStage('idle')
+          // A remembered run id that can no longer be prepared (it already
+          // owns a mounted session) must not trap every later retry. The
+          // operation id is reset with it: a fresh run id needs a fresh
+          // carrier id, or the retry resumes the half-created session and
+          // skips the supervisor mount entirely.
+          if (/already exists/i.test(preparedAnswer.message)) {
+            preparedRunId.current = null
+            operationId.current = randomUuid()
           }
-          preparedRunId.current = preparedAnswer.value.runId
-          guardRunId = preparedAnswer.value.runId
-          activeRun = {
-            runId: preparedAnswer.value.runId,
-            ...(preparedAnswer.value.worktreePath === undefined ? {} : { worktreePath: preparedAnswer.value.worktreePath }),
-          }
-          setPrepared({ ...activeRun, count: preparedAnswer.value.files.length })
+          setError({ code: preparedAnswer.code, message: preparedAnswer.message })
+          return
         }
+        preparedRunId.current = preparedAnswer.value.runId
+        guardRunId = preparedAnswer.value.runId
+        activeRun = {
+          runId: preparedAnswer.value.runId,
+          ...(preparedAnswer.value.worktreePath === undefined ? {} : { worktreePath: preparedAnswer.value.worktreePath }),
+        }
+        setPrepared({ ...activeRun, count: preparedAnswer.value.files.length })
       }
       setStage('starting')
       const answer = await props.startAnchor(operationId.current, {
         task, goal, acceptance, discipline,
-        ...(guardRunId === undefined ? {} : { guardRunId }),
-        ...(activeRun?.worktreePath === undefined ? {} : { guardWorktreePath: activeRun.worktreePath }),
-        // L1 的工作树就是这里交出去的：没有台账时宿主只认这份意图（L2 由台账决定，
-        // 多带一份同值意图不会改变它）。
+        guardRunId,
+        ...(activeRun.worktreePath === undefined ? {} : { guardWorktreePath: activeRun.worktreePath }),
+        // 工作树由台账决定；这里多带一份同值意图，保持与确认卡一致的形状
+        // （宿主只认台账那一份，多发同值意图不会改变它）。
         ...(supervisorWorktree ? { worktree: true } : {}),
         ...(supervisorWorktree && worktreeFrom !== undefined ? { worktreeFrom } : {}),
         ...(dangerFullAccess ? { permissionPreset: 'danger-full-access' as const } : {}),
@@ -1291,8 +1283,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         ...(preflightState.report === undefined ? {} : { report: preflightState.report }),
         ...(preflightState.error === undefined ? {} : { error: preflightState.error }),
         t,
-        // 视觉见证只在 L2 督导运行里存在；L1 的这条红/黄灯只能人工改验收。
-        fixable: supervisorEnabled ? PREFLIGHT_FIXABLE : ['rules.evaluator-fallback', 'tasks.scope'],
+        // 这一屏恒为 L2：视觉见证真的存在，所以这条红/黄灯可以一键修补而不是假装。
+        fixable: PREFLIGHT_FIXABLE,
         onFix: applyPreflightFix,
         onProceed: proceedAfterPreflight,
         onRetry: () => { rerunPreflight({}) },
@@ -1335,25 +1327,14 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
           value: discipline, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setDiscipline(event.target.value) },
         })),
       h('div', { className: 'redline-confirm-task' },
-        // A real <label> around the box: the whole "督导运行" line is the hit
-        // area, so the toggle does not require hitting a 13px square.
-        h('label', SUPERVISOR_TOGGLE_PROPS,
-          h('input', {
-            type: 'checkbox', 'data-redline-anchor-supervisor': '1', checked: supervisorEnabled,
-            onChange: (event: ChangeEvent<HTMLInputElement>) => {
-              setSupervisorEnabled(event.target.checked)
-            },
-          }),
-          h('span', null, t('anchor.supervisorLabel'))),
-        h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorHint')),
-        // 档位行：界面上看到的 L1/L2 与发给宿主的值同源（勾督导 = L2），
-        // 不是另写一个"看起来像"的标签。
+        // 档位行：带规则对话恒为 L2（勾选框已下线），界面上看到的 L2 与发给宿主的
+        // 值同源，不是另写一个"看起来像"的标签。
         h('div', { className: 'redline-guard-tier-current', 'data-redline-anchor-guard-tier': guardTier },
           h('span', { className: 'redline-guard-row-title' }, t('guard.tier.currentLabel')),
           h('span', { className: 'redline-guard-tier-name' }, t('guard.tier.' + guardTier + '.label')),
           h('span', { className: 'redline-guard-row-hint' }, t('guard.tier.' + guardTier + '.hint'))),
-        // 工作树选项对 L1 与 L2 **同一份控件**（`docs/23` §4.6-1）：锚点对话框没有 L0，
-        // 所以这一行在这里始终存在；迁移弹窗按档位决定是否渲染。
+        // 工作树选项与迁移弹窗的 L2 是**同一份控件**（`docs/23` §4.6-1）：锚点对话框
+        // 没有 L0，所以这一行在这里始终存在；迁移弹窗按档位决定是否渲染。
         h(WorktreeOptions, {
           t,
           repo,
@@ -1368,9 +1349,6 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
             setWorktreeBase(next)
           },
           name: 'anchor',
-          // The host reads the same fact: a red light, not a promise.
-          disabled: worktreeUnavailable,
-          ...(worktreeUnavailable ? { reason: t('worktree.l1NeedsService') } : {}),
         }),
         // 仓库读数与「在默认分支上原地跑」的告警跟着工作树行走，不再只藏在 L2 面板里。
         repo !== null && repo.isGit
@@ -1388,169 +1366,163 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
             'data-redline-anchor-worktree-warn': '1',
           }, t('anchor.supervisorWorktreeMainWarn', { branch: repo.branch }))
           : null,
-        supervisorEnabled
-          ? h('textarea', {
-            rows: 5, 'data-redline-anchor-supervisor-tasks': '1', placeholder: t('anchor.supervisorTasksPlaceholder'),
-            // `tasks.scope` 的一键修补把人送到这里（拼写由人定）。
-            ref: tasksRef,
-            value: supervisorTasks, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setSupervisorTasks(event.target.value) },
-          })
-          : null,
-        supervisorEnabled && supervisorTasksErr !== null
+        h('textarea', {
+          rows: 5, 'data-redline-anchor-supervisor-tasks': '1', placeholder: t('anchor.supervisorTasksPlaceholder'),
+          // `tasks.scope` 的一键修补把人送到这里（拼写由人定）。
+          ref: tasksRef,
+          value: supervisorTasks, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setSupervisorTasks(event.target.value) },
+        }),
+        supervisorTasksErr !== null
           ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-supervisor-tasks-err': '1' }, supervisorTasksErr)
           : null,
-        supervisorEnabled
-          ? h('label', { className: 'redline-anchor-guard-plan' },
-            h('span', null, t('anchor.supervisorProbes')),
-            h('textarea', {
-              rows: 3, 'data-redline-anchor-supervisor-probes': '1',
-              placeholder: t('anchor.supervisorProbesPlaceholder'),
-              value: supervisorProbes, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setSupervisorProbes(event.target.value) },
+        h('label', { className: 'redline-anchor-guard-plan' },
+          h('span', null, t('anchor.supervisorProbes')),
+          h('textarea', {
+            rows: 3, 'data-redline-anchor-supervisor-probes': '1',
+            placeholder: t('anchor.supervisorProbesPlaceholder'),
+            value: supervisorProbes, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setSupervisorProbes(event.target.value) },
+          }),
+          supervisorProbesErr !== null
+            ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-supervisor-probes-err': '1' }, supervisorProbesErr)
+            : null,
+          h('div', { className: 'redline-guard-probe-templates' },
+            h('span', { className: 'redline-guard-probe-hint' }, t('guard.probe.templates')),
+            PROBE_TEMPLATES.map(template => h('button', {
+              key: template.id,
+              type: 'button',
+              className: 'redline-guard-probe-template',
+              'data-redline-probe-template': template.id,
+              'aria-label': t('guard.probe.' + template.id),
+              disabled: firstSupervisorTaskId === null,
+              title: firstSupervisorTaskId === null
+                ? t('guard.probe.needTask')
+                : probeLineOf(template, firstSupervisorTaskId),
+              onClick: () => {
+                if (firstSupervisorTaskId === null) return
+                const line = probeLineOf(template, firstSupervisorTaskId)
+                // 追加而不是覆盖：人可能已经手写过别的探针行。
+                setSupervisorProbes(current => current.trim() === ''
+                  ? line
+                  : current.replace(/\s+$/, '') + '\n' + line)
+              },
+            }, t('guard.probe.' + template.id)))),
+          h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorProbesHint'))),
+        h('div', { className: 'redline-guard-panel', 'data-redline-anchor-supervisor-options': '1' },
+          h('div', { className: 'redline-guard-row' },
+            h('div', { className: 'redline-guard-row-meta' },
+              h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorLabel')),
+              h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorHint'))),
+            h(CarrierSelectionBar, {
+              models,
+              selectedRoute: supervisorEvalRoute,
+              selectedEffort: supervisorEvalEffort,
+              t,
+              compact: true,
+              followDefaultLabel: t('anchor.supervisorEvaluatorSame'),
+              barDataAttr: 'data-redline-anchor-supervisor-eval-picker',
+              modelDataAttr: 'data-redline-anchor-supervisor-evaluator',
+              effortDataAttr: 'data-redline-anchor-supervisor-evaluator-effort',
+              // Follow mode still allows an explicit effort: same model, lower
+              // reasoning for the judge is a legitimate configuration.
+              followEfforts: selectedModel?.efforts ?? [],
+              onRoute: (next: string) => { setSupervisorEvalRoute(next); setSupervisorEvalEffort('') },
+              onEffort: (next: string) => { setSupervisorEvalEffort(next) },
+            })),
+          // The visual routes only join the judge when the witness is enabled:
+          // unchecking the box leaves the stale picks in state, but they are
+          // not part of the submitted run.
+          bridgeJudge(
+            selectedEvalModel ?? selectedModel,
+            evaluatorFallbackRoute,
+            ...(visualEnabled ? [visualRoute, visualFallbackRoute] : []),
+          )
+            ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-anchor-eval-bridge-warning': '1' },
+              t('anchor.supervisorEvalBridgeWarn'))
+            : null,
+          h('div', { className: 'redline-guard-row' },
+            h('div', { className: 'redline-guard-row-meta' },
+              h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorFallbackLabel')),
+              h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorFallbackHint'))),
+            h(CarrierSelectionBar, {
+              models, t, compact: true,
+              selectedRoute: evaluatorFallbackRoute, selectedEffort: evaluatorFallbackEffort,
+              followDefaultLabel: t('anchor.supervisorNoFallback'),
+              barDataAttr: 'data-redline-anchor-evaluator-fallback-picker',
+              modelDataAttr: 'data-redline-anchor-evaluator-fallback',
+              effortDataAttr: 'data-redline-anchor-evaluator-fallback-effort',
+              onRoute: (next: string) => { setEvaluatorFallbackRoute(next); setEvaluatorFallbackEffort('') },
+              onEffort: (next: string) => { setEvaluatorFallbackEffort(next) },
+            })),
+          execModelRow,
+          h('div', { className: 'redline-guard-row' },
+            h('div', { className: 'redline-guard-row-meta' },
+              h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorExecutorFallbackLabel')),
+              h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorExecutorFallbackHint'))),
+            h(CarrierSelectionBar, {
+              models, t, compact: true,
+              selectedRoute: executorFallbackRoute, selectedEffort: executorFallbackEffort,
+              followDefaultLabel: t('anchor.supervisorNoFallback'),
+              barDataAttr: 'data-redline-anchor-executor-fallback-picker',
+              modelDataAttr: 'data-redline-anchor-executor-fallback',
+              effortDataAttr: 'data-redline-anchor-executor-fallback-effort',
+              onRoute: (next: string) => { setExecutorFallbackRoute(next); setExecutorFallbackEffort('') },
+              onEffort: (next: string) => { setExecutorFallbackEffort(next) },
+            })),
+          h('label', { className: 'redline-guard-check' },
+            h('input', {
+              type: 'checkbox', 'data-redline-anchor-visual': '1', checked: visualEnabled,
+              onChange: (event: ChangeEvent<HTMLInputElement>) => { setVisualEnabled(event.target.checked) },
             }),
-            supervisorProbesErr !== null
-              ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-supervisor-probes-err': '1' }, supervisorProbesErr)
-              : null,
-            h('div', { className: 'redline-guard-probe-templates' },
-              h('span', { className: 'redline-guard-probe-hint' }, t('guard.probe.templates')),
-              PROBE_TEMPLATES.map(template => h('button', {
-                key: template.id,
-                type: 'button',
-                className: 'redline-guard-probe-template',
-                'data-redline-probe-template': template.id,
-                'aria-label': t('guard.probe.' + template.id),
-                disabled: firstSupervisorTaskId === null,
-                title: firstSupervisorTaskId === null
-                  ? t('guard.probe.needTask')
-                  : probeLineOf(template, firstSupervisorTaskId),
-                onClick: () => {
-                  if (firstSupervisorTaskId === null) return
-                  const line = probeLineOf(template, firstSupervisorTaskId)
-                  // 追加而不是覆盖：人可能已经手写过别的探针行。
-                  setSupervisorProbes(current => current.trim() === ''
-                    ? line
-                    : current.replace(/\s+$/, '') + '\n' + line)
-                },
-              }, t('guard.probe.' + template.id)))),
-            h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorProbesHint')))
-          : null,
-        supervisorEnabled
-          ? h('div', { className: 'redline-guard-panel', 'data-redline-anchor-supervisor-options': '1' },
-            h('div', { className: 'redline-guard-row' },
-              h('div', { className: 'redline-guard-row-meta' },
-                h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorLabel')),
-                h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorHint'))),
-              h(CarrierSelectionBar, {
-                models,
-                selectedRoute: supervisorEvalRoute,
-                selectedEffort: supervisorEvalEffort,
-                t,
-                compact: true,
-                followDefaultLabel: t('anchor.supervisorEvaluatorSame'),
-                barDataAttr: 'data-redline-anchor-supervisor-eval-picker',
-                modelDataAttr: 'data-redline-anchor-supervisor-evaluator',
-                effortDataAttr: 'data-redline-anchor-supervisor-evaluator-effort',
-                // Follow mode still allows an explicit effort: same model, lower
-                // reasoning for the judge is a legitimate configuration.
-                followEfforts: selectedModel?.efforts ?? [],
-                onRoute: (next: string) => { setSupervisorEvalRoute(next); setSupervisorEvalEffort('') },
-                onEffort: (next: string) => { setSupervisorEvalEffort(next) },
-              })),
-            // The visual routes only join the judge when the witness is enabled:
-            // unchecking the box leaves the stale picks in state, but they are
-            // not part of the submitted run.
-            bridgeJudge(
-              selectedEvalModel ?? selectedModel,
-              evaluatorFallbackRoute,
-              ...(visualEnabled ? [visualRoute, visualFallbackRoute] : []),
-            )
-              ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-anchor-eval-bridge-warning': '1' },
-                t('anchor.supervisorEvalBridgeWarn'))
-              : null,
-            h('div', { className: 'redline-guard-row' },
-              h('div', { className: 'redline-guard-row-meta' },
-                h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorFallbackLabel')),
-                h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorFallbackHint'))),
-              h(CarrierSelectionBar, {
-                models, t, compact: true,
-                selectedRoute: evaluatorFallbackRoute, selectedEffort: evaluatorFallbackEffort,
-                followDefaultLabel: t('anchor.supervisorNoFallback'),
-                barDataAttr: 'data-redline-anchor-evaluator-fallback-picker',
-                modelDataAttr: 'data-redline-anchor-evaluator-fallback',
-                effortDataAttr: 'data-redline-anchor-evaluator-fallback-effort',
-                onRoute: (next: string) => { setEvaluatorFallbackRoute(next); setEvaluatorFallbackEffort('') },
-                onEffort: (next: string) => { setEvaluatorFallbackEffort(next) },
-              })),
-            execModelRow,
-            h('div', { className: 'redline-guard-row' },
-              h('div', { className: 'redline-guard-row-meta' },
-                h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorExecutorFallbackLabel')),
-                h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorExecutorFallbackHint'))),
-              h(CarrierSelectionBar, {
-                models, t, compact: true,
-                selectedRoute: executorFallbackRoute, selectedEffort: executorFallbackEffort,
-                followDefaultLabel: t('anchor.supervisorNoFallback'),
-                barDataAttr: 'data-redline-anchor-executor-fallback-picker',
-                modelDataAttr: 'data-redline-anchor-executor-fallback',
-                effortDataAttr: 'data-redline-anchor-executor-fallback-effort',
-                onRoute: (next: string) => { setExecutorFallbackRoute(next); setExecutorFallbackEffort('') },
-                onEffort: (next: string) => { setExecutorFallbackEffort(next) },
-              })),
-            h('label', { className: 'redline-guard-check' },
-              h('input', {
-                type: 'checkbox', 'data-redline-anchor-visual': '1', checked: visualEnabled,
-                onChange: (event: ChangeEvent<HTMLInputElement>) => { setVisualEnabled(event.target.checked) },
-              }),
-              h('div', { className: 'redline-guard-check-text' },
-                h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisual')),
-                h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualHint')))),
-            visualEnabled
-              ? [
-                h('div', { key: 'visual-primary', className: 'redline-guard-row' },
-                  h('div', { className: 'redline-guard-row-meta' },
-                    h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualModelLabel')),
-                    h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualModelHint'))),
-                  h(CarrierSelectionBar, {
-                    models, t, compact: true,
-                    selectedRoute: visualRoute, selectedEffort: visualEffort,
-                    followDefaultLabel: t('anchor.supervisorVisualFollow'),
-                    barDataAttr: 'data-redline-anchor-visual-picker',
-                    modelDataAttr: 'data-redline-anchor-visual-model',
-                    effortDataAttr: 'data-redline-anchor-visual-effort',
-                    onRoute: (next: string) => { setVisualRoute(next); setVisualEffort('') },
-                    onEffort: (next: string) => { setVisualEffort(next) },
-                  })),
-                // Its own titled row: a second picker squeezed next to the first
-                // read as part of the primary choice.
-                h('div', {
-                  key: 'visual-fallback', className: 'redline-guard-row',
-                  'data-redline-anchor-visual-fallback-row': '1',
-                },
+            h('div', { className: 'redline-guard-check-text' },
+              h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisual')),
+              h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualHint')))),
+          visualEnabled
+            ? [
+              h('div', { key: 'visual-primary', className: 'redline-guard-row' },
                 h('div', { className: 'redline-guard-row-meta' },
-                  h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualFallbackLabel')),
-                  h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualFallbackHint'))),
+                  h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualModelLabel')),
+                  h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualModelHint'))),
                 h(CarrierSelectionBar, {
                   models, t, compact: true,
-                  selectedRoute: visualFallbackRoute, selectedEffort: visualFallbackEffort,
-                  followDefaultLabel: t('anchor.supervisorNoFallback'),
-                  barDataAttr: 'data-redline-anchor-visual-fallback-picker',
-                  modelDataAttr: 'data-redline-anchor-visual-fallback',
-                  effortDataAttr: 'data-redline-anchor-visual-fallback-effort',
-                  onRoute: (next: string) => { setVisualFallbackRoute(next); setVisualFallbackEffort('') },
-                  onEffort: (next: string) => { setVisualFallbackEffort(next) },
+                  selectedRoute: visualRoute, selectedEffort: visualEffort,
+                  followDefaultLabel: t('anchor.supervisorVisualFollow'),
+                  barDataAttr: 'data-redline-anchor-visual-picker',
+                  modelDataAttr: 'data-redline-anchor-visual-model',
+                  effortDataAttr: 'data-redline-anchor-visual-effort',
+                  onRoute: (next: string) => { setVisualRoute(next); setVisualEffort('') },
+                  onEffort: (next: string) => { setVisualEffort(next) },
                 })),
-              ]
-              : null,
-            h('div', { className: 'redline-guard-checks' },
-              h('div', null,
-                h('label', { className: 'redline-guard-check' },
-                  h('input', {
-                    type: 'checkbox', 'data-redline-anchor-supervisor-enforce': '1', checked: supervisorEnforce,
-                    onChange: (event: ChangeEvent<HTMLInputElement>) => { setSupervisorEnforce(event.target.checked) },
-                  }),
-                  h('div', { className: 'redline-guard-check-text' },
-                    h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorEnforce')),
-                    h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEnforceHint')))))))
-          : null),
+              // Its own titled row: a second picker squeezed next to the first
+              // read as part of the primary choice.
+              h('div', {
+                key: 'visual-fallback', className: 'redline-guard-row',
+                'data-redline-anchor-visual-fallback-row': '1',
+              },
+              h('div', { className: 'redline-guard-row-meta' },
+                h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualFallbackLabel')),
+                h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualFallbackHint'))),
+              h(CarrierSelectionBar, {
+                models, t, compact: true,
+                selectedRoute: visualFallbackRoute, selectedEffort: visualFallbackEffort,
+                followDefaultLabel: t('anchor.supervisorNoFallback'),
+                barDataAttr: 'data-redline-anchor-visual-fallback-picker',
+                modelDataAttr: 'data-redline-anchor-visual-fallback',
+                effortDataAttr: 'data-redline-anchor-visual-fallback-effort',
+                onRoute: (next: string) => { setVisualFallbackRoute(next); setVisualFallbackEffort('') },
+                onEffort: (next: string) => { setVisualFallbackEffort(next) },
+              })),
+            ]
+            : null,
+          h('div', { className: 'redline-guard-checks' },
+            h('div', null,
+              h('label', { className: 'redline-guard-check' },
+                h('input', {
+                  type: 'checkbox', 'data-redline-anchor-supervisor-enforce': '1', checked: supervisorEnforce,
+                  onChange: (event: ChangeEvent<HTMLInputElement>) => { setSupervisorEnforce(event.target.checked) },
+                }),
+                h('div', { className: 'redline-guard-check-text' },
+                  h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorEnforce')),
+                  h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEnforceHint')))))))),
       h('div', { className: 'redline-confirm-task' },
         h('span', { className: 'redline-confirm-task-label' }, t('anchor.runtimeLabel')),
         h('div', { className: 'redline-guard-panel' },
@@ -1564,11 +1536,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
                 // 说明「会切到哪儿」的预览，绝不硬编码成真的创建目标。
                 supervisorWorktree
                   ? `${plan.cwd.replace(/\/+$/, '')}/${worktreeMode === 'dsh'
-                    ? `.agents/worktrees/${supervisorEnabled ? 'guard/<runId>' : '<自动生成>'}`
+                    ? '.agents/worktrees/guard/<runId>'
                     : '.guard/worktrees/<runId>'}`
                   : plan.cwd))
             : null,
-          supervisorEnabled ? null : execModelRow,
           h('div', { className: 'redline-guard-checks' },
             h('div', null,
               h('label', { className: 'redline-guard-check' },
@@ -1619,9 +1590,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const [task, setTask] = useState('')
     const [anchor, setAnchor] = useState('')
     const [anchorMode, setAnchorMode] = useState<CarrierAnchorMode>('message')
-    // ── U18 · 统一创建体验：迁移路径也支持 L0/L1/L2 ──────────────────────────
-    // 默认 L0 = 老行为（不注册规则），L1 = 目标/验收/纪律冻结成运行时规则，L2 需要
-    // 督导运行参数：L2 先建台账拿 runId，再把 (tier, runId) 一起交给 carrier.plan/start。
+    // ── U18 · 统一创建体验：迁移弹窗的两档 L0 / L2 ───────────────────────────
+    // 默认 L0 = 老行为（不注册规则）；L2 需要督导运行参数：先建台账拿 runId，
+    // 再把 (tier, runId) 一起交给 carrier.plan/start。L1 已从界面移除（词表不动，
+    // 旧 run 照常读），所以这里的 `'side-eval'` 分支只剩兜底语义，界面不会再产生它。
     const [childTier, setChildTier] = useState<GuardTier>('none')
     const [childGoal, setChildGoal] = useState('')
     const [childAcceptance, setChildAcceptance] = useState('')
@@ -1749,8 +1721,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const planRunId = childTier === 'supervised' && childRunId.trim() !== '' ? childRunId.trim() : undefined
     /**
      * 迁移路径的工作树意图：**只有 L2（督导运行）**才有意义 —— 宿主 `carrier.plan/start`
-     * 按台账（`worktreePending`）解析检出，没有台账的 L1 拿不到工作树。所以界面在 L1 上
-     * 连开关都不渲染，这里也绝不发出去（`undefined` = 老形状，一个字节都不多发）。
+     * 按台账（`worktreePending`）解析检出，没有台账的 L1 拿不到工作树（L1 现在连档位都
+     * 不渲染了）。别档位绝不发出去（`undefined` = 老形状，一个字节都不多发）。
      */
     const childWorktreeFrom = worktreeFromOf(childWorktreeBase, childRepo)
     const childWorktreeMode = worktreeModeOf(childRepo)
@@ -1794,7 +1766,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       generation.current += 1
       childPreflightAck.current = false
       setChildPreflight({ status: 'idle' })
-      // 工作树只在 L2 生效：切到 L0/L1 时把勾选与基础分支一起清掉，
+      // 工作树只在 L2 生效：切回 L0 时把勾选与基础分支一起清掉，
       // 免得残留状态在之后再切回 L2 时被静默带上（人看到的是没勾）。
       if (next !== 'supervised') {
         setChildWorktree(false)
@@ -2281,7 +2253,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
             },
             h('span', { className: 'redline-confirm-task-label' }, t('child.confirm.guardTierLabel')),
             h('span', { className: 'redline-confirm-task-hint' }, t('guard.child.tierHint')),
-            h(GuardTierPicker, { value: childTier, onChange: changeChildTier, t, name: 'child' }),
+            // 迁移弹窗只给 L0/L2 两项：L1 已从界面移除（词表不动，旧 run 照常读）。
+            h(GuardTierPicker, {
+              value: childTier, onChange: changeChildTier, t, name: 'child', tiers: MIGRATION_GUARD_TIERS,
+            }),
             childAnchored
               ? [
                 h('label', { key: 'goal', className: 'redline-guard-field' },
@@ -2322,7 +2297,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                   })),
               ]
               : null,
-            // 迁移路径只有 L2（督导运行）能真的建工作树：L0 是老路径、L1 没有台账，
+            // 迁移路径只有 L2（督导运行）能真的建工作树：L0 是老路径、L1 已不可选，
             // 两者都不渲染这个开关 —— 一个"勾了也不会生效"的开关比没有更糟。
             childTier === 'supervised'
               ? h(WorktreeOptions, {

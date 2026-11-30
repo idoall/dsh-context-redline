@@ -113,9 +113,6 @@
 .redline-confirm-task { display: flex; flex-direction: column; margin: 11px 0 0; padding: 10px 11px 11px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover-solid); }
 .redline-confirm-task-label { font-size: 12px; font-weight: 650; line-height: 1.45; color: var(--dsw-alias-label-primary); }
 
-/* The supervisor toggle: the whole label line is the hit area, not just the box. */
-.redline-anchor-toggle { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
-.redline-anchor-toggle input[type='checkbox'] { margin: 0; flex: 0 0 auto; cursor: pointer; }
 .redline-confirm-task-hint { margin: 3px 0 8px; font-size: 11px; line-height: 1.45; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .redline-confirm-task textarea { width: 100%; box-sizing: border-box; min-width: 0; min-height: 38px; padding: 7px 9px; font: inherit; font-size: 12.5px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l4); border-radius: 6px; outline: none; resize: vertical; }
 .redline-confirm-task textarea::placeholder { color: var(--dsw-alias-label-caption); }

@@ -135,25 +135,28 @@ function buttonByText(root: ParentNode, label: string): HTMLButtonElement | unde
   return [...root.querySelectorAll('button')].find(button => text(button) === label)
 }
 
-describe('U18 · 迁移弹窗护栏档位（L0/L1/L2）', () => {
-  test('三档选择控件存在、默认 L0、三个选项都能选中', async () => {
+describe('U18 · 迁移弹窗护栏档位（L0/L2；L1 已从界面移除）', () => {
+  test('两档选择控件存在、默认 L0、L1 不再渲染', async () => {
     const m = await openCard()
     const root = await openChildDialog(m)
     const picker = query(root, '[role="radiogroup"][data-redline-guard-tier-picker="child"]')
     const radios = queryAll<HTMLInputElement>(picker, '[data-redline-guard-tier]')
-    assert.equal(radios.length, 3, 'L0/L1/L2 三个档位都要可选')
-    assert.deepEqual(radios.map(radio => radio.value), ['none', 'side-eval', 'supervised'])
+    assert.equal(radios.length, 2, 'L0/L2 两档可选（L1 已从界面移除）')
+    assert.deepEqual(radios.map(radio => radio.value), ['none', 'supervised'])
     assert.deepEqual(radios.filter(radio => radio.checked).map(radio => radio.value), ['none'], '默认 L0')
     assert.ok(text(picker).includes(DICT_EN['guard.tier.none.label']))
+    // 负例：L1 的选项与它的文案都不许再出现 —— 「除了 L0 都渲染」的实现会在这里红。
+    assert.equal(queryAll<HTMLInputElement>(picker, '[data-redline-guard-tier="side-eval"]').length, 0, 'L1 不再可选')
+    assert.ok(!text(picker).includes(DICT_EN['guard.tier.side-eval.label']), 'L1 文案也不出现')
     await clickAndSettle(query<HTMLInputElement>(picker, '[data-redline-guard-tier="supervised"]'))
     assert.deepEqual(queryAll<HTMLInputElement>(picker, '[data-redline-guard-tier]').filter(r => r.checked).map(r => r.value), ['supervised'])
     await m.unmount()
   })
 
-  test('L1 需要目标/验收/纪律：缺失时主按钮禁用并写明原因，填全后放行', async () => {
+  test('L2 需要目标/验收/纪律与任务表：缺失时主按钮禁用并点名缺哪一项', async () => {
     const m = await openCard()
     const root = await openChildDialog(m)
-    await clickAndSettle(query<HTMLInputElement>(root, '[data-redline-guard-tier="side-eval"]'))
+    await clickAndSettle(query<HTMLInputElement>(root, '[data-redline-guard-tier="supervised"]'))
     const ok = query<HTMLButtonElement>(root, '[data-redline-confirm-ok]')
     assert.equal(ok.disabled, true, '缺必填时不许发车')
     const reason = query(root, '[data-redline-guard-missing]')
@@ -162,36 +165,42 @@ describe('U18 · 迁移弹窗护栏档位（L0/L1/L2）', () => {
     await setArea(root, '[data-redline-child-acceptance]', '验收 A')
     await setArea(root, '[data-redline-child-discipline]', '纪律 A')
     await settle()
-    assert.equal(query<HTMLButtonElement>(root, '[data-redline-confirm-ok]').disabled, false)
-    assert.equal(queryAll(root, '[data-redline-guard-missing]').length, 0)
+    // 三字段齐了还不够：L2 的任务表是发车条件，原因改成点名任务表。
+    assert.equal(query<HTMLButtonElement>(root, '[data-redline-confirm-ok]').disabled, true)
+    assert.ok(text(query(root, '[data-redline-guard-missing]')).includes(DICT_EN['guard.child.tasksLabel']))
+    await setArea(root, '[data-redline-child-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
+    const next = text(query(root, '[data-redline-guard-missing]'))
+    for (const field of ['guard.field.goal', 'guard.field.acceptance', 'guard.field.discipline', 'guard.child.tasksLabel']) {
+      assert.ok(!next.includes(DICT_EN[field]), '字段都齐了，不该再点名 ' + field)
+    }
+    assert.ok(next.includes(DICT_EN['guard.child.runMissing']), '下一关是准备台账')
     await m.unmount()
   })
 
-  test('L1 发车：先 preflight，再把结构化规则当运行时锚点、档位交给宿主', async () => {
+  test('L0 迁移：档位默认 none，提交形状不变 —— 收窄不许把 L0 误升成 L2', async () => {
+    const plans: unknown[][] = []
     const starts: unknown[][] = []
-    const preflights: GuardPreflightInput[] = []
     const m = await openCard({
-      preflight: (input) => { preflights.push(input); return Promise.resolve({ ok: true as const, value: GREEN }) },
+      plan: (...args: unknown[]) => { plans.push(args); return Promise.resolve({ ok: true as const, value: PLAN }) },
       start: (...args: unknown[]) => {
         starts.push(args)
         return Promise.resolve({ ok: true as const, value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null } })
       },
     })
     const root = await openChildDialog(m)
-    await clickAndSettle(query<HTMLInputElement>(root, '[data-redline-guard-tier="side-eval"]'))
-    await setArea(root, '[data-redline-child-goal]', '目标 A')
-    await setArea(root, '[data-redline-child-acceptance]', '验收 A')
-    await setArea(root, '[data-redline-child-discipline]', '纪律 A')
-    await settle()
+    assert.equal(
+      query<HTMLElement>(root, '[data-redline-child-guard]').getAttribute('data-redline-child-guard'),
+      'none',
+      '默认档位仍是 L0',
+    )
     await clickAndSettle(query<HTMLButtonElement>(root, '[data-redline-confirm-ok]'))
-    assert.equal(preflights.length, 1, '发车前必须调用 guard.preflight')
-    assert.equal(preflights[0]?.acceptance, '验收 A')
     assert.equal(starts.length, 1)
     const args = starts[0] ?? []
-    assert.equal(args.length, 7, '档位作为第 7 个参数交给宿主')
-    assert.equal(args[6], 'side-eval')
-    assert.ok(String(args[4]).includes(DICT_EN['guard.rule.goal'] + '目标 A'), '三字段被组合成运行时规则')
-    assert.equal(args[5], 'runtime', 'L1 的规则按每轮运行时规则注册')
+    assert.equal(args.length, 4, 'L0 老调用形状：不追加档位参数')
+    assert.equal(args.includes('supervised'), false, 'L1 下线不许把 L0 误升成 L2')
+    assert.equal(args.includes('side-eval'), false, 'L1 也不许从界面漏出来')
+    assert.equal((plans.at(-1) ?? []).length, 5, '预览同样保持 L0 的老形状')
     await m.unmount()
   })
 
@@ -308,7 +317,6 @@ describe('U18 · 迁移弹窗护栏档位（L0/L1/L2）', () => {
       startAnchor: () => { calls.push('anchor'); return Promise.resolve({ ok: true as const, value: { sessionId: 's', title: 't', mode: 'created' as const, delivery: 'sent' as const, messageId: 'm' } }) },
     })
     const root = await openChildDialog(m)
-    await clickAndSettle(query<HTMLInputElement>(root, '[data-redline-guard-tier="side-eval"]'))
     const cancel = buttonByText(root, DICT_EN['child.confirm.cancel'])
     assert.ok(cancel, '确认框要有取消按钮')
     await clickAndSettle(cancel)
@@ -317,16 +325,18 @@ describe('U18 · 迁移弹窗护栏档位（L0/L1/L2）', () => {
   })
 })
 
-describe('U18 · 带规则对话的档位显示与升级', () => {
-  test('默认 L1；勾选「督导运行」升级 L2', async () => {
+describe('U18 · 带规则对话的档位（L2 是唯一执行路径）', () => {
+  test('没有勾选框：档位行恒为 L2，对话框里也不再提供档位选择器', async () => {
     const m = await openCard()
     const modal = await openAnchorDialog(m)
+    assert.equal(queryAll(modal, '[data-redline-anchor-supervisor]').length, 0, '勾选框下线')
+    assert.equal(queryAll(modal, '[data-redline-anchor-supervisor-toggle]').length, 0, '整行开关下线')
     const row = query(modal, '[data-redline-anchor-guard-tier]')
-    assert.equal(row.getAttribute('data-redline-anchor-guard-tier'), 'side-eval', '带规则对话默认 L1')
-    assert.ok(text(row).includes(DICT_EN['guard.tier.side-eval.label']))
-    await clickAndSettle(query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]'))
-    assert.equal(query(modal, '[data-redline-anchor-guard-tier]').getAttribute('data-redline-anchor-guard-tier'), 'supervised')
-    assert.ok(text(query(modal, '[data-redline-anchor-guard-tier]')).includes(DICT_EN['guard.tier.supervised.label']))
+    assert.equal(row.getAttribute('data-redline-anchor-guard-tier'), 'supervised', '带规则对话只有 L2')
+    assert.ok(text(row).includes(DICT_EN['guard.tier.supervised.label']))
+    // 负例：既没有「降回 L1」的开关，也没有任何档位选择器。
+    assert.equal(queryAll(modal, '[data-redline-guard-tier-picker]').length, 0, '不提供档位选择器')
+    assert.ok(!text(modal).includes(DICT_EN['guard.tier.side-eval.label']), 'L1 文案不出现')
     await m.unmount()
   })
 })
@@ -346,6 +356,8 @@ describe('U18 · 发车前 Preflight', () => {
       },
     })
     const modal = await openAnchorDialog(m)
+    await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
     await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
     assert.equal(calls.length, 1, '点击最终确认前体检一次')
     assert.equal(calls[0]?.acceptance, '验收 A')
@@ -378,8 +390,7 @@ describe('U18 · 发车前 Preflight', () => {
       },
     })
     const modal = await openAnchorDialog(m)
-    // 视觉见证只存在于督导运行里：勾上督导，这条黄灯才真的能一键修。
-    await clickAndSettle(query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]'))
+    // 视觉见证只存在于督导运行里 —— 而这个对话框恒为督导运行，黄灯能真的被一键修。
     await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await settle()
     await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
@@ -407,6 +418,8 @@ describe('U18 · 发车前 Preflight', () => {
       },
     })
     const modal = await openAnchorDialog(m)
+    await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
     await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
     assert.equal(starts.length, 0, '红灯绝不放行')
     const row = query(modal, '[data-redline-preflight-check="models.evaluator"]')
@@ -432,42 +445,56 @@ describe('U18 · 发车前 Preflight', () => {
       },
     })
     const modal = await openAnchorDialog(m)
+    await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
     await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
     assert.equal(starts.length, 1, '灰灯不拦发车')
     await m.unmount()
   })
 
-  test('L1 的视觉黄灯只给人工建议（没有见证开关，就不假装能一键开启）', async () => {
+  test('锚点对话恒为 L2：视觉黄灯给的是真的一键开关，不是一句人工建议', async () => {
+    // 反过来的同一格：L1 的「只能人工改」在这里必须不成立 —— 见证真的存在，
+    // 给一个点了会开开关的按钮才是诚实的；降级成 manual 文案就是假装做不到。
     const m = await openCard({ preflight: () => Promise.resolve({ ok: true as const, value: YELLOW }) })
     const modal = await openAnchorDialog(m)
+    await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
     await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
     assert.ok(text(query(modal, '[data-redline-preflight-check="rules.visual"]')).includes('visual.enabled'))
-    assert.equal(queryAll(modal, '[data-redline-preflight-fix="rules.visual"]').length, 0, 'L1 没有视觉见证，不能给一键开关')
-    assert.ok(query(modal, '[data-redline-preflight-manual="rules.visual"]'), '改成明确的人工建议')
+    assert.equal(queryAll(modal, '[data-redline-preflight-fix="rules.visual"]').length, 1, '一键开关是真的')
+    assert.equal(queryAll(modal, '[data-redline-preflight-manual="rules.visual"]').length, 0, '不降级成人工建议')
     await m.unmount()
   })
 
-  test('迁移 L1 红灯：不静默发车，人工确认后才带档位发车', async () => {
+  test('迁移 L2 红灯：不静默发车，人工确认后才带着档位与 runId 发车', async () => {
     const starts: unknown[][] = []
     const m = await openCard({
       preflight: () => Promise.resolve({ ok: true as const, value: RED }),
+      prepareGuard: () => Promise.resolve({
+        ok: true as const,
+        value: { runId: 'run-red', root: '/repo/.guard/runs/run-red', files: ['tasks.json'] },
+      }),
       start: (...args: unknown[]) => {
         starts.push(args)
         return Promise.resolve({ ok: true as const, value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null } })
       },
     })
     const root = await openChildDialog(m)
-    await clickAndSettle(query<HTMLInputElement>(root, '[data-redline-guard-tier="side-eval"]'))
+    await clickAndSettle(query<HTMLInputElement>(root, '[data-redline-guard-tier="supervised"]'))
     await setArea(root, '[data-redline-child-goal]', '目标 A')
     await setArea(root, '[data-redline-child-acceptance]', '验收 A')
     await setArea(root, '[data-redline-child-discipline]', '纪律 A')
+    await setArea(root, '[data-redline-child-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
+    await clickAndSettle(query<HTMLButtonElement>(root, '[data-redline-child-prepare]'))
     await settle()
     await clickAndSettle(query<HTMLButtonElement>(root, '[data-redline-confirm-ok]'))
     assert.equal(starts.length, 0, '迁移路径的红灯同样不许静默放行')
     assert.ok(query(root, '[data-redline-preflight-check="models.evaluator"]'))
     await clickAndSettle(query<HTMLButtonElement>(root, '[data-redline-preflight-override]'))
     assert.equal(starts.length, 1)
-    assert.equal((starts[0] ?? [])[6], 'side-eval', '人工放行后仍然带档位')
+    assert.equal((starts[0] ?? [])[6], 'supervised', '人工放行后仍然带档位')
+    assert.equal((starts[0] ?? [])[7], 'run-red', 'L2 还要带台账 runId')
     await m.unmount()
   })
 
@@ -487,6 +514,8 @@ describe('U18 · 发车前 Preflight', () => {
       },
     })
     const modal = await openAnchorDialog(m)
+    await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
     await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
     assert.equal(starts.length, 0, '体检失败不能当绿灯')
     assert.ok(text(query(modal, '[data-redline-preflight-error]')).includes('模型目录不可用'), '错误要可读')
@@ -510,7 +539,6 @@ describe('U18 · 快捷探针模板', () => {
   test('四个常用模板一键填入命令行与 args（绑定当前任务 id）', async () => {
     const m = await openCard()
     const modal = await openAnchorDialog(m)
-    await clickAndSettle(query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]'))
     await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     const templates = queryAll<HTMLButtonElement>(modal, '[data-redline-probe-template]')
     assert.equal(templates.length, 4, '3–5 个常用模板')
@@ -528,7 +556,6 @@ describe('U18 · 快捷探针模板', () => {
   test('没有任务表时模板禁用，并说明先写任务', async () => {
     const m = await openCard()
     const modal = await openAnchorDialog(m)
-    await clickAndSettle(query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]'))
     const tsc = query<HTMLButtonElement>(modal, '[data-redline-probe-template="tsc"]')
     assert.equal(tsc.disabled, true)
     assert.ok(tsc.getAttribute('title')?.includes(DICT_EN['guard.probe.needTask']))

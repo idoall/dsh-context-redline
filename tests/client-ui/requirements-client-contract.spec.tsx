@@ -3,10 +3,10 @@
 // 这份文件**不参考实现**定预期值。每个格子先按判定表写出「可观测期望」，
 // 再设计输入/状态，最后才看实现能不能过：
 //
-//   N5.1 工作树选项 L1/L2 共用，L0 不显示（存在 / 存在 / 不存在）
+//   N5.1 工作树选项 L2 渲染，L0 不显示（L1 已从界面移除：迁移弹窗不再提供它）
 //   N5.2 文案随 `guard.repo.worktreeServiceAvailable` 切换
 //   N5.3 基础分支下拉来自 `repo.localBranches`、默认当前分支、当前分支不回传
-//   N5.4 无服务时 L1 禁用并说明原因，L2 仍可选
+//   N5.4 无服务时锚点（L2）仍可选（L1 那层“禁用承诺”随 L1 一起消失）
 //   N5.5 合并区准入：completed + worktreeBranch + 非 L1 + 非 worktreeMissing → 渲染
 //   N5.6 未点确认绝不 apply；取消零写、不残留
 //   N5.7 迟到回答不跨会话落地（预览 / 复制 / 合并；切会话与卸载）
@@ -128,11 +128,14 @@ async function openChildDialog(m: Mounted): Promise<HTMLElement> {
   return query<HTMLElement>(m.container, '[data-redline-confirm]')
 }
 
-/** Tick the worktree option and wait for the picker/start path to settle. */
+/**
+ * 带规则对话（L2）在 git 仓库里**默认**就勾好工作树，所以这里不再点击（点一下等于取消），
+ * 只确认它已经勾上并等仓库读数落定。
+ */
 async function tickWorktree(dialog: ParentNode): Promise<HTMLInputElement> {
-  const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-  await click(box, 30)
   await settle(60)
+  const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
+  assert.equal(box.checked, true, 'L2 默认勾好工作树')
   return box
 }
 
@@ -156,31 +159,33 @@ const REPO_COMPAT: RepoFacts = {
   worktreeServiceAvailable: false,
 }
 
-describe('N5.1 · 工作树选项 L1/L2 共用，L0 不显示', () => {
-  test('N5.1a L1（带规则对话默认档位）必须渲染工作树行', async () => {
+describe('N5.1 · 工作树选项：L2 渲染，L0 不显示（L1 已从界面移除）', () => {
+  test('N5.1a 带规则对话（L2）必须渲染工作树行', async () => {
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }) })
     const dialog = await openAnchorDialog(m)
+    await settle(80)
     const row = byTestId(dialog, 'anchor-worktree-row')
-    assert.ok(row !== null, 'L1 必须显示工作树勾选行')
+    assert.ok(row !== null, 'L2 必须显示工作树勾选行')
     const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
+    assert.equal(box.checked, true, 'L2 在 git 仓库里默认勾上隔离检出')
     await click(box)
-    assert.equal(box.checked, true, 'L1 的工作树行必须真的可勾选（不是装饰）')
+    assert.equal(box.checked, false, 'L2 的工作树行必须真的可切换（不是装饰）')
+    await click(box)
+    assert.equal(box.checked, true, '再点一次能回来（不是单向锁死）')
     await m.unmount()
   })
 
-  test('N5.1b L2（勾督导）与 L1 共用同一行，不重复渲染', async () => {
+  test('N5.1b 工作树行只有一份控件，且与基础分支选择器一起出现', async () => {
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }) })
     const dialog = await openAnchorDialog(m)
-    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, 'L1 只有一份')
-    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor]'), 60)
     await settle(80)
-    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, 'L2 仍是同一份控件，不是第二份')
-    // L2 的默认就是「独立工作树」：行与选择器必须一起出现。
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, '只有一份控件')
     const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.checked, true, 'L2 默认勾上工作树（同一控件真的在 L2 生效）')
+    assert.equal(box.checked, true, '默认勾上工作树')
     assert.ok(byTestId(dialog, 'anchor-worktree-base') !== null, '勾选后出现基础分支选择器')
     await click(box)
-    assert.equal(box.checked, false, 'L2 的开关也允许取消（不是只读展示）')
+    assert.equal(box.checked, false, '取消后这一行仍然在（只收起选择器）')
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, '取消不复制/不销毁第二份')
     await m.unmount()
   })
 
@@ -196,18 +201,20 @@ describe('N5.1 · 工作树选项 L1/L2 共用，L0 不显示', () => {
     await m.unmount()
   })
 
-  test('N5.1d 迁移弹窗 L1（side-eval）同样不许渲染工作树行（判定表：迁移弹窗仅 L2）', async () => {
-    // 判定表 §8.5 N5.1 把两件事写在一起：「创建弹窗 L1、L2 有；迁移弹窗**仅 L2** 有」。
-    // 只测 L0 与 L2 时，一个「除了 L0 都渲染」的实现会全绿 —— 迁移链路上的 L1 没有台账，
-    // 勾了也建不出工作树，这个开关在那里比没有更糟。
+  test('N5.1d 迁移弹窗不再提供 L1：既没有那一档，也就没有「迁移 L1 + 工作树」这一格', async () => {
+    // 判定表原本要证明「迁移 L1 不许渲染工作树行」。L1 从界面移除后这一格**不可达**，
+    // 但判据不能跟着消失：只要迁移弹窗又把 L1 放回来，这条就红。
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }) })
     const dialog = await openChildDialog(m)
-    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="side-eval"]'), 60)
-    await settle(80)
-    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 0, '迁移 L1 不许出现工作树行')
+    assert.equal(
+      queryAll(dialog, '[data-redline-guard-tier="side-eval"]').length,
+      0,
+      '迁移弹窗不再渲染 L1 档位',
+    )
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 0, 'L0 仍然不许出现工作树行')
     assert.ok(
       dialog.querySelector('[data-redline-anchor-supervisor-worktree]') === null,
-      '迁移 L1 不许出现工作树复选框',
+      'L0 也不许出现工作树复选框',
     )
     await m.unmount()
   })
@@ -299,7 +306,6 @@ describe('N5.3 · 基础分支下拉与 worktreeFrom 回传', () => {
     await settle(320)
 
     // L2：台账 + 预检 + 发车三条 body 都必须没有 worktreeFrom。
-    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor]'), 60)
     await setArea(dialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await settle(320)
     const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
@@ -343,6 +349,7 @@ describe('N5.3 · 基础分支下拉与 worktreeFrom 回传', () => {
     const dialog = await openAnchorDialog(m)
     await setArea(dialog, '[data-redline-anchor-task]', '任务 A')
     await setArea(dialog, '[data-redline-anchor-acceptance]', '验收 A')
+    await setArea(dialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await settle(320)
     await tickWorktree(dialog)
     const picker = query<HTMLSelectElement>(dialog, '[data-testid="anchor-worktree-from"]')
@@ -408,44 +415,38 @@ describe('N5.3 · 基础分支下拉与 worktreeFrom 回传', () => {
   })
 })
 
-describe('N5.4 · 无服务时 L1 不许承诺工作树，L2 仍可选', () => {
-  test('N5.4a L1 + service:false → 复选框 disabled 且给出说明；点不动', async () => {
+describe('N5.4 · 无服务时锚点（L2）仍可选：兼容模式是真的', () => {
+  test('N5.4a L2 + service:false → 复选框可用且**没有**禁用说明', async () => {
+    // 旧判定表的这一格是「L1 不许承诺工作树」。L1 下线后承诺的主体变成 L2：它的
+    // `.guard/worktrees` 兼容布局真的能建，所以这里既不能禁用，也不许留一条假说明。
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_COMPAT }) })
     const dialog = await openAnchorDialog(m)
     await settle(80)
     const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.disabled, true, 'L1 没有原生服务时不能承诺工作树')
-    const reason = byTestId(dialog, 'anchor-worktree-disabled')
-    assert.ok(reason !== null, '禁用必须有可见原因')
-    assert.ok(text(reason).trim() !== '', '原因不能是空字符串')
-    await click(box)
-    assert.equal(box.checked, false, '禁用的开关点不动')
+    assert.equal(box.disabled, false, 'L2 没有原生服务时必须走兼容布局，而不是禁用')
+    assert.ok(byTestId(dialog, 'anchor-worktree-disabled') === null, '可用时不许留禁用说明')
     await m.unmount()
   })
 
-  test('N5.4b 同一读数下 L2 仍可选（兼容模式的 .guard/worktrees 是真的）', async () => {
+  test('N5.4b 同一读数下工作树开关双向可切换（不是单向锁死）', async () => {
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_COMPAT }) })
     const dialog = await openAnchorDialog(m)
     await settle(80)
-    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor]'), 60)
-    await settle(80)
     const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.disabled, false, 'L2 不许被 L1 的限制误伤')
     const initial = box.checked
     await click(box)
-    assert.equal(box.checked, !initial, 'L2 的工作树开关必须真的可切换')
+    assert.equal(box.checked, !initial, '工作树开关必须真的可切换')
     await click(box)
     assert.equal(box.checked, initial, '再点一次回到原值（不是单向锁死）')
-    assert.ok(byTestId(dialog, 'anchor-worktree-disabled') === null, '可用时不留禁用说明')
     await m.unmount()
   })
 
-  test('N5.4c 正例：服务可用时 L1 的开关可用（否则「永远禁用」也能过 N5.4a）', async () => {
+  test('N5.4c 正例：服务可用时开关同样可用（否则「永远禁用」也能过 N5.4a）', async () => {
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }) })
     const dialog = await openAnchorDialog(m)
     await settle(80)
     const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.disabled, false, '有服务时 L1 必须能选')
+    assert.equal(box.disabled, false, '有服务时必须能选')
     assert.ok(byTestId(dialog, 'anchor-worktree-disabled') === null, '有服务时不留禁用说明')
     await m.unmount()
   })

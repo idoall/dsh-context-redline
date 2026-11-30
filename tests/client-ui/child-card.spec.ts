@@ -68,6 +68,8 @@ async function open(props: Partial<ChildCardProps> = {}): Promise<Mounted> {
         cwd: '/Volumes/SSD/Home/lionm4/my_project/_AI/x9Copy',
       },
     }),
+    // L2 是唯一执行路径：发车前**总会**先准备台账，所以每个确认都要这个桩。
+    prepareGuard: () => Promise.resolve({ ok: true as const, value: { runId: 'run-default', root: '/tmp/run-default', files: ['tasks.json'] } }),
     startAnchor: () => Promise.resolve({
       ok: true as const,
       value: { sessionId: 'session-anchor-test', title: '目标', mode: 'created' as const, delivery: 'sent' as const, messageId: 'm1' },
@@ -540,6 +542,8 @@ describe('锚定会话（0.4.0）', () => {
     assert.equal(query<HTMLTextAreaElement>(modal, '[data-redline-anchor-goal]').value, '任务 A', '目标默认跟随首条任务')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
     assert.ok(query<HTMLTextAreaElement>(modal, '[data-redline-anchor-discipline]').value.includes('不得因为出错而修改目标'))
+    // L2 恒开：任务表（而不是一个勾选框）是发车条件，快照要等它合法才出现。
+    await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
     assert.equal(text(query(modal, '[data-redline-anchor-snapshot]')), anchorPlan.snapshot, '预览就是宿主返回的精确快照')
     await act(async () => { query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]').click() })
@@ -583,7 +587,6 @@ describe('锚定会话（0.4.0）', () => {
     }
     await setValue('[data-redline-anchor-task]', '任务 A')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
 
@@ -648,7 +651,6 @@ describe('锚定会话（0.4.0）', () => {
     }
     await setValue('[data-redline-anchor-task]', '任务 A')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor-worktree]').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
@@ -700,7 +702,6 @@ describe('锚定会话（0.4.0）', () => {
     }
     await setValue('[data-redline-anchor-task]', '任务 A')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     // Nothing was clicked on the worktree row: the detected repository is what
     // checks it, so an in-place run cannot happen by accident.
@@ -723,7 +724,6 @@ describe('锚定会话（0.4.0）', () => {
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     const worktree = query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor-worktree]')
     assert.equal(worktree.checked, true, 'a git repository defaults to the isolated checkout')
     await act(async () => { worktree.click() })
@@ -740,7 +740,6 @@ describe('锚定会话（0.4.0）', () => {
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     assert.equal(query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor-worktree]').checked, false)
     assert.equal(queryAll(modal, '[data-redline-anchor-repo-hint]').length, 0)
     await m.unmount()
@@ -781,7 +780,6 @@ describe('锚定会话（0.4.0）', () => {
     }
     await setArea('[data-redline-anchor-task]', '任务 A')
     await setArea('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setArea('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await setProbes('[data-redline-anchor-supervisor-probes]', 'T1 | pnpm test -- --run')
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
@@ -829,7 +827,6 @@ describe('锚定会话（0.4.0）', () => {
     }
     await setValue('[data-redline-anchor-task]', '任务 A')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
     await act(async () => { query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]').click() })
@@ -884,6 +881,7 @@ describe('锚定会话（0.4.0）', () => {
       }
       await setValue('[data-redline-anchor-task]', '任务 A')
       await setValue('[data-redline-anchor-acceptance]', '验收 A')
+      await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
       await act(async () => { query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]').click() })
       assert.equal(starts.length, 1)
@@ -929,7 +927,6 @@ describe('督导运行：评估模型选择与旧目标守卫下线', () => {
     }
     await setValue('[data-redline-anchor-task]', '任务 A')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | one | e1 | src/a.ts')
 
     // Uses the custom two-segment picker (model + effort), never a bare native <select>.
@@ -1014,7 +1011,6 @@ describe('督导运行：评估模型选择与旧目标守卫下线', () => {
     // Now fill in the fields + supervisor table, which triggers debounced planAnchor.
     await setValue('[data-redline-anchor-task]', '任务 A')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | one | e1 | src/a.ts')
     await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-danger-full-access]').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
@@ -1032,7 +1028,7 @@ describe('督导运行：评估模型选择与旧目标守卫下线', () => {
     await m.unmount()
   })
 
-  test('锚定对话：督导复选框各自独立占行且前端即时校验非法 scope 与未知依赖', async () => {
+  test('锚定对话：选项各自独立占行且（无需勾选）即时校验非法 scope 与未知依赖', async () => {
     const css = readFileSync(join(process.cwd(), 'src/client/styles/childCard.css'), 'utf8')
     const checksRule = /\.redline-guard-checks\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
     assert.match(checksRule, /display:\s*flex/)
@@ -1053,7 +1049,6 @@ describe('督导运行：评估模型选择与旧目标守卫下线', () => {
     }
     await setValue('[data-redline-anchor-task]', '任务 A')
     await setValue('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
 
     // Invalid dependency (e.g. T0) is caught inline before clicking confirm.
     await setValue('[data-redline-anchor-supervisor-tasks]', 'T1 | 一 | 通过 | src/a.ts | T0')
@@ -1139,7 +1134,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     }
     await setArea('[data-redline-anchor-task]', '任务 A')
     await setArea('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setArea('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
     const confirm = (): HTMLButtonElement => query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]')
@@ -1177,20 +1171,18 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     await m.unmount()
   })
 
-  test('点「督导运行（实验 · 自动跑任务）」这行文字也能勾选/取消，不必非点小方框', async () => {
+  test('「督导运行」开关整行下线：没有可点的勾选框，也就没有收起任务表这回事', async () => {
+    // 这一格原来是「点这行文字也能勾选」。开关下线后它必须变成**否定**断言：
+    // 只要勾选框或它的整行 <label> 再次出现，这条就红。
     const m = await open()
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    const box = query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]')
-    assert.equal(box.checked, false, '默认不勾选')
-    const toggle = query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]')
-    assert.ok(text(toggle).includes(DICT_EN['anchor.supervisorLabel']), '这行文字就是开关的标签')
-    await act(async () => { toggle.click() })
-    assert.equal(box.checked, true, '点文字应当勾选')
-    assert.ok(query(modal, '[data-redline-anchor-supervisor-tasks]'), '勾选后任务表出现')
-    await act(async () => { toggle.click() })
-    assert.equal(box.checked, false, '再点文字应当取消')
-    assert.equal(queryAll(modal, '[data-redline-anchor-supervisor-tasks]').length, 0, '取消后任务表收起')
+    assert.equal(queryAll(modal, '[data-redline-anchor-supervisor]').length, 0, '勾选框不许再出现')
+    assert.equal(queryAll(modal, '[data-redline-anchor-supervisor-toggle]').length, 0, '整行开关也不许再出现')
+    // 任务表不再依赖「被勾选」：它默认就在，且不会被任何开关收起。
+    const tasks = query<HTMLTextAreaElement>(modal, '[data-redline-anchor-supervisor-tasks]')
+    assert.ok(tasks, '任务表默认可见')
+    assert.equal(tasks.value, '', '默认是空表，等人写')
     await m.unmount()
   })
 
@@ -1198,7 +1190,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     const m = await open()
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
 
     const execFallback = query<HTMLElement>(modal, '[data-redline-anchor-executor-fallback-picker]')
     const evalFallback = query<HTMLElement>(modal, '[data-redline-anchor-evaluator-fallback-picker]')
@@ -1215,19 +1206,15 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     await m.unmount()
   })
 
-  test('开启督导运行后，「对话执行模型」移进选项区并排在执行回退之前', async () => {
+  test('「对话执行模型」恒在选项区并排在执行回退之前（不再有第二个位置）', async () => {
     // 同一个控件两个位置：不让执行模型和自己的回退被运行配置隔开。
+    // L2 是唯一路径后，「第二个位置」消失：任何时刻都只有选项区这一份。
     const m = await open()
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    const before = query<HTMLElement>(modal, '[data-redline-anchor-exec-model-row]')
-    assert.ok(before, '未开启督导时执行模型仍在运行配置里')
-    assert.equal(queryAll(modal, '[data-redline-anchor-supervisor-options]').length, 0)
-
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
     const panel = query<HTMLElement>(modal, '[data-redline-anchor-supervisor-options]')
     const exec = query<HTMLElement>(panel, '[data-redline-anchor-exec-model-row]')
-    assert.ok(exec, '开启后执行模型出现在选项区')
+    assert.ok(exec, '执行模型在选项区')
     assert.equal(queryAll(modal, '[data-redline-anchor-exec-model-row]').length, 1, '只渲染一处，不重复')
     const fallback = query<HTMLElement>(panel, '[data-redline-anchor-executor-fallback-picker]')
     assert.ok(exec.compareDocumentPosition(fallback) & Node.DOCUMENT_POSITION_FOLLOWING, '执行模型排在执行回退之前')
@@ -1246,7 +1233,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     ] })
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
 
     const evalPicker = query<HTMLElement>(modal, '[data-redline-anchor-supervisor-eval-picker]')
     await act(async () => { query<HTMLButtonElement>(evalPicker, '[data-redline-anchor-supervisor-evaluator]').click() })
@@ -1287,7 +1273,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     ] })
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
 
     await act(async () => { query<HTMLButtonElement>(modal, '[data-redline-model]').click() })
     const option = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitemradio"]'))
@@ -1319,7 +1304,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     })
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
 
     // Executor: the only model, then pick the "High" level.
     await act(async () => { query<HTMLButtonElement>(modal, '[data-redline-model]').click() })
@@ -1376,6 +1360,7 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     }
     await setArea('[data-redline-anchor-task]', '任务 A')
     await setArea('[data-redline-anchor-acceptance]', '验收 A')
+    await setArea('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
     const dir = query<HTMLElement>(modal, '[data-redline-anchor-run-dir]')
     assert.ok(dir, '运行目录必须显示')
@@ -1387,7 +1372,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
       '运行目录只读，不能在确认框里改',
     )
     // Checking supervisor + worktree previews the isolated checkout root instead of only showing the source root.
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setArea('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor-worktree]').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
@@ -1454,7 +1438,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     }
     await setArea('[data-redline-anchor-task]', '任务 A')
     await setArea('[data-redline-anchor-acceptance]', '验收 A')
-    await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor]').click() })
     await setArea('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
     await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-supervisor-worktree]').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
@@ -1485,7 +1468,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     const m = await open()
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
     await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-visual]').click() })
     const main = query<HTMLElement>(modal, '[data-redline-anchor-visual-picker]')
     const fallback = query<HTMLElement>(modal, '[data-redline-anchor-visual-fallback-picker]')
@@ -1506,7 +1488,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     ] })
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
     await act(async () => { query<HTMLInputElement>(modal, '[data-redline-anchor-visual]').click() })
 
     // Pick the CLI-bridge model for the witness: that is a real warning.
@@ -1552,7 +1533,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     })
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
     const pick = async (trigger: string, label: string): Promise<void> => {
       await act(async () => { query<HTMLButtonElement>(modal, trigger).click() })
       const option = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitemradio"]'))
@@ -1614,7 +1594,6 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     })
     await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
     const modal = query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-    await act(async () => { query<HTMLElement>(modal, '[data-redline-anchor-supervisor-toggle]').click() })
     const pick = async (trigger: string, label: string): Promise<void> => {
       await act(async () => { query<HTMLButtonElement>(modal, trigger).click() })
       const option = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitemradio"]'))
@@ -1648,5 +1627,131 @@ describe('锚定会话弹窗底栏间距（0.4.1 回归）', () => {
     assert.equal(prepared.length, 1)
     assert.equal(prepared[0]?.evaluator, undefined, 'the stale reasoning level is not submitted for the new model')
     await m.unmount()
+  })
+})
+
+// L2 收敛（feat/l2-only）：带规则对话只有 L2，勾选框下线。
+// 判据来自用户原话：「L1 从界面移除，L2 成为唯一执行路径」，且「只改界面呈现，
+// 不改宿主 tier 协议」—— 所以这里断言的是一屏可读的事实，不是内部状态。
+describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () => {
+  const openModal = async (m: Mounted): Promise<HTMLElement> => {
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
+    return query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
+  }
+  const setArea = async (modal: HTMLElement, selector: string, value: string): Promise<void> => {
+    const area = query<HTMLTextAreaElement>(modal, selector)
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      setter?.call(area, value)
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
+  test('勾选框下线：档位恒为 L2，任务表/探针/七项选项无需点击即可见', async () => {
+    const m = await open()
+    try {
+      const modal = await openModal(m)
+      // 用计数断言：`assert.equal(元素, null)` 在回归时会去 inspect 整棵 jsdom 节点图。
+      assert.equal(queryAll(modal, '[data-redline-anchor-supervisor]').length, 0, '「督导运行」勾选框必须下线')
+      assert.equal(queryAll(modal, '[data-redline-anchor-supervisor-toggle]').length, 0, '整行 <label> 开关也一并下线')
+
+      const tierRow = query<HTMLElement>(modal, '[data-redline-anchor-guard-tier]')
+      assert.ok(tierRow, '档位显示行仍要渲染')
+      assert.equal(tierRow.getAttribute('data-redline-anchor-guard-tier'), 'supervised', '档位固定为 L2')
+      assert.ok(text(tierRow).includes('L2'), '档位名文案含 L2')
+      assert.ok(text(tierRow).includes(DICT_EN['guard.tier.supervised.label']))
+
+      // 「始终可见」：一次都不点，任务表与七项选项就已经在版面上。
+      assert.ok(query(modal, '[data-redline-anchor-supervisor-tasks]'), '任务表默认可见')
+      assert.ok(query(modal, '[data-redline-anchor-supervisor-probes]'), '探针输入默认可见')
+      const options = query<HTMLElement>(modal, '[data-redline-anchor-supervisor-options]')
+      assert.ok(options, '七项选项面板默认可见')
+      for (const selector of [
+        '[data-redline-anchor-supervisor-eval-picker]',
+        '[data-redline-anchor-evaluator-fallback-picker]',
+        '[data-redline-anchor-exec-model-row]',
+        '[data-redline-anchor-executor-fallback-picker]',
+        '[data-redline-anchor-visual]',
+        '[data-redline-anchor-supervisor-enforce]',
+      ]) {
+        assert.equal(queryAll(options, selector).length, 1, selector + ' 默认可见且只有一份')
+      }
+      // 第七项（权限预设）在「运行」区，同样默认可见。
+      assert.equal(queryAll(modal, '[data-redline-anchor-danger-full-access]').length, 1, 'danger-full-access 默认可见')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('校验默认生效：空任务表就红字点名且发不出去，填好后带 supervised 发车', async () => {
+    const preflights: { guardTier?: string }[] = []
+    const starts: unknown[][] = []
+    const m = await open({
+      preflight: (input) => {
+        preflights.push({ guardTier: input.guardTier })
+        return Promise.resolve({
+          ok: true as const,
+          value: { ok: true as const, elapsedMs: 1, checks: [{ id: 'tasks.scope', level: 'green' as const, title: 't', detail: 'd' }] },
+        })
+      },
+      prepareGuard: () => Promise.resolve({ ok: true as const, value: { runId: 'run-l2-only', root: '/tmp/run-l2-only', files: ['tasks.json'] } }),
+      startAnchor: (...args) => {
+        starts.push(args)
+        return Promise.resolve({
+          ok: true as const,
+          value: { sessionId: 'session-l2-only', title: '目标', mode: 'created' as const, delivery: 'sent' as const, messageId: 'm1' },
+        })
+      },
+    })
+    try {
+      const modal = await openModal(m)
+      const confirm = (): HTMLButtonElement => query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]')
+      assert.equal(confirm().disabled, true, '没有任务表不许发车')
+      assert.match(text(query(modal, '[data-redline-supervisor-tasks-err]')), /任务表|task/, '空表要被红字点名')
+
+      await setArea(modal, '[data-redline-anchor-task]', '任务 A')
+      await setArea(modal, '[data-redline-anchor-acceptance]', '验收 A')
+      await act(async () => {})
+      assert.equal(confirm().disabled, true, '只填目标/验收仍不够：L2 必须有任务表')
+
+      // 非法 scope 在默认（未点击）状态下同样被即时拦下。
+      await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 一 | 通过 | /abs/path')
+      await act(async () => {})
+      assert.equal(confirm().disabled, true)
+      assert.match(text(query(modal, '[data-redline-supervisor-tasks-err]')), /\/abs\/path/)
+
+      await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
+      assert.equal(confirm().disabled, false, '合法任务表 → 可发车')
+      await act(async () => { confirm().click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+      assert.equal(preflights.length, 1, 'L2 发车前体检一次')
+      assert.equal(preflights[0]?.guardTier, 'supervised', '体检读到的档位就是 L2')
+      assert.equal(starts.length, 1)
+      const input = starts[0]?.[1] as { task?: string, guardRunId?: string }
+      assert.equal(input.task, '任务 A')
+      assert.equal(input.guardRunId, 'run-l2-only', 'L2 台账 runId 随发车交给宿主')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('幂等：关掉再打开，档位仍是 supervised，勾选框也不会回来', async () => {
+    const m = await open()
+    try {
+      const first = await openModal(m)
+      await setArea(first, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+      await act(async () => { query<HTMLButtonElement>(first, '.redline-confirm-btn-cancel').click() })
+      assert.equal(queryAll(m.container, '[data-redline-anchor-modal]').length, 0, '取消后关闭')
+
+      const second = await openModal(m)
+      assert.equal(queryAll(second, '[data-redline-anchor-supervisor]').length, 0)
+      assert.equal(query<HTMLElement>(second, '[data-redline-anchor-guard-tier]').getAttribute('data-redline-anchor-guard-tier'), 'supervised')
+      assert.equal(query<HTMLTextAreaElement>(second, '[data-redline-anchor-supervisor-tasks]').value, '', '重开清空任务表（不残留上一次）')
+      assert.ok(query(second, '[data-redline-anchor-supervisor-options]'), '选项面板仍然默认可见')
+    } finally {
+      await m.unmount()
+    }
   })
 })
