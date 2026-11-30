@@ -82,6 +82,7 @@
 - **`docs/24` §8 明确验收口径**：判定表即 oracle——「新需求先加行、再加测试；实现与表冲突时先判断是表错还是实现对，不许为了让测试变绿而改表」。
 - **`AGENTS.md` 新增开发者防偏移规程**：新开 `## Developer anti-drift protocol` 一节，六步规程 + 只读检索不限次数 + `scripts/symbol-index.mjs` 的调用与退出码；既有硬约束条目零删除、零弱化。
 - **`docs/18` 登记拆分候选**：`src/host/redline-channel.ts`（4660 行）按「先抽 SSOT 领域真相层 → 再按入口拆薄路由 → 拆分批零行为变化」排入下一独立批；本批只登记，未改该文件。
+- **客户端 CLI 桥接文案去 provider 点名 + 技能注册容错对齐**：`supervisor.executorBridgeWarn` / `anchor.executorBridgeWarn` 的 zh/en 四条文案把 `agy 子代理` 改为「多模态子代理 / a multimodal subagent」，与交接卡的特征判据口径一致；新增 `tests/client-logic/i18n-provider-copy.spec.ts` 锁定两条 key、双语措辞与 `/agy|antigravity/i` 零命中。`registerHandoffSkill` 补上 `ctx.inject` 外层 try/catch，与 `registerExecutionSkill` 对称：无 injectable fiber 的宿主不再抛出。
 
 ### v4.2 · 未发布声明 / Not shipped
 
