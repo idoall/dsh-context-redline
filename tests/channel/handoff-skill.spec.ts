@@ -399,4 +399,16 @@ describe('context handoff skill (v4.1)', () => {
     assert.equal(second.length, 2, 'a re-registration is attempted, never silently skipped or thrown')
     assert.equal(secondDisposed, false, 'each registration keeps its own disposer')
   })
+
+  test('a host without an injectable fiber never throws out of registration', () => {
+    // 与执行期技能（`registerExecutionSkill`）对称：`inject` 自身抛错（宿主没有可注入
+    // 的 fiber）时，注册必须被吞掉——技能是可选增强，不能让红线面板加载失败。
+    assert.doesNotThrow(() =>
+      registerHandoffSkill({
+        inject() {
+          throw new Error('no fiber')
+        },
+      } as never),
+    )
+  })
 })

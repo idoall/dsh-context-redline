@@ -192,15 +192,19 @@ interface SkillsFace {
  * injected fiber owns the disposer: unloading the registry withdraws the skill.
  */
 export function registerHandoffSkill(ctx: Context): void {
-  ctx.inject(['skills'], (c) => {
-    const skills = c.get('skills') as SkillsFace | undefined
-    const register = skills?.register?.bind(skills)
-    if (register === undefined) return
-    try {
-      c.effect(() => register(handoffSkillRegistration()), 'dsh-context-redline: handoff skill')
-    } catch {
-      // Skill registration is optional; a duplicate or a hostile registry must
-      // never take the redline panel down with it.
-    }
-  })
+  try {
+    ctx.inject(['skills'], (c) => {
+      const skills = c.get('skills') as SkillsFace | undefined
+      const register = skills?.register?.bind(skills)
+      if (register === undefined) return
+      try {
+        c.effect(() => register(handoffSkillRegistration()), 'dsh-context-redline: handoff skill')
+      } catch {
+        // Skill registration is optional; a duplicate or a hostile registry must
+        // never take the redline panel down with it.
+      }
+    })
+  } catch {
+    // A harness without an injectable fiber simply never mounts the skill.
+  }
 }
