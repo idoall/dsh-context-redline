@@ -90,3 +90,55 @@ T5 卡片的前提是「T1–T4 已完成、**均未提交**、HEAD 仍为 `254e
 - 本格未改动任何域外文件（`src/**`、`tests/**`、`docs/12`、`docs/21-*`、`docs/23-*`、`docs/25-*`、`CHANGELOG.md`、`scripts/**`、`package.json`、`pnpm-lock.yaml`）；未写 runDir 台账。
 - `release-check` / `pnpm pack` 不属本格，留给人工作收口。
 - 本文件**不加入** `scripts/check-docs.mjs` 的 `required`：改该脚本已超出本格写域，如需另开格。
+
+## 7. v4.4 追加 · run `20261201-v4-4-redline-channel-单文件零行为变化拆分-T1-T6`（T1–T6）
+
+> 第 1–6 节是 v4.3 run 的 T5 产物，原样保留。本节只追加 v4.4 收口证据，不改写上文。分支 `guard/…-T1-T6`，HEAD `814f5c1`（T5 DONE）。
+
+| # | `AGENTS.md` Required verification 命令（逐条亲跑真实 `$?`） | exit |
+|---|---|---|
+| 1 | `./node_modules/.bin/tsc --noEmit` | 0 |
+| 2 | `./node_modules/.bin/oxlint` | 0（0 warning / 0 error） |
+| 3 | `./node_modules/.bin/tsdown` | 0 |
+| 4 | `./node_modules/.bin/vitest run --project edit --project channel --project client-logic --project client-ui` | 0（1992 用例） |
+| 5 | `./node_modules/.bin/vitest run` | 0（3313 用例） |
+| 6 | `node scripts/check-docs.mjs` | 0 |
+| 7 | `node scripts/check-workflows.mjs` | 0 |
+| 8 | `node scripts/namespace-contract.mjs` | 0（28 项） |
+| 9 | `node scripts/css-closure.mjs` | 0 |
+| 10 | `node scripts/i18n-orphans.mjs` | 0 |
+| 11 | `node scripts/check-package.mjs` | 0 |
+| 12 | `node demo/check-static.mjs` | 0 |
+| 13 | `node demo/check-runtime.mjs` | 0（261 项，失败 0） |
+| 14 | `node scripts/check-release-ready.mjs` | 0 |
+| 15 | `node scripts/release-check.mjs` | 0（15 步） |
+| 16 | `pnpm pack --dry-run` | 0 |
+
+**结构证据**：`redline-channel.ts` 178 行（≤200；`symbol-index.mjs` 8 条目 = 3 re-export + `ConnectionHostFace` + `OPS` + `reply` + `dispatch` + `watchRedlineChannel`，无任何 `redline-*-ops` 业务定义）；六个模块 766 / 192 / 538 / 982 / 1149 / 1118 行（各自 ≤1300）；5 个 op 模块 × 三形态（`from`、副作用 `import './x'`、动态 `import()`）AST 检测 **violations = 0**（102 个模块说明符）；检测器自检：临时加副作用 `import './redline-channel'` → 探针红（1 处）而 `tsc` 仍 exit 0，撤回后 `sha256` 逐字节还原；契约不变：导出 8 名（类型检查器实测 `EXPORT_COUNT=8`）、`OPS` 25 字面键 + `DIAGNOSTIC_OPS` 3 键 = **28 有效键**且绑定逐条相同。
+
+**声明**：本格只做收口验证与文档记账，未改任何 TypeScript 源码（`git diff HEAD -- src/` 空）；`git status --short tests/` 为空；**未手动 commit / push / tag**，未 reset / amend，未发布 / 未重启生产 `dsh web` / 未改 profile。
+
+### 7.1 原始探针输出（逐字）
+
+$ wc -l src/host/redline-{channel,domain,draft-ops,anchor-ops,carrier-ops,guard-ops,preflight-ops}.ts
+     178 src/host/redline-channel.ts
+     766 src/host/redline-domain.ts
+     192 src/host/redline-draft-ops.ts
+     538 src/host/redline-anchor-ops.ts
+     982 src/host/redline-carrier-ops.ts
+    1149 src/host/redline-guard-ops.ts
+    1118 src/host/redline-preflight-ops.ts
+    4923 total
+$ shasum -a 256 <同上 7 文件>        # 前 12 位
+95558fed64e4 channel / 97ccd8c40422 domain / b1afe19feea3 draft-ops
+1ed3248b0550 anchor-ops / 7c5f033e1e27 carrier-ops / d0d12a93e1cf guard-ops / f6bd1379dd95 preflight-ops
+$ node -e '<AST: from / export..from / side-effect / dynamic import()>'
+violations=0  specifiers=102  side-effect=0  dynamic=0
+IMPORT_PROBE_exit=0
+$ node -e '<OPS map vs pre-split 61eb68c>' ; $ node -e '<checker.getExportsOfModule>'
+literal=25 diagnostic=3 effective=28 binding_diffs=0
+EXPORT_COUNT=8
+唯一说明符（并集 47；模块内 20/6/16/23/20/17=102，序 domain/draft/anchor/carrier/guard/preflight）：
+N=node:, C=@deepseek-ai/cordis, R=./redline-, S=../shared/redline-, G=./goal-supervisor/
+S{errors,route,drafts,ability,turn,anchor,carrier,guard-tier,capacity,origins,source,diagnostics,supervisor,json}, G{store,run-location,run-id,schema,attach,create,git,merge,evaluator,status,rollback,loop,scope,probes}, R{model-selection,session-control,anchor-store,carrier-store,diagnostics,diagnostic-store,carrier-runner}, ../redline/{inspect,manifest,orchestrate,metrics}, N{fs/promises,path,crypto,fs}, C, ./dsh-worktree, ./effective-cwd, ./redline-domain
+FORBIDDEN EDGES -> ./redline-channel: 0 ; redline-*-ops cross: 0

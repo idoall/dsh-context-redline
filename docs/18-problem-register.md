@@ -418,10 +418,27 @@ v4.2 做三件事：把「交接卡生成」与「执行期防偏移规程」拆
 
 | 候选 | 当前规模 | 拆分顺序 | 排期 | 判据 |
 |---|---|---|---|---|
-| `src/host/redline-channel.ts` | **4667 行** | 先抽 SSOT 领域真相层 → 再按入口拆薄路由 → 拆分批零行为变化 | 排入下一独立批 | 拆分前先补行为格/矩阵断言；拆分批内零行为变化 |
+| `src/host/redline-channel.ts` | ~~4667 行~~ → **178 行**（见下「v4.4 完成登记」） | 先抽 SSOT 领域真相层 → 再按入口拆薄路由 → 拆分批零行为变化 | **已按 v4.4 拆分完成**（T1–T6） | 拆分前先补行为格/矩阵断言；拆分批内零行为变化（本批按此执行：`tests/` 零改动） |
 
-- **目标**：`src/host/redline-channel.ts`（4667 行）。它已经超过 `AGENTS.md` 开发者防偏移规程里的「业务编排文件 >1500 行登记拆分阈值」，且是当前最大的单文件编排面。
+- **目标**：`src/host/redline-channel.ts`（拆分前 4667 行；v4.4 拆分后 178 行，见下「v4.4 完成登记」）。它已经超过 `AGENTS.md` 开发者防偏移规程里的「业务编排文件 >1500 行登记拆分阈值」，且是当前最大的单文件编排面。
 - **顺序不可交换**：① 先抽 SSOT 领域真相层——把领域事实与真相源收进独立一层，编排文件只依赖它；② 再按入口拆薄路由——`redline-channel.ts` 收缩为注册与转发；③ 拆分批零行为变化——不接受顺手行为修正、顺手重命名、顺手补功能。
-- **排期**：**排入下一独立批**。本批（`feat/anti-drift-skills`：防偏移双 Skill、AST 符号索引、治理条款）**只登记，禁止动该文件**。2026-12-01 的矩阵验收与超限诊断补丁改动了该文件的 import 与两处校验路径（4660 → 4667 行），拆分排期不变。
-- **判据**：进入拆分批前，先为该文件的行为补行为格与矩阵断言（口径同 `docs/24` §8「本表即验收口径」）；若拆分批内需要改测试期望值才能变绿，说明已经引入行为变化，必须停下重拆。
+- **排期**：~~排入下一独立批~~ → **已按 v4.4 拆分完成**（见下「v4.4 完成登记」）。登记当时本批（`feat/anti-drift-skills`：防偏移双 Skill、AST 符号索引、治理条款）**只登记，禁止动该文件**。2026-12-01 的矩阵验收与超限诊断补丁改动了该文件的 import 与两处校验路径（4660 → 4667 行），拆分排期不变。
+- **判据**：进入拆分批前，先为该文件的行为补行为格与矩阵断言（口径同 `docs/24` §8「本表即验收口径」）；若拆分批内需要改测试期望值才能变绿，说明已经引入行为变化，必须停下重拆。 —— v4.4 按此判据执行：`tests/` 零改动、全量门禁 exit 0，未改任何测试期望值。
 - **为什么不与本批合并做**：拆分是高风险结构改动，必须独占一批、单独复核 diff 与门禁；与 Skill 文案、治理条款混在同一批会让「零行为变化」无法用单一基线证明。
+
+### v4.4 完成登记（2026-12-01，`redline-channel` 拆分 T1–T6）
+
+登记即销号。本轮把 4667 行拆成 **1 个共享领域层 + 5 个 op 子模块**（严格单向 DAG：op 模块只依赖 `redline-domain.ts` 与外部/shared 模块，零互相 import、零回指主文件），主文件只剩对外 re-export、`OPS` 组装、`reply` / `dispatch` 与 `watchRedlineChannel`。
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `src/host/redline-channel.ts` | 178 | re-export + `OPS` 组装 + `reply` / `dispatch` / `watchRedlineChannel` |
+| `src/host/redline-domain.ts` | 766 | 共享领域与公共基础设施（T1） |
+| `src/host/redline-draft-ops.ts` | 192 | 草稿族 op（T2） |
+| `src/host/redline-anchor-ops.ts` | 538 | 锚定族 op（T2） |
+| `src/host/redline-carrier-ops.ts` | 982 | 子会话 / 载体族 op（T3） |
+| `src/host/redline-guard-ops.ts` | 1149 | 督导生命周期与合并族 op（T4） |
+| `src/host/redline-preflight-ops.ts` | 1118 | 预检族 op（T5） |
+
+- **零行为变化的三项证据口径**：① 对外导出仍是拆分前的 8 个名字（`RedlineOpContext`、`RedlineOpHandler`、`PREFLIGHT_SLOW_ROUTE_MS`、`PREFLIGHT_PING_TOTAL_MS`、`PreflightLevel`、`PreflightCheck`、`PreflightReport`、`watchRedlineChannel`），原名原签名，由原定义或显式 re-export 保留；② `OPS` 25 个字面键 + `DIAGNOSTIC_OPS` 3 键 = 28 个有效键，键→处理函数绑定逐条与拆分前相同；③ `tests/` 零改动即全绿（`AGENTS.md` Required verification 全表 exit 0）。
+- **本批未手动 commit / push / tag**：改动只落在本 run 的 guard worktree 分支，未发布、未重启生产 `dsh web`、未改 profile。
