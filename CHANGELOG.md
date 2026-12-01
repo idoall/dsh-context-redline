@@ -98,6 +98,15 @@
 
 - 本地完成：**未发布 / 未推送 / 未打 tag / 未改 `~/.dsh/profiles/**` / 未重启生产 `dsh web`**。生产人工验收（双 Skill 的加载与执行期表现、符号索引的真实输出）待用户重启后执行，本文不声称该项通过。
 
+### v4.3 补记 · 本地 dev（2026-12-01，三域文件拆分与防漂移收口）
+
+> 以下改动仅提交至本机 `dev` 分支，**未推送、未打 tag、未发布、未重启生产 `dsh web`**。它不重写上面已提交的 v4.2 补记（`3d8911c`）与 v4.2 记录，只记本轮增量；`package.json` 版本仍是 `0.10.0`。
+
+- **T1 · 子会话越界拒词自相矛盾收口**：`scopeDenial` 与 ≤400 B 的边界说明统一改为「扩范围向主会话汇报，由主会话写 `${runDir}/requests/*.json`」，不再让子会话自己去写申请；初始化时真正调用的 `renderSubagentBoundary` 与拒词口径一致；子会话直接写 `requests/`、`review/`、`final-regression/` 仍全部拒写。
+- **T2 · 执行期技能补齐三域落盘与拆片**：M1 写明证据与日志单文件 ≤ 1.5 MB，超限拆 `summary.md`（≤ 4 KB）+ 分片；M2 补「三域落盘」的唯一判断与域 A / B / C 分工；M4 写明收尾回归与扫描报告落域 A 的 `evidence/<topic>/final-regression/`、`${runDir}/final-regression/` 由插件保留，正文仍在 6000 字符预算内。
+- **T3 · 交接卡升级为目录页**：落点分工改为「大文档 / 扫描 / 回归报告落仓库内当前任务 `scope`，卡片只给路径指针」，并写明主会话评审按轮写 `${runDir}/review/<taskId>-review-r<n>.md`、子会话不写台账；7600 字符预算不放宽，等量精简。
+- **T4 · 用户指南与文档门禁收口**：`docs/12-user-guide.md` 新增「文件放哪里才不会丢 / 找不到」三域对照表、方案 A 说明、找不到文件时的三步查找与按轮评审命名；`scripts/check-docs.mjs` 把 `docs/25-file-layout-and-anti-drift-spec.md` 纳入 `required`（19 → 20 份当前文档），并新增「`required` 必须包含 `docs/25`」的守卫，让「被移出清单」这类回归重新变红。
+
 ## [0.10.0] — 2026-11-25
 
 **兼容性 / Compatibility:** DeepSeek Harness `>=0.2.3-alpha.2 <0.3.0-0`; verified with `0.2.3-alpha.2`. Node.js `^24.22.3 || >=26.13.1`.

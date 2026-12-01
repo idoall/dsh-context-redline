@@ -226,6 +226,29 @@ L2 就是督导运行，也是唯一产品路径：新建带规则的对话恒�
 
 **合并只在本地。** 目标已检出时执行 `merge --no-ff`，任何异常立即 `merge --abort` 并把该检出逐字节还原；目标未检出时走 `merge-tree` + `commit-tree` + CAS `update-ref`，**绝不 `git checkout` 切换你的分支**。全生命周期不执行 `push` / `tag` / `publish` / `reset` / `clean` / `branch -D` / `worktree remove`，也不删除源分支。
 
+## 文件放哪里才不会丢 / 找不到
+
+一条判断就够：**完工合并进 `dev` / `main` 之后，人或后续任务还要不要它？** 要 → 域 A；不要、只是这一次运行的审计过程 → 域 B；只在别的仓库或外部文档里看过 → 域 C。
+
+| 域 | 放什么 | 典型路径 | 进不进任务 `scope` | 随 git 合并进主干 |
+|---|---|---|---|---|
+| **A · 仓库内** | 源码、测试、设计文档、任务交付报告、收尾回归与扫描结果 | `src/`、`tests/`、`docs/<topic>/`、`evidence/<topic>/<taskId>/` | 进 | **是**（且不得被 `.gitignore` 忽略） |
+| **B · 督导运行台账** | `tasks.json`、`state.jsonl`、`run.json`、`TASKS.md`、探针日志、评审记录 | `${runDir}`——插件按运行注入的**动态锚点**，不是仓库里的固定目录 | 不进 | 否 |
+| **C · 跨仓 / 外部只读** | 别的仓库或外部文档里的参考材料 | 绝对路径，并注明「只读参考，不进本仓交付」 | 不进，也不写进探针命令 | 否 |
+
+- **域 A 怎么防止单个文件爆掉**：`index.md` / `summary.md` 这类索引页控制在 4 KB 以内；原始文本或 JSON 证据单文件 **≤ 1.5 MB**，超了就拆成 `summary.md`（索引与结论）+ `*.part1.txt` / `*.part2.txt`，或按模块拆。超限的原始日志不要整份交给判官。
+- **域 B 谁能写**：只由插件与主会话写，**子会话物理禁写**——`tasks.json`、`state.jsonl`、`TASKS.md`、`run.json`、`tasks/<taskId>/notes.md`、`review/*`、`requests/*` 全部在内。子会话要扩范围，只能在回报里说明，由主会话代写申请。路径永远以动态锚点 `${runDir}` 为准，别照仓库里的相对布局猜。
+- **方案 A：`final-regression` 归谁**：`${runDir}/final-regression/` 由插件预建并保留，**模型与子会话都不写入**；收尾回归与扫描报告落域 A 的 `evidence/<topic>/final-regression/`。这样「要随 git 保留的结论」与「插件独占的保留目录」不会互相覆盖。
+- **评审按轮分开写**：主会话每轮审查落 `${runDir}/review/<taskId>-review-r<n>.md`——r1、r2 各自成文件、**不覆盖上一轮**，也不碰插件里程碑独占的 `round-<n>.md`。
+
+### 找不到文件时，按这三步查
+
+1. 先读 `${runDir}/tasks.json`：任务状态的唯一真相源，能查到每个任务的状态、`scope` 与探针。
+2. 再读 `docs/<topic>/index.md`：主题目录页只放任务清单与子文件指针（**没有这个文件就跳过**）。
+3. 最后读 `${runDir}/tasks/<taskId>/notes.md` 与 `evidence/<topic>/<taskId>/summary.md`：前者是这个任务的完成声明，后者是它的结论、命令退出码与证据索引。
+
+三步走完仍然找不到，说明它属于域 C，或者本来就没落盘：按域 C 的绝对路径去查，或回报主会话，不要在仓库里新建一个同名文件凑数。
+
 ## 运行中旁路提醒
 
 受 L1 / L2 护航的会话有一个旁路观察器，它不阻塞任何工具步：
