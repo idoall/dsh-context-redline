@@ -15,7 +15,9 @@
  *   2. 最多向上 5 跳，`visited` 集合保证 A→B→A 的循环直接放弃；
  *   3. 命中一个仍然活跃（非 `completed`）的 L2 run 才安装，找不到就是零开销零注册；
  *   4. 所有模式都物理禁写台账、禁破坏性 git 写命令；`enforce` 额外把写路径
- *      限制在当前任务 scope 内，并当场给出允许的 scope 与 `requests/` 扩范围指引。
+ *      限制在当前任务 scope 内，并当场给出允许的 scope 与「向主线汇报、由主线
+ *      写 requests/」的扩范围指引：子会话对台账的任何路径都没有写权，
+ *      让子会话自己去写申请只会让它撞墙（G1）。
  *
  * 边界声明走 `systemPrompt.context`（≤400 B），不灌主会话的编排规则；冻结目标卡
  * 仍然只属于主会话的 `systemPrompt.section`。
@@ -327,10 +329,10 @@ function unscopedDenial(tool: string): string {
   return `guard: ${tool} 没有声明可校验的文件路径；enforce 模式下请改用带 file_path 的 write/edit。`
 }
 
-/** The scope denial names the allowed list and the exact escape hatch. */
+/** The scope denial names the allowed list and hands the request back to the main session. */
 function scopeDenial(path: string, taskId: string, scope: readonly string[], runLabel: string): string {
   return `guard: ${path} 不在当前任务（${taskId}）scope 内。允许：${scope.join('、')}。`
-    + `需要扩大范围时，请把申请写到 ${runLabel}/requests/*.json，由主线确认后再改。`
+    + `需要扩大范围时，向主会话汇报，由主会话写入 ${runLabel}/requests/*.json，主线确认后再改。`
 }
 
 interface LocatedRun {
@@ -458,7 +460,7 @@ export function renderSubagentBoundary(state: GuardState, info: SupervisedAncest
     `子会话：${taskId} | run ${info.runId} | 主线 ${info.mainSessionId}`,
     `可改：${scope}${enforcement}`,
     `禁写台账：${info.runLabel}、docs/guard/**、.guard/**（含完成声明）`,
-    '禁 git 写：commit/push/tag/reset --hard/checkout --/clean/rebase/merge；扩范围写 requests/',
+    '禁 git 写：commit/push/tag/reset --hard/checkout --/clean/rebase/merge；扩范围报主线写 requests/',
   ]
   return clipBytes(SUBAGENT_CONTEXT_OPEN + '\n' + lines.join('\n') + '\n' + SUBAGENT_CONTEXT_CLOSE, SUBAGENT_CONTEXT_BUDGET_BYTES)
 }
