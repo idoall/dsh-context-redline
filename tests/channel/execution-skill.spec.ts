@@ -10,6 +10,18 @@ import {
 } from '../../src/host/execution-skill'
 
 describe('context redline execution skill (anti-drift)', () => {
+  // One authoritative budget literal: every guard below reads this constant, so
+  // a budget change is a single edit instead of a hunt for stray copies.
+  const EXECUTION_SKILL_BUDGET = 6000
+
+  /** Slice the body between two anchors; a missing anchor yields an empty slice. */
+  const between = (from: string, to: string): string => {
+    const start = EXECUTION_SKILL_CONTENT.indexOf(from)
+    if (start < 0) return ''
+    const end = EXECUTION_SKILL_CONTENT.indexOf(to, start + from.length)
+    return end < 0 ? EXECUTION_SKILL_CONTENT.slice(start) : EXECUTION_SKILL_CONTENT.slice(start, end)
+  }
+
   test('the registration is a runtime skill named for execution-stage anti-drift', () => {
     const skill = executionSkillRegistration()
     assert.equal(skill.name, EXECUTION_SKILL_NAME)
@@ -195,8 +207,129 @@ describe('context redline execution skill (anti-drift)', () => {
 
   test('the body stays inside the 6000-character budget', () => {
     const length = EXECUTION_SKILL_CONTENT.length
-    assert.ok(length <= 6000, `EXECUTION_SKILL_CONTENT is ${length} chars, over the 6000 budget by ${length - 6000}`)
+    assert.ok(
+      length <= EXECUTION_SKILL_BUDGET,
+      `EXECUTION_SKILL_CONTENT is ${length} chars, over the ${EXECUTION_SKILL_BUDGET} budget by ${length - EXECUTION_SKILL_BUDGET}`,
+    )
     assert.ok(length > 1200, `EXECUTION_SKILL_CONTENT is only ${length} chars; the nine clauses cannot be that thin`)
+  })
+
+  test('the body splits delivery into the three domains and names each write owner', () => {
+    const domainA = between('域 A', '域 B')
+    const domainB = between('域 B', '域 C')
+    const domainC = between('域 C', '子会话不写任何台账')
+    assert.ok(domainA.length > 0, 'domain A must be its own clause')
+    assert.ok(domainB.length > 0, 'domain B must be its own clause')
+    assert.ok(domainC.length > 0, 'domain C must be its own clause')
+
+    // 域 A: in-repo business and persistent evidence, inside scope, never
+    // ignored, kept by the merge.
+    for (const marker of ['src/', 'tests/', 'docs/<topic>/', 'evidence/<topic>/<taskId>/']) {
+      assert.ok(domainA.includes(marker), `domain A must name ${marker}`)
+    }
+    for (const marker of ['scope', '.gitignore', '合并']) {
+      assert.ok(domainA.includes(marker), `domain A must bind ${marker}`)
+    }
+
+    // 域 B: the supervision ledger — plugin and main session only, reached
+    // through the dynamic anchor, never merged with git.
+    for (const marker of ['${runDir}', '不随 git 合并', '动态锚点', 'plugin-data', 'legacy-docs', '主会话']) {
+      assert.ok(domainB.includes(marker), `domain B must state ${marker}`)
+    }
+
+    // 域 C: a cross-repo reference is absolute, read-only and outside this repo.
+    for (const marker of ['绝对路径', '只读', '不进本仓', 'scope']) {
+      assert.ok(domainC.includes(marker), `domain C must state ${marker}`)
+    }
+
+    // The ledger stays off-limits for a sub-session, whichever field it is.
+    const ledgerRule = EXECUTION_SKILL_CONTENT.slice(EXECUTION_SKILL_CONTENT.indexOf('子会话不写任何台账'))
+    for (const marker of ['tasks.json', 'state.jsonl', 'TASKS.md', 'run.json', 'notes.md', 'review/', 'requests/']) {
+      assert.ok(ledgerRule.includes(marker), `the ledger ban must name ${marker}`)
+    }
+    assert.ok(ledgerRule.includes('由主会话'), 'the ledger ban must hand the write back to the main session')
+  })
+
+  test('the body caps one evidence file at 1.5 MB and forbids raw over-limit handover', () => {
+    const body = EXECUTION_SKILL_CONTENT
+    assert.ok(body.includes('1.5 MB'), 'the single evidence file cap is 1.5 MB')
+    assert.ok(body.includes('2 MB'), 'the cap is justified by the judge 2 MB file limit')
+    assert.ok(body.includes('summary.md'), 'an over-limit file keeps a summary.md index')
+    assert.match(body, /≤\s*4\s*KB/, 'the summary stays at or below 4 KB')
+    assert.ok(body.includes('*.part1.txt'), 'the split names part1')
+    assert.ok(body.includes('*.part2.txt'), 'the split names part2')
+    assert.ok(body.includes('按模块拆分'), 'module-wise splitting is the alternative')
+    assert.ok(body.includes('判官'), 'the judge is the reason for the cap')
+  })
+
+  test('the body fixes the cold-start three-step recovery order', () => {
+    const recovery = EXECUTION_SKILL_CONTENT.slice(EXECUTION_SKILL_CONTENT.indexOf('固定三步'))
+    assert.ok(recovery.length > 0, 'the recovery clause must exist')
+    const steps = [
+      '${runDir}/tasks.json',
+      'docs/<topic>/index.md',
+      '${runDir}/tasks/<taskId>/notes.md',
+      'evidence/<topic>/<taskId>/summary.md',
+    ]
+    const positions = steps.map((step) => {
+      assert.ok(recovery.includes(step), `recovery step missing ${step}`)
+      return recovery.indexOf(step)
+    })
+    assert.deepEqual(
+      positions,
+      [...positions].sort((left, right) => left - right),
+      'recovery reads the ledger, then the topic index, then the task notes and evidence',
+    )
+    assert.ok(recovery.includes('按不存在继续'), 'an absent index is a recorded absence, not a stop')
+    assert.ok(recovery.includes('禁止凭记忆猜路径'), 'recovery forbids guessing paths from memory')
+  })
+
+  test('the body separates per-round review files from the plugin milestone files', () => {
+    const body = EXECUTION_SKILL_CONTENT
+    assert.ok(body.includes('review/<taskId>-review-r<n>.md'), 'the main session writes one review per round')
+    assert.ok(body.includes('round-<n>.md'), 'the plugin milestone files are named')
+    assert.ok(body.includes('requests/scope-<taskId>-<n>.json'), 'a scope change is requested by the main session')
+    assert.ok(body.includes('evidence/<topic>/final-regression/'), 'the closing scan lives in domain A')
+    assert.match(body, /不覆盖/, 'a later round never overwrites an earlier review')
+    assert.match(body, /单层/, 'review files stay flat, with no subdirectory')
+  })
+
+  test('retired layout shortcuts cannot come back (self-check then body clean)', () => {
+    // Same discipline as the matrix guard above: each matcher first proves it
+    // recognizes the copy it forbids, then the real body is asserted clean.
+    const retired: { rule: RegExp; sample: string }[] = [
+      {
+        rule: /(?:所有轮次|各轮|每轮)[^。\n]{0,8}(?:评审|审查)[^。\n]{0,10}(?:拼(?:成|进)?|合并(?:成|进)?|写(?:进|成|入)?)[^。\n]{0,8}同一(?:个)?文件/,
+        sample: '把所有轮次评审拼成同一文件',
+      },
+      {
+        rule: /子会话[^。\n]{0,10}(?:直接|自行|自己)[^。\n]{0,8}(?:写|创建|新增|落盘)[^。\n]{0,12}requests\//,
+        sample: '子会话直接写 requests/scope-T1-1.json',
+      },
+      {
+        rule: /(?:超过?|>|超)\s*2\s*MB[^。\n]{0,12}(?:直接|原样)[^。\n]{0,6}(?:交给|递给|给)[^。\n]{0,4}判官/,
+        sample: '超 2 MB 单个日志直接给判官',
+      },
+      {
+        rule: /(?:硬编码|写死)[^。\n]{0,10}docs\/guard/,
+        sample: '硬编码 docs/guard/<runId> 作为台账路径',
+      },
+      {
+        rule: /docs\/guard\/<runId>[^。\n]{0,10}(?:作为|当作|为准|即可|就行)/,
+        sample: 'docs/guard/<runId> 作为台账目录',
+      },
+    ]
+    for (const { rule, sample } of retired) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(EXECUTION_SKILL_CONTENT), `a retired layout shortcut is back: ${String(rule)}`)
+    }
+
+    // ⑤ The budget itself is a guard: the new clauses may not buy green by
+    // blowing the character budget.
+    assert.ok(
+      EXECUTION_SKILL_CONTENT.length <= EXECUTION_SKILL_BUDGET,
+      `EXECUTION_SKILL_CONTENT is ${EXECUTION_SKILL_CONTENT.length} chars, over the ${EXECUTION_SKILL_BUDGET} budget`,
+    )
   })
 
   test('registers through an injected skills fiber and degrades silently', () => {

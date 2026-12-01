@@ -10,8 +10,7 @@ import {
 } from '../../src/host/goal-supervisor/attach'
 import {
   installSubagentGuard, MAX_ANCESTOR_HOPS, resolveSupervisedAncestor,
-  SUBAGENT_ANCHOR_ORDER, SUBAGENT_ANCHOR_STATE, SUBAGENT_CONTEXT_BUDGET_BYTES,
-  SUBAGENT_DENIAL_LEDGER,
+  SUBAGENT_ANCHOR_ORDER, SUBAGENT_ANCHOR_STATE, SUBAGENT_CONTEXT_BUDGET_BYTES, SUBAGENT_DENIAL_LEDGER,
 } from '../../src/host/goal-supervisor/subagent-guard'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
@@ -37,6 +36,8 @@ const ALL_SESSIONS = [
   'degraded-main', 'degraded-sub',
   'detach-main', 'detach-sub',
   'wt-main', 'wt-sub',
+  'deny-main', 'deny-sub',
+  'ledger-main', 'ledger-sub',
 ]
 
 const roots: string[] = []
@@ -221,6 +222,24 @@ function textOf(contribution: Contribution | undefined): string {
   return typeof contribution.text === 'function' ? contribution.text() : contribution.text
 }
 
+/**
+ * G1 · 子会话越界拒词与边界声明的自相矛盾。
+ *
+ * 修复前的两句话都把一个子会话不该自己做的事推给它自己：`scopeDenial` 写
+ * 「请把申请写到 …/requests/*.json」，边界声明写「扩范围写 requests/」。
+ * 但台账（含 `requests/`、`review/`、`final-regression/`）对子会话是物理禁写的，
+ * 于是「照提示去做」必然撞墙。这里先用正则自检能命中旧文案（否则下面那句
+ * 「真实输出零命中」可能只是正则写错的自我安慰），再断言真实输出零命中。
+ */
+const HISTORICAL_SCOPE_DENIAL = /请把申请写到/
+const HISTORICAL_BOUNDARY_HINT = /扩范围写 requests\//
+/** 修复前的真实输出样本（逐字取自 0.10.x 的 scopeDenial 与边界声明）。 */
+const SCOPE_DENIAL_SAMPLE = 'guard: outside.ts 不在当前任务（T1）scope 内。允许：src/**。'
+  + '需要扩大范围时，请把申请写到 docs/guard/x/requests/*.json，由主线确认后再改。'
+const BOUNDARY_SAMPLE = '<subagent_boundary>\n'
+  + '禁 git 写：commit/push/tag/reset --hard/checkout --/clean/rebase/merge；扩范围写 requests/\n'
+  + '</subagent_boundary>'
+
 describe('goal-supervisor subagent guard (U14)', () => {
   test('a subagent of a supervised main session inherits the boundary guard', async () => {
     const cwd = await workspace()
@@ -304,6 +323,82 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.equal(sub.sections.length, 0, 'the frozen card stays on the main session')
   })
 
+  test('the out-of-scope denial routes the child through the main session instead of telling it to write requests/', async () => {
+    const cwd = await workspace()
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'deny-main' })
+    const runLabel = `docs/guard/${run.runId}`
+    const main = agentHarness()
+    const sub = agentHarness()
+    const watch = watcher()
+    await watch.fireCreated(mainAgent('deny-main', cwd, main))
+    await watch.fireCreated(subAgent('deny-sub', cwd, sub, 'deny-main'))
+    const guard = sub.guardFn()
+    assert.ok(guard !== undefined)
+
+    // 自检：这两个正则确实命中「修复前」的真实文案（否则零命中是假的）。
+    assert.match(SCOPE_DENIAL_SAMPLE, HISTORICAL_SCOPE_DENIAL, 'the regex must catch the historical denial')
+    assert.match(BOUNDARY_SAMPLE, HISTORICAL_BOUNDARY_HINT, 'the regex must catch the historical hint')
+
+    // ① scopeDenial：仍点名允许 scope 与 requests/ 路径（既有断言依赖），
+    //    但扩范围的动作明确归主会话，子会话只负责汇报。
+    const denial = guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? ''
+    assert.match(denial, /scope/)
+    assert.match(denial, /src\/\*\*/)
+    assert.ok(denial.includes(`${runLabel}/requests/`), denial)
+    assert.match(denial, /向主会话汇报/)
+    assert.ok(denial.includes(`由主会话写入 ${runLabel}/requests/*.json`), denial)
+    assert.doesNotMatch(denial, HISTORICAL_SCOPE_DENIAL)
+    assert.doesNotMatch(denial, HISTORICAL_BOUNDARY_HINT)
+    // 幂等：同一份台账、同一份 scope，重复调用给出逐字相同的拒词（无随机/无状态漂移）。
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'outside.ts' } }), denial)
+
+    // ② 边界声明：≤400 B，扩范围指引只说「报主线写」，不再让子会话自己动手。
+    assert.equal(sub.contexts.length, 1)
+    const text = textOf(sub.contexts[0])
+    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES, `boundary must stay under 400 B: ${text}`)
+    assert.match(text, /扩范围报主线写 requests\//)
+    assert.doesNotMatch(text, HISTORICAL_BOUNDARY_HINT)
+    assert.doesNotMatch(text, HISTORICAL_SCOPE_DENIAL)
+    // 边界声明里也不能出现「由你写 requests/」这类换句子的等价指令。
+    assert.doesNotMatch(text, /(?:请|自行|直接)写\s*requests\//)
+  })
+
+  test('requests/, review/ and final-regression/ stay physically unwritable for a subagent', async () => {
+    const cwd = await workspace()
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'ledger-main' })
+    const runLabel = `docs/guard/${run.runId}`
+    const main = agentHarness()
+    const sub = agentHarness()
+    const watch = watcher()
+    await watch.fireCreated(mainAgent('ledger-main', cwd, main))
+    await watch.fireCreated(subAgent('ledger-sub', cwd, sub, 'ledger-main'))
+    const guard = sub.guardFn()
+    assert.ok(guard !== undefined)
+
+    // ③ 台账下这三个子目录都是「主会话的收件箱」，子会话一律 0 字节落地。
+    const targets = [
+      `${runLabel}/requests/scope-T1-1.json`,
+      `${runLabel}/review/T1-review-r1.md`,
+      `${runLabel}/final-regression/a.json`,
+    ]
+    for (const target of targets) {
+      assert.equal(
+        guard({ name: 'write', arguments: { file_path: target } }),
+        SUBAGENT_DENIAL_LEDGER,
+        `${target} must stay denied for a subagent`,
+      )
+      assert.equal(
+        guard({ name: 'edit', arguments: { file_path: join(cwd, target) } }),
+        SUBAGENT_DENIAL_LEDGER,
+        `the absolute spelling of ${target} must stay denied too`,
+      )
+      await assert.rejects(() => readFile(join(cwd, target), 'utf8'), `${target} must leave zero bytes on disk`)
+    }
+    // 同一份台账的相对拼写与大小写别名也拦，且不影响 scope 内写入。
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'docs/GUARD/x/requests/a.json' } }), SUBAGENT_DENIAL_LEDGER)
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'src/inside.ts' } }), undefined)
+  })
+
   test('warn-only still forbids the ledger and destructive git, but allows out-of-scope writes', async () => {
     const cwd = await workspace()
     const run = await prepared(cwd, { enforcement: 'warn-only', scope: ['src/**'], sessionId: 'warn-main' })
@@ -321,6 +416,11 @@ describe('goal-supervisor subagent guard (U14)', () => {
 
     // 但台账与破坏性 git 属物理边界，warn-only 也拦。
     assert.match(guard({ name: 'write', arguments: { file_path: `docs/guard/${run.runId}/tasks/T1/notes.md` } }) ?? '', /台账|guard/)
+    // warn-only 也不放开 requests/：扩范围申请只能由主会话落盘。
+    assert.equal(
+      guard({ name: 'write', arguments: { file_path: `docs/guard/${run.runId}/requests/scope-T1-1.json` } }),
+      SUBAGENT_DENIAL_LEDGER,
+    )
     assert.match(guard({ name: 'bash', arguments: { command: 'git commit -m x' } }) ?? '', /git/)
     const text = textOf(sub.contexts[0])
     assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES)

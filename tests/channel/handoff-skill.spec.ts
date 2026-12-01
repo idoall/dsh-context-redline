@@ -463,6 +463,81 @@ describe('context handoff skill (v4.1)', () => {
     assert.equal(secondDisposed, false, 'each registration keeps its own disposer')
   })
 
+  test('the card is a directory page: repo evidence paths, runDir review files, never a sub-session ledger', () => {
+    // ① Big documents, scans and regression reports belong to the repository's
+    // current task scope. The card is a directory page: it gives path pointers
+    // and never stuffs a ten-thousand-word body into itself.
+    for (const marker of ['目录页', '大文档', 'evidence/<主题>/<任务ID>/', 'docs/<topic>/', '路径指针', '万字']) {
+      assert.ok(content.includes(marker), `missing directory-page marker ${marker}`)
+    }
+    assert.match(
+      content,
+      /大文档[\s\S]{0,120}evidence\/<主题>\/<任务ID>\//,
+      'the destination paths are stated in the same clause as the large documents',
+    )
+
+    // ② Review records are one file per round inside the run directory; the
+    // run's final-regression directory stays plugin-owned (plan A); a
+    // sub-session writes no ledger at all.
+    for (const marker of [
+      '${runDir}/review/<任务ID>-review-r<n>.md',
+      '不覆盖',
+      'round-<n>.md',
+      '子会话不写台账',
+      'evidence/<topic>/final-regression/',
+      '${runDir}/final-regression/',
+      '插件保留',
+      '方案 A',
+    ]) {
+      assert.ok(content.includes(marker), `missing three-domain marker ${marker}`)
+    }
+    assert.match(
+      content,
+      /review\/<任务ID>-review-r<n>\.md`[^。\n]{0,24}不覆盖/,
+      'r1 and r2 are separate files, never one overwritten file',
+    )
+    assert.match(
+      content,
+      /\$\{runDir\}\/final-regression\/`[^。\n]{0,24}插件保留/,
+      'the run final-regression directory is reserved for the plugin',
+    )
+    assert.match(content, /模型与子会话都不写入/, 'neither the model nor a sub-session writes the plugin directory')
+
+    // Negative self-checks: every matcher first proves it recognizes the copy it
+    // forbids, then the real body must contain none of it. Deleting the 不 in the
+    // directory-page sentence, renaming the review file to one overwritten file,
+    // or moving a ledger into the plugin directory turns these red.
+    const forbidden: { rule: RegExp; sample: string }[] = [
+      {
+        rule: /子会话[^。\n]{0,14}(写|产出)[^。\n]{0,8}review\//,
+        sample: '让子会话写 review/<任务ID>-review-r1.md',
+      },
+      {
+        rule: /[^不]把[^。\n]{0,10}万字[^。\n]{0,8}(塞|粘|贴)[^。\n]{0,6}卡/,
+        sample: '再把万字文档粘贴进交接卡',
+      },
+      {
+        rule: /(模型|子会话)[^。\n]{0,6}(写|落)[^。\n]{0,24}(final-regression|round-)/,
+        sample: '模型把报告落在 ${runDir}/final-regression/',
+      },
+      {
+        rule: /子会话[^。\n]{0,10}[^不](写|代写)[^。\n]{0,8}(notes\.md|claim\.json)/,
+        sample: '让子会话代写 notes.md',
+      },
+      {
+        rule: /[^不]覆盖[^。\n]{0,14}round-<n>\.md/,
+        sample: '主会话评审记录覆盖 round-<n>.md',
+      },
+    ]
+    for (const { rule, sample } of forbidden) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `a forbidden landing rule is back: ${String(rule)}`)
+    }
+
+    // ③ The compression is paid for, not waived: the review target still holds.
+    assert.ok(content.length <= 7600, 'the review target is 7600 characters, unchanged')
+  })
+
   test('a host without an injectable fiber never throws out of registration', () => {
     // 与执行期技能（`registerExecutionSkill`）对称：`inject` 自身抛错（宿主没有可注入
     // 的 fiber）时，注册必须被吞掉——技能是可选增强，不能让红线面板加载失败。

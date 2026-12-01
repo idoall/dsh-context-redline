@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const problems = []
+// The v4.3 file-layout spec. One constant, used by both the `required` list and
+// the guard below: two literal copies of this path would be one fact plus a copy.
+const antiDriftSpec = 'docs/25-file-layout-and-anti-drift-spec.md'
 const required = [
   'AGENTS.md', 'README.md', 'README.zh.md', 'CHANGELOG.md', 'NOTICE', 'UPSTREAM.md',
   'docs/12-user-guide.md', 'docs/13-context-migration.md',
@@ -22,6 +25,8 @@ const required = [
   'docs/21-autonomous-guard-upgrade-spec.md', 'docs/22-autonomous-guard-upgrade-execution.md',
   // v4.1 DSH worktree integration + human-confirmed merge: frozen spec + TDD execution handoff.
   'docs/23-dsh-worktree-and-merge-spec.md', 'docs/24-dsh-worktree-and-merge-execution.md',
+  // v4.3 three-domain file layout + anti-drift closure: the spec G1–G4 are graded against.
+  antiDriftSpec,
 ]
 const removedHistory = [
   'docs/00-scope.md', 'docs/01-platform-facts.md', 'docs/02-architecture.md', 'docs/03-ui-spec.md',
@@ -33,6 +38,10 @@ const removedHistory = [
 
 for (const path of required) if (!existsSync(join(ROOT, path))) problems.push(`缺少当前文档：${path}`)
 for (const path of removedHistory) if (existsSync(join(ROOT, path))) problems.push(`历史文档仍存在：${path}`)
+
+// A regression guard for the drop side: deleting the spec from `required` leaves
+// every remaining check green, so the removal itself has to be a problem.
+if (!required.includes(antiDriftSpec)) problems.push(`required 缺少 v4.3 规格文档：${antiDriftSpec}`)
 
 const documents = required.filter(path => existsSync(join(ROOT, path)))
 const markdownLink = /\[[^\]]*\]\(([^)]+)\)/g

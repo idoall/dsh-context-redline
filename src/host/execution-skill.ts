@@ -23,11 +23,17 @@ export const EXECUTION_SKILL_CONTENT = `# 执行期防偏移规程（context-red
 
 ## M1 大文件索引与闭合切片
 
-文件 >800 行，先运行 \`node scripts/symbol-index.mjs <file>\` 定位符号、顶层共享状态与嵌套 handler，再结合全仓调用点按闭合切片（定义 + 共享状态 + 直接调用点）精读；禁止无目的通读无关代码。读到工具返回的 truncated 标记时，必须按行段补读完全部剩余内容再修改或下结论；未补读的内容不得作为证据。
+文件 >800 行，先运行 \`node scripts/symbol-index.mjs <file>\` 定位符号、顶层共享状态与嵌套 handler，再结合全仓调用点按闭合切片（定义 + 共享状态 + 直接调用点）精读；禁止无目的通读无关代码。读到工具返回的 truncated 标记时，必须按行段补读完全部剩余内容再修改或下结论；未补读的内容不得作为证据。证据与日志单文件硬上限 **1.5 MB**（为判官 2 MB 文件上限留余量）：超限必须拆为 \`summary.md\`（≤ 4 KB 索引/摘要）+ \`*.part1.txt\` / \`*.part2.txt\`，或按模块拆分；超限原始日志不得原样交付判官。
 
 ## M2 有界写域（不限制只读搜索）
 
 按行为格划分写域：单格只聚焦 1 个可观察行为，写域尽量控制在 1–3 个文件，避免单次塞入 >400 行无关正文。**不限制只读** \`grep\` / 符号搜索次数（不限制次数），查证越充分越好。发现一格过大或跨多职责，必须上报拆格，不得在格内硬塞。
+
+**三域落盘**（唯一判断：合并进主干后还要不要它？）：
+- **域 A** 仓库内业务与持久化证据：\`src/\`、\`tests/\`、\`docs/<topic>/\`、\`evidence/<topic>/<taskId>/\`；必须写进当前任务 \`scope\`、不得被 \`.gitignore\` 忽略，随合并保留。
+- **域 B** 督导台账 \`\${runDir}\`：仅插件与主会话写，不随 git 合并；路径只用动态锚点 \`\${runDir}\`（\`plugin-data\` 绝对路径 / \`.guard/runs/<runId>\` / \`legacy-docs\`），不得用仓库内固定相对布局替代。
+- **域 C** 跨仓 / 外部只读参考：写绝对路径并标注「只读参考，不进本仓交付」，不写入任务 \`scope\`，也不写进探针命令。
+- 子会话不写任何台账（\`tasks.json\` / \`state.jsonl\` / \`TASKS.md\` / \`run.json\` / \`tasks/*/notes.md\` / \`review/*\` / \`requests/*\`）：扩范围只在回报里说明，由主会话代写申请。
 
 ## M3 固定 4 问未覆盖反查
 
@@ -40,6 +46,8 @@ export const EXECUTION_SKILL_CONTENT = `# 执行期防偏移规程（context-red
 ## M4 证据审查，禁用总结验收
 
 审查必须核对「格 ID + 红灯失败原文 + 绿灯命令与真实退出码 + diff」四项；禁止只看子会话的文字总结就放行。退出码必须亲跑取得，禁止用管道或 \`tee\` 掩盖 \`$?\`。
+
+评审与申请只落域 B 单层文件：主会话按轮写 \`\${runDir}/review/<taskId>-review-r<n>.md\`（r1、r2 各自成文件，不覆盖上一轮，也不碰插件里程碑独占的 \`round-<n>.md\`）；扩范围由主会话写 \`\${runDir}/requests/scope-<taskId>-<n>.json\`；收尾回归与扫描报告落域 A \`evidence/<topic>/final-regression/\`，域 B 的 \`final-regression/\` 为插件保留、模型不写入。
 
 ## M5 多级派发防失真（主→子→孙）
 
@@ -56,6 +64,8 @@ export const EXECUTION_SKILL_CONTENT = `# 执行期防偏移规程（context-red
 ## M6 磁盘真相、里程碑漂移探针与换气
 
 状态以**磁盘**为准：冻结目标 / 机写台账 / 只追加决策；绝不以压缩后的对话记忆复述验收。每个里程碑结束写清「对应格 ID / 是否仍与 L0 一致 / 是否有表外新行为」。单会话上下文超过 **60%**，或每完成 1 个里程碑，主动交接并开干净**新会话**；换气不是换目标。
+
+冷启、换气或宿主重启后按固定三步恢复：① 读 \`\${runDir}/tasks.json\`；② 读域 A \`docs/<topic>/index.md\`（不存在即按不存在继续）；③ 读当前任务 \`\${runDir}/tasks/<taskId>/notes.md\` 与 \`evidence/<topic>/<taskId>/summary.md\`。禁止凭记忆猜路径。
 
 ## M7 大文件治理 + SSOT 先行
 
