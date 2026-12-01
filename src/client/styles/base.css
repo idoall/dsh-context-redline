@@ -61,6 +61,13 @@
      深色值走 prefers-color-scheme，与 `diagnostics.css` 的私有色板同一做法。 */
   --redline-dlg-ink-3: #6b7280;
 
+  /* 主操作的强调色：**插件自带**。宿主的 brand-primary 是单色（浅近黑/深近白），
+     拿它做不出"品牌色主操作"（2026-12-01 用户确认要靛蓝）。只用在两处：
+     主按钮实底，和档位卡被选中的边框/底色/圆点。 */
+  --redline-dlg-accent: #4f46e5;
+  --redline-dlg-accent-ink: #ffffff;
+  --redline-dlg-accent-hover: #4338ca;
+
   --redline-dlg-font-body: 13.5px;
   --redline-dlg-font-prose: 13px;
   --redline-dlg-font-label: 12.5px;
@@ -85,7 +92,12 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root { --redline-dlg-ink-3: #9ca3af; }
+  :root {
+    --redline-dlg-ink-3: #9ca3af;
+    --redline-dlg-accent: #8b8bf5;
+    --redline-dlg-accent-ink: #16161a;
+    --redline-dlg-accent-hover: #a5a5f7;
+  }
   .redline-modal-card[data-redline-confirm],
   .redline-modal-card[data-redline-anchor-modal],
   .redline-modal-card.redline-gate-card {

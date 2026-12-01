@@ -178,7 +178,7 @@
           "oklch(89.0% 0.078 277.0)",
           "oklch(95.0% 0.032 277.0)"
         ],
-        "purpose": "The checked tier and the one primary action — the only brand surface in a dialog."
+        "purpose": "Plugin-owned accent (light #4f46e5 / dark #8b8bf5): the checked tier and the single primary action. The host brand alias is monochrome."
       },
       "state-success": {
         "role": "secondary",

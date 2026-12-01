@@ -203,7 +203,7 @@ The dialog is a neutral page with a very small colour budget: one indigo for com
 
 ### Primary
 
-- **Selection Indigo** (`brand-fill`, host `--dsw-alias-brand-primary`; light `#4f46e5`): the checked tier card (10% tint plus a brand border and a filled radio), the hover link, and **the one primary action** — a solid brand fill with the theme's foreground ink.
+- **Selection Indigo** (`brand-fill`; **plugin-owned**, light `#4f46e5`, dark `#8b8bf5`): the checked tier card (10% tint plus an accent border and a filled radio) and **the one primary action** — a solid accent fill with `#ffffff` ink in light and `#16161a` in dark. The host's own `--dsw-alias-brand-primary` is monochrome (near-black in light, near-white in dark), so a coloured primary has to be ours; that is a deliberate cost, accepted on 2026-12-01.
 
 ### Secondary
 
@@ -223,7 +223,7 @@ The dialog is a neutral page with a very small colour budget: one indigo for com
 
 ### Named Rules
 
-**The One Indigo Rule.** Brand appears on the selected tier and on the primary action, nowhere else.
+**The One Indigo Rule.** The plugin accent (`--redline-dlg-accent`) appears on the selected tier and on the primary action, nowhere else — it is our colour, not the host's, so every extra use makes the dialogs look like they came from another product.
 
 **The Recessed Page Rule.** The dialog face is always one tonal step below its cards. Structure comes from tone and a hairline, never from a shadow — that is why the same rule survives dark mode unchanged.
 
@@ -388,7 +388,7 @@ Fields: paper face, `border-l4`, 6px radius, `9px 11px`, 13.5px, placeholder in 
 - **Do** show every verbatim payload (final message, command, run id, path) in monospace, in full, with wrapping rather than truncation.
 - **Do** use the green / yellow / red / grey light with a word in the pill — grey is never a pass.
 - **Do** tint state beds at 7–12% and put severity on a 3px left rail.
-- **Do** make the rightmost footer button the only brand-filled control, and put the cancel 8–10px beside it.
+- **Do** make the rightmost footer button the only accent-filled control, and put the cancel 8–10px beside it.
 - **Do** give inputs a single grey focus border — no ring, no colour, in both themes.
 - **Do** include `env(safe-area-inset-bottom)` in the footer padding and cap height with `100dvh`.
 

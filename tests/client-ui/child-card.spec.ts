@@ -444,11 +444,12 @@ describe('弹窗设计的三条确认项', () => {
     assert.ok(!/rgba\(|color-mix/.test(focus), '焦点不许带任何彩色')
   })
 
-  test('主操作是品牌实底，不再用 layer-3 的 tonal', () => {
+  test('主操作是插件自己的强调色实底，不再用 layer-3 的 tonal', () => {
     const ok = ruleOf('.redline-confirm-btn-ok')
-    assert.ok(/button-primary-fill/.test(ok), '主按钮用品牌实底')
-    assert.ok(/label-primary-foreground/.test(ok), '文字取主题前景色')
+    assert.ok(/--redline-dlg-accent\b/.test(ok), '主按钮用插件强调色（宿主 brand 是单色，做不出品牌色主操作）')
+    assert.ok(/--redline-dlg-accent-ink/.test(ok), '文字取强调色的前景色')
     assert.ok(!/bg-layer-3/.test(ok), '不再用 tonal 底')
+    assert.ok(!/button-primary-fill/.test(ok), '也不退回宿主的单色 primary')
   })
 })
 
