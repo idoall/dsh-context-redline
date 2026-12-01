@@ -19,6 +19,10 @@ import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/h
 
 /** 确认框样式表原文：下面两条真机回归就是拿它判的。 */
 const CONFIRM_CSS = readFileSync(join(process.cwd(), 'src/client/styles/childCard.css'), 'utf8')
+// 输入框规则是两个选择器共用的一条（确认框 + L2 新建规则对话的字段），单独取它的正文。
+const areaRule = (): string =>
+  /\.redline-confirm-task textarea,\s*\.redline-guard-field textarea\s*\{([^}]*)\}/.exec(CONFIRM_CSS)?.[1] ?? ''
+
 const ruleOf = (selector: string): string => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   return new RegExp(escaped + '\\s*\\{([^}]*)\\}').exec(CONFIRM_CSS)?.[1] ?? ''
@@ -406,16 +410,45 @@ describe('确认框样式的两条真机回归', () => {
     assert.ok(/gap:\s*[1-9]/.test(foot), '两个按钮之间必须有间距')
   })
 
-  test('首条任务块与输入框不许用"浅色下等于纯白"的令牌，placeholder 不许用 label-dimmed', () => {
+  test('弹窗面退一级、卡片用纸：浅色下不再"白叠白"', () => {
+    const shell = ruleOf('.redline-modal-card[data-redline-confirm]')
+    assert.ok(/--redline-dlg-face/.test(shell), '弹窗面必须读"退一级的面"令牌（DESIGN.md 的 Recessed Page）')
     const task = ruleOf('.redline-confirm-task')
-    assert.ok(!/bg-layer-2|bg-layer-3|bg-base/.test(task), '整块底色若取后者，浅色主题下等于 #fff，与卡片无差别')
-    assert.ok(/interactive-bg-hover-solid/.test(task), '整块底色用 interactive-bg-hover-solid（浅 #f1f3f5 / 深 #353638）')
-    const area = ruleOf('.redline-confirm-task textarea')
-    assert.ok(!/bg-layer-2|bg-layer-3/.test(area), '输入框底色不要用与块相同的令牌')
+    assert.ok(/--redline-dlg-card/.test(task), '任务块是弹窗面上的纸卡')
+    assert.ok(!/interactive-bg-hover-solid/.test(task), '不再用"有色底"的旧做法：面已经退了一级，块只需要是纸')
+    const area = areaRule()
+    assert.ok(/--redline-dlg-card/.test(area), '输入框底色是纸')
     assert.ok(/border-l4/.test(area), '输入框需要看得见的边框')
-    const ph = /\.redline-confirm-task textarea::placeholder\s*\{([^}]*)\}/.exec(CONFIRM_CSS)?.[1] ?? ''
+    const ph = /\.redline-confirm-task textarea::placeholder,\s*\.redline-guard-field textarea::placeholder\s*\{([^}]*)\}/.exec(CONFIRM_CSS)?.[1] ?? ''
     assert.ok(/label-caption/.test(ph), 'placeholder 用 label-caption')
     assert.ok(!/label-dimmed/.test(ph), 'label-dimmed 在浅色下是 #e1e5ee，当文字色几乎看不见')
+  })
+})
+
+// ── 2026-12-01 确认的三条弹窗设计（面退一级 / 舒适密度 / 品牌主操作）──────────────
+// 这三条是用户在 Demo 上逐条点头的，任何一条被改回去都应该在这里变红。
+describe('弹窗设计的三条确认项', () => {
+  test('输入框：两行起、四行封顶、超出后在框内滚动，仍可拖高', () => {
+    const area = areaRule()
+    assert.ok(/field-sizing:\s*content/.test(area), '随内容长高')
+    assert.ok(/min-height:\s*calc\(2 \*/.test(area), '最少两行高')
+    assert.ok(/max-height:\s*calc\(4 \*/.test(area), '四行封顶')
+    assert.ok(/overflow-y:\s*auto/.test(area), '到顶后框内滚动')
+    assert.ok(/resize:\s*vertical/.test(area), '还留着手动拖高')
+  })
+
+  test('聚焦只变一条灰边：不许外环、不许彩色（用户 2026-09-22 的硬规矩）', () => {
+    const focus = /\.redline-confirm-task textarea:focus-visible,\s*\.redline-guard-field textarea:focus-visible\s*\{([^}]*)\}/.exec(CONFIRM_CSS)?.[1] ?? ''
+    assert.ok(/border-color/.test(focus), '聚焦要动边框')
+    assert.ok(/box-shadow:\s*none/.test(focus), '不许再画 3px 外环')
+    assert.ok(!/rgba\(|color-mix/.test(focus), '焦点不许带任何彩色')
+  })
+
+  test('主操作是品牌实底，不再用 layer-3 的 tonal', () => {
+    const ok = ruleOf('.redline-confirm-btn-ok')
+    assert.ok(/button-primary-fill/.test(ok), '主按钮用品牌实底')
+    assert.ok(/label-primary-foreground/.test(ok), '文字取主题前景色')
+    assert.ok(!/bg-layer-3/.test(ok), '不再用 tonal 底')
   })
 })
 

@@ -91,32 +91,56 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--dsw-alias-border-l2);
+  border: 1px solid var(--redline-dlg-edge);
   border-radius: 10px;
-  background: var(--dsw-alias-bg-layer-1);
+  background: var(--redline-dlg-face);
   box-shadow: var(--dsw-shadow-lv3, 0 10px 30px rgba(24, 29, 36, 0.14));
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: var(--redline-dlg-font-body);
+  line-height: var(--redline-dlg-line-height);
 }
-.redline-modal-card[data-redline-confirm] .redline-modal-head { flex: 0 0 auto; margin: 0; padding: 14px 17px 13px; border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
-.redline-modal-card[data-redline-confirm] .redline-modal-title { font-size: 15px; font-weight: 650; line-height: 1.4; color: var(--dsw-alias-label-primary); }
-.redline-confirm-body { flex: 1 1 auto; min-height: 0; padding: 12px 16px 14px; overflow: auto; overscroll-behavior: contain; }
-.redline-confirm-intro { margin: 0 0 11px; font-size: 12.5px; line-height: 1.6; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-.redline-confirm-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; overflow: hidden; }
+.redline-modal-card[data-redline-confirm] .redline-modal-head { flex: 0 0 auto; margin: 0; padding: var(--redline-dlg-pad-head); border-bottom: 1px solid var(--redline-dlg-line); background: var(--redline-dlg-face); }
+.redline-modal-card[data-redline-confirm] .redline-modal-title { font-size: var(--redline-dlg-font-title); font-weight: 650; line-height: 1.35; color: var(--dsw-alias-label-primary); }
+.redline-confirm-body { flex: 1 1 auto; min-height: 0; padding: var(--redline-dlg-pad-body); overflow: auto; overscroll-behavior: contain; }
+.redline-confirm-intro { margin: 0 0 11px; font-size: var(--redline-dlg-font-prose); line-height: var(--redline-dlg-line-height); color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-confirm-list { margin: 0; padding: 0; list-style: none; border: 0; border-radius: 8px; overflow: hidden; background: var(--redline-dlg-card); }
 .redline-confirm-list li { padding: 8px 11px 9px; }
 .redline-confirm-list li + li { border-top: 1px dashed var(--dsw-alias-border-l1); }
-.redline-confirm-item-title { display: flex; align-items: baseline; gap: 5px; margin: 0; font-size: 12.5px; font-weight: 650; line-height: 1.45; color: var(--dsw-alias-label-primary); }
+.redline-confirm-item-title { display: flex; align-items: baseline; gap: 5px; margin: 0; font-size: var(--redline-dlg-font-label); font-weight: 650; line-height: 1.45; color: var(--dsw-alias-label-primary); }
 .redline-confirm-num { flex: 0 0 auto; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
-.redline-confirm-list li p { margin: 3px 0 0; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-.redline-confirm-summary { display: grid; gap: 5px; padding: 9px 11px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.5; }
+.redline-confirm-list li p { margin: 3px 0 0; font-size: var(--redline-dlg-font-hint); line-height: 1.6; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-confirm-summary { display: grid; gap: 5px; padding: 9px 11px; border: 0; border-radius: 8px; background: var(--redline-dlg-card); color: var(--dsw-alias-label-secondary); font-size: var(--redline-dlg-font-hint); line-height: 1.55; }
 .redline-confirm-summary strong { color: var(--dsw-alias-label-primary); }
-.redline-confirm-task { display: flex; flex-direction: column; margin: 11px 0 0; padding: 10px 11px 11px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover-solid); }
-.redline-confirm-task-label { font-size: 12px; font-weight: 650; line-height: 1.45; color: var(--dsw-alias-label-primary); }
+.redline-confirm-task { display: flex; flex-direction: column; margin: 11px 0 0; padding: 12px 13px; border: 0; border-radius: 8px; background: var(--redline-dlg-card); }
+.redline-confirm-task-label { font-size: var(--redline-dlg-font-label); font-weight: 650; line-height: 1.45; color: var(--dsw-alias-label-primary); }
 
-.redline-confirm-task-hint { margin: 3px 0 8px; font-size: 11px; line-height: 1.45; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-.redline-confirm-task textarea { width: 100%; box-sizing: border-box; min-width: 0; min-height: 38px; padding: 7px 9px; font: inherit; font-size: 12.5px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l4); border-radius: 6px; outline: none; resize: vertical; }
-.redline-confirm-task textarea::placeholder { color: var(--dsw-alias-label-caption); }
-.redline-confirm-task textarea:focus-visible { border-color: var(--dsw-alias-label-tertiary); box-shadow: 0 0 0 3px var(--dsw-alias-interactive-bg-hover-accent); }
+.redline-confirm-task-hint { margin: 3px 0 8px; font-size: var(--redline-dlg-font-hint); line-height: 1.5; color: var(--redline-dlg-ink-3); overflow-wrap: anywhere; }
+/*
+ * 弹窗里的每个输入框（确认框与 L2 新建规则对话共用，`.redline-guard-field` 的四个字段原先
+ * 根本没有样式，这里一并收进来）：
+ *   · 最少两行高 —— 单行内容也留出两行的呼吸；
+ *   · 随内容长高，到四行封顶（`field-sizing: content`，老浏览器回落 `rows`）；
+ *   · 到顶后在框内滚动，右下角仍可拖高；
+ *   · 聚焦只把边框变深成一条灰边，不要外环、不要任何彩色。
+ */
+.redline-confirm-task textarea,
+.redline-guard-field textarea {
+  width: 100%; box-sizing: border-box; min-width: 0;
+  field-sizing: content;
+  min-height: calc(2 * var(--redline-dlg-line-height) * 1em + var(--redline-dlg-ta-pad-y));
+  max-height: calc(4 * var(--redline-dlg-line-height) * 1em + var(--redline-dlg-ta-pad-y));
+  overflow-y: auto;
+  padding: var(--redline-dlg-pad-field);
+  font: inherit; font-size: var(--redline-dlg-font-body); line-height: var(--redline-dlg-line-height);
+  color: var(--dsw-alias-label-primary);
+  background: var(--redline-dlg-card);
+  border: 1px solid var(--dsw-alias-border-l4);
+  border-radius: 6px; outline: none; resize: vertical;
+  scrollbar-width: thin; scrollbar-color: var(--redline-dlg-edge) transparent;
+}
+.redline-confirm-task textarea::placeholder,
+.redline-guard-field textarea::placeholder { color: var(--dsw-alias-label-caption); }
+.redline-confirm-task textarea:focus-visible,
+.redline-guard-field textarea:focus-visible { border-color: var(--redline-dlg-ink-3); box-shadow: none; }
 .redline-confirm-anchor-modes { display: flex; gap: 6px; margin: 0 0 8px; }
 .redline-confirm-mode-btn { font: inherit; font-size: 11.5px; line-height: 1.4; padding: 4px 9px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l4); border-radius: 999px; cursor: pointer; }
 .redline-confirm-mode-btn:disabled { opacity: .45; cursor: not-allowed; }
@@ -138,7 +162,7 @@
 .redline-picker-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 34px; padding: 5px 7px; border: none; border-radius: var(--dsw-radius-md, 8px); outline: none; background: transparent; color: inherit; font: inherit; font-size: 13px; line-height: 18px; text-align: left; cursor: pointer; }
 .redline-picker-option:hover, .redline-picker-option:focus-visible { background: var(--dsw-alias-interactive-bg-hover); }
 .redline-picker-check { display: grid; place-items: center; flex: 0 0 14px; }
-.redline-confirm-final textarea { min-height: 132px; max-height: min(36vh, 260px); overflow-y: auto; font-family: var(--dsw-font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11.5px; }
+.redline-confirm-final textarea { min-height: 132px; max-height: min(36vh, 260px); overflow-y: auto; font-family: var(--dsw-font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: var(--redline-dlg-font-mono); line-height: 1.7; }
 /*
  * ⚠️ 两条**真机踩到**的约束（2026-10-08，浅色主题实测）：
  *  ① 底栏必须**自己声明 `display: flex`**。它原来靠另一条通用规则提供，被我重写时删掉 ⟹
@@ -148,12 +172,12 @@
  *     输入框用 `bg-layer-1`（浅 #fff / 深 #232324）+ `border-l4` 边框。
  *     placeholder 不能用 `label-dimmed`（浅色 #e1e5ee，几乎不可见），要用 `label-caption`。
  */
-.redline-modal-card[data-redline-confirm] .redline-modal-foot { display: flex; flex: 0 0 auto; justify-content: flex-end; align-items: center; gap: 8px; margin: 0; padding: 10px 16px calc(11px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
-.redline-confirm-btn { min-height: 35px; padding: 0 12px; font: inherit; font-size: 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 7px; cursor: pointer; }
+.redline-modal-card[data-redline-confirm] .redline-modal-foot { display: flex; flex: 0 0 auto; justify-content: flex-end; align-items: center; gap: 10px; margin: 0; padding: var(--redline-dlg-foot-top) var(--redline-dlg-pad-x) calc(var(--redline-dlg-foot-bottom) + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--redline-dlg-line); background: var(--redline-dlg-face); }
+.redline-confirm-btn { min-height: var(--redline-dlg-btn-h); padding: 0 13px; font: inherit; font-size: var(--redline-dlg-btn-font); border: 1px solid var(--redline-dlg-edge); border-radius: 7px; cursor: pointer; }
 .redline-confirm-btn-cancel { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); }
 .redline-confirm-btn-cancel:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.redline-confirm-btn-ok { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-3); border-color: var(--dsw-alias-border-l2); font-weight: 600; }
-.redline-confirm-btn-ok:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.redline-confirm-btn-ok { color: var(--dsw-alias-label-primary-foreground); background: var(--dsw-alias-button-primary-fill); border-color: transparent; font-weight: 600; box-shadow: 0 1px 2px color-mix(in srgb, var(--dsw-alias-button-primary-fill) 40%, transparent); }
+.redline-confirm-btn-ok:hover:not(:disabled) { background: var(--dsw-alias-button-primary-fill); filter: brightness(1.08); }
 .redline-confirm-btn-ok:disabled { cursor: not-allowed; opacity: 0.56; }
 .redline-confirm-btn:focus-visible { outline: 3px solid var(--dsw-alias-interactive-bg-hover-accent); outline-offset: 2px; }
 /* 窄屏：v0 的 `-28px + 100vw` 已经让它自然收缩，这里只保证不超过可视高度。 */
@@ -179,9 +203,9 @@
 .redline-modal-card[data-redline-anchor-modal] .redline-modal-foot {
   display: flex; flex: 0 0 auto; justify-content: flex-end; align-items: center;
   gap: 10px; flex-wrap: wrap; margin: 0;
-  padding: 10px 16px calc(11px + env(safe-area-inset-bottom, 0px));
-  border-top: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1);
+  padding: var(--redline-dlg-foot-top) var(--redline-dlg-pad-x) calc(var(--redline-dlg-foot-bottom) + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--redline-dlg-line);
+  background: var(--redline-dlg-face);
 }
 /*
  * The anchored-conversation dialog needs the SAME skeleton as the confirm
@@ -201,25 +225,29 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  background: var(--redline-dlg-face);
+  border-color: var(--redline-dlg-edge);
+  font-size: var(--redline-dlg-font-body);
+  line-height: var(--redline-dlg-line-height);
 }
 .redline-modal-card[data-redline-anchor-modal] .redline-modal-head {
-  flex: 0 0 auto; margin: 0; padding: 14px 17px 13px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1);
+  flex: 0 0 auto; margin: 0; padding: var(--redline-dlg-pad-head);
+  border-bottom: 1px solid var(--redline-dlg-line);
+  background: var(--redline-dlg-face);
 }
-.redline-modal-card[data-redline-anchor-modal] .redline-modal-title { font-size: 15px; font-weight: 650; line-height: 1.4; }
+.redline-modal-card[data-redline-anchor-modal] .redline-modal-title { font-size: var(--redline-dlg-font-title); font-weight: 650; line-height: 1.35; }
 .redline-modal-card[data-redline-anchor-modal] .redline-confirm-body { flex: 1 1 auto; min-height: 0; }
 .redline-modal-card[data-redline-anchor-modal] .redline-confirm-scope { margin-right: auto; padding-right: 10px; }
 .redline-modal-card[data-redline-anchor-modal] .redline-confirm-btn { flex: 0 0 auto; }
 
 /* Structured option card inside the anchor dialog (supervisor options and session runtime settings). */
-.redline-guard-panel { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; padding: 11px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }
+.redline-guard-panel { display: flex; flex-direction: column; gap: 13px; margin-top: 10px; padding: var(--redline-dlg-pad-panel); border: 0; border-radius: var(--redline-dlg-radius); background: var(--redline-dlg-card); }
 .redline-guard-row { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; }
 .redline-guard-row-meta { display: flex; flex-direction: column; gap: 2px; flex: 1 1 200px; min-width: 0; }
-.redline-guard-row-title { display: block; font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); }
-.redline-guard-row-hint { display: block; font-size: 11px; line-height: 1.45; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+.redline-guard-row-title { display: block; font-size: var(--redline-dlg-font-label); font-weight: 600; line-height: 1.45; color: var(--dsw-alias-label-primary); }
+.redline-guard-row-hint { display: block; font-size: var(--redline-dlg-font-hint); line-height: 1.55; color: var(--redline-dlg-ink-3); overflow-wrap: anywhere; }
 /* 不可用的工作树选项：解释行必须是告警色，而不是普通灰提示（灰=可选说明）。 */
-.redline-worktree-disabled { margin-top: 5px; color: var(--ds-color-amber, #b7791f); }
+.redline-worktree-disabled { margin-top: 5px; color: var(--dsw-alias-state-warn-primary); }
 .redline-guard-checks { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; padding-top: 10px; border-top: 1px dashed var(--dsw-alias-border-l1); }
 .redline-guard-check { display: flex; width: 100%; align-items: flex-start; gap: 8px; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-primary); cursor: pointer; }
 .redline-guard-check input[type='checkbox'] { margin: 2px 0 0; flex: 0 0 auto; cursor: pointer; }
@@ -227,7 +255,7 @@
 
 /* Read-only run directory: the probes and every relative path of the new run
    resolve against it, so the dialog shows it before the human confirms. */
-.redline-guard-run-dir { flex: 0 1 auto; max-width: 100%; padding: 3px 8px; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); overflow-wrap: anywhere; }
+.redline-guard-run-dir { flex: 0 1 auto; max-width: 100%; padding: 3px 8px; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--redline-dlg-font-mono); line-height: 1.6; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); overflow-wrap: anywhere; }
 
 /* The dialog's two-step progress while a supervisor run is being prepared. */
 .redline-anchor-progress { margin-top: 10px; padding: 8px 10px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 8px; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); }
@@ -239,24 +267,24 @@
    深色主题下会把「跳过」画成一块看不见的灰。窄屏 420px 起纵向排布，避免三个
    档位挤成一条横向溢出。 */
 .redline-guard-tier-picker { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-.redline-guard-tier-option { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; flex: 1 1 180px; min-width: 0; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-primary); cursor: pointer; }
+.redline-guard-tier-option { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; flex: 1 1 200px; min-width: 0; padding: var(--redline-dlg-pad-tier); border: 1px solid var(--redline-dlg-line); border-radius: var(--redline-dlg-radius); background: var(--redline-dlg-card); font-size: var(--redline-dlg-font-prose); line-height: 1.5; color: var(--dsw-alias-label-primary); cursor: pointer; }
 .redline-guard-tier-option:has(input:checked) { border-color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); }
 .redline-guard-tier-option input[type='radio'] { margin: 0; flex: 0 0 auto; cursor: pointer; }
 .redline-guard-tier-name { font-weight: 600; overflow-wrap: anywhere; }
 .redline-guard-tier-hint { flex: 1 1 100%; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
 .redline-guard-tier-current { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-top: 6px; padding: 6px 8px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 7px; }
 .redline-guard-tier-block { gap: 6px; }
-.redline-guard-field { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.redline-guard-field { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
 .redline-guard-run-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; padding: 8px 10px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 8px; }
 .redline-guard-run-input { flex: 1 1 180px; min-width: 0; font: inherit; font-size: 12px; line-height: 1.4; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l4); border-radius: 7px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); }
 .redline-guard-run-input::placeholder { color: var(--dsw-alias-label-caption); }
 .redline-guard-run-hint { flex: 1 1 100%; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-.redline-guard-preflight { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }
+.redline-guard-preflight { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding: var(--redline-dlg-pad-panel); border: 0; border-radius: var(--redline-dlg-radius); background: var(--redline-dlg-card); }
 .redline-guard-preflight-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
-.redline-guard-preflight-title { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.redline-guard-preflight-title { font-size: var(--redline-dlg-font-label); font-weight: 600; color: var(--dsw-alias-label-primary); }
 .redline-guard-preflight-elapsed { margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); }
 .redline-guard-preflight-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.redline-guard-preflight-check { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 8px; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l1); border-left-width: 3px; border-radius: 7px; }
+.redline-guard-preflight-check { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 8px; padding: var(--redline-dlg-pad-check); border: 1px solid var(--redline-dlg-line); border-left-width: 3px; border-radius: 7px; }
 .redline-guard-preflight-green { border-left-color: var(--dsw-alias-state-success-primary); }
 .redline-guard-preflight-yellow { border-left-color: var(--dsw-alias-state-warn-primary); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 7%, transparent); }
 .redline-guard-preflight-red { border-left-color: var(--dsw-alias-state-error-primary); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent); }
@@ -264,7 +292,7 @@
 .redline-guard-preflight-level { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); font-size: 10px; font-weight: 600; line-height: 16px; color: var(--dsw-alias-label-secondary); }
 .redline-guard-preflight-body { flex: 1 1 160px; min-width: 0; }
 .redline-guard-preflight-check-title { font-size: 12px; font-weight: 600; line-height: 1.45; color: var(--dsw-alias-label-primary); }
-.redline-guard-preflight-detail { font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-guard-preflight-detail { font-size: var(--redline-dlg-font-hint); line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .redline-guard-preflight-fix { flex: 0 0 auto; }
 .redline-guard-preflight-fix-manual { flex: 1 1 100%; font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
 .redline-guard-preflight-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
@@ -295,7 +323,7 @@
 .redline-worktree-base .redline-guard-select { flex: 0 0 auto; max-width: 220px; }
 
 /* 完工合并区：在「隔离分支」提示下面，自带边框，不抢状态卡的头。 */
-.redline-merge-section { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; padding: 11px 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 9px; background: var(--dsw-alias-bg-layer-1); }
+.redline-merge-section { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; padding: var(--redline-dlg-pad-panel); border: 0; border-radius: var(--redline-dlg-radius); background: var(--redline-dlg-card); }
 /* 弹窗外壳：只是定位/布局容器，语义与样式都属于里面那一层 `.redline-merge-section`。 */
 .redline-merge-section-dialog-shell { display: block; }
 .redline-merge-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }

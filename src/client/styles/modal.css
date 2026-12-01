@@ -8,6 +8,20 @@
 .redline-modal-close { margin-left: auto; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 18px; line-height: 1; padding: 2px 6px; border-radius: 6px; cursor: pointer; font-family: inherit; transition: color var(--ds-transition-duration, 0.2s) var(--ds-ease-in-out, ease-in-out), background-color var(--ds-transition-duration, 0.2s) var(--ds-ease-in-out, ease-in-out); }
 
 /* ---- the baseline-gate dialog (upgradeGate.tsx): narrower card, version rows, one primary action ---- */
+/* 基线门属于弹窗族（DESIGN.md）：同一个退一级的面、同一套字号与按钮高度。
+   面板/浏览类弹窗（`/redline` 大窗）不在此列，保持纸面。 */
+.redline-modal-card.redline-gate-card {
+  background: var(--redline-dlg-face);
+  border-color: var(--redline-dlg-edge);
+  padding: var(--redline-dlg-pad-body);
+  font-size: var(--redline-dlg-font-body);
+  line-height: var(--redline-dlg-line-height);
+}
+.redline-gate-card .redline-modal-title { font-size: var(--redline-dlg-font-title); line-height: 1.35; }
+.redline-gate-body { font-size: var(--redline-dlg-font-prose); }
+.redline-gate-version-label { font-size: var(--redline-dlg-font-hint); }
+.redline-gate-ok { min-height: var(--redline-dlg-btn-h); border-radius: 7px; padding: 0 16px; font-size: var(--redline-dlg-btn-font); }
+
 .redline-gate-card { width: min(440px, calc(100vw - 48px)); }
 .redline-gate-body { color: var(--dsw-alias-label-secondary); line-height: 1.7; }
 .redline-gate-versions { display: flex; gap: 24px; margin-top: 14px; }

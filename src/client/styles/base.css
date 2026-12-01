@@ -24,6 +24,91 @@
 }
 
 /*
+ * 弹窗族令牌（`DESIGN.md` 的「弹窗」面）。
+ *
+ * 只有三类弹窗读它：`.redline-modal-card[data-redline-confirm]`、`[data-redline-anchor-modal]`
+ * 和基线门 `.redline-gate-card`。上下文批改面板**不读**这些值，所以面板观感一行不变。
+ *
+ * 分层（已确认的方案 C）：弹窗面退一级、卡片是纸。
+ *   面   = `--dsw-alias-bg-layer-3`（浅色 #f4f4f5 / 深色 #1b1b1c —— 两套主题里都比 layer-1 低一级）
+ *   卡片 = `--dsw-alias-bg-layer-1`（浅色 #fff / 深色 #232324）
+ * 因此**一条规则同时成立在亮暗两套主题**，弹窗里不需要任何投影来分层。
+ *
+ * 密度：默认「舒适」；`.redline-density-compact` 是给将来开关留的钩子（现在没有 UI 设置它，
+ * 加一个类就整族降一档），所以两档的值都写在这里，组件侧一律只读变量。
+ */
+/*
+ * ⚠️ 面/卡片/线的四个令牌**不能**写在 `:root`：自定义属性在它被声明的那一层就做 var() 替换，
+ * 写在 `:root` 会把浅色主题的宿主别名固化成字面值，`body[data-ds-dark-theme]` 的覆盖传不进弹窗
+ * （真机验证：加了深色属性，弹窗面仍是 #f4f4f5）。所以它们只挂在三道弹窗卡自己身上解析。
+ */
+.redline-modal-card[data-redline-confirm],
+.redline-modal-card[data-redline-anchor-modal],
+.redline-modal-card.redline-gate-card {
+  --redline-dlg-face: var(--dsw-alias-bg-layer-3);
+  --redline-dlg-card: var(--dsw-alias-bg-layer-1);
+  --redline-dlg-line: var(--dsw-alias-border-l1);
+  --redline-dlg-edge: var(--dsw-alias-border-l2);
+}
+
+:root {
+  /* 12px 提示字要过 4.5:1：宿主 label-tertiary 在浅色只有 3.71:1，这里给弹窗自己的两级。
+     深色值走 prefers-color-scheme，与 `diagnostics.css` 的私有色板同一做法。 */
+  --redline-dlg-ink-3: #6b7280;
+
+  --redline-dlg-font-body: 13.5px;
+  --redline-dlg-font-prose: 13px;
+  --redline-dlg-font-label: 12.5px;
+  --redline-dlg-font-hint: 12px;
+  --redline-dlg-font-title: 16px;
+  --redline-dlg-font-mono: 12px;
+  --redline-dlg-line-height: 1.65;
+
+  --redline-dlg-pad-head: 17px 19px 15px;
+  --redline-dlg-pad-body: 18px 19px 20px;
+  --redline-dlg-pad-x: 19px;
+  --redline-dlg-foot-top: 14px;
+  --redline-dlg-foot-bottom: 14px;
+  --redline-dlg-pad-field: 9px 11px;
+  --redline-dlg-pad-panel: 15px;
+  --redline-dlg-pad-check: 10px 12px;
+  --redline-dlg-pad-tier: 12px 13px;
+  --redline-dlg-ta-pad-y: 20px;
+  --redline-dlg-radius: 9px;
+  --redline-dlg-btn-h: 38px;
+  --redline-dlg-btn-font: 12.5px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root { --redline-dlg-ink-3: #9ca3af; }
+}
+
+/* 紧凑档：只翻这一组值，组件侧不动。
+   （钩子是弹窗卡自己的类，将来加开关时给那道弹窗加 `.redline-density-compact` 即可。） */
+.redline-modal-card.redline-density-compact {
+  --redline-dlg-font-body: 13px;
+  --redline-dlg-font-prose: 12.5px;
+  --redline-dlg-font-label: 12px;
+  --redline-dlg-font-hint: 11px;
+  --redline-dlg-font-title: 15px;
+  --redline-dlg-font-mono: 11.5px;
+  --redline-dlg-line-height: 1.55;
+  --redline-dlg-pad-head: 14px 16px 12px;
+  --redline-dlg-pad-body: 12px 14px 14px;
+  --redline-dlg-pad-x: 16px;
+  --redline-dlg-foot-top: 10px;
+  --redline-dlg-foot-bottom: 11px;
+  --redline-dlg-pad-field: 7px 9px;
+  --redline-dlg-pad-panel: 11px 12px;
+  --redline-dlg-pad-check: 7px 9px;
+  --redline-dlg-pad-tier: 8px 10px;
+  --redline-dlg-ta-pad-y: 16px;
+  --redline-dlg-radius: 8px;
+  --redline-dlg-btn-h: 35px;
+  --redline-dlg-btn-font: 12px;
+}
+
+/*
  * Shared base for every plugin surface: the Context tab's root/card chrome,
  * the `.redline-gran` segmented toggle, list-column anatomy, empty/error states,
  * and the composer-hiding rule. Imported FIRST of the plugin's sheets —
