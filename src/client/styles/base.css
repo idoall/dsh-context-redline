@@ -45,8 +45,13 @@
 .redline-modal-card[data-redline-confirm],
 .redline-modal-card[data-redline-anchor-modal],
 .redline-modal-card.redline-gate-card {
-  --redline-dlg-face: var(--dsw-alias-bg-layer-3);
-  --redline-dlg-card: var(--dsw-alias-bg-layer-1);
+  /* 真机实测（2026-12-01）：
+   *   浅色  bg-layer-1/2/3 全是 #fff  ⟹ 拿它们做"退一级的面"在浅色下等于没有；
+   *   深色  layer-3 #353638 比 layer-1 #232324 更亮 ⟹ 方向和"退一级"正好相反。
+   * 所以这两级由我们自己给出，深色走 prefers-color-scheme（宿主深色跟随系统，
+   * 与 `diagnostics.css` 的私有色板同一做法；不用 light-dark()，避免依赖宿主的 color-scheme）。 */
+  --redline-dlg-face: #f4f4f5;
+  --redline-dlg-card: #ffffff;
   --redline-dlg-line: var(--dsw-alias-border-l1);
   --redline-dlg-edge: var(--dsw-alias-border-l2);
 }
@@ -81,6 +86,12 @@
 
 @media (prefers-color-scheme: dark) {
   :root { --redline-dlg-ink-3: #9ca3af; }
+  .redline-modal-card[data-redline-confirm],
+  .redline-modal-card[data-redline-anchor-modal],
+  .redline-modal-card.redline-gate-card {
+    --redline-dlg-face: #1b1b1c;
+    --redline-dlg-card: #232324;
+  }
 }
 
 /* 紧凑档：只翻这一组值，组件侧不动。
