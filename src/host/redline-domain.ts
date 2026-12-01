@@ -39,6 +39,7 @@ import type { CarrierConfirmedConfig } from '../shared/redline-carrier'
 import { parseGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { GuardStore } from './goal-supervisor/store'
 import { locateRunRoot, pluginDataRunRoot } from './goal-supervisor/run-location'
+import { SAFE_RUN_ID as SAFE_RUN_ID_OF_RUN } from './goal-supervisor/run-id'
 import { readSessionCreatedWorktrees } from './dsh-worktree'
 import { effectiveCwdOf } from './effective-cwd'
 import type { GuardState, RunMeta } from './goal-supervisor/schema'
@@ -390,6 +391,14 @@ export async function guardStoreFor(
   const located = await locateRunRoot({ cwd, runId, home: dshHomeOf(ctx), workspace: cwd })
   const root = located?.root ?? join(cwd, 'docs', 'guard', runId)
   return { store: new GuardStore(root), root }
+}
+
+/** A supervisor run id becomes a path segment; shared with the module that mints them. */
+const SAFE_RUN_ID = SAFE_RUN_ID_OF_RUN
+
+/** True for a run id the ledger and the filesystem can both accept. */
+export function isSafeRunId(value: string): boolean {
+  return value !== '' && value.length <= 50 && SAFE_RUN_ID.test(value)
 }
 
 /**
