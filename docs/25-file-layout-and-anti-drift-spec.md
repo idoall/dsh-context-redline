@@ -160,7 +160,7 @@ ${runDir}/
 
 ## 6. 任务切分、精确代码落点与并行/串行编排
 
-> **编排建议**：**T1 与 T2 写域完全互斥，主控可同时派发 2 个子模型并行施工**；T1/T2 双审通过后再派 T3；T3 通过后再派 T4。
+> **编排建议**：**T1 与 T2 写域完全互斥，主控可同时派发 2 个子模型并行施工**；T1/T2 双审通过后再派 T3；T3 通过后再派 T4；T4 通过后再派 T5（只跑门禁、只写结论文件）。
 
 | 任务 | 依赖 | 唯一写域（白名单） | 禁止触碰 | 精确参考落点（先读再改） | 机械探针 |
 |---|---|---|---|---|---|
@@ -168,12 +168,13 @@ ${runDir}/
 | **T2**（G3） | `-` | `src/host/execution-skill.ts`, `tests/channel/execution-skill.spec.ts` | `redline-channel.ts`, `subagent-guard.ts`, `handoff-skill.ts` | `execution-skill.ts`：M1（大文件与截断补读）、M6（磁盘真相与换气）；预算 2097 → ≤6000 空间充裕 | `pnpm exec vitest run tests/channel/execution-skill.spec.ts` |
 | **T3**（G2） | `T1,T2` | `src/host/handoff-skill.ts`, `tests/channel/handoff-skill.spec.ts` | `redline-channel.ts`, `subagent-guard.ts`, `execution-skill.ts` | `handoff-skill.ts`：当前 7591/7600（仅剩 9 字），必须做等量精简保留全部既有断言标记；严禁破坏已有 `handoff-skill.spec.ts` 任何断言 | `pnpm exec vitest run tests/channel/handoff-skill.spec.ts` |
 | **T4**（G4） | `T3` | `docs/12-user-guide.md`, `CHANGELOG.md`, `scripts/check-docs.mjs` | `docs/21-*`, `docs/23-*`, `src/host/redline-channel.ts`, `src/**` | `docs/12-user-guide.md`「在 DSH 工作树中运行，完工后如何合并」之后增补一节；`scripts/check-docs.mjs` `required` 加 `docs/25-file-layout-and-anti-drift-spec.md` | `node scripts/check-docs.mjs` |
+| **T5**（G4 收口） | `T1,T2,T3,T4` | `docs/anti-drift-gates.md`（只写门禁结论；`docs/` 顶层已存在，避免不存在的 `evidence/` 目录被 preflight 判黄） | `src/**`, `docs/21-*`, `docs/23-*`, `src/host/redline-channel.ts` | 汇总 T1–T4 的真实退出码与边界核查；不修代码 | `pnpm exec tsc --noEmit`、`pnpm exec oxlint`、`pnpm exec tsdown`、`pnpm exec vitest run`、`node scripts/check-docs.mjs` |
 
 ---
 
 ## 7. 最终验收硬门禁（主控收口必跑，逐项核对真实退出码）
 
-完成 T1–T4 审查后，主控模型亲自按序执行并记录每条命令的**真实退出码**（禁止用管道/`tee` 掩盖 `$?`）：
+完成 T1–T5 审查后，主控模型亲自按序执行并记录每条命令的**真实退出码**（禁止用管道/`tee` 掩盖 `$?`）：
 
 1. `./node_modules/.bin/tsc --noEmit`（exit 0）
 2. `./node_modules/.bin/oxlint`（exit 0）
