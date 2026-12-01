@@ -9,6 +9,7 @@ import { Context } from '@deepseek-ai/cordis'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
+import { createRedlineCarrierStore } from '../../src/host/redline-carrier-store'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 
@@ -1074,5 +1075,99 @@ describe('锚定会话（0.4.0）', () => {
     assert.equal(carrierReply.ok, false)
     assert.equal((carrierReply.error as { code: string }).code, REDLINE_ERROR.badRequest)
     assert.match((carrierReply.error as { message: string }).message, /worktree/i)
+  })
+})
+
+describe('carrier.list through the real host plugin route', () => {
+  test('rejects missing or empty sessionId with badRequest', async () => {
+    const ops = await boot()
+    assert.equal(code(await call(ops, { op: 'carrier.list' })), REDLINE_ERROR.badRequest)
+    assert.equal(code(await call(ops, { op: 'carrier.list', sessionId: '' })), REDLINE_ERROR.badRequest)
+  })
+
+  test('returns empty rows before any carrier starts, then lists only started own carriers ordered newest-first with title failure copy', async () => {
+    const ops = await boot()
+    const empty = value(await call(ops, { op: 'carrier.list', sessionId: ops.sessionId }))
+    assert.deepEqual(empty.rows, [])
+
+    const preview = await plan(ops, '主线新建载体')
+    const started = value(await call(ops, {
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: '主线新建载体',
+      confirmationToken: preview.draftRevision,
+    }))
+    const startedOpId = String(started.operationId)
+    const startedCarrierId = String(started.carrierId)
+
+    const store = createRedlineCarrierStore(ops.ctx)
+    const baseRead = await store.read(startedOpId)
+    assert.equal(baseRead.ok, true)
+    if (!baseRead.ok) return
+    const base = baseRead.operation
+
+    // Update the real started op to a known newer timestamp, and seed four
+    // ledger neighbors: an older title-failed own carrier (included), a
+    // previewed own op (excluded), a creating own op (excluded), and a started
+    // carrier belonging to another session (excluded).
+    await store.write({
+      ...base,
+      authorization: base.authorization === undefined ? undefined : {
+        ...base.authorization,
+        userConfirmedAt: '2026-12-01T12:00:00.000Z',
+      },
+    })
+    await store.write({
+      ...base,
+      opId: 'op-older-title-failed',
+      carrierId: 'session-carrier-older',
+      plannedTitle: '较早的载体',
+      titleStatus: 'failed',
+      authorization: base.authorization === undefined ? undefined : {
+        ...base.authorization,
+        userConfirmedAt: '2026-12-01T11:00:00.000Z',
+      },
+    })
+    await store.write({
+      ...base,
+      opId: 'op-still-previewed',
+      carrierId: 'session-carrier-previewed',
+      taskState: 'previewed',
+    })
+    await store.write({
+      ...base,
+      opId: 'op-still-creating',
+      carrierId: 'session-carrier-creating',
+      taskState: 'creating',
+    })
+    await store.write({
+      ...base,
+      opId: 'op-foreign-session',
+      carrierId: 'session-carrier-foreign',
+      mainSessionId: 'session-other-source',
+      authorization: base.authorization === undefined ? undefined : {
+        ...base.authorization,
+        sourceSessionId: 'session-other-source',
+        returnSessionId: 'session-other-source',
+      },
+    })
+
+    const listed = value(await call(ops, { op: 'carrier.list', sessionId: ops.sessionId }))
+    assert.deepEqual(listed.rows, [
+      {
+        id: startedCarrierId,
+        label: base.plannedTitle,
+        mode: 'continuable',
+        createdAt: Date.parse('2026-12-01T12:00:00.000Z'),
+        via: 'ordinary-session',
+      },
+      {
+        id: 'session-carrier-older',
+        label: '较早的载体（命名失败；左侧可能显示默认标题）',
+        mode: 'continuable',
+        createdAt: Date.parse('2026-12-01T11:00:00.000Z'),
+        via: 'ordinary-session',
+      },
+    ])
   })
 })

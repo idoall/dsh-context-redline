@@ -136,48 +136,85 @@ afterEach(() => {
   }
 })
 
+const CHANNEL_SHAPE_FIXTURE = [
+  '// Deterministic fixture mirroring the channel export shapes without pinning',
+  '// volatile line numbers inside src/host/redline-channel.ts.',
+  'export interface SampleOpContext {',
+  '  readonly ctx: unknown',
+  '  readonly op: string',
+  '}',
+  '',
+  'export const SAMPLE_SLOW_ROUTE_MS = 25_000',
+  '',
+  'export function watchSampleChannel(ctx: SampleOpContext): void {',
+  '  if (ctx.op.length === 0) {',
+  '    return',
+  '  }',
+  '}',
+  '',
+].join('\n')
+
+function lineCountOf(relativePath: string): number {
+  const text = readFileSync(join(REPO_ROOT, relativePath), 'utf8')
+  const lines = text.split('\n')
+  return text.endsWith('\n') ? lines.length - 1 : lines.length
+}
+
 describe('symbol-index: anchored line evidence (1-based, closed interval)', () => {
-  test('src/host/redline-channel.ts reports RedlineOpContext at 161-166 as an exported interface', () => {
+  test('deterministic channel fixture reports exported interface, shared const and function with exact 1-based spans', () => {
+    const fixture = writeFixture('channel-shape.ts', CHANNEL_SHAPE_FIXTURE)
+    const report = reportOf([fixture])
+    assert.equal(report.file, fixture)
+    assert.equal(report.absolutePath, fixture)
+    assert.equal(report.lineCount, 14)
+
+    const iface = symbolNamed(report, 'SampleOpContext')
+    assert.equal(iface.kind, 'export-interface')
+    assert.equal(iface.startLine, 3)
+    assert.equal(iface.endLine, 6)
+    assert.equal(iface.depth, 0)
+    assert.equal(iface.exported, true)
+    assert.equal(iface.nested, false)
+    assert.equal(iface.container, null)
+    assert.equal(iface.sharedState, false)
+
+    const constant = symbolNamed(report, 'SAMPLE_SLOW_ROUTE_MS')
+    assert.equal(constant.kind, 'export-const')
+    assert.equal(constant.startLine, 8)
+    assert.equal(constant.endLine, 8)
+    assert.equal(constant.depth, 0)
+    assert.equal(constant.exported, true)
+    assert.equal(constant.sharedState, true)
+    assert.equal(constant.declarationKind, 'const')
+    assert.equal(constant.initializerKind, 'primitive')
+
+    const fn = symbolNamed(report, 'watchSampleChannel')
+    assert.equal(fn.kind, 'export-function')
+    assert.equal(fn.startLine, 10)
+    assert.equal(fn.endLine, 14)
+    assert.equal(fn.depth, 0)
+    assert.equal(fn.exported, true)
+    assert.equal(fn.nested, false)
+    assert.equal(fn.container, null)
+    assert.equal(fn.sharedState, false)
+  })
+
+  test('src/host/redline-channel.ts indexes watchRedlineChannel accurately without pinning volatile line numbers', () => {
     const report = reportOf([REDLINE_CHANNEL])
     assert.equal(report.file, REDLINE_CHANNEL)
     assert.equal(report.absolutePath, join(REPO_ROOT, REDLINE_CHANNEL))
-    assert.equal(report.lineCount, 4667)
+    assert.equal(report.lineCount, lineCountOf(REDLINE_CHANNEL))
 
-    const row = symbolNamed(report, 'RedlineOpContext')
-    assert.equal(row.kind, 'export-interface')
-    assert.equal(row.startLine, 161)
-    assert.equal(row.endLine, 166)
-    assert.equal(row.depth, 0)
-    assert.equal(row.exported, true)
-    assert.equal(row.nested, false)
-    assert.equal(row.container, null)
-    assert.equal(row.sharedState, false)
-  })
-
-  test('src/host/redline-channel.ts reports watchRedlineChannel at 4637-4667 as an exported function', () => {
-    const report = reportOf([REDLINE_CHANNEL])
     const row = symbolNamed(report, 'watchRedlineChannel')
     assert.equal(row.kind, 'export-function')
-    assert.equal(row.startLine, 4637)
-    assert.equal(row.endLine, 4667)
     assert.equal(row.depth, 0)
     assert.equal(row.exported, true)
     assert.equal(row.nested, false)
     assert.equal(row.container, null)
     assert.equal(row.sharedState, false)
-  })
-
-  test('src/host/redline-channel.ts reports PREFLIGHT_SLOW_ROUTE_MS at 3171-3171 as exported shared const', () => {
-    const report = reportOf([REDLINE_CHANNEL])
-    const row = symbolNamed(report, 'PREFLIGHT_SLOW_ROUTE_MS')
-    assert.equal(row.kind, 'export-const')
-    assert.equal(row.startLine, 3171)
-    assert.equal(row.endLine, 3171)
-    assert.equal(row.depth, 0)
-    assert.equal(row.exported, true)
-    assert.equal(row.sharedState, true)
-    assert.equal(row.declarationKind, 'const')
-    assert.equal(row.initializerKind, 'primitive')
+    assert.match(sourceLine(REDLINE_CHANNEL, row.startLine), /^export function watchRedlineChannel\b/)
+    assert.ok(row.endLine > row.startLine, 'watchRedlineChannel must span multiple lines')
+    assert.match(sourceLine(REDLINE_CHANNEL, row.endLine), /^[\s)\]};,]*$/)
   })
 
   test('src/client/components/contextView.tsx reports viewScroll at 54 as Map-backed shared state', () => {
@@ -261,10 +298,11 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
   })
 
   test('every anchored endLine lands on a closing token in the source (independent evidence)', () => {
-    const anchors: Array<{ file: string; name: string; startLine: number; endLine: number }> = [
-      { file: REDLINE_CHANNEL, name: 'RedlineOpContext', startLine: 161, endLine: 166 },
-      { file: REDLINE_CHANNEL, name: 'PREFLIGHT_SLOW_ROUTE_MS', startLine: 3171, endLine: 3171 },
-      { file: REDLINE_CHANNEL, name: 'watchRedlineChannel', startLine: 4637, endLine: 4667 },
+    const channelFixture = writeFixture('channel-shape-anchors.ts', CHANNEL_SHAPE_FIXTURE)
+    const anchors: Array<{ file: string; name: string; startLine: number; endLine: number; isAbsolute?: boolean }> = [
+      { file: channelFixture, name: 'SampleOpContext', startLine: 3, endLine: 6, isAbsolute: true },
+      { file: channelFixture, name: 'SAMPLE_SLOW_ROUTE_MS', startLine: 8, endLine: 8, isAbsolute: true },
+      { file: channelFixture, name: 'watchSampleChannel', startLine: 10, endLine: 14, isAbsolute: true },
       { file: CONTEXT_VIEW, name: 'viewScroll', startLine: 54, endLine: 54 },
       { file: CONTEXT_VIEW, name: 'SUPERVISOR_BLOCK_CATEGORY_SET', startLine: 109, endLine: 116 },
       { file: CONTEXT_VIEW, name: 'WorktreeMergeArea', startLine: 284, endLine: 694 },
@@ -277,7 +315,8 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
       assert.equal(row.startLine, anchor.startLine, `${anchor.name} startLine`)
       assert.equal(row.endLine, anchor.endLine, `${anchor.name} endLine`)
 
-      const endText = row.endLine === row.startLine ? '' : sourceLine(anchor.file, row.endLine)
+      const text = readFileSync(anchor.isAbsolute ? anchor.file : join(REPO_ROOT, anchor.file), 'utf8')
+      const endText = row.endLine === row.startLine ? '' : (text.split('\n')[row.endLine - 1] ?? '')
       const closesBlock = row.endLine === row.startLine || /^[\s)\]};,]*$/.test(endText)
       assert.ok(
         closesBlock,
