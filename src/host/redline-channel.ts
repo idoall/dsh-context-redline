@@ -69,7 +69,12 @@ import { capacityFromService } from '../shared/redline-capacity'
 import { originsFileName, parseOrigins } from '../shared/redline-origins'
 import { captureEventSourceSnapshot, eventSourceKeyOf, type CapturedEventSource, type SurfaceSnapshotEvent } from '../shared/redline-source'
 import { buildManifest, serializeManifestDelivery, stableFingerprint, type ManifestCandidate } from '../redline/manifest'
-import { anchorRequestFingerprint, anchorTitle, composeAnchor, type AnchorDraft } from '../shared/redline-anchor'
+import {
+  anchorRequestFingerprint,
+  anchorTitle,
+  composeAnchorOrProblem,
+  type AnchorDraft,
+} from '../shared/redline-anchor'
 import {
   markFirstMessageDelivered,
   prepareGuardRun,
@@ -928,14 +933,14 @@ const anchorPlan: RedlineOpHandler = async ({ ctx, call }) => {
   if (gate !== null) return gate
   const draft = anchorDraftOf(call)
   if (draft === null) return fail(REDLINE_ERROR.badRequest)
-  let composed
-  try { composed = composeAnchor(draft) } catch { return fail(REDLINE_ERROR.badRequest, 'anchor fields are incomplete') }
+  const composed = composeAnchorOrProblem(draft)
+  if (!composed.ok) return fail(REDLINE_ERROR.anchorInvalid, composed.message)
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
   const { config, cwd, workspaceId } = resolved.source
   return redlineOk({
-    snapshot: composed.text,
-    snapshotFingerprint: composed.fingerprint,
+    snapshot: composed.value.text,
+    snapshotFingerprint: composed.value.fingerprint,
     requestFingerprint: anchorRequestFingerprint(draft),
     title: anchorTitle(draft),
     workspaceId,
@@ -977,9 +982,9 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   if (gate !== null) return gate
   const draft = anchorDraftOf(call)
   if (draft === null) return fail(REDLINE_ERROR.badRequest)
-  let composed
-  try { composed = composeAnchor(draft) } catch { return fail(REDLINE_ERROR.badRequest, 'anchor fields are incomplete') }
-  if (call.snapshotFingerprint !== composed.fingerprint
+  const composed = composeAnchorOrProblem(draft)
+  if (!composed.ok) return fail(REDLINE_ERROR.anchorInvalid, composed.message)
+  if (call.snapshotFingerprint !== composed.value.fingerprint
     || call.requestFingerprint !== anchorRequestFingerprint(draft)) return fail(REDLINE_ERROR.draftsChanged)
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
@@ -1269,7 +1274,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     title,
     promptRequestId: ids.promptRequestId,
     promptText: draft.task.trim(),
-    runtimeAnchor: composed.text,
+    runtimeAnchor: composed.value.text,
     ...(guardRunId === '' ? {} : { guardRunId }),
     ...(permissionPreset === undefined ? {} : { permissionPreset }),
   })
@@ -1281,7 +1286,7 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   // would be truthful, and a card write failure can no longer strand a start.
   // The watcher skips sessions whose id this plugin did not mint, so an ordinary
   // conversation never reads this file.
-  if (wantsL1Card(tierArg.tier, guardRunId !== '', composed.text)) {
+  if (wantsL1Card(tierArg.tier, guardRunId !== '', composed.value.text)) {
     // The card names where the conversation REALLY works: a host checkout that
     // already took the session over, never the source project it was created
     // from (a cold start mounts the runtime from this field).
@@ -1318,12 +1323,22 @@ const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   })
 }
 
-function carrierAnchorOf(call: RedlineCall): string | null {
+type CarrierAnchorRead =
+  | { readonly ok: true; readonly value: string }
+  | { readonly ok: false; readonly message: string }
+
+function carrierAnchorOf(call: RedlineCall): CarrierAnchorRead {
   const raw = call.anchor
-  if (raw === undefined || raw === null) return ''
-  if (typeof raw !== 'string') return null
+  if (raw === undefined || raw === null) return { ok: true, value: '' }
+  if (typeof raw !== 'string') return { ok: false, message: '迁移锚点必须是文本' }
   const trimmed = raw.trim()
-  return trimmed.length > CARRIER_ANCHOR_LIMIT ? null : trimmed
+  if (trimmed.length > CARRIER_ANCHOR_LIMIT) {
+    return {
+      ok: false,
+      message: `迁移锚点有 ${String(trimmed.length)} 字符，超过 ${String(CARRIER_ANCHOR_LIMIT)} 字符上限；请精简后再试`,
+    }
+  }
+  return { ok: true, value: trimmed }
 }
 
 /** Optional anchor delivery mode: inside the first message, or as a runtime rule. */
@@ -2071,10 +2086,12 @@ const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   if (!turn.known) return fail(REDLINE_ERROR.notLive)
   if (turn.open) return fail(REDLINE_ERROR.turnOpen)
   const humanTask = typeof call.humanTask === 'string' ? call.humanTask : ''
-  const anchor = carrierAnchorOf(call)
+  const anchorRead = carrierAnchorOf(call)
+  if (!anchorRead.ok) return fail(REDLINE_ERROR.anchorInvalid, anchorRead.message)
   const anchorMode = carrierAnchorModeOf(call)
-  if (anchor === null || anchorMode === null) return fail(REDLINE_ERROR.badRequest, 'anchor is too long')
-  if (anchorMode === 'runtime' && anchor === '') return fail(REDLINE_ERROR.badRequest, 'runtime anchor is empty')
+  if (anchorMode === null) return fail(REDLINE_ERROR.anchorInvalid, '迁移锚点的投递方式不合法')
+  const anchor = anchorRead.value
+  if (anchorMode === 'runtime' && anchor === '') return fail(REDLINE_ERROR.anchorInvalid, '运行时锚点不能为空')
   const operationId = `redline-op-${randomUUID()}`
   const guard = await carrierGuardOf(ctx, call, sessionId, operationId)
   if (!guard.ok) return fail(REDLINE_ERROR.badRequest, guard.message)
@@ -2118,10 +2135,13 @@ const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
   const confirmation = decodeCarrierConfirmation(call.confirmationToken)
   const humanTask = typeof call.humanTask === 'string' ? call.humanTask : ''
-  const anchor = carrierAnchorOf(call)
+  const anchorRead = carrierAnchorOf(call)
+  if (sessionId === null || confirmation === null) return fail(REDLINE_ERROR.badRequest)
+  if (!anchorRead.ok) return fail(REDLINE_ERROR.anchorInvalid, anchorRead.message)
   const anchorMode = carrierAnchorModeOf(call)
-  if (sessionId === null || confirmation === null || anchor === null || anchorMode === null) return fail(REDLINE_ERROR.badRequest)
-  if (anchorMode === 'runtime' && anchor === '') return fail(REDLINE_ERROR.badRequest, 'runtime anchor is empty')
+  if (anchorMode === null) return fail(REDLINE_ERROR.anchorInvalid, '迁移锚点的投递方式不合法')
+  const anchor = anchorRead.value
+  if (anchorMode === 'runtime' && anchor === '') return fail(REDLINE_ERROR.anchorInvalid, '运行时锚点不能为空')
   const {
     operationId,
     draftRevision: expectedDraft,

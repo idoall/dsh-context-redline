@@ -26,7 +26,7 @@ describe('context redline execution skill (anti-drift)', () => {
     assert.match(skill.whenToUse, /long|multi-step|drift/i)
   })
 
-  test('the body carries all eight M-grid clauses in order', () => {
+  test('the body carries all nine M-grid clauses in order', () => {
     const headings = [
       'M1 大文件索引与闭合切片',
       'M2 有界写域',
@@ -36,18 +36,19 @@ describe('context redline execution skill (anti-drift)', () => {
       'M6 磁盘真相',
       'M7 大文件治理',
       'M8 双视角审查',
+      'M9 矩阵验收',
     ]
     headings.forEach((heading) => {
       assert.ok(EXECUTION_SKILL_CONTENT.includes(heading), `missing ${heading}`)
     })
-    for (let index = 1; index <= 8; index += 1) {
+    for (let index = 1; index <= 9; index += 1) {
       assert.ok(EXECUTION_SKILL_CONTENT.includes(`M${index}`), `missing M${index}`)
     }
     const positions = headings.map((heading) => EXECUTION_SKILL_CONTENT.indexOf(heading))
     assert.deepEqual(
       positions,
       [...positions].sort((left, right) => left - right),
-      'M1–M8 must keep their grid order',
+      'M1–M9 must keep their grid order',
     )
   })
 
@@ -76,6 +77,15 @@ describe('context redline execution skill (anti-drift)', () => {
       '合同盲审',
       '实现视角',
       'systemPrompt.context',
+      '需求判定表',
+      '至少一正一反',
+      '变异证据',
+      '装饰',
+      '无需矩阵',
+      '纯文档',
+      'truncated',
+      '补读完',
+      '未补读',
     ]
     markers.forEach((marker) => {
       assert.ok(EXECUTION_SKILL_CONTENT.includes(marker), `missing ${marker}`)
@@ -94,6 +104,51 @@ describe('context redline execution skill (anti-drift)', () => {
     briefItems.forEach((item) => {
       assert.ok(EXECUTION_SKILL_CONTENT.includes(item), `missing ${item}`)
     })
+  })
+
+  test('M9 makes the matrix an evidence contract, not an example-test slogan', () => {
+    const m9 = EXECUTION_SKILL_CONTENT.split('## M9 矩阵验收')[1]?.split('## ')[0] ?? ''
+    assert.ok(m9.length > 0, 'M9 must exist as its own clause')
+    for (const clause of [
+      '期望值不得从实现反推',
+      '至少一正一反',
+      '错误实现会变红',
+      '只写单条',
+      '例子测试不算验收',
+      '故意改坏实现',
+      '不变红的断言是装饰',
+      '门控',
+      '缺陷修复',
+    ]) {
+      assert.ok(m9.includes(clause), `M9 must carry ${clause}`)
+    }
+    // Mutation evidence is the negative half of the contract: the gate must let
+    // a pure-docs task opt out with a reason, and never for a behaviour change.
+    assert.match(m9, /变异证据/, 'mutation evidence is mandatory')
+    assert.match(m9, /无需矩阵/, 'the gate must allow a reasoned opt-out')
+    assert.match(m9, /行为变更[^。\n]{0,40}必须/, 'a behaviour change can never opt out')
+  })
+
+  test('a weakened matrix contract cannot come back', () => {
+    // Each matcher first proves it recognizes the copy it forbids, then the body
+    // is asserted clean. Without this, a future edit could keep every positive
+    // marker while adding an escape hatch ("behaviour changes may skip it") and
+    // stay green.
+    const retired: { rule: RegExp; sample: string }[] = [
+      { rule: /只跑一个例子测试即可/, sample: '只跑一个例子测试即可' },
+      { rule: /矩阵(?:验收)?(?:可以|可)?(?:省略|跳过|不做)/, sample: '矩阵验收可以省略' },
+      { rule: /行为变更[^。\n]{0,20}(?:可|可以|允许)[^。\n]{0,4}(?:不|免|跳过|省略)/, sample: '行为变更可以豁免矩阵' },
+      { rule: /不需要变异证据/, sample: '不需要变异证据' },
+      { rule: /期望值(?:可以|可)从实现反推/, sample: '期望值可以从实现反推' },
+      {
+        rule: /(?:读到|遇到)[^。\n]{0,20}(?:截断|truncated)[^。\n]{0,12}直接(?:修改|编辑|下结论)/,
+        sample: '读到 truncated 标记直接修改',
+      },
+    ]
+    for (const { rule, sample } of retired) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(EXECUTION_SKILL_CONTENT), `a weakened matrix contract is back: ${String(rule)}`)
+    }
   })
 
   test('the runtime-rule boundary is stated and never claimed as a platform edit', () => {
@@ -141,7 +196,7 @@ describe('context redline execution skill (anti-drift)', () => {
   test('the body stays inside the 6000-character budget', () => {
     const length = EXECUTION_SKILL_CONTENT.length
     assert.ok(length <= 6000, `EXECUTION_SKILL_CONTENT is ${length} chars, over the 6000 budget by ${length - 6000}`)
-    assert.ok(length > 1200, `EXECUTION_SKILL_CONTENT is only ${length} chars; the eight clauses cannot be that thin`)
+    assert.ok(length > 1200, `EXECUTION_SKILL_CONTENT is only ${length} chars; the nine clauses cannot be that thin`)
   })
 
   test('registers through an injected skills fiber and degrades silently', () => {

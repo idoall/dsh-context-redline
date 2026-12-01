@@ -456,6 +456,31 @@ describe('carrier.start through the real host plugin route', () => {
     assert.deepEqual(ops.sourceAgent.options, { provider: 'provider-exact', model: 'model-exact', reasoningEffort: 'high' }, 'source session config is untouched')
   })
 
+  test('大量历史正文逐字投递：大文档不截断，尾部标记仍在', async () => {
+    const ops = await boot()
+    const head = '开头标记-BEGIN\n'
+    const body = '这是一段需要逐字带过去的大文档内容。'.repeat(20_000)
+    const tail = '\n尾部标记-END'
+    ops.setSurface([
+      { seq: 11, type: 'user/message', data: { content: [{ type: 'text', text: `${head}${body}${tail}` }] } },
+    ], 11)
+    const preview = await plan(ops)
+    const prompt = String(preview.prompt)
+    assert.ok(prompt.includes(head), '开头标记必须保留')
+    assert.ok(prompt.includes(tail), '尾部标记必须保留（只截开头会丢掉它）')
+    assert.ok(prompt.includes(body), '正文必须逐字完整')
+    assert.ok(prompt.length >= body.length)
+    value(await call(ops, {
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: '继续完成当前任务',
+      confirmationToken: preview.draftRevision,
+    }))
+    const delivered = String(textOfMessage(ops.followups[0]))
+    assert.equal(delivered, prompt, '投递字节必须等于已确认预览')
+    assert.ok(delivered.includes(tail), '投递后尾部标记仍在')
+  })
+
   test('a model-default reasoning selection freezes the adapter default before the root is created', async () => {
     const ops = await boot()
     const preview = await plan(ops, '默认推理档')
@@ -505,6 +530,54 @@ describe('carrier.start through the real host plugin route', () => {
     })
     assert.equal(code(staleSurface), REDLINE_ERROR.draftsChanged)
     assert.equal(surfaceOps.creates.length, 0)
+  })
+
+  test('迁移锚点超过 2000 字符：点名上限与当前长度，且不建会话', async () => {
+    const ops = await boot()
+    const refused = await call(ops, {
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续',
+      anchor: 'x'.repeat(2001),
+    })
+    assert.equal((refused.error as { code: string }).code, 'redline/anchor-invalid')
+    const message = String((refused.error as { message?: string }).message ?? '')
+    assert.match(message, /迁移锚点/)
+    assert.match(message, /2001/)
+    assert.match(message, /2000/)
+    assert.equal(ops.creates.length, 0)
+  })
+
+  test('自动锚点超过 2000 字符：确认前就被拒绝，不报 generic bad-request', async () => {
+    const ops = await boot()
+    const preview = value(await call(ops, {
+      op: 'carrier.plan', sessionId: ops.sessionId, humanTask: '继续',
+    }))
+    const refused = await call(ops, {
+      op: 'carrier.start',
+      sessionId: ops.sessionId,
+      humanTask: '继续',
+      confirmationToken: preview.draftRevision,
+      anchor: 'x'.repeat(2001),
+    })
+    assert.equal((refused.error as { code: string }).code, 'redline/anchor-invalid')
+    const message = String((refused.error as { message?: string }).message ?? '')
+    assert.match(message, /迁移锚点/)
+    assert.match(message, /2001/)
+    assert.match(message, /2000/)
+    assert.equal(ops.creates.length, 0)
+  })
+
+  test('非法 anchorMode 报自己的原因，不再误报成 too long', async () => {
+    const ops = await boot()
+    const refused = await call(ops, {
+      op: 'carrier.plan',
+      sessionId: ops.sessionId,
+      humanTask: '继续',
+      anchorMode: 'bogus',
+    })
+    assert.equal((refused.error as { code: string }).code, 'redline/anchor-invalid')
+    assert.match(String((refused.error as { message?: string }).message ?? ''), /投递方式/)
   })
 
   test('the confirmation token binds the reviewed human task, including empty-task refusal', async () => {
@@ -641,7 +714,8 @@ describe('运行时规则模式（0.3.0）', () => {
       op: 'carrier.plan', sessionId: ops.sessionId, humanTask: '继续', anchorMode: 'runtime',
     })
     assert.equal(refused.ok, false)
-    assert.equal((refused.error as { code: string }).code, 'redline/bad-request')
+    assert.equal((refused.error as { code: string }).code, 'redline/anchor-invalid')
+    assert.match(String((refused.error as { message?: string }).message ?? ''), /运行时锚点不能为空/)
   })
 })
 
@@ -665,6 +739,39 @@ describe('锚定会话（0.4.0）', () => {
     assert.ok(String(preview.requestFingerprint).length > 0)
     assert.equal(ops.creates.length, 0)
     assert.equal(ops.followups.length, 0)
+  })
+
+  test('超长规则字段点名是哪一段与上限，不再统一报 incomplete', async () => {
+    const ops = await boot()
+    const refused = await call(ops, {
+      op: 'anchor.plan',
+      sessionId: ops.sessionId,
+      ...ANCHOR,
+      discipline: 'x'.repeat(4001),
+    })
+    assert.equal((refused.error as { code: string }).code, REDLINE_ERROR.anchorInvalid)
+    const message = String((refused.error as { message?: string }).message ?? '')
+    assert.match(message, /执行纪律/)
+    assert.match(message, /4001/)
+    assert.match(message, /4000/)
+    assert.equal(ops.creates.length, 0)
+  })
+
+  test('anchor.start 超长字段同样点名，不只 plan', async () => {
+    const ops = await boot()
+    const refused = await call(ops, {
+      op: 'anchor.start',
+      sessionId: ops.sessionId,
+      operationId: 'anchor-op-too-long',
+      ...ANCHOR,
+      discipline: 'x'.repeat(4001),
+    })
+    assert.equal((refused.error as { code: string }).code, REDLINE_ERROR.anchorInvalid)
+    const message = String((refused.error as { message?: string }).message ?? '')
+    assert.match(message, /执行纪律/)
+    assert.match(message, /4001/)
+    assert.match(message, /4000/)
+    assert.equal(ops.creates.length, 0)
   })
 
   test('start 建普通 root 会话：首条消息是任务，运行时快照是目标/验收/纪律，且没有回程', async () => {
@@ -722,7 +829,8 @@ describe('锚定会话（0.4.0）', () => {
     for (const key of ['goal', 'acceptance', 'discipline'] as const) {
       const refused = await call(ops, { op: 'anchor.plan', sessionId: ops.sessionId, ...ANCHOR, [key]: '   ' })
       assert.equal(refused.ok, false)
-      assert.equal((refused.error as { code: string }).code, 'redline/bad-request')
+      assert.equal((refused.error as { code: string }).code, 'redline/anchor-invalid')
+      assert.match(String((refused.error as { message?: string }).message ?? ''), /不能为空/)
     }
   })
 

@@ -1,5 +1,5 @@
 /**
- * Runtime skill: the execution-stage anti-drift protocol (M1–M8). The handoff
+ * Runtime skill: the execution-stage anti-drift protocol (M1–M9). The handoff
  * skill turns a conversation into a frozen card; this skill is what the
  * execution session and its children load while doing the work. It is
  * optional — a harness without the `skills` registry simply never mounts it.
@@ -10,7 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 export const EXECUTION_SKILL_NAME = 'context-redline-execution'
 
 export const EXECUTION_SKILL_DESCRIPTION =
-  'Apply the execution-stage anti-drift protocol (M1–M8) whenever a long-running task, milestone fan-out, or subagent delegation must keep its goal and evidence intact across turns; load the full rules before dispatching or reviewing work.'
+  'Apply the execution-stage anti-drift protocol (M1–M9) whenever a long-running task, milestone fan-out, or subagent delegation must keep its goal and evidence intact across turns; load the full rules before dispatching or reviewing work.'
 
 export const EXECUTION_SKILL_WHEN_TO_USE =
   'Use when a task runs long or spans multiple milestones, when the main session fans out subagents, or when the user asks how to keep execution from drifting away from the frozen goal.'
@@ -23,7 +23,7 @@ export const EXECUTION_SKILL_CONTENT = `# 执行期防偏移规程（context-red
 
 ## M1 大文件索引与闭合切片
 
-文件 >800 行，先运行 \`node scripts/symbol-index.mjs <file>\` 定位符号、顶层共享状态与嵌套 handler，再结合全仓调用点按闭合切片（定义 + 共享状态 + 直接调用点）精读；禁止无目的通读无关代码。
+文件 >800 行，先运行 \`node scripts/symbol-index.mjs <file>\` 定位符号、顶层共享状态与嵌套 handler，再结合全仓调用点按闭合切片（定义 + 共享状态 + 直接调用点）精读；禁止无目的通读无关代码。读到工具返回的 truncated 标记时，必须按行段补读完全部剩余内容再修改或下结论；未补读的内容不得作为证据。
 
 ## M2 有界写域（不限制只读搜索）
 
@@ -67,6 +67,10 @@ export const EXECUTION_SKILL_CONTENT = `# 执行期防偏移规程（context-red
 1. **实现视角**：看 diff、调用点、错误路径与非零退出；
 2. **合同盲审**视角：不先看实现，只按需求判定表逐格反问代码落点、正反例是否成立、是否存在第二套同类实现。
 两遍都过才叫过审；任一视角发现问题，打回重做，不在审查里代改。
+
+## M9 矩阵验收（行为变更类任务必做）
+
+先写**需求判定表**：一行一个需求，写清输入 / 状态与期望结果；**期望值不得从实现反推**。每个行为格**至少一正一反**：正例证明功能成立，反例证明**错误实现会变红**；**只写单条**「跑一下能过」的**例子测试不算验收**。**变异证据**：**故意改坏实现**或删掉校验，对应断言必须变红；**不变红的断言是装饰**，必须重写。**门控**：纯文档、一次性脚本、纯搬运可声明「**无需矩阵**」并给理由；**行为变更**、**缺陷修复**、接口或契约变更**必须**给矩阵。
 
 ## provider 与边界
 

@@ -29,6 +29,8 @@ export const REDLINE_ERROR = {
   emptyContent: 'redline/empty-content',
   /** 首条任务是人写的，空的不能开子会话（M5-04：不产生任何 AI 生成内容）。 */
   emptyTask: 'redline/empty-task',
+  /** 规则字段或迁移锚点为空/超长：是输入问题，不是插件缺陷（不许套 bad-request 的“请报缺陷”壳子）。 */
+  anchorInvalid: 'redline/anchor-invalid',
   /** 这台运行时没有可用的子会话服务：别装作能开，如实说"只能人工搬运"。 */
   noSubagents: 'redline/no-subagents',
   /** A child provider returned without the child identity required to prove creation. */
@@ -103,6 +105,7 @@ export const REDLINE_ERROR_MESSAGE: Readonly<Record<RedlineErrorCode, string>> =
   [REDLINE_ERROR.noChange]: 'the draft does not change the effective text',
   [REDLINE_ERROR.emptyContent]: 'the draft has no content at all',
   [REDLINE_ERROR.emptyTask]: 'the first task must be written by the human',
+  [REDLINE_ERROR.anchorInvalid]: 'the anchor fields are invalid',
   [REDLINE_ERROR.noSubagents]: 'this runtime exposes no subagents service',
   [REDLINE_ERROR.childStartUnconfirmed]: 'the child provider did not return a child identity',
   [REDLINE_ERROR.childStartFailed]: 'the child could not be created by either available provider',

@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import {
   ANCHOR_FIELD_LIMIT,
+  anchorProblemMessage,
+  anchorProblemOf,
   anchorRequestFingerprint,
   anchorTitle,
   composeAnchor,
+  composeAnchorOrProblem,
   type AnchorDraft,
 } from '../../src/shared/redline-anchor'
 
@@ -40,9 +43,42 @@ describe('锚定会话的三段式快照（0.4.0）', () => {
 
   test('任一字段为空或超长都拒绝，不生成半截快照', () => {
     for (const key of ['task', 'goal', 'acceptance', 'discipline'] as const) {
-      assert.throws(() => composeAnchor({ ...draft, [key]: '   ' }), /anchor field is empty/)
-      assert.throws(() => composeAnchor({ ...draft, [key]: 'x'.repeat(ANCHOR_FIELD_LIMIT + 1) }), /anchor field is too long/)
+      assert.throws(() => composeAnchor({ ...draft, [key]: '   ' }), new RegExp(`anchor field ${key} is empty`))
+      assert.throws(
+        () => composeAnchor({ ...draft, [key]: 'x'.repeat(ANCHOR_FIELD_LIMIT + 1) }),
+        new RegExp(`anchor field ${key} is too long \\(max ${ANCHOR_FIELD_LIMIT}\\)`),
+      )
     }
+  })
+
+  test('错误点名是哪一段、上限与当前长度，不再只报 incomplete', () => {
+    assert.equal(anchorProblemOf(draft), null)
+
+    const tooLong = { ...draft, discipline: 'x'.repeat(ANCHOR_FIELD_LIMIT + 7) }
+    const problem = anchorProblemOf(tooLong)
+    assert.deepEqual(problem, { kind: 'too-long', field: 'discipline', length: 4007, limit: ANCHOR_FIELD_LIMIT })
+    assert.match(anchorProblemMessage(problem!), /执行纪律/)
+    assert.match(anchorProblemMessage(problem!), /4007/)
+    assert.match(anchorProblemMessage(problem!), /4000/)
+
+    const empty = anchorProblemOf({ ...draft, goal: '  ' })
+    assert.deepEqual(empty, { kind: 'empty', field: 'goal', length: 0, limit: ANCHOR_FIELD_LIMIT })
+    assert.match(anchorProblemMessage(empty!), /目标/)
+  })
+
+  test('composeAnchorOrProblem 把合法与非法输入收敛成同一个结果形状', () => {
+    const ok = composeAnchorOrProblem(draft)
+    assert.equal(ok.ok, true)
+    assert.equal(ok.ok ? ok.value.text : '', composeAnchor(draft).text)
+
+    const tooLong = composeAnchorOrProblem({ ...draft, acceptance: 'x'.repeat(ANCHOR_FIELD_LIMIT + 3) })
+    assert.equal(tooLong.ok, false)
+    assert.match(tooLong.ok ? '' : tooLong.message, /验收标准/)
+    assert.match(tooLong.ok ? '' : tooLong.message, /4003/)
+
+    const empty = composeAnchorOrProblem({ ...draft, task: '   ' })
+    assert.equal(empty.ok, false)
+    assert.match(empty.ok ? '' : empty.message, /首条任务/)
   })
 
   test('任务也进入请求指纹：只改任务也会让旧确认失效', () => {

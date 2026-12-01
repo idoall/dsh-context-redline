@@ -161,20 +161,34 @@ describe('context handoff skill (v4.1)', () => {
     assert.match(content, /仅本地 `--no-ff` 合并/, 'the merge is local --no-ff only')
   })
 
-  test('the 执行纪律 template carries disk truth, behaviour cells, L0 drift self-check and index-first reading', () => {
+  test('the 执行纪律 template carries disk truth, the requirement-table matrix, L0 drift self-check and index-first reading', () => {
     const template = templateOf(content, '### 执行纪律')
-    for (const clause of ['以磁盘为准', '行为格', '矩阵', '对照 L0', '漂移自检', '先索引', '再切片']) {
+    for (const clause of ['以磁盘为准', '需求判定表', '行为格', '矩阵', '每格正反例', '变异证据', '对照 L0', '漂移自检', '先索引', '再切片']) {
       assert.ok(template.includes(clause), `the 执行纪律 template must carry ${clause}`)
     }
     // Both card shapes must agree: the migration anchor carries the same bars.
     const anchor = templateOf(content, '### 锚点（可选）')
-    for (const clause of ['以磁盘为准', '行为格', '对照 L0', '漂移自检', '先索引']) {
+    for (const clause of ['以磁盘为准', '需求判定表', '行为格', '每格正反例', '变异证据', '对照 L0', '漂移自检', '先索引']) {
       assert.ok(anchor.includes(clause), `the 情况 A anchor must carry ${clause}`)
+    }
+    // A noun alone is decoration: the matrix must ship its evidence contract
+    // (per-cell positive/negative cases + mutation evidence) in BOTH shapes.
+    // Regressing to the old bare `按行为格矩阵验收；` phrase must go red here.
+    const contract = /按需求判定表的行为格矩阵验收（每格正反例\+变异证据）/
+    for (const [shape, body] of [['执行纪律', template], ['情况 A 锚点', anchor]] as const) {
+      assert.match(body, contract, `${shape} must state what makes the matrix more than an example test`)
+      // The prose outside the fenced block is never copied: the load
+      // instruction must travel WITH the field, or the execution session never
+      // learns that M1–M9 exists at all.
+      assert.ok(
+        body.includes('按需加载 context-redline-execution'),
+        `${shape} must carry the on-demand load instruction for the execution skill`,
+      )
     }
   })
 
-  test('the card points execution sessions at the full M1–M8 protocol instead of restating it', () => {
-    for (const marker of ['context-redline-execution', '按需加载', '执行会话', '子会话', 'M1–M8']) {
+  test('the card points execution sessions at the full M1–M9 protocol instead of restating it', () => {
+    for (const marker of ['context-redline-execution', '按需加载', '执行会话', '子会话', 'M1–M9', '矩阵验收']) {
       assert.ok(content.includes(marker), `missing execution-skill pointer ${marker}`)
     }
     assert.match(
@@ -182,6 +196,19 @@ describe('context handoff skill (v4.1)', () => {
       /按需加载 `context-redline-execution` 技能/,
       'the pointer names the execution skill exactly and says when to load it',
     )
+    // The old pointer listed the matrix before the double review (M9 before
+    // M8). The list is gone, but the misordered spelling must not come back.
+    assert.ok(
+      !/大文件治理、矩阵验收、双视角审查/.test(content),
+      'the pointer must not list M9 before M8 again',
+    )
+  })
+
+  test('the card has an output-overflow fallback that never drops content', () => {
+    assert.ok(content.includes('一次输出放不下时'), 'the fallback is named')
+    assert.match(content, /先完整输出四字段代码块[\s\S]{0,20}待续/)
+    assert.match(content, /等用户回复继续后再补/)
+    assert.match(content, /禁止省略或只给链接/)
   })
 
   test('the supervised-run package keeps its table, probes, bounded claims and preflight', () => {
