@@ -233,7 +233,6 @@
 .redline-anchor-progress { margin-top: 10px; padding: 8px 10px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 8px; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); }
 
 /* Supervisor probe block inside the anchor dialog. */
-.redline-anchor-guard-plan { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
 
 /* ── U18 · 护栏档位 / 发车前 Preflight / 快捷探针 ────────────────────────────
    颜色一律取宿主别名令牌（深浅色自适应），不写死任何十六进制：写死的那一版在

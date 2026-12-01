@@ -32,6 +32,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import { callJudge } from './judge-runtime'
 import type { ConfigureJudgeCall, JudgePrepared, JudgeRoute, JudgeRouteResult, PrepareJudgeCall } from './judge-runtime'
+import { findJsonObject } from '../../shared/redline-json'
 
 /** Summary events the window retains (the contract's bounded memory). */
 export const SIDE_EVAL_MAX_EVENTS = 30
@@ -934,17 +935,6 @@ const SIDE_EVAL_CONFIDENCES: readonly SideEvalConfidence[] = ['high', 'medium', 
 
 const SIDE_EVAL_ALIGNMENTS: readonly SideEvalAlignment[] = ['aligned', 'partial', 'drifted']
 
-const SIDE_EVAL_CODE_FENCE = /^```(?:json)?\s*/i
-
-/** The JSON object inside a reply that may be fenced or chatty, or `null`. */
-function sideEvalJsonBody(raw: string): string | null {
-  const trimmed = raw.trim().replace(SIDE_EVAL_CODE_FENCE, '').replace(/\s*```$/, '')
-  const start = trimmed.indexOf('{')
-  const end = trimmed.lastIndexOf('}')
-  const body = start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed
-  return body.startsWith('{') && body.endsWith('}') ? body : null
-}
-
 /** Keep at most `max` bytes of UTF-8 without cutting a code point in half. */
 export function clipUtf8(text: string, max: number): string {
   if (new TextEncoder().encode(text).length <= max) return text
@@ -968,16 +958,15 @@ function head(text: string, max: number): string {
  * wrong enums or invalid JSON all take the fail-open path, never a throw.
  */
 export function parseSideEvalVerdict(raw: string): SideEvalVerdict | null {
-  const body = sideEvalJsonBody(raw)
-  if (body === null) return null
-  let value: unknown
-  try {
-    value = JSON.parse(body)
-  } catch {
-    return null
-  }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
-  const row = value as Record<string, unknown>
+  const row = findJsonObject(
+    raw,
+    obj => isOneOf(obj.status, SIDE_EVAL_STATUSES)
+      && isOneOf(obj.confidence, SIDE_EVAL_CONFIDENCES)
+      && isOneOf(obj.alignment, SIDE_EVAL_ALIGNMENTS)
+      && typeof obj.finding === 'string'
+      && typeof obj.nudge === 'string',
+  )
+  if (row === null) return null
   if (!isOneOf(row.status, SIDE_EVAL_STATUSES)) return null
   if (!isOneOf(row.confidence, SIDE_EVAL_CONFIDENCES)) return null
   if (!isOneOf(row.alignment, SIDE_EVAL_ALIGNMENTS)) return null

@@ -26,6 +26,7 @@ import { notesExcerptOf } from './evidence'
 import { scopeDiffStat, untrackedPaths } from './git'
 import { callJudgeRoute, downgradedRouteLabel, judgeTimeoutFailure, type JudgeDowngrade, type PrepareJudgeCall } from './judge-runtime'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { findJsonObject } from '../../shared/redline-json'
 import type { GuardStore } from './store'
 
 /**
@@ -190,28 +191,24 @@ export async function materialOf(
 }
 
 function parseVerdict(raw: string, keys: readonly string[]): MilestoneVerdict | null {
-  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-  const start = trimmed.indexOf('{')
-  const end = trimmed.lastIndexOf('}')
-  const body = start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed
-  try {
-    const value = JSON.parse(body) as Record<string, unknown>
-    const verdict = value.verdict
-    if (verdict !== 'pass' && verdict !== 'fail' && verdict !== 'insufficient') return null
-    const reasons: string[] = []
-    for (const key of keys) {
-      const field = value[key]
-      if (typeof field === 'string') {
-        if (field.trim() !== '') reasons.push(field.trim().slice(0, 300))
-        continue
-      }
-      if (!Array.isArray(field)) continue
-      for (const item of field) if (typeof item === 'string' && item.trim() !== '') reasons.push(item.trim().slice(0, 300))
+  const value = findJsonObject(
+    raw,
+    obj => obj.verdict === 'pass' || obj.verdict === 'fail' || obj.verdict === 'insufficient',
+  )
+  if (value === null) return null
+  const verdict = value.verdict
+  if (verdict !== 'pass' && verdict !== 'fail' && verdict !== 'insufficient') return null
+  const reasons: string[] = []
+  for (const key of keys) {
+    const field = value[key]
+    if (typeof field === 'string') {
+      if (field.trim() !== '') reasons.push(field.trim().slice(0, 300))
+      continue
     }
-    return { verdict, reasons }
-  } catch {
-    return null
+    if (!Array.isArray(field)) continue
+    for (const item of field) if (typeof item === 'string' && item.trim() !== '') reasons.push(item.trim().slice(0, 300))
   }
+  return { verdict, reasons }
 }
 
 /** One request message for one prompt segment (never a flattened string). */

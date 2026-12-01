@@ -137,16 +137,16 @@ afterEach(() => {
 })
 
 describe('symbol-index: anchored line evidence (1-based, closed interval)', () => {
-  test('src/host/redline-channel.ts reports RedlineOpContext at 160-165 as an exported interface', () => {
+  test('src/host/redline-channel.ts reports RedlineOpContext at 161-166 as an exported interface', () => {
     const report = reportOf([REDLINE_CHANNEL])
     assert.equal(report.file, REDLINE_CHANNEL)
     assert.equal(report.absolutePath, join(REPO_ROOT, REDLINE_CHANNEL))
-    assert.equal(report.lineCount, 4680)
+    assert.equal(report.lineCount, 4667)
 
     const row = symbolNamed(report, 'RedlineOpContext')
     assert.equal(row.kind, 'export-interface')
-    assert.equal(row.startLine, 160)
-    assert.equal(row.endLine, 165)
+    assert.equal(row.startLine, 161)
+    assert.equal(row.endLine, 166)
     assert.equal(row.depth, 0)
     assert.equal(row.exported, true)
     assert.equal(row.nested, false)
@@ -154,12 +154,12 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(row.sharedState, false)
   })
 
-  test('src/host/redline-channel.ts reports watchRedlineChannel at 4650-4680 as an exported function', () => {
+  test('src/host/redline-channel.ts reports watchRedlineChannel at 4637-4667 as an exported function', () => {
     const report = reportOf([REDLINE_CHANNEL])
     const row = symbolNamed(report, 'watchRedlineChannel')
     assert.equal(row.kind, 'export-function')
-    assert.equal(row.startLine, 4650)
-    assert.equal(row.endLine, 4680)
+    assert.equal(row.startLine, 4637)
+    assert.equal(row.endLine, 4667)
     assert.equal(row.depth, 0)
     assert.equal(row.exported, true)
     assert.equal(row.nested, false)
@@ -167,12 +167,12 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(row.sharedState, false)
   })
 
-  test('src/host/redline-channel.ts reports PREFLIGHT_SLOW_ROUTE_MS at 3170-3170 as exported shared const', () => {
+  test('src/host/redline-channel.ts reports PREFLIGHT_SLOW_ROUTE_MS at 3171-3171 as exported shared const', () => {
     const report = reportOf([REDLINE_CHANNEL])
     const row = symbolNamed(report, 'PREFLIGHT_SLOW_ROUTE_MS')
     assert.equal(row.kind, 'export-const')
-    assert.equal(row.startLine, 3170)
-    assert.equal(row.endLine, 3170)
+    assert.equal(row.startLine, 3171)
+    assert.equal(row.endLine, 3171)
     assert.equal(row.depth, 0)
     assert.equal(row.exported, true)
     assert.equal(row.sharedState, true)
@@ -262,9 +262,9 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
 
   test('every anchored endLine lands on a closing token in the source (independent evidence)', () => {
     const anchors: Array<{ file: string; name: string; startLine: number; endLine: number }> = [
-      { file: REDLINE_CHANNEL, name: 'RedlineOpContext', startLine: 160, endLine: 165 },
-      { file: REDLINE_CHANNEL, name: 'PREFLIGHT_SLOW_ROUTE_MS', startLine: 3170, endLine: 3170 },
-      { file: REDLINE_CHANNEL, name: 'watchRedlineChannel', startLine: 4650, endLine: 4680 },
+      { file: REDLINE_CHANNEL, name: 'RedlineOpContext', startLine: 161, endLine: 166 },
+      { file: REDLINE_CHANNEL, name: 'PREFLIGHT_SLOW_ROUTE_MS', startLine: 3171, endLine: 3171 },
+      { file: REDLINE_CHANNEL, name: 'watchRedlineChannel', startLine: 4637, endLine: 4667 },
       { file: CONTEXT_VIEW, name: 'viewScroll', startLine: 54, endLine: 54 },
       { file: CONTEXT_VIEW, name: 'SUPERVISOR_BLOCK_CATEGORY_SET', startLine: 109, endLine: 116 },
       { file: CONTEXT_VIEW, name: 'WorktreeMergeArea', startLine: 284, endLine: 694 },

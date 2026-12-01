@@ -23,6 +23,7 @@
 - 评估调用统一到 `judge-runtime.ts`：`idleTimeoutMs` 30s + `totalTimeoutMs` 120s（旁路 20s / 45s），按失败码统一重试、降 effort 与切回退；`milestone` / `visual` 不再各自维护一套超时逻辑。
 - 督导存储默认从用户仓库迁到插件数据目录；`docs/guard/<runId>/` 只作为历史布局继续可读、可恢复、可回退。
 - 宿主续轮消息保持逐字节不变，`<supervisor_round_override>` 只追加在决策消息末尾，兼容 `goal-round-driver` 的 `validReservation` 校验。
+- **确认卡体检面板可读性（本批）**：预检挡下创建时把 `.redline-confirm-body` 滚回顶部——此前红灯在下方、界面毫无变化，连点两次都不知道为什么没发车；任务表与探针命令各加独立分区标题，与「目标 / 验收标准 / 执行纪律」同级，长表单不再只有滚动位置不同。
 - **产品路径收敛到 L2（本批）**：界面与 `context-redline-handoff` 交接卡默认只出 L2 全套——人给目标 → 出卡 → 发车 → 合并确认；L1 规则护航不再作为产品路径，仅作为历史兼容层保留（旧规则卡、旧会话、旧卡片照旧可读 / 可恢复，不再推荐）；L0 一次性 / 短任务 / 纯迁移保留；L2 完工合并仍然必须人工确认（`canMerge === true`），不会自动合回。
 
 ### 修复 / Fixed
@@ -34,6 +35,10 @@
 - **DEV-24** 普通带规则会话重启后丢失规则：L1 规则卡落盘并在 `agent/created` 冷启恢复。
 - **DEV-25** 仓库膨胀与阻塞补丁：新 run 默认零仓库文件，阻塞不再抓 `blocked-*.patch`。
 - **DEV-26** `<goal_round>` 与 `checkTool` 指令打架：BLOCKED 直接拒绝该步，续轮消息只追加覆盖提示。
+- **DEV-39 判官在工作树运行下读错根目录**：`loop.ts` 调 `evaluateTask` 漏传 `workspaceRoot` / `evidenceRoot`，判官回落到 `agent.session.header.cwd`——工作树运行时它永远指向源检出，于是判官读的是**未编辑的旧文件**并对已落盘的任务连判 `fail`。现在由 `loop.ts` 显式传入运行根，`evaluator.ts` 再以 `state.worktree.path` 兜底，双重防呆。
+- **DEV-40 桥接型模型的裁决 JSON 被误判为不可解析**：`{…}` 前后夹人话或重复 JSON 时，旧实现取「首个 `{` 到末个 `}`」必然失败（实测 `deepseek-v4.1-flash` 5/6 次 `UNPARSEABLE`）。新增 `src/shared/redline-json.ts` 的 `firstJsonObject` / `findJsonObject`（括号配对扫描，可按 schema 谓词跳过无关对象），预检与 5 类判官（任务评估、进度评估、里程碑、旁路、视觉）统一改用该单一实现。
+- **DEV-41 只读工具循环之后的裁决调用错位且重复烧额度**：带工具的判官在转交无工具 `callJudge` 时可能以 `assistant`/`tool` 结尾，且第 0 步已失败后仍给主路由完整 2 次重试。现在统一补一条 `user` 收尾指令，并用 `firstRouteMaxAttempts` 让主路由严格只补 1 次，更快切到回退。
+- **DEV-42 并行批次下子会话护栏只认第一个活跃任务**：`checkTool` 与 `renderSubagentBoundary` 只取 `runningTasks(...).at(0)`，兄弟子会话被锁在同批任务的 scope 里。改为覆盖全部活跃任务的 scope 并集，台账与破坏性 git 禁令零削弱。
 - **DEV-31–DEV-38**（v4.1 交付后独立审查补记，详见 [docs/18 第 2.11 节](<docs/18-problem-register.md>)）：DSH 工作树链路的 8 类真实缺陷——首条消息标记写错仓库、复用检出不复位会话目录、合并按分支名而非锁定 SHA 合并、`git status` 失败被当成干净、历史 plugin 检出归属探测缺失与 preflight 自阻、L1 卡片徽标/状态/宿主目标错乱、跨仓软链逃逸（叶子与父目录）及 preflight 与 `anchor.start` 的真相分裂、合并弹窗在途请求跨会话污染。全部按 TDD 修复并有自动门禁。
 
 ### 移除 / Removed
@@ -73,7 +78,7 @@
 
 ### v4.2 补记 · 本地 dev（2026-12-01，矩阵验收与大文档传输）
 
-> 以下改动仅提交至本机 `dev` 分支，**未推送、未打 tag、未发布、未重启生产 `dsh web`**。它不重写上面已提交的 v4.2 记录，只记本轮增量；`src/host/redline-channel.ts` 本轮确有修改（4660 → 4680 行），拆分排期不变。
+> 以下改动仅提交至本机 `dev` 分支，**未推送、未打 tag、未发布、未重启生产 `dsh web`**。它不重写上面已提交的 v4.2 记录，只记本轮增量；`src/host/redline-channel.ts` 本轮确有修改（4660 → 4667 行），拆分排期不变。
 
 - **矩阵验收成为独立 M9**：执行期技能新增 `M9 矩阵验收`——需求判定表、每格正反例、变异证据与「纯文档/一次性可声明无需矩阵」的门控写成硬条款；只写单条「跑一下能过」的例子测试不算验收。
 - **加载路径闭合**：「按需加载 context-redline-execution」写进两种交接形状的纪律模板本身（此前只在代码块外提示，用户复制四段字段时不会带走）；正文做等量精简，7594 → 7585 字符。

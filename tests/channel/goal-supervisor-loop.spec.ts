@@ -2963,3 +2963,74 @@ describe('goal-supervisor evaluator outage copy', () => {
     assert.match(hint.next, /换一个评估模型/)
   })
 })
+
+describe('goal-supervisor loop passes deps.cwd as evaluator workspaceRoot', () => {
+  test('auditTurn lets the evaluator read files from deps.cwd even when agent.session.header.cwd points at another checkout', async () => {
+    const sourceRepo = await repo()
+    const worktreeRepo = await repo()
+    await writeFile(join(sourceRepo, 'a.ts'), 'export const STATE = "OLD_SOURCE_REPO"\n')
+    const runId = await prepared(worktreeRepo, 'a.ts')
+    await writeFile(join(worktreeRepo, 'a.ts'), 'export const STATE = "NEW_WORKTREE_REPO"\n')
+    const store = new GuardStore(join(worktreeRepo, 'docs/guard', runId))
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+    const goalHash = initial.goalHash
+
+    let seenToolText = ''
+    const passReply = JSON.stringify({
+      goal_hash: goalHash, goal_alignment: 'aligned', verdict: 'pass',
+      criteria: [{ id: 'c1', status: 'met', why: 'ok' }],
+      violations: [], missing: [], correction: '', next_action: 'continue',
+    })
+    let callIndex = 0
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => ({
+            config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
+            stream: (options: { readonly messages?: readonly { readonly role?: string; readonly content?: readonly { readonly text?: string }[] }[] }) => {
+              const step = callIndex++
+              if (step === 1) {
+                seenToolText = (options.messages ?? [])
+                  .filter(m => m.role === 'tool')
+                  .map(m => (m.content ?? []).map(b => b.text ?? '').join(''))
+                  .join('\n')
+              }
+              const chunks = step === 0
+                ? [
+                  { type: 'block-start', index: 1, blockType: 'tool-call' },
+                  { type: 'tool-call-delta', index: 1, id: 'c1', name: 'read_file_range', argumentsDelta: '{"path":"a.ts","startLine":1,"endLine":5}' },
+                  { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'c1', name: 'read_file_range', arguments: '{"path":"a.ts","startLine":1,"endLine":5}' } },
+                  { type: 'finish', reason: { kind: 'tool-calls' } },
+                ]
+                : [
+                  { type: 'text-delta', index: 0, text: passReply },
+                  { type: 'block-end', index: 0, block: { type: 'text', text: passReply } },
+                  { type: 'finish', reason: { kind: 'stop' } },
+                ]
+              return (async function* () { for (const chunk of chunks) yield chunk })()
+            },
+          }),
+        }
+      },
+    }
+    const agent = {
+      id: 'sess-worktree',
+      model: { current: () => ({ provider: 'p', model: 'm' }) },
+      // Deliberately points at the SOURCE repo, just like a DSH worktree session header.
+      session: { header: { cwd: sourceRepo } },
+    }
+    const after = await auditTurn({
+      ctx: ctx as never,
+      agent: agent as never,
+      cwd: worktreeRepo,
+      runId,
+      store,
+    })
+    assert.ok(after !== null)
+    assert.match(seenToolText, /NEW_WORKTREE_REPO/, 'loop.ts 必须把 deps.cwd 传给 evaluateTask 作为 workspaceRoot')
+    assert.doesNotMatch(seenToolText, /OLD_SOURCE_REPO/, '判官绝不能读到源仓库的旧文件')
+    assert.equal(after.tasks[0]?.status, 'DONE')
+  })
+})

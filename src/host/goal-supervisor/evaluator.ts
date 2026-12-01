@@ -31,6 +31,7 @@ import { pathInScope } from './git'
 import { insideWorkspace } from './probes'
 import { legacyRunRoot, pluginDataRunRoot, workspaceIgnoredRunRoot } from './run-location'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
+import { findJsonObject } from '../../shared/redline-json'
 import type { VisualWitness } from './visual'
 
 export interface EvalProbeEvidence {
@@ -607,56 +608,53 @@ interface ParsedEval {
 }
 
 function parse(raw: string): ParsedEval | null {
-  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-  const start = trimmed.indexOf('{')
-  const end = trimmed.lastIndexOf('}')
-  const body = start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed
-  try {
-    const value = JSON.parse(body) as Record<string, unknown>
-    const verdict = value.verdict
-    if (verdict !== 'pass' && verdict !== 'fail' && verdict !== 'insufficient') return null
-    // Contract §4.10.1: `goal_hash` is mandatory. A reply that cannot prove
-    // WHICH goal it judged is unparseable — never a `pass`, and not a hash
-    // MISMATCH either (there is no second value to compare against).
-    const goalHash = value.goal_hash
-    if (typeof goalHash !== 'string' || goalHash === '') return null
-    const alignment = value.goal_alignment
-    const goalAlignment = alignment === 'aligned' || alignment === 'partial' || alignment === 'drifted'
-      ? alignment
-      : undefined
-    const criteria = Array.isArray(value.criteria)
-      ? value.criteria.flatMap((item): SupervisorEval['criteria'][number][] => {
-        if (item === null || typeof item !== 'object') return []
-        const row = item as Record<string, unknown>
-        if (typeof row.id !== 'string' || (row.status !== 'met' && row.status !== 'unmet' && row.status !== 'unknown')) return []
-        return [{ id: row.id, status: row.status, why: typeof row.why === 'string' ? row.why : '' }]
-      })
-      : []
-    const violations = Array.isArray(value.violations)
-      ? value.violations.flatMap((item): SupervisorEval['violations'][number][] => {
-        if (item === null || typeof item !== 'object') return []
-        const row = item as Record<string, unknown>
-        return typeof row.why === 'string' ? [{ type: typeof row.type === 'string' ? row.type : 'unknown', why: row.why }] : []
-      })
-      : []
-    return {
-      evaluation: {
-        verdict,
-        ...(goalAlignment === undefined ? {} : { goalAlignment }),
-        criteria,
-        violations,
-        missing: Array.isArray(value.missing) ? value.missing.filter((item): item is string => typeof item === 'string') : [],
-        correction: typeof value.correction === 'string' ? value.correction.slice(0, 300) : '',
-        nextAction: typeof value.next_action === 'string' ? value.next_action.slice(0, 200) : '',
-        model: '',
-        latencyMs: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-      },
-      goalHash,
-    }
-  } catch {
-    return null
+  const value = findJsonObject(
+    raw,
+    obj => (obj.verdict === 'pass' || obj.verdict === 'fail' || obj.verdict === 'insufficient')
+      && typeof obj.goal_hash === 'string' && obj.goal_hash !== '',
+  )
+  if (value === null) return null
+  const verdict = value.verdict
+  if (verdict !== 'pass' && verdict !== 'fail' && verdict !== 'insufficient') return null
+  // Contract §4.10.1: `goal_hash` is mandatory. A reply that cannot prove
+  // WHICH goal it judged is unparseable — never a `pass`, and not a hash
+  // MISMATCH either (there is no second value to compare against).
+  const goalHash = value.goal_hash
+  if (typeof goalHash !== 'string' || goalHash === '') return null
+  const alignment = value.goal_alignment
+  const goalAlignment = alignment === 'aligned' || alignment === 'partial' || alignment === 'drifted'
+    ? alignment
+    : undefined
+  const criteria = Array.isArray(value.criteria)
+    ? value.criteria.flatMap((item): SupervisorEval['criteria'][number][] => {
+      if (item === null || typeof item !== 'object') return []
+      const row = item as Record<string, unknown>
+      if (typeof row.id !== 'string' || (row.status !== 'met' && row.status !== 'unmet' && row.status !== 'unknown')) return []
+      return [{ id: row.id, status: row.status, why: typeof row.why === 'string' ? row.why : '' }]
+    })
+    : []
+  const violations = Array.isArray(value.violations)
+    ? value.violations.flatMap((item): SupervisorEval['violations'][number][] => {
+      if (item === null || typeof item !== 'object') return []
+      const row = item as Record<string, unknown>
+      return typeof row.why === 'string' ? [{ type: typeof row.type === 'string' ? row.type : 'unknown', why: row.why }] : []
+    })
+    : []
+  return {
+    evaluation: {
+      verdict,
+      ...(goalAlignment === undefined ? {} : { goalAlignment }),
+      criteria,
+      violations,
+      missing: Array.isArray(value.missing) ? value.missing.filter((item): item is string => typeof item === 'string') : [],
+      correction: typeof value.correction === 'string' ? value.correction.slice(0, 300) : '',
+      nextAction: typeof value.next_action === 'string' ? value.next_action.slice(0, 200) : '',
+      model: '',
+      latencyMs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+    },
+    goalHash,
   }
 }
 
@@ -820,11 +818,21 @@ async function locateEvidenceRoot(
 async function readToolsOf(
   ctx: EvalContext,
   agent: EvalAgent,
-  state: Pick<GuardState, 'runId'>,
+  state: Pick<GuardState, 'runId' | 'worktree'>,
   task: Pick<GuardTask, 'id' | 'scope'>,
   options: EvalOptions,
 ): Promise<ReadTools | undefined> {
-  const declared = options.workspaceRoot ?? agent.session?.header?.cwd
+  // In a DSH worktree session, `agent.session.header.cwd` deliberately stays on
+  // the source repository for sidebar grouping while edits land in
+  // `state.worktree.path`. Prefer the explicit `workspaceRoot`, then the run's
+  // live worktree checkout, and only fall back to the session header when the
+  // run is in-place.
+  const worktreePath = state.worktree.enabled
+    && typeof state.worktree.path === 'string'
+    && state.worktree.path.trim() !== ''
+    ? state.worktree.path
+    : undefined
+  const declared = options.workspaceRoot ?? worktreePath ?? agent.session?.header?.cwd
   if (typeof declared !== 'string' || declared.trim() === '') return undefined
   const root = resolve(declared.trim())
   const evidenceRoot = options.evidenceRoot === undefined
@@ -1387,6 +1395,8 @@ interface ToolLoopAnswer {
 interface ToolLoopContinue {
   readonly kind: 'continue'
   readonly messages: readonly RequestMessage[]
+  /** True when the tool loop already spent one failed call on `routes[0]`. */
+  readonly primaryAttemptSpent?: boolean
 }
 
 type ToolLoopResult = ToolLoopAnswer | ToolLoopContinue
@@ -1400,6 +1410,17 @@ type ToolLoopResult = ToolLoopAnswer | ToolLoopContinue
  * asking is stopped at the cap and judged without declarations, so the run can
  * never hang on evidence collection.
  */
+/** Ensure the handoff into the final tool-less `callJudge` always ends on a `user` turn. */
+function handoffMessages(messages: readonly RequestMessage[], prompt: string): readonly RequestMessage[] {
+  return [...messages, createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } })]
+}
+
+const TOOL_LOOP_JSON_REMINDER
+  = '只读查证已结束。不要再调用工具，也不要输出思考或解释，只输出最终 JSON 裁决对象：{goal_hash, goal_alignment, verdict, criteria, violations, missing, correction, next_action}。'
+
+const TOOL_LOOP_UNPARSEABLE_REMINDER
+  = '你的上一条回复未能解析出符合要求的 JSON 裁决。不要输出任何思考或解释，只输出一个合法 JSON 对象：{goal_hash, goal_alignment, verdict, criteria, violations, missing, correction, next_action}。'
+
 async function runReadOnlyToolLoop(input: {
   readonly prepareCall: PrepareJudgeCall
   readonly route: JudgeRoute
@@ -1414,7 +1435,12 @@ async function runReadOnlyToolLoop(input: {
   let messages: RequestMessage[] = [...input.messages]
   for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
     const remaining = input.deadline - Date.now()
-    if (remaining <= 0) return { kind: 'continue', messages }
+    if (remaining <= 0) {
+      return {
+        kind: 'continue',
+        messages: messages.at(-1)?.role === 'user' ? messages : handoffMessages(messages, TOOL_LOOP_JSON_REMINDER),
+      }
+    }
     const outcome = await streamJudgeStep({
       prepareCall: input.prepareCall,
       route: input.route,
@@ -1424,10 +1450,22 @@ async function runReadOnlyToolLoop(input: {
       idleTimeoutMs: Math.min(input.idleTimeoutMs, remaining),
       totalTimeoutMs: remaining,
     })
-    if (!outcome.ok) return { kind: 'continue', messages }
+    if (!outcome.ok) {
+      return {
+        kind: 'continue',
+        messages: messages.at(-1)?.role === 'user' ? messages : handoffMessages(messages, TOOL_LOOP_JSON_REMINDER),
+        primaryAttemptSpent: step === 0,
+      }
+    }
     if (outcome.calls.length === 0) {
       const parsed = parse(outcome.text)
-      if (parsed === null) return { kind: 'continue', messages: [...messages, assistantStep(input.route, outcome.text, [])] }
+      if (parsed === null) {
+        return {
+          kind: 'continue',
+          messages: handoffMessages([...messages, assistantStep(input.route, outcome.text, [])], TOOL_LOOP_UNPARSEABLE_REMINDER),
+          primaryAttemptSpent: true,
+        }
+      }
       return { kind: 'answered', parsed, model, usage: outcome.usage }
     }
     messages = [...messages, assistantStep(input.route, outcome.text, outcome.calls)]
@@ -1435,7 +1473,7 @@ async function runReadOnlyToolLoop(input: {
       messages.push(toolResultStep(call, await runReadOnlyTool(input.tools, call.name, call.arguments)))
     }
   }
-  return { kind: 'continue', messages }
+  return { kind: 'continue', messages: handoffMessages(messages, TOOL_LOOP_JSON_REMINDER) }
 }
 
 /**
@@ -1716,6 +1754,7 @@ export async function evaluateTask(
   // the documented degradation to a zero-step direct verdict.
   const readTools = await readToolsOf(ctx, agent, state, task, options)
   let toolBudget: number | undefined
+  let firstRouteMaxAttempts: number | undefined
   if (readTools !== undefined) {
     const loop = await runReadOnlyToolLoop({
       prepareCall,
@@ -1735,6 +1774,7 @@ export async function evaluateTask(
       })
     }
     messages = [...loop.messages]
+    if (loop.primaryAttemptSpent === true) firstRouteMaxAttempts = 1
     toolBudget = startedAt + budget.totalTimeoutMs - Date.now()
     if (toolBudget <= 0) {
       // The tools consumed the whole ceiling: never spend a second full budget
@@ -1752,6 +1792,7 @@ export async function evaluateTask(
     messages,
     decode: parse,
     unparseableMessage: UNPARSEABLE,
+    ...(firstRouteMaxAttempts === undefined ? {} : { firstRouteMaxAttempts }),
     ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
     ...(toolBudget === undefined
       ? (options.totalTimeoutMs === undefined ? {} : { totalTimeoutMs: options.totalTimeoutMs })
@@ -1849,15 +1890,11 @@ interface ParsedProgress {
 }
 
 function parseProgress(text: string): ParsedProgress | null {
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start < 0 || end <= start) return null
-  let parsed: Record<string, unknown>
-  try {
-    parsed = JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>
-  } catch {
-    return null
-  }
+  const parsed = findJsonObject(
+    text,
+    obj => obj.verdict === 'advancing' || obj.verdict === 'spinning' || obj.verdict === 'scope_blocked' || obj.verdict === 'unverifiable',
+  )
+  if (parsed === null) return null
   const verdict = parsed.verdict
   if (verdict !== 'advancing' && verdict !== 'spinning' && verdict !== 'scope_blocked' && verdict !== 'unverifiable') return null
   return {

@@ -1683,6 +1683,23 @@ describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () =
     }
   })
 
+  test('L2 的任务表与探针各有独立分块标题', async () => {
+    const m = await open()
+    try {
+      const modal = await openModal(m)
+      const tasks = query<HTMLElement>(modal, '[data-redline-anchor-tasks-section]')
+      const probes = query<HTMLElement>(modal, '[data-redline-anchor-probes-section]')
+      assert.ok(tasks, '任务表必须是独立分块')
+      assert.ok(probes, '探针必须是独立分块')
+      assert.equal(text(query(tasks, '[data-redline-anchor-tasks-label]')), DICT_EN['anchor.supervisorTasksLabel'])
+      assert.equal(text(query(probes, '[data-redline-anchor-probes-label]')), DICT_EN['anchor.supervisorProbes'])
+      assert.ok(query(tasks, '.redline-confirm-task-label'), '任务表标题与目标/验收用同一个标题类')
+      assert.ok(query(probes, '.redline-confirm-task-label'), '探针标题与目标/验收用同一个标题类')
+    } finally {
+      await m.unmount()
+    }
+  })
+
   test('校验默认生效：空任务表就红字点名且发不出去，填好后带 supervised 发车', async () => {
     const preflights: { guardTier?: string }[] = []
     const starts: unknown[][] = []
@@ -1732,6 +1749,47 @@ describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () =
       const input = starts[0]?.[1] as { task?: string, guardRunId?: string }
       assert.equal(input.task, '任务 A')
       assert.equal(input.guardRunId, 'run-l2-only', 'L2 台账 runId 随发车交给宿主')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('发车前体检拦截时，弹窗滚回顶部让红灯可见（不能像点了没反应）', async () => {
+    const starts: unknown[][] = []
+    const m = await open({
+      preflight: () => Promise.resolve({
+        ok: true as const,
+        value: {
+          ok: true as const,
+          elapsedMs: 1,
+          checks: [{ id: 'judge.evaluator', level: 'red' as const, title: 't', detail: 'd' }],
+        },
+      }),
+      prepareGuard: () => Promise.resolve({ ok: true as const, value: { runId: 'run-blocked', root: '/tmp/run-blocked', files: ['tasks.json'] } }),
+      startAnchor: (...args) => {
+        starts.push(args)
+        return Promise.resolve({
+          ok: true as const,
+          value: { sessionId: 'session-blocked', title: '目标', mode: 'created' as const, delivery: 'sent' as const, messageId: 'm1' },
+        })
+      },
+    })
+    try {
+      const modal = await openModal(m)
+      await setArea(modal, '[data-redline-anchor-task]', '任务 A')
+      await setArea(modal, '[data-redline-anchor-acceptance]', '验收 A')
+      await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
+
+      const body = query<HTMLElement>(modal, '.redline-confirm-body')
+      body.scrollTop = 480
+      const confirm = query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]')
+      assert.equal(confirm.disabled, false, '字段齐全时按钮可点')
+      await act(async () => { confirm.click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+      assert.equal(starts.length, 0, '红灯拦截：不发车')
+      assert.equal(body.scrollTop, 0, '拦截后必须把顶部的红灯滚回视野')
     } finally {
       await m.unmount()
     }

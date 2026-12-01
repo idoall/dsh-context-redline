@@ -5,6 +5,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { resolveEvaluatorRoutes, routeLabel } from './evaluator'
 import { failureAction, failureLabel } from './failure-policy'
 import { callJudgeRoute } from './judge-runtime'
+import { findJsonObject } from '../../shared/redline-json'
 import type { GuardState, GuardTask, ModelRoute } from './schema'
 
 /** One visual observation. It is evidence, never a verdict. */
@@ -184,21 +185,11 @@ interface ParsedFindings {
 }
 
 function parseFindings(body: string): ParsedFindings | null {
-  const start = body.indexOf('{')
-  const end = body.lastIndexOf('}')
-  if (start < 0 || end <= start) return null
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(body.slice(start, end + 1))
-  } catch {
-    return null
-  }
-  if (parsed === null || typeof parsed !== 'object') return null
-  const bag = parsed as {
+  const bag = findJsonObject(body, obj => Array.isArray(obj.findings)) as {
     findings?: unknown
     summary?: unknown
-  }
-  if (!Array.isArray(bag.findings)) return null
+  } | null
+  if (bag === null || !Array.isArray(bag.findings)) return null
   const findings: VisualFinding[] = []
   for (const item of bag.findings) {
     if (item === null || typeof item !== 'object') continue

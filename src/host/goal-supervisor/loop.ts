@@ -1888,8 +1888,14 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
           ...(witness.result === 'ok' && witness.artifact !== undefined ? { artifact: witness.artifact } : {}),
         })
       }
-      const raw = await evaluateTask(deps.ctx, deps.agent, state, liveTask,
-        witness === undefined ? candidate : { ...candidate, visualWitness: witness })
+      const raw = await evaluateTask(
+        deps.ctx,
+        deps.agent,
+        state,
+        liveTask,
+        witness === undefined ? candidate : { ...candidate, visualWitness: witness },
+        { workspaceRoot: deps.cwd, evidenceRoot: deps.store.root },
+      )
       // A visual acceptance criterion with no usable witness evidence must never
       // read as a pass, whatever the model said: the plugin owns this rule.
       const evaluated = visualRequired && raw.verdict === 'pass' && (witness === undefined || witness.result === 'unavailable')

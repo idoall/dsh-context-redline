@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import { GuardStore } from '../../src/host/goal-supervisor/store'
 import {
   forgetSessionAttachments, SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import {
   installSubagentGuard, MAX_ANCESTOR_HOPS, resolveSupervisedAncestor,
   SUBAGENT_ANCHOR_ORDER, SUBAGENT_ANCHOR_STATE, SUBAGENT_CONTEXT_BUDGET_BYTES,
+  SUBAGENT_DENIAL_LEDGER,
 } from '../../src/host/goal-supervisor/subagent-guard'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
@@ -28,6 +30,7 @@ const ALL_SESSIONS = [
   'plain-1', 'plain-sub',
   'fork-main', 'fork-sub',
   'nested-main', 'nested-a', 'nested-b', 'nested-c',
+  'par-main', 'par-sub-t2',
   'cycle-main', 'cycle-a', 'cycle-b',
   'done-main', 'done-sub',
   'own-main', 'own-sub',
@@ -505,5 +508,57 @@ describe('goal-supervisor subagent guard (U14)', () => {
     // 重复清理是幂等的。
     handle.detach()
     assert.equal(handle.checkTool({ name: 'bash', arguments: { command: 'git commit -m x' } }), undefined)
+  })
+
+  test('in a parallel batch (activeTaskIds > 1), subagent guard accepts every active task scope and still blocks outside/ledger writes', async () => {
+    const cwd = await workspace()
+    const run = await prepareGuardRun(cwd, {
+      runId: 'parallel-subagent',
+      goal: '并行两格',
+      acceptance: '两格各自过',
+      discipline: '互不越界',
+      tasks: [
+        'T1 | 格一 | ok | src/** | -',
+        'T2 | 格二 | ok | docs/** | -',
+      ].join('\n'),
+      parallel: 2,
+      enforcement: 'enforce',
+    })
+    const store = new GuardStore(run.root)
+    const meta = await store.readMeta()
+    assert.ok(meta !== null)
+    await store.writeMeta({ ...meta, sessionId: 'par-main', phase: 'running' })
+    const before = await store.readState()
+    assert.ok(before !== null)
+    await store.update({
+      ...before,
+      activeTaskIds: ['T1', 'T2'],
+      tasks: before.tasks.map(item => ({ ...item, status: 'IN_PROGRESS' as const })),
+    })
+
+    const main = agentHarness()
+    const sub = agentHarness()
+    const watch = watcher()
+    await watch.fireCreated(mainAgent('par-main', cwd, main))
+    await watch.fireCreated(subAgent('par-sub-t2', cwd, sub, 'par-main'))
+
+    const guard = sub.guardFn()
+    assert.ok(guard !== undefined)
+    // Both active siblings' scopes are writable by subagents in the batch.
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'src/a.ts' } }), undefined, 'T1 scope must be allowed')
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'docs/b.md' } }), undefined, 'T2 sibling scope must be allowed instead of being locked to T1')
+    // Out-of-scope and ledger writes stay strictly denied.
+    const outside = guard({ name: 'write', arguments: { file_path: 'outside.ts' } })
+    assert.match(outside ?? '', /T1/)
+    assert.match(outside ?? '', /T2/)
+    assert.match(outside ?? '', /docs\/\*\*/)
+    assert.equal(
+      guard({ name: 'write', arguments: { file_path: `docs/guard/${run.runId}/tasks/T2/notes.md` } }),
+      SUBAGENT_DENIAL_LEDGER,
+    )
+    const boundary = textOf(sub.contexts[0])
+    assert.ok(Buffer.byteLength(boundary, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES)
+    assert.match(boundary, /T1/)
+    assert.match(boundary, /T2/)
   })
 })

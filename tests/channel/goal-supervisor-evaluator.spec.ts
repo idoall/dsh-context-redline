@@ -60,6 +60,22 @@ describe('goal-supervisor evaluator', () => {
     assert.equal(result.criteria[0]?.status, 'met')
   })
 
+  test('a prose-wrapped, repeated JSON answer still parses (bridged models)', async () => {
+    const body = {
+      goal_hash: 'hash-1', goal_alignment: 'aligned', verdict: 'pass',
+      criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+    }
+    const payload = 'The user asks for JSON. Straightforward.' + JSON.stringify(body) + JSON.stringify({ echo: true })
+    const result = await evaluateTask(ctxWith(payload) as never, agent, state(), task(), candidate)
+    assert.equal(result.verdict, 'pass')
+  })
+
+  test('a prose-wrapped progress verdict also parses', async () => {
+    const payload = 'I think ' + JSON.stringify({ verdict: 'advancing', reason: 'narrowed' }) + ' done'
+    const result = await evaluateProgress(ctxWith(payload) as never, agent, state(), task(), [])
+    assert.equal(result.verdict, 'advancing')
+  })
+
   test('unparseable output is insufficient, never pass', async () => {
     const result = await evaluateTask(ctxWith('not json') as never, agent, state(), task(), candidate)
     assert.equal(result.verdict, 'insufficient')

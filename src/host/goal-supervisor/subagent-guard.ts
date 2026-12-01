@@ -419,12 +419,14 @@ export async function resolveSupervisedAncestor(
     visited.add(cursor)
     const found = await supervisedRunOf(ctx, cursor, cwd)
     if (found !== null) {
-      const task = runningTasks(found.state).at(0)
+      const active = runningTasks(found.state)
+      const task = active.at(0)
+      const scope = [...new Set(active.flatMap(item => item.scope))]
       return {
         runId: found.runId,
         root: found.root,
         taskId: task?.id ?? null,
-        scope: task?.scope ?? [],
+        scope,
         mainSessionId: cursor,
         cwd,
         runLabel: runDirLabel(found.mode, found.root, found.runId),
@@ -450,9 +452,10 @@ export function renderSubagentBoundary(state: GuardState, info: SupervisedAncest
   if (state.status === 'completed') {
     return SUBAGENT_CONTEXT_OPEN + '\n所属督导已收口（run ' + info.runId + '），本子会话只受通用规则约束。\n' + SUBAGENT_CONTEXT_CLOSE
   }
-  const task = runningTasks(state).at(0)
-  const taskId = task?.id ?? '（无在途任务）'
-  const scope = task === undefined || task.scope.length === 0 ? '（当前任务未声明）' : task.scope.join('、')
+  const tasks = runningTasks(state)
+  const taskId = tasks.length === 0 ? '（无在途任务）' : tasks.map(item => item.id).join('、')
+  const scopes = [...new Set(tasks.flatMap(item => item.scope))]
+  const scope = scopes.length === 0 ? '（当前任务未声明）' : scopes.join('、')
   const enforcement = state.enforcement === 'enforce' ? '；越界写当场拒绝' : ''
   const lines = [
     `子会话：${taskId} | run ${info.runId} | 主线 ${info.mainSessionId}`,
@@ -587,17 +590,19 @@ export async function installSubagentGuard(
       if (denial !== undefined) return denial
     }
     if (live.enforcement !== 'enforce') return undefined
-    const task = runningTasks(live).at(0)
-    if (task === undefined) return undefined
+    const tasks = runningTasks(live)
+    if (tasks.length === 0) return undefined
     if (paths.length === 0) return unscopedDenial(name)
+    const scopes = [...new Set(tasks.flatMap(item => item.scope))]
+    const taskIds = tasks.map(item => item.id).join('、')
     for (const path of paths) {
       const relativeToWorkspace = isAbsolute(path) ? relative(info.cwd, path) : path
       const normalized = relativeToWorkspace.split(sep).join('/')
       if (normalized === '' || normalized === '..' || normalized.startsWith('../') || isAbsolute(normalized)) {
-        return `guard: 只允许写工作区内、且在当前任务（${task.id}）scope 内的文件；允许：${task.scope.join('、') || '（未声明）'}。`
+        return `guard: 只允许写工作区内、且在当前任务（${taskIds}）scope 内的文件；允许：${scopes.join('、') || '（未声明）'}。`
       }
-      if (pathInScope(normalized, task.scope)) continue
-      return scopeDenial(normalized, task.id, task.scope, info.runLabel)
+      if (tasks.some(item => pathInScope(normalized, item.scope))) continue
+      return scopeDenial(normalized, taskIds, scopes, info.runLabel)
     }
     return undefined
   }

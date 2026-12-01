@@ -425,6 +425,19 @@ describe('guard.preflight · 只读发车前检查（M5）', () => {
     }
   })
 
+  test('a prose-wrapped, repeated JSON answer is still GREEN (bridged models)', async () => {
+    const ops = await boot({
+      stream: () => jsonPing('The user asks to output only {"ok":true}. Straightforward.{"ok":true}{"ok":true}'),
+    })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      evaluator: { provider: 'provider-a', model: 'model-a' },
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'models.evaluator')
+    assert.equal(check.level, 'green', check.detail)
+  })
+
   test('a probe command that does not resolve is RED with an actionable fix', async () => {
     const ops = await boot()
     const report = value(await ops.call({

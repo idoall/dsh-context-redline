@@ -713,6 +713,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   // directory instead of leaving an orphan behind. It resets with the dialog.
   const preparedRunId = useRef<string | null>(null)
   const generation = useRef(0)
+  /** The one scrollable body: a blocked create must bring the preflight lights into view. */
+  const confirmBodyRef = useRef<HTMLDivElement | null>(null)
   const supervisorRawLines = supervisorTasks.split(/\r?\n/)
   const supervisorLines = supervisorRawLines.map(line => line.trim()).filter(line => line !== '')
   // A task line must carry a non-empty id and title; an empty field is not a task.
@@ -1044,10 +1046,17 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   }
   const blockedByPreflight = (report: PreflightReport): boolean =>
     report.checks.some(check => check.level === 'red' || check.level === 'yellow')
+  /** A create that is refused by the preflight must not look like a no-op. */
+  const revealPreflightTop = (): void => {
+    const body = confirmBodyRef.current
+    if (body === null) return
+    body.scrollTop = 0
+    if (typeof body.scrollTo === 'function') body.scrollTo({ top: 0, behavior: 'smooth' })
+  }
   const rerunPreflight = (override: Partial<GuardPreflightInput>): void => {
     void (async () => {
       const report = await runPreflight(override)
-      if (report === null || blockedByPreflight(report)) return
+      if (report === null || blockedByPreflight(report)) { revealPreflightTop(); return }
       preflightAck.current = true
       launch()
     })()
@@ -1096,7 +1105,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     }
     void (async () => {
       const report = await runPreflight()
-      if (report === null || blockedByPreflight(report)) return
+      if (report === null || blockedByPreflight(report)) { revealPreflightTop(); return }
       launch()
     })()
   }
@@ -1275,7 +1284,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       h('h2', { className: 'redline-modal-title' }, t('anchor.title')),
       h('button', { type: 'button', className: 'redline-modal-close', disabled: busy, onClick: props.onClose }, '×'),
     ),
-    h('div', { className: 'redline-confirm-body' },
+    h('div', { ref: confirmBodyRef, className: 'redline-confirm-body' },
       h('p', { className: 'redline-confirm-intro' }, t('anchor.intro')),
       // 发车前体检：红/黄灯留在这里等人处理，绿灯/灰灯不占版面。
       h(PreflightPanel, {
@@ -1366,6 +1375,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
             'data-redline-anchor-worktree-warn': '1',
           }, t('anchor.supervisorWorktreeMainWarn', { branch: repo.branch }))
           : null,
+      ),
+      h('div', { className: 'redline-confirm-task', 'data-redline-anchor-tasks-section': '1' },
+        h('span', { className: 'redline-confirm-task-label', 'data-redline-anchor-tasks-label': '1' }, t('anchor.supervisorTasksLabel')),
+        h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorTasksHint')),
         h('textarea', {
           rows: 5, 'data-redline-anchor-supervisor-tasks': '1', placeholder: t('anchor.supervisorTasksPlaceholder'),
           // `tasks.scope` 的一键修补把人送到这里（拼写由人定）。
@@ -1375,154 +1388,156 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         supervisorTasksErr !== null
           ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-supervisor-tasks-err': '1' }, supervisorTasksErr)
           : null,
-        h('label', { className: 'redline-anchor-guard-plan' },
-          h('span', null, t('anchor.supervisorProbes')),
-          h('textarea', {
-            rows: 3, 'data-redline-anchor-supervisor-probes': '1',
-            placeholder: t('anchor.supervisorProbesPlaceholder'),
-            value: supervisorProbes, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setSupervisorProbes(event.target.value) },
+      ),
+      h('div', { className: 'redline-confirm-task', 'data-redline-anchor-probes-section': '1' },
+        h('span', { className: 'redline-confirm-task-label', 'data-redline-anchor-probes-label': '1' }, t('anchor.supervisorProbes')),
+        h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorProbesShort')),
+        h('textarea', {
+          rows: 3, 'data-redline-anchor-supervisor-probes': '1',
+          placeholder: t('anchor.supervisorProbesPlaceholder'),
+          value: supervisorProbes, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setSupervisorProbes(event.target.value) },
+        }),
+        supervisorProbesErr !== null
+          ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-supervisor-probes-err': '1' }, supervisorProbesErr)
+          : null,
+        h('div', { className: 'redline-guard-probe-templates' },
+          h('span', { className: 'redline-guard-probe-hint' }, t('guard.probe.templates')),
+          PROBE_TEMPLATES.map(template => h('button', {
+            key: template.id,
+            type: 'button',
+            className: 'redline-guard-probe-template',
+            'data-redline-probe-template': template.id,
+            'aria-label': t('guard.probe.' + template.id),
+            disabled: firstSupervisorTaskId === null,
+            title: firstSupervisorTaskId === null
+              ? t('guard.probe.needTask')
+              : probeLineOf(template, firstSupervisorTaskId),
+            onClick: () => {
+              if (firstSupervisorTaskId === null) return
+              const line = probeLineOf(template, firstSupervisorTaskId)
+              // 追加而不是覆盖：人可能已经手写过别的探针行。
+              setSupervisorProbes(current => current.trim() === ''
+                ? line
+                : current.replace(/\s+$/, '') + '\n' + line)
+            },
+          }, t('guard.probe.' + template.id)))),
+        h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorProbesHint'))),
+      h('div', { className: 'redline-guard-panel', 'data-redline-anchor-supervisor-options': '1' },
+        h('div', { className: 'redline-guard-row' },
+          h('div', { className: 'redline-guard-row-meta' },
+            h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorLabel')),
+            h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorHint'))),
+          h(CarrierSelectionBar, {
+            models,
+            selectedRoute: supervisorEvalRoute,
+            selectedEffort: supervisorEvalEffort,
+            t,
+            compact: true,
+            followDefaultLabel: t('anchor.supervisorEvaluatorSame'),
+            barDataAttr: 'data-redline-anchor-supervisor-eval-picker',
+            modelDataAttr: 'data-redline-anchor-supervisor-evaluator',
+            effortDataAttr: 'data-redline-anchor-supervisor-evaluator-effort',
+            // Follow mode still allows an explicit effort: same model, lower
+            // reasoning for the judge is a legitimate configuration.
+            followEfforts: selectedModel?.efforts ?? [],
+            onRoute: (next: string) => { setSupervisorEvalRoute(next); setSupervisorEvalEffort('') },
+            onEffort: (next: string) => { setSupervisorEvalEffort(next) },
+          })),
+        // The visual routes only join the judge when the witness is enabled:
+        // unchecking the box leaves the stale picks in state, but they are
+        // not part of the submitted run.
+        bridgeJudge(
+          selectedEvalModel ?? selectedModel,
+          evaluatorFallbackRoute,
+          ...(visualEnabled ? [visualRoute, visualFallbackRoute] : []),
+        )
+          ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-anchor-eval-bridge-warning': '1' },
+            t('anchor.supervisorEvalBridgeWarn'))
+          : null,
+        h('div', { className: 'redline-guard-row' },
+          h('div', { className: 'redline-guard-row-meta' },
+            h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorFallbackLabel')),
+            h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorFallbackHint'))),
+          h(CarrierSelectionBar, {
+            models, t, compact: true,
+            selectedRoute: evaluatorFallbackRoute, selectedEffort: evaluatorFallbackEffort,
+            followDefaultLabel: t('anchor.supervisorNoFallback'),
+            barDataAttr: 'data-redline-anchor-evaluator-fallback-picker',
+            modelDataAttr: 'data-redline-anchor-evaluator-fallback',
+            effortDataAttr: 'data-redline-anchor-evaluator-fallback-effort',
+            onRoute: (next: string) => { setEvaluatorFallbackRoute(next); setEvaluatorFallbackEffort('') },
+            onEffort: (next: string) => { setEvaluatorFallbackEffort(next) },
+          })),
+        execModelRow,
+        h('div', { className: 'redline-guard-row' },
+          h('div', { className: 'redline-guard-row-meta' },
+            h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorExecutorFallbackLabel')),
+            h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorExecutorFallbackHint'))),
+          h(CarrierSelectionBar, {
+            models, t, compact: true,
+            selectedRoute: executorFallbackRoute, selectedEffort: executorFallbackEffort,
+            followDefaultLabel: t('anchor.supervisorNoFallback'),
+            barDataAttr: 'data-redline-anchor-executor-fallback-picker',
+            modelDataAttr: 'data-redline-anchor-executor-fallback',
+            effortDataAttr: 'data-redline-anchor-executor-fallback-effort',
+            onRoute: (next: string) => { setExecutorFallbackRoute(next); setExecutorFallbackEffort('') },
+            onEffort: (next: string) => { setExecutorFallbackEffort(next) },
+          })),
+        h('label', { className: 'redline-guard-check' },
+          h('input', {
+            type: 'checkbox', 'data-redline-anchor-visual': '1', checked: visualEnabled,
+            onChange: (event: ChangeEvent<HTMLInputElement>) => { setVisualEnabled(event.target.checked) },
           }),
-          supervisorProbesErr !== null
-            ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-supervisor-probes-err': '1' }, supervisorProbesErr)
-            : null,
-          h('div', { className: 'redline-guard-probe-templates' },
-            h('span', { className: 'redline-guard-probe-hint' }, t('guard.probe.templates')),
-            PROBE_TEMPLATES.map(template => h('button', {
-              key: template.id,
-              type: 'button',
-              className: 'redline-guard-probe-template',
-              'data-redline-probe-template': template.id,
-              'aria-label': t('guard.probe.' + template.id),
-              disabled: firstSupervisorTaskId === null,
-              title: firstSupervisorTaskId === null
-                ? t('guard.probe.needTask')
-                : probeLineOf(template, firstSupervisorTaskId),
-              onClick: () => {
-                if (firstSupervisorTaskId === null) return
-                const line = probeLineOf(template, firstSupervisorTaskId)
-                // 追加而不是覆盖：人可能已经手写过别的探针行。
-                setSupervisorProbes(current => current.trim() === ''
-                  ? line
-                  : current.replace(/\s+$/, '') + '\n' + line)
-              },
-            }, t('guard.probe.' + template.id)))),
-          h('span', { className: 'redline-confirm-task-hint' }, t('anchor.supervisorProbesHint'))),
-        h('div', { className: 'redline-guard-panel', 'data-redline-anchor-supervisor-options': '1' },
-          h('div', { className: 'redline-guard-row' },
-            h('div', { className: 'redline-guard-row-meta' },
-              h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorLabel')),
-              h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorHint'))),
-            h(CarrierSelectionBar, {
-              models,
-              selectedRoute: supervisorEvalRoute,
-              selectedEffort: supervisorEvalEffort,
-              t,
-              compact: true,
-              followDefaultLabel: t('anchor.supervisorEvaluatorSame'),
-              barDataAttr: 'data-redline-anchor-supervisor-eval-picker',
-              modelDataAttr: 'data-redline-anchor-supervisor-evaluator',
-              effortDataAttr: 'data-redline-anchor-supervisor-evaluator-effort',
-              // Follow mode still allows an explicit effort: same model, lower
-              // reasoning for the judge is a legitimate configuration.
-              followEfforts: selectedModel?.efforts ?? [],
-              onRoute: (next: string) => { setSupervisorEvalRoute(next); setSupervisorEvalEffort('') },
-              onEffort: (next: string) => { setSupervisorEvalEffort(next) },
-            })),
-          // The visual routes only join the judge when the witness is enabled:
-          // unchecking the box leaves the stale picks in state, but they are
-          // not part of the submitted run.
-          bridgeJudge(
-            selectedEvalModel ?? selectedModel,
-            evaluatorFallbackRoute,
-            ...(visualEnabled ? [visualRoute, visualFallbackRoute] : []),
-          )
-            ? h('div', { className: 'redline-editor-err', role: 'alert', 'data-redline-anchor-eval-bridge-warning': '1' },
-              t('anchor.supervisorEvalBridgeWarn'))
-            : null,
-          h('div', { className: 'redline-guard-row' },
-            h('div', { className: 'redline-guard-row-meta' },
-              h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorEvaluatorFallbackLabel')),
-              h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEvaluatorFallbackHint'))),
-            h(CarrierSelectionBar, {
-              models, t, compact: true,
-              selectedRoute: evaluatorFallbackRoute, selectedEffort: evaluatorFallbackEffort,
-              followDefaultLabel: t('anchor.supervisorNoFallback'),
-              barDataAttr: 'data-redline-anchor-evaluator-fallback-picker',
-              modelDataAttr: 'data-redline-anchor-evaluator-fallback',
-              effortDataAttr: 'data-redline-anchor-evaluator-fallback-effort',
-              onRoute: (next: string) => { setEvaluatorFallbackRoute(next); setEvaluatorFallbackEffort('') },
-              onEffort: (next: string) => { setEvaluatorFallbackEffort(next) },
-            })),
-          execModelRow,
-          h('div', { className: 'redline-guard-row' },
-            h('div', { className: 'redline-guard-row-meta' },
-              h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorExecutorFallbackLabel')),
-              h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorExecutorFallbackHint'))),
-            h(CarrierSelectionBar, {
-              models, t, compact: true,
-              selectedRoute: executorFallbackRoute, selectedEffort: executorFallbackEffort,
-              followDefaultLabel: t('anchor.supervisorNoFallback'),
-              barDataAttr: 'data-redline-anchor-executor-fallback-picker',
-              modelDataAttr: 'data-redline-anchor-executor-fallback',
-              effortDataAttr: 'data-redline-anchor-executor-fallback-effort',
-              onRoute: (next: string) => { setExecutorFallbackRoute(next); setExecutorFallbackEffort('') },
-              onEffort: (next: string) => { setExecutorFallbackEffort(next) },
-            })),
-          h('label', { className: 'redline-guard-check' },
-            h('input', {
-              type: 'checkbox', 'data-redline-anchor-visual': '1', checked: visualEnabled,
-              onChange: (event: ChangeEvent<HTMLInputElement>) => { setVisualEnabled(event.target.checked) },
-            }),
-            h('div', { className: 'redline-guard-check-text' },
-              h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisual')),
-              h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualHint')))),
-          visualEnabled
-            ? [
-              h('div', { key: 'visual-primary', className: 'redline-guard-row' },
-                h('div', { className: 'redline-guard-row-meta' },
-                  h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualModelLabel')),
-                  h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualModelHint'))),
-                h(CarrierSelectionBar, {
-                  models, t, compact: true,
-                  selectedRoute: visualRoute, selectedEffort: visualEffort,
-                  followDefaultLabel: t('anchor.supervisorVisualFollow'),
-                  barDataAttr: 'data-redline-anchor-visual-picker',
-                  modelDataAttr: 'data-redline-anchor-visual-model',
-                  effortDataAttr: 'data-redline-anchor-visual-effort',
-                  onRoute: (next: string) => { setVisualRoute(next); setVisualEffort('') },
-                  onEffort: (next: string) => { setVisualEffort(next) },
-                })),
-              // Its own titled row: a second picker squeezed next to the first
-              // read as part of the primary choice.
-              h('div', {
-                key: 'visual-fallback', className: 'redline-guard-row',
-                'data-redline-anchor-visual-fallback-row': '1',
-              },
+          h('div', { className: 'redline-guard-check-text' },
+            h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisual')),
+            h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualHint')))),
+        visualEnabled
+          ? [
+            h('div', { key: 'visual-primary', className: 'redline-guard-row' },
               h('div', { className: 'redline-guard-row-meta' },
-                h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualFallbackLabel')),
-                h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualFallbackHint'))),
+                h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualModelLabel')),
+                h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualModelHint'))),
               h(CarrierSelectionBar, {
                 models, t, compact: true,
-                selectedRoute: visualFallbackRoute, selectedEffort: visualFallbackEffort,
-                followDefaultLabel: t('anchor.supervisorNoFallback'),
-                barDataAttr: 'data-redline-anchor-visual-fallback-picker',
-                modelDataAttr: 'data-redline-anchor-visual-fallback',
-                effortDataAttr: 'data-redline-anchor-visual-fallback-effort',
-                onRoute: (next: string) => { setVisualFallbackRoute(next); setVisualFallbackEffort('') },
-                onEffort: (next: string) => { setVisualFallbackEffort(next) },
+                selectedRoute: visualRoute, selectedEffort: visualEffort,
+                followDefaultLabel: t('anchor.supervisorVisualFollow'),
+                barDataAttr: 'data-redline-anchor-visual-picker',
+                modelDataAttr: 'data-redline-anchor-visual-model',
+                effortDataAttr: 'data-redline-anchor-visual-effort',
+                onRoute: (next: string) => { setVisualRoute(next); setVisualEffort('') },
+                onEffort: (next: string) => { setVisualEffort(next) },
               })),
-            ]
-            : null,
-          h('div', { className: 'redline-guard-checks' },
-            h('div', null,
-              h('label', { className: 'redline-guard-check' },
-                h('input', {
-                  type: 'checkbox', 'data-redline-anchor-supervisor-enforce': '1', checked: supervisorEnforce,
-                  onChange: (event: ChangeEvent<HTMLInputElement>) => { setSupervisorEnforce(event.target.checked) },
-                }),
-                h('div', { className: 'redline-guard-check-text' },
-                  h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorEnforce')),
-                  h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEnforceHint')))))))),
+            // Its own titled row: a second picker squeezed next to the first
+            // read as part of the primary choice.
+            h('div', {
+              key: 'visual-fallback', className: 'redline-guard-row',
+              'data-redline-anchor-visual-fallback-row': '1',
+            },
+            h('div', { className: 'redline-guard-row-meta' },
+              h('span', { className: 'redline-guard-row-title' }, t('anchor.supervisorVisualFallbackLabel')),
+              h('span', { className: 'redline-guard-row-hint' }, t('anchor.supervisorVisualFallbackHint'))),
+            h(CarrierSelectionBar, {
+              models, t, compact: true,
+              selectedRoute: visualFallbackRoute, selectedEffort: visualFallbackEffort,
+              followDefaultLabel: t('anchor.supervisorNoFallback'),
+              barDataAttr: 'data-redline-anchor-visual-fallback-picker',
+              modelDataAttr: 'data-redline-anchor-visual-fallback',
+              effortDataAttr: 'data-redline-anchor-visual-fallback-effort',
+              onRoute: (next: string) => { setVisualFallbackRoute(next); setVisualFallbackEffort('') },
+              onEffort: (next: string) => { setVisualFallbackEffort(next) },
+            })),
+          ]
+          : null,
+        h('div', { className: 'redline-guard-checks' },
+          h('div', null,
+            h('label', { className: 'redline-guard-check' },
+              h('input', {
+                type: 'checkbox', 'data-redline-anchor-supervisor-enforce': '1', checked: supervisorEnforce,
+                onChange: (event: ChangeEvent<HTMLInputElement>) => { setSupervisorEnforce(event.target.checked) },
+              }),
+              h('div', { className: 'redline-guard-check-text' },
+                h('div', { className: 'redline-guard-row-title' }, t('anchor.supervisorEnforce')),
+                h('div', { className: 'redline-guard-row-hint' }, t('anchor.supervisorEnforceHint'))))))),
       h('div', { className: 'redline-confirm-task' },
         h('span', { className: 'redline-confirm-task-label' }, t('anchor.runtimeLabel')),
         h('div', { className: 'redline-guard-panel' },

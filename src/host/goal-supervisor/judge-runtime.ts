@@ -143,6 +143,8 @@ export interface JudgeRequest<T> extends JudgeBudgetOptions {
   readonly errorMessage?: string
   /** Declared tools; every judge is read-only and passes none. */
   readonly tools?: readonly unknown[]
+  /** Override the default attempt ceiling (used when a preceding tool step already burned attempt 1). */
+  readonly maxAttempts?: number
 }
 
 /** What one route returned: the reply (or its decode), or the classified reason. */
@@ -171,8 +173,10 @@ export type JudgeRouteResult<T> =
   }
 
 /** A whole chain's request: the same shape, plus the ordered routes to try. */
-export interface JudgeChainRequest<T> extends Omit<JudgeRequest<T>, 'route' | 'hasAlternate'> {
+export interface JudgeChainRequest<T> extends Omit<JudgeRequest<T>, 'route' | 'hasAlternate' | 'maxAttempts'> {
   readonly routes: readonly JudgeRoute[]
+  /** Attempt cap for `routes[0]` only (fallback routes still get the full ceiling). */
+  readonly firstRouteMaxAttempts?: number
 }
 
 /** `provider/model (effort)` — the reasoning level is part of the identity. */
@@ -361,7 +365,10 @@ export async function callJudgeRoute<T>(request: JudgeRequest<T>): Promise<Judge
   let usage: JudgeUsage = { inputTokens: 0, outputTokens: 0 }
   let attempts = 0
   let timeoutMs: number | undefined
-  for (let round = 0; round < JUDGE_MAX_ATTEMPTS; round += 1) {
+  const maxAttempts = request.maxAttempts === undefined
+    ? JUDGE_MAX_ATTEMPTS
+    : Math.max(1, Math.min(JUDGE_MAX_ATTEMPTS, Math.trunc(request.maxAttempts)))
+  for (let round = 0; round < maxAttempts; round += 1) {
     attempts += 1
     const clock = startClock(budget)
     let iterator: AsyncIterator<unknown> | undefined
@@ -515,6 +522,9 @@ export async function callJudge<T>(request: JudgeChainRequest<T>): Promise<Judge
       ...request,
       route,
       hasAlternate: index + 1 < routes.length,
+      ...(index === 0 && request.firstRouteMaxAttempts !== undefined
+        ? { maxAttempts: request.firstRouteMaxAttempts }
+        : {}),
     })
     last = outcome
     if (outcome.ok) {

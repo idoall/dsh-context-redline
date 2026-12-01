@@ -33,6 +33,7 @@ import { constants } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { currentModelSelection, type RedlineModelAgent } from './redline-model-selection'
+import { firstJsonObject } from '../shared/redline-json'
 import { REDLINE_ERROR, REDLINE_ERROR_MESSAGE, isRedlineErrorCode } from '../shared/redline-errors'
 import type { SupervisorSummary } from '../shared/redline-supervisor'
 import {
@@ -3380,20 +3381,6 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
 }
 
 /** The first JSON object in a reply, or null. Tolerant of a fenced or prefixed answer. */
-function firstJsonObject(text: string): Record<string, unknown> | null {
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start < 0 || end <= start) return null
-  try {
-    const parsed: unknown = JSON.parse(text.slice(start, end + 1))
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
-}
-
 interface PreflightPingResult {
   readonly ok: boolean
   readonly failure?: string

@@ -700,3 +700,69 @@ describe('U07 · three-segment evaluator messages by default', () => {
     assert.ok(payload <= 8 * 1024, `初始 payload 必须 ≤ 8 KB，实际 ${String(payload)}`)
   })
 })
+
+describe('worktree root & tool-loop handoff regressions (session-anchor-c7f482cfad9a5532591b214d)', () => {
+  test('read_file_range reads state.worktree.path instead of source agent.session.header.cwd when workspaceRoot is omitted', async () => {
+    const sourceDir = await workspace()
+    const worktreeDir = await workspace()
+    await mkdir(join(sourceDir, 'src'), { recursive: true })
+    await mkdir(join(worktreeDir, 'src'), { recursive: true })
+    await writeFile(join(sourceDir, 'src', 'a.ts'), 'export const VERSION = "OLD_SOURCE_COPY"\n')
+    await writeFile(join(worktreeDir, 'src', 'a.ts'), 'export const VERSION = "NEW_WORKTREE_COPY"\n')
+
+    const { ctx, calls } = ctxOf(call => {
+      if (call.index === 0) {
+        return toolChunks([{ id: 'c1', name: 'read_file_range', args: { path: 'src/a.ts', startLine: 1, endLine: 5 } }])
+      }
+      return textChunks(PASS)
+    })
+    const worktreeAgent = {
+      model: { current: () => ({ provider: 'p', model: 'm' }) },
+      session: { header: { cwd: sourceDir } },
+    }
+    const worktreeState = state({
+      worktree: { enabled: true, mode: 'dsh', path: worktreeDir, branch: 'guard/r1' },
+    })
+    const result = await evaluateTask(ctx as never, worktreeAgent, worktreeState, task(), candidate)
+    assert.equal(result.verdict, 'pass')
+    const seen = toolTexts(calls[1])
+    assert.match(seen, /NEW_WORKTREE_COPY/, '判官必须读 worktree 里的改动文件')
+    assert.doesNotMatch(seen, /OLD_SOURCE_COPY/, '判官绝不能回落去读源仓库的旧文件')
+  })
+
+  test('a leading non-verdict JSON snippet in prose does not make the real verdict UNPARSEABLE', async () => {
+    const dir = await workspace()
+    await mkdir(join(dir, 'src'), { recursive: true })
+    const chatty = `Inspecting {"path":"src/a.ts","lines":[1,20]} before judging.\n${PASS}`
+    const { ctx } = ctxOf(() => textChunks(chatty))
+    const result = await evaluateTask(ctx as never, agent, state(), task(), candidate, { workspaceRoot: dir } as EvalOptions)
+    assert.equal(result.verdict, 'pass')
+  })
+
+  test('when the tool loop hands off to callJudge (unparseable prose or step cap), the final message is always a user turn', async () => {
+    const dir = await workspace()
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'a.ts'), 'line1\nline2\n')
+
+    // Case A: tool step returns unparseable prose (no tool calls) -> handoff to callJudge.
+    const proseCtx = ctxOf(call => {
+      if (call.index === 0) return textChunks('Let me think about this carefully without JSON yet.')
+      return textChunks(PASS)
+    })
+    const proseRes = await evaluateTask(proseCtx.ctx as never, agent, state(), task(), candidate, { workspaceRoot: dir } as EvalOptions)
+    assert.equal(proseRes.verdict, 'pass')
+    assert.equal(proseCtx.calls[1]?.messages.at(-1)?.role, 'user', '转交终判时末尾必须是 user 提示，不能悬空 assistant 消息')
+
+    // Case B: 3 tool steps hit MAX_TOOL_STEPS -> handoff to callJudge without tools.
+    const capCtx = ctxOf(call => {
+      if (call.tools.length > 0) {
+        return toolChunks([{ id: `c${String(call.index)}`, name: 'read_file_range', args: { path: 'src/a.ts', startLine: 1, endLine: 2 } }])
+      }
+      return textChunks(PASS)
+    })
+    const capRes = await evaluateTask(capCtx.ctx as never, agent, state(), task(), candidate, { workspaceRoot: dir } as EvalOptions)
+    assert.equal(capRes.verdict, 'pass')
+    assert.equal(capCtx.calls[3]?.tools.length, 0)
+    assert.equal(capCtx.calls[3]?.messages.at(-1)?.role, 'user', '满 3 步工具后转交无工具终判时末尾必须是 user 指令')
+  })
+})
