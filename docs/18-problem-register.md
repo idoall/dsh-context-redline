@@ -278,6 +278,18 @@ v4.2 做三件事：把「交接卡生成」与「执行期防偏移规程」拆
 | DEV-44 · P1 | 三档护栏与产品目的相反：新建带规则对话默认 L1（逐步人工验收）、迁移弹窗并列 L0/L1/L2；而产品要的是「人给目标 → 插件自己跑完 → 人只点一次合并」。用户明确：A（小任务直接做）与 B（L1 逐步验收）都不需要，只留 C。 | v4.0 引入三档时把 L1 定为默认推荐并写进交接卡；产品定位后来变了，界面与文案没跟着收敛。 | 带规则对话删掉督导勾选框、恒为 L2（任务表必填、七项默认展开）；迁移弹窗只留 L0/L2；交接卡只出 L2 全套；`GuardTier` 词表、旧 run 读取与合并人工确认全部不动（`55d82fa`、`57903a1`）。 | `tests/client-ui/child-card.spec.ts` 新 describe（无勾选框、`guard-tier` 恒 supervised、空任务表即禁用）；`guard-upgrade.spec.tsx`（radio 恰 `none`/`supervised`、默认 none、提交参数不含档位）；handoff spec（L2 唯一产品路径 + 「L1 默认推荐」负断言）。 | 已收敛·产品口径变更（兼容层保留） |
 | DEV-45 · P3 | 勾选框下线后 `.redline-anchor-toggle` 的样式规则失去使用者；`css-closure` 的反向清单只报告不判红，死样式会静默留下。 | 删 JSX 时没有同轮清样式。 | 删除该族 3 行（含注释与 `input[type='checkbox']` 子规则）；类计数 508 → 507（`55d82fa`）。 | `css-closure` 自足性仍绿 + `grep -rn "redline-anchor-toggle" src/` 零命中。 | 已修复·现行（css 自足性） |
 
+### 2.13 v4.5 督导机制补记（DEV-46–DEV-50）
+
+v4.4 的 `redline-channel` 拆分（督导运行 `20261201-v4-4-redline-channel-单文件零行为变化拆分-T1-T6`，会话 `session-anchor-aaaaa4439582215e1cb6d09a`）交付物本身合格，但两轮里程碑审阅都给了 `insufficient`。逐条对照台账与源码后，原因不在交付物，而在插件督导的 5 处实现缺陷。全部在 `1962c70` 一次修复，每条带先红后绿的回归用例。
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| DEV-46 · P1 | 第 1 轮里程碑里 T1 的 `diff_stat` 报 `redline-channel.ts` 删 2283 行（真实 727），把 T1+T2+T3 的删行叠在一起；审阅者 2 据此算出「三格删行合计 4897 > 原文件 4667」并投 `fail`。第 2 轮 T4 同样报 `-2220`（真实 `-1122`）。 | `milestone.ts` 的 `diffStatOf` 调 `git diff --stat <baseCommit> -- <paths>`，比的是**当前工作树**而不是该任务自己的检查点；同批多格连改同一文件时，前面任务的统计会吃进后面任务的改动。 | `scopeDiffStat` 增加可选 `headRef`；任务已有可解析的 `checkpointRef` 时改用 `baseCommit..checkpointRef`，并且不再混入当前工作树的 untracked 文件（`1962c70`）。 | `tests/channel/goal-supervisor-evidence.spec.ts`「sequential DONE tasks editing the same file isolate diff_stat to baseCommit..checkpointRef (F1)」：修复前 T1 报 `7 deletions(-)`（红），修复后为 `2 deletions(-)`。 | 已修复·现行（自动门禁） |
+| DEV-47 · P1 | Side-Eval 全程看到 `file_edits=[]`、`verifications=[]`，反复判 `missing_verification` / `drifting`，并注入 `<supervisor_nudge>` 让主会话执行 `pnpm exec tsc --noEmit`、`oxlint`、`vitest run`（`state.jsonl:32`），而严格模式的工具守卫正好禁止主会话跑命令。 | `attach.ts` 只把主会话的 `session/event` 喂给 `SideEvalController`，子会话的编辑与验证不进窗口；冻结卡也不带执行模式，判官不知道「主会话不能跑命令」。 | 冻结卡新增 `enforcement`（来自台账，缺省时卡片字节不变），由 `attach.ts` 传入；`SIDE_EVAL_SYSTEM_PROMPT` 写明 `enforce` 下编辑与验证在子会话完成、不会出现在主会话窗口，禁止在 nudge 中要求主会话直接运行命令（`1962c70`）。 | `tests/channel/side-eval-async.spec.ts`「strict-mode enforcement is forwarded in the card and explained in SIDE_EVAL_SYSTEM_PROMPT (F3)」。 | 已修复·现行（范围受限） |
+| DEV-48 · P2 | T2 子会话越界被拒后，主会话写了 `requests/scope-T2-1.json`，裁定器当场自动批准；同一次审计里插件接着对**零改动、未写完成声明**的工作区跑了重探针与判官，判 `fail`，白白消耗 Attempt #1（`state.jsonl:25–29`）。 | 批准扩范围后审计继续往下走；`shouldEvaluate` 里 `scopeHash !== task.lastEvalScopeHash` 在首次审计时恒真（`lastEvalScopeHash` 为 `undefined`），空工作区也会被评估。 | 本回合有自动批准、未写 `## 完成声明`、不是补声明重试，且放宽后的 scope 内零改动时，只落盘新 scope 与 `scope.approved` 事件并返回，任务保持 `IN_PROGRESS`（`1962c70`）。 | `tests/channel/goal-supervisor-loop.spec.ts`「F4: auto-approving a scope request on an unchanged workspace persists the widened scope without burning an evaluator attempt」+ 负例「F4 negative: … when in-scope files already changed still runs evaluation」。 | 已修复·现行（自动门禁） |
+| DEV-49 · P2 | `C1/C4/C7/C10/C13/C16`（都是 `pnpm exec tsc --noEmit`）通过时没有 `.log` 与 `evidenceId`；第 2 轮审阅者 3 与裁决把「C10/C13/C16 缺证据日志」记为扣分项。 | `recordProbeEvidence` 在 `output` 为空串时直接 `return undefined`；成功且静默的命令天然没有 stdout/stderr。 | 重探针与失败探针在输出为空时仍写确定性极简日志（`<detail>` + `(no stdout/stderr)`），返回带 `exitCode` / `sha256` / 路径的 `EvidenceRef`；成功的轻探针仍不落日志（`1962c70`）。 | `tests/channel/goal-supervisor-loop.spec.ts`「F5: a passing heavy probe with empty stdout/stderr still writes a deterministic evidence .log file」。 | 已修复·现行（自动门禁） |
+| DEV-50 · P2 | 第 2 轮审阅者 3 看到 T4/T5 有 `src/` 的 diff_stat，而 T6 自述「`git diff HEAD -- src/` 为空、未手动 commit」，于是判定模型私自 commit、违反验收 9；实际那是插件在 T1–T5 通过时自动打的检查点提交。 | 审阅者与裁决者的系统提示没有说明「每格通过后的 commit 与 tag 是插件动作」，审阅材料里也看不出提交方。 | `REVIEWER_SYSTEM` / `ADJUDICATOR_SYSTEM` 写明每格通过后的 git commit 与 `guard/<runId>/<taskId>` tag 由插件督导自动完成，不属模型违规手动提交（`1962c70`）。 | `tests/channel/goal-supervisor-evaluator.spec.ts`「milestone reviewer and adjudicator prompts state that checkpoint commits/tags are automatic plugin actions (F2)」。 | 已修复·现行（范围受限） |
+
 ## 3. 过程性教训
 
 这些不是产品代码缺陷，但都真实发生过，且比单个 bug 更容易复发。
@@ -335,6 +347,8 @@ v4.2 做三件事：把「交接卡生成」与「执行期防偏移规程」拆
 12. **`7600` 是评审目标，不是 CI 口径。** `tests/channel/handoff-skill.spec.ts` 只断言 `<= 8400`（治理预算），正文实测 7553（`57903a1` 后）。影响：7553–8400 之间不会变红，靠评审把关；要让机器兜底需单独加一条目标断言。
 
 13. **符号索引依赖 pnpm store 里的 classic TypeScript。** 根依赖是 `typescript@7.0.2`（原生版，无 `createSourceFile`），`scripts/symbol-index.mjs` 回落到 `node_modules/.pnpm/typescript@6.0.3`。若某次依赖变更移除 TS6，工具会以 exit 1 明确报错（不会静默降级），但需要人工介入恢复。
+
+14. **DEV-46–DEV-50 的修复尚未在生产进程里验证；其中 DEV-47、DEV-50 只锁住了提示文本。** `1962c70` 是宿主侧改动，生产 `dsh web` 由用户重启，下一次真实督导运行之前无法确认它已生效。DEV-47 / DEV-50 的门禁只证明冻结卡带 `enforcement`、系统提示写明了规则，**不能**证明判官模型一定照做；Side-Eval 也仍然看不到子会话的编辑与验证（本轮没有把子会话事件接进窗口）。影响：严格模式下 Side-Eval 仍可能低置信误判，但不应再要求主会话跑命令；若复现，下一步是把子会话活动摘要接入窗口，而不是再加提示词。
 
 ## 6. 维护约定
 
@@ -442,3 +456,4 @@ v4.2 做三件事：把「交接卡生成」与「执行期防偏移规程」拆
 
 - **零行为变化的三项证据口径**：① 对外导出仍是拆分前的 8 个名字（`RedlineOpContext`、`RedlineOpHandler`、`PREFLIGHT_SLOW_ROUTE_MS`、`PREFLIGHT_PING_TOTAL_MS`、`PreflightLevel`、`PreflightCheck`、`PreflightReport`、`watchRedlineChannel`），原名原签名，由原定义或显式 re-export 保留；② `OPS` 25 个字面键 + `DIAGNOSTIC_OPS` 3 键 = 28 个有效键，键→处理函数绑定逐条与拆分前相同；③ `tests/` 零改动即全绿（`AGENTS.md` Required verification 全表 exit 0）。
 - **本批未手动 commit / push / tag**：改动只落在本 run 的 guard worktree 分支，未发布、未重启生产 `dsh web`、未改 profile。
+- **合并补记（2026-12-02）**：该分支（`80d81d7`）已由用户以 `1c234d8` 本地合入 `dev`，未推送。运行中暴露的 5 处督导缺陷见 §2.13（DEV-46–DEV-50）。

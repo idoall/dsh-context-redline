@@ -121,6 +121,24 @@
 - **纯搬移、零行为变化**：对外导出仍是原来的 8 个名字（`RedlineOpContext`、`RedlineOpHandler`、`PREFLIGHT_SLOW_ROUTE_MS`、`PREFLIGHT_PING_TOTAL_MS`、`PreflightLevel`、`PreflightCheck`、`PreflightReport`、`watchRedlineChannel`），原名原签名；`OPS` 25 个字面键 + `DIAGNOSTIC_OPS` 3 键 = **28 个有效键**，键与处理函数绑定逐一不变；`tests/` 零改动。
 - **依赖铁律**：5 个 op 模块零互相 import、零 import `./redline-channel`（同时检测 `from`、副作用 `import './x'` 与动态 `import()` 三形态，violations = 0），依赖只流向 `redline-domain.ts` 与外部/shared 模块。
 - **门禁**：`AGENTS.md` Required verification 全表 16 条逐条 exit 0，明细见 [docs/anti-drift-gates.md](<docs/anti-drift-gates.md>) 的 v4.4 追加节。
+- **合并补记（2026-12-02）**：上述 guard 分支（`80d81d7`）已经由用户以 `1c234d8`（`merge: v4.4 redline-channel 单文件零行为变化拆分（T1–T6）`）本地合入 `dev`；本节上面「未手动 commit」只描述 T1–T6 运行期间的状态。
+
+### v4.5 补记 · 本地 dev（2026-12-02，督导机制五处缺陷修复）
+
+> 本节只记本轮增量，不改写上面的 v4.4 补记。修复提交 `1962c70` 只在本机 `dev`，**未推送、未打 tag、未发布、未安装、未改 profile、未重启生产 `dsh web`**；`package.json` 版本仍是 `0.10.0`。五处缺陷都是 v4.4 真实长程运行（`session-anchor-aaaaa4439582215e1cb6d09a`）中暴露的，登记为 [docs/18](<docs/18-problem-register.md>) §2.13 的 DEV-46–DEV-50。
+
+#### v4.5 · 修复 / Fixed
+
+- **DEV-46 · 里程碑 `diff_stat` 跨提交串味**：`scopeDiffStat` 新增可选 `headRef`；里程碑审阅对已有检查点 tag 的任务改用 `baseCommit..checkpointRef`，不再叠加同批后续任务对同一文件的改动（v4.4 第 1 轮 T1 曾报 `-2283` 而真实为 `-727`，并诱发一票 `fail`）。
+- **DEV-47 · Side-Eval 在严格模式下催主会话跑命令**：冻结卡新增 `enforcement`（缺省时卡片字节不变），系统提示写明 `enforce` 下编辑与验证在子会话完成、不出现在主会话窗口，禁止在 nudge 里要求主会话直接运行命令，也不得仅因主会话 `file_edits` / `verifications` 为空判 `missing_verification`。
+- **DEV-48 · 扩范围自动批准后对空工作区白烧一次 attempt**：本回合批准了扩范围请求、未写 `## 完成声明`、非补声明重试且放宽后的 scope 内零改动时，只落盘新 scope 与 `scope.approved` 事件并返回，不跑重探针与判官。
+- **DEV-49 · 空输出的成功重探针没有证据日志**：重探针或失败探针在 stdout/stderr 为空时仍写一份确定性极简日志（`<detail>` + `(no stdout/stderr)`），带 `exitCode` / `sha256` / 路径；成功的轻探针仍不落日志。
+- **DEV-50 · 里程碑审阅把插件自动提交误判为模型违规 commit**：审阅者与裁决者系统提示写明每格通过后的 commit 与 `guard/<runId>/<taskId>` tag 由插件自动完成。
+
+#### v4.5 · 验证 / Verification
+
+- 新增 7 条回归用例（F1–F5，含 F4 负例），均先红后绿；`tsc` / `oxlint` / `tsdown` exit 0，`node scripts/release-check.mjs` 15/15 步通过，`pnpm pack --dry-run` exit 0。
+- 生产 `dsh web` 尚未重启，宿主侧修复是否已在运行进程生效**待用户重启后的下一次督导运行确认**；本文不声称该项通过。
 
 ## [0.10.0] — 2026-11-25
 
