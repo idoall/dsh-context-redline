@@ -27,13 +27,28 @@ import { defineConfig } from 'vitest/config'
 //
 // A new test directory needs its own project here, or `vitest run <dir>`
 // reports "no test files found".
+
+// Vitest's 5s default aborts the heavy real-git fixtures in
+// `tests/channel/requirements-merge.spec.ts` (real `mkdtemp` repos, real
+// `git worktree add`, PATH shims) once 170+ files run in parallel: the suite
+// then fails 0-2 tests per run with a timeout, never with a wrong expectation.
+//
+// A timeout is not an assertion. Raising it only stops load-dependent aborts —
+// every expectation still has to hold, so no guard is weakened. The same spec
+// passes alone at the default, which is what proves this was load, not logic.
+// Set on the root AND on each lane: a project's `test` block is resolved per
+// lane, so inheriting from the root alone is not guaranteed.
+const TEST_TIMEOUT_MS = 30_000
+
 export default defineConfig({
   test: {
+    testTimeout: TEST_TIMEOUT_MS,
     reporters: ['dot'],
     projects: [
       {
         test: {
           name: 'edit',
+          testTimeout: TEST_TIMEOUT_MS,
           include: ['tests/edit/**/*.spec.ts'],
           environment: 'node',
         },
@@ -41,6 +56,7 @@ export default defineConfig({
       {
         test: {
           name: 'channel',
+          testTimeout: TEST_TIMEOUT_MS,
           include: ['tests/channel/**/*.spec.ts'],
           environment: 'node',
         },
@@ -49,6 +65,7 @@ export default defineConfig({
         logLevel: 'error',
         test: {
           name: 'client-ui',
+          testTimeout: TEST_TIMEOUT_MS,
           include: ['tests/client-ui/**/*.spec.ts', 'tests/client-ui/**/*.spec.tsx'],
           environment: 'jsdom',
           setupFiles: ['tests/client/setup.ts'],
@@ -64,6 +81,7 @@ export default defineConfig({
       {
         test: {
           name: 'client-logic',
+          testTimeout: TEST_TIMEOUT_MS,
           include: ['tests/client-logic/**/*.spec.ts'],
           environment: 'node',
         },
@@ -71,6 +89,7 @@ export default defineConfig({
       {
         test: {
           name: 'host',
+          testTimeout: TEST_TIMEOUT_MS,
           include: ['tests/host/**/*.spec.ts', 'tests/shared/**/*.spec.ts'],
           environment: 'node',
         },
@@ -78,6 +97,7 @@ export default defineConfig({
       {
         test: {
           name: 'spike',
+          testTimeout: TEST_TIMEOUT_MS,
           include: ['tests/spike/**/*.spec.ts'],
           environment: 'node',
         },
@@ -88,6 +108,7 @@ export default defineConfig({
         logLevel: 'error',
         test: {
           name: 'client',
+          testTimeout: TEST_TIMEOUT_MS,
           include: ['tests/client/**/*.spec.ts', 'tests/client/**/*.spec.tsx'],
           environment: 'jsdom',
           setupFiles: ['tests/client/setup.ts'],
