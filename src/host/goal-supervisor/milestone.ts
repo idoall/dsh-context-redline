@@ -17,7 +17,7 @@
  * budgets on the same route.
  */
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GuardState, GuardTask, Verdict } from './schema'
 import { EVALUATOR_TIMEOUT_MS, resolveEvaluatorRoutes, routeLabel } from './evaluator'
@@ -139,6 +139,9 @@ async function diffStatOf(task: GuardTask, cwd: string | undefined): Promise<str
   }
 }
 
+/** SHA-256 prefixes of empty (`""`) and single-newline (`"\n"`) probe logs. */
+const EMPTY_STDOUT_SHA256_PREFIXES = new Set(['e3b0c44298fc', '01ba4719c80b'])
+
 /** Probe verdicts with the deterministic record of the evidence file behind them. */
 function probeSummaryOf(task: GuardTask): string {
   const byProbe = new Map<string, (typeof task.evidence)[number]>()
@@ -147,12 +150,36 @@ function probeSummaryOf(task: GuardTask): string {
   if (entries.length === 0) return '（无）'
   return entries.map(([id, value]) => {
     const ref = byProbe.get(id)
+    const prefix = ref?.sha256?.slice(0, 12)
     const facts = [
       ref?.exitCode === undefined ? '' : `exit ${ref.exitCode}`,
-      ref?.sha256 === undefined ? '' : `sha256 ${ref.sha256.slice(0, 12)}`,
+      prefix === undefined ? '' : `sha256 ${prefix}`,
+      prefix !== undefined && EMPTY_STDOUT_SHA256_PREFIXES.has(prefix) ? '无 stdout，仅退出码判定' : '',
     ].filter(part => part !== '')
     return `${id}=${value.result}${facts.length === 0 ? '' : `（${facts.join(', ')}）`}`
   }).join('、')
+}
+
+async function taskReviewFilesOf(store: GuardStore, taskId: string): Promise<string> {
+  const reviewDir = join(store.root, 'review')
+  const prefix = `${taskId.toLowerCase()}-review`
+  try {
+    const entries = (await readdir(reviewDir))
+      .filter(name => name.toLowerCase().startsWith(prefix))
+      .sort()
+    if (entries.length === 0) return '（无）'
+    const items = await Promise.all(entries.map(async (name) => {
+      try {
+        const info = await stat(join(reviewDir, name))
+        return `review/${name} (${String(info.size)} B)`
+      } catch {
+        return `review/${name}`
+      }
+    }))
+    return items.join('、')
+  } catch {
+    return '（无）'
+  }
 }
 
 /** One reader-friendly block per completed task, bounded overall. */
@@ -162,16 +189,30 @@ export async function materialOf(
   options: MaterialOptions = {},
 ): Promise<ReviewMaterial> {
   if (tasks.length === 0) return { facts: '', notes: '' }
-  const factsBlocks = await Promise.all(tasks.map(async (task) => {
-    const stat = await diffStatOf(task, options.cwd)
-    const stats = stat === ''
+  const rawNotes = await Promise.all(tasks.map(async (task) => {
+    try {
+      return await readFile(store.notesPath(task.id), 'utf8')
+    } catch {
+      return null
+    }
+  }))
+  const factsBlocks = await Promise.all(tasks.map(async (task, index) => {
+    const statText = await diffStatOf(task, options.cwd)
+    const stats = statText === ''
       ? ['- diff_stat：（未采集）']
-      : ['- diff_stat：', ...stat.split('\n').map(line => `  ${line}`)]
+      : ['- diff_stat：', ...statText.split('\n').map(line => `  ${line}`)]
+    const noteText = rawNotes[index]
+    const notesSizeLine = noteText === null
+      ? '- 完成声明字节数：（notes.md 不可读）'
+      : `- 完成声明字节数：${String(byteLengthOf(noteText))} B（上限 4096 B）`
+    const reviewFiles = await taskReviewFilesOf(store, task.id)
     return [
       `## ${task.id} · ${task.title}`,
       `- 验收：${task.acceptance.join('；')}`,
       `- 探针：${probeSummaryOf(task)}`,
       `- 证据：${task.evidence.map(item => item.path).join('、') || '（无）'}`,
+      notesSizeLine,
+      `- 独立评审记录：${reviewFiles}`,
       ...stats,
     ].join('\n')
   }))
@@ -184,12 +225,10 @@ export async function materialOf(
   const notes: string[] = []
   for (const [index, task] of tasks.entries()) {
     const quota = Math.max(Math.floor(remaining / (tasks.length - index)), MIN_NOTES_BYTES)
-    let excerpts = ''
-    try {
-      excerpts = notesExcerptOf(await readFile(store.notesPath(task.id), 'utf8'), { ...NOTES_EXCERPT, budget: quota }).text
-    } catch {
-      excerpts = '（notes.md 不可读）'
-    }
+    const noteText = rawNotes[index]
+    const excerpts = noteText === null
+      ? '（notes.md 不可读）'
+      : notesExcerptOf(noteText, { ...NOTES_EXCERPT, budget: quota }).text
     facts.push(factsBlocks[index] ?? '')
     notes.push(`## ${task.id}\n\n${excerpts}`)
     remaining -= byteLengthOf(excerpts)

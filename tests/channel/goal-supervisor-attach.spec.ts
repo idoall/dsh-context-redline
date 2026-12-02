@@ -13,13 +13,14 @@ import {
   SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
+import { GuardStore } from '../../src/host/goal-supervisor/store'
 import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
 
 const git = promisify(execFile)
 const roots: string[] = []
 
 afterEach(async () => {
-  for (const sessionId of ['session-supervisor', 's', 'session-cold', 'session-reopen', 'session-mirror']) {
+  for (const sessionId of ['session-supervisor', 's', 's-bg', 's-bg-claimed', 'session-cold', 'session-reopen', 'session-mirror']) {
     forgetSessionAttachments(sessionId)
   }
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
@@ -1054,5 +1055,73 @@ describe('goal-supervisor long-run goal budget', () => {
     assert.match(denial, /不能标记目标完成/)
     assert.ok(denial.includes(`docs/guard/${runId}/tasks/T1/notes.md`), denial)
     assert.match(denial, /完成声明/)
+  })
+})
+
+describe('goal-supervisor turn-stopping skips premature audit while background subagents are active', () => {
+  test('skips probes and steer when a background subagent is running and no completion claim exists, then resumes once finished', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    const handlers: Record<string, (...args: unknown[]) => unknown> = {}
+    const steers: unknown[] = []
+    const agentCtx = {
+      get() { return undefined },
+      on(event: string, fn: (...args: unknown[]) => unknown) { handlers[event] = fn },
+    }
+    const agent = { id: 's-bg', steer: (msg: unknown) => { steers.push(msg) } }
+    await attachSupervisor({ ctx: { get: () => undefined } as never, agentCtx: agentCtx as never, agent: agent as never, cwd, runId })
+
+    // Subagent spawned in background via subagent/catalog.
+    handlers['session/event']?.({ sessionId: 's-bg' }, {
+      type: 'subagent/catalog',
+      data: { childId: 'c1', name: 't1-worker', mode: 'continuable' },
+    })
+
+    // Main session yields turn to wait for background subagent.
+    await handlers['agent/turn-stopping']?.({ turn: 1 })
+    const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+    const duringBg = await store.readState()
+    assert.equal(duringBg?.tasks[0]?.attempts.length ?? 0, 0, '后台子会话运行时不得提前跑探针记 attempt')
+    assert.equal(Object.keys(duringBg?.tasks[0]?.probeResults ?? {}).length, 0, '后台子会话运行时不得提前跑探针')
+    assert.equal(steers.length, 0, '后台子会话运行时不得发 supervisor_steer')
+
+    // Background subagent finishes.
+    handlers['session/event']?.({ sessionId: 's-bg' }, {
+      type: 'user/message',
+      data: { content: [{ type: 'text', text: 'Background subagent t1-worker finished and will do no further work unless you send it more.' }] },
+    })
+
+    // Now turn-stopping must run probes normally.
+    await handlers['agent/turn-stopping']?.({ turn: 1 })
+    const afterBg = await store.readState()
+    assert.ok(
+      (afterBg?.tasks[0]?.attempts.length ?? 0) > 0 || Object.keys(afterBg?.tasks[0]?.probeResults ?? {}).length > 0,
+      '后台子会话结束后 turn-stopping 必须恢复正常审计',
+    )
+  })
+
+  test('still audits immediately when a completion claim is written even if a background subagent was tracked', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    const handlers: Record<string, (...args: unknown[]) => unknown> = {}
+    const agentCtx = {
+      get() { return undefined },
+      on(event: string, fn: (...args: unknown[]) => unknown) { handlers[event] = fn },
+    }
+    const agent = { id: 's-bg-claimed' }
+    await attachSupervisor({ ctx: { get: () => undefined } as never, agentCtx: agentCtx as never, agent: agent as never, cwd, runId })
+
+    handlers['session/event']?.({ sessionId: 's-bg-claimed' }, {
+      type: 'subagent/catalog',
+      data: { childId: 'c1', name: 't1-worker', mode: 'continuable' },
+    })
+    const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+    await writeFile(store.notesPath('T1'), '## 完成声明\nT1 完成。\n', 'utf8')
+    await handlers['agent/turn-stopping']?.({ turn: 1 })
+    const after = await store.readState()
+    assert.ok(
+      (after?.tasks[0]?.attempts.length ?? 0) > 0 || Object.keys(after?.tasks[0]?.probeResults ?? {}).length > 0,
+      '已写完成声明时必须立即审计',
+    )
   })
 })

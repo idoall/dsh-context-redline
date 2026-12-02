@@ -222,7 +222,7 @@ describe('U07 · initial payload budget (contract §4.9)', () => {
     assert.match(payload, /changed_paths 共/)
   })
 
-  test('the visual witness is shrunk before any textual evidence', async () => {
+  test('the visual witness is shrunk before any textual evidence without falsifying ok to unavailable', async () => {
     const { ctx, calls } = ctxOf(() => textChunks(PASS))
     const findings = Array.from({ length: 60 }, (_unused, index) => ({
       criterion: `视觉验收 ${String(index)}`,
@@ -233,14 +233,53 @@ describe('U07 · initial payload budget (contract §4.9)', () => {
       ...candidate,
       diffExcerpt: '+export function multiply(a: number, b: number) { return a * b }',
       notesExcerpt: '## 完成声明\n已新增 multiply',
-      visualWitness: { result: 'ok', model: 'vision/m', findings, images: [] },
+      visualWitness: {
+        result: 'ok',
+        model: 'vision/m',
+        findings,
+        images: [{ path: 'docs/t4/nav.png', sha256: 'abc123' }],
+        artifact: 'visual-1796209461876.json',
+      },
     }
-    await evaluateTask(ctx as never, agent, state({ visual: { enabled: true } }), task(), witness)
+    await evaluateTask(
+      ctx as never,
+      agent,
+      state({ visual: { enabled: true } }),
+      task(),
+      witness,
+      { evidenceRoot: '/tmp/run-1' },
+    )
     const payload = promptText(calls[0])
+    const parsed = payloadOf(calls[0]) as {
+      candidate?: { visual_witness?: { result?: string; summary?: string; artifact?: string; findings?: unknown[] } }
+    }
     assert.ok(Buffer.byteLength(payload, 'utf8') <= 8_192)
     assert.match(payload, /视觉观察因初始 payload 8 KB 预算省略/)
+    assert.equal(parsed.candidate?.visual_witness?.result, 'ok', '预算裁剪绝不能把成功的视觉取证伪造成 unavailable')
+    assert.deepEqual(parsed.candidate?.visual_witness?.findings, [])
+    assert.match(parsed.candidate?.visual_witness?.summary ?? '', /共 60 条观察/)
+    assert.equal(
+      parsed.candidate?.visual_witness?.artifact,
+      '/tmp/run-1/tasks/T1/evidence/visual-1796209461876.json',
+      '裁剪后必须保留可供 read_file_range 补读的完整落盘路径',
+    )
     assert.match(payload, /export function multiply/, '文字证据不能被视觉优先收缩挤掉')
     assert.match(payload, /已新增 multiply/)
+  })
+
+  test('an originally unavailable visual witness remains unavailable under payload budget shrinking', async () => {
+    const { ctx, calls } = ctxOf(() => textChunks(PASS))
+    const witness: EvalCandidate = {
+      ...candidate,
+      diffExcerpt: 'x'.repeat(12_000),
+      visualWitness: { result: 'unavailable', reason: '模型不支持图片输入', images: [] },
+    }
+    await evaluateTask(ctx as never, agent, state({ visual: { enabled: true } }), task(), witness)
+    const parsed = payloadOf(calls[0]) as {
+      candidate?: { visual_witness?: { result?: string; reason?: string } }
+    }
+    assert.equal(parsed.candidate?.visual_witness?.result, 'unavailable')
+    assert.equal(parsed.candidate?.visual_witness?.reason, '模型不支持图片输入')
   })
 
   test('a frozen card larger than the ceiling is sent whole rather than falsified', async () => {

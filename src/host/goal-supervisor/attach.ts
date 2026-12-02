@@ -1620,6 +1620,21 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     runId: deps.runId,
   })
 
+  const taskSwitchHook: { reset?: () => void } = {}
+  const activeSubagents = new Set<string>()
+  const pendingSendMessages = new Map<string, string>()
+  const activeTaskKey = (state: GuardState): string => runningTasks(state).map(task => task.id).join(',')
+  const applyLiveState = (next: GuardState | null): void => {
+    if (next === null) return
+    const switched = activeTaskKey(next) !== activeTaskKey(live)
+    live = next
+    if (switched) {
+      activeSubagents.clear()
+      pendingSendMessages.clear()
+      taskSwitchHook.reset?.()
+    }
+  }
+
   const auditLock = new SerialLock()
   const handler = async (): Promise<void> => {
     await auditLock.run(async () => {
@@ -1633,13 +1648,13 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         guardDir,
         runLabel,
       })
-      if (next !== null) live = next
+      applyLiveState(next)
     })
   }
 
   const refresh = async (): Promise<void> => {
     const next = await store.readState()
-    if (next !== null) live = next
+    applyLiveState(next)
   }
 
   // ── M2 bypass wiring (U13) ────────────────────────────────────────────────
@@ -1680,7 +1695,56 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       void store.appendEvents([event]).catch(() => undefined)
     },
   })
+  taskSwitchHook.reset = () => { sideEval.resetTaskWindow() }
+  const trackSubagentEvent = (raw: unknown): void => {
+    if (raw === null || typeof raw !== 'object') return
+    const record = raw as Record<string, unknown>
+    const type = typeof record.type === 'string' ? record.type : ''
+    const data = record.data !== null && typeof record.data === 'object' ? record.data as Record<string, unknown> : undefined
+    if (data === undefined) return
+    if (type === 'subagent/catalog') {
+      const name = typeof data.name === 'string' ? data.name.trim() : ''
+      if (name !== '') activeSubagents.add(name)
+      return
+    }
+    if (type === 'tool/call' && data.name === 'send_message') {
+      const callId = typeof data.callId === 'string' ? data.callId : ''
+      const args = argsOf(data.arguments)
+      const target = typeof args.agent === 'string' ? args.agent.trim() : ''
+      if (callId !== '' && target !== '') pendingSendMessages.set(callId, target)
+      return
+    }
+    if (type === 'tool/result') {
+      const message = data.message !== null && typeof data.message === 'object' ? data.message as Record<string, unknown> : undefined
+      const callId = typeof data.callId === 'string'
+        ? data.callId
+        : typeof data.toolCallId === 'string'
+          ? data.toolCallId
+          : typeof message?.toolCallId === 'string'
+            ? message.toolCallId
+            : ''
+      if (callId === '') return
+      const target = pendingSendMessages.get(callId)
+      if (target === undefined) return
+      pendingSendMessages.delete(callId)
+      const failed = data.isError === true || data.error !== undefined || message?.isError === true
+      if (!failed) activeSubagents.add(target)
+      return
+    }
+    if (type === 'user/message') {
+      const content = Array.isArray(data.content) ? data.content : []
+      for (const block of content) {
+        if (block === null || typeof block !== 'object') continue
+        const text = (block as { text?: unknown }).text
+        if (typeof text !== 'string') continue
+        const match = /^Background subagent ([^\s]+) finished\b/.exec(text)
+        if (match?.[1] !== undefined) activeSubagents.delete(match[1])
+      }
+    }
+  }
   const detach = (): void => {
+    activeSubagents.clear()
+    pendingSendMessages.clear()
     sideEval.dispose()
   }
 
@@ -1724,6 +1788,11 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     } catch {
       claimed = undefined
     }
+    // When a background subagent is still running and no completion claim was
+    // written, the main session is yielding to wait for the subagent's wakeup:
+    // running heavy probes and steering now burns an attempt on empty work.
+    if (claimed === undefined && activeSubagents.size > 0) return
+    if (claimed !== undefined) activeSubagents.clear()
     await handler()
     try {
       await l2Steer(claimed, turnOf(payload))
@@ -1826,7 +1895,10 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   if (typeof deps.agentCtx.on === 'function') {
     // The host emits `session/event` with TWO positional arguments; wiring the
     // controller method directly keeps that signature without an adapter.
-    deps.agentCtx.on('session/event', (session: unknown, event: unknown) => sideEval.handleSessionEvent(session, event))
+    deps.agentCtx.on('session/event', (session: unknown, event: unknown) => {
+      trackSubagentEvent(event)
+      sideEval.handleSessionEvent(session, event)
+    })
     deps.agentCtx.on('agent/turn-stopping', (payload: unknown) => turnStopping(payload))
     // Also advance the audit between steps whenever the current sequential task
     // writes a new `## 完成声明`: a model that stays inside turn 1 after writing

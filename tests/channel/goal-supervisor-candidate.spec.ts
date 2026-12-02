@@ -118,3 +118,27 @@ describe('evaluator candidate: deterministic probe output record', () => {
     assert.match(entry.spec, /command: cargo test/)
   })
 })
+
+describe('evaluator candidate: full-task subagent counting', () => {
+  test('counts subagent calls beyond the last 80 events and counts send_message continuations', async () => {
+    const padding = Array.from({ length: 90 }, (_, index) => ({
+      type: 'tool/call',
+      time: 2_000 + index,
+      data: { name: 'read', arguments: JSON.stringify({ file_path: `src/f${index}.ts` }) },
+    }))
+    const candidate = await candidateOf(ctxWith([
+      { type: 'tool/call', time: 1_500, data: { name: 'subagent', arguments: JSON.stringify({ name: 't4-uat' }) } },
+      ...padding,
+      { type: 'tool/call', time: 3_000, data: { name: 'send_message', arguments: JSON.stringify({ agent: 't4-uat', message: 'fix' }) } },
+    ]) as never, 'session-long')
+    assert.equal(candidate.subagents, 2, '超过 80 条的 subagent 与续接 send_message 都必须计入 subagent_calls')
+  })
+
+  test('returns 0 when no subagent, subagent_fork or send_message tool was called', async () => {
+    const candidate = await candidateOf(ctxWith([
+      toolCall('read', { file_path: 'src/a.ts' }),
+      toolCall('grep', { pattern: 'foo' }),
+    ]) as never, 'session-no-sub')
+    assert.equal(candidate.subagents, 0)
+  })
+})

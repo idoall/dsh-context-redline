@@ -467,4 +467,37 @@ describe('side-eval robustness', () => {
     assert.doesNotThrow(() => { controller.observe(failedResult('f3', 'exit code 1')) })
     assert.equal(delivered.length, 1)
   })
+
+  test('prunes stale truncated reads once the sliding window advances past editWindowSteps', () => {
+    const controller = new SideEvalController({ editWindowSteps: 4 })
+    controller.observe(turnStart())
+    controller.observe(stepStart())
+    controller.observe(toolCall('r1', 'read', { file_path: 'src/old-task.ts', offset: 1, limit: 200 }))
+    controller.observe(toolResult('r1', readOutput('src/old-task.ts', 1, 200, 5_000)))
+    assert.equal(controller.snapshot().truncatedReads.length, 1)
+    // Steps 2, 3, 4 are still within the 4-step window (cutoff = 4 - 3 = 1).
+    for (let i = 0; i < 3; i += 1) controller.observe(stepStart())
+    assert.equal(controller.snapshot().truncatedReads.length, 1, '窗口内截断读必须保留')
+    // Step 5 moves cutoff to 2, expiring the step-1 truncated read.
+    controller.observe(stepStart())
+    assert.equal(controller.snapshot().truncatedReads.length, 0, '超出窗口的旧截断读必须过期清理')
+  })
+
+  test('resetTaskWindow clears previous task truncated reads, edits and verifications', () => {
+    const controller = new SideEvalController()
+    controller.observe(turnStart())
+    controller.observe(stepStart())
+    controller.observe(toolCall('r1', 'read', { file_path: 'src/t1.ts', offset: 1, limit: 200 }))
+    controller.observe(toolResult('r1', readOutput('src/t1.ts', 1, 200, 5_000)))
+    controller.observe(toolCall('e1', 'edit', { file_path: 'src/t1.ts' }))
+    controller.observe(toolCall('v1', 'bash', { command: 'pnpm test' }))
+    assert.equal(controller.snapshot().truncatedReads.length, 1)
+    assert.equal(controller.snapshot().fileEdits.length, 1)
+    assert.equal(controller.snapshot().verifications.length, 1)
+    controller.resetTaskWindow()
+    const after = controller.snapshot()
+    assert.equal(after.truncatedReads.length, 0)
+    assert.equal(after.fileEdits.length, 0)
+    assert.equal(after.verifications.length, 0)
+  })
 })

@@ -485,6 +485,13 @@ export class LiveActivityWindow {
     this.stepsSinceEval = 0
   }
 
+  /** Clear per-task sliding state when the supervisor advances to a new task. */
+  resetTaskWindow(): void {
+    this.edits = []
+    this.checks = []
+    this.truncated.splice(0, this.truncated.length)
+  }
+
   snapshot(): LiveActivitySnapshot {
     const histogram = new Map<string, number>()
     for (const edit of this.edits) histogram.set(edit.path, (histogram.get(edit.path) ?? 0) + 1)
@@ -516,6 +523,9 @@ export class LiveActivityWindow {
     const cutoff = this.stepValue - (this.options.editWindowSteps - 1)
     this.edits = this.edits.filter(edit => edit.step >= cutoff)
     this.checks = this.checks.filter(check => check.step >= cutoff)
+    for (let index = this.truncated.length - 1; index >= 0; index -= 1) {
+      if ((this.truncated[index]?.atStep ?? 0) < cutoff) this.truncated.splice(index, 1)
+    }
     if (this.edits.length > SIDE_EVAL_MAX_RECORDS) this.edits = this.edits.slice(-SIDE_EVAL_MAX_RECORDS)
     if (this.checks.length > SIDE_EVAL_MAX_RECORDS) this.checks = this.checks.slice(-SIDE_EVAL_MAX_RECORDS)
   }
@@ -1144,6 +1154,11 @@ export class SideEvalController {
   /** The side-eval call consumed the accumulated steps. */
   markEvaluated(): void {
     this.window.markEvaluated()
+  }
+
+  /** Clear per-task sliding activity (truncated reads, edits, checks) on task switch. */
+  resetTaskWindow(): void {
+    this.window.resetTaskWindow()
   }
 
   snapshot(): LiveActivitySnapshot {

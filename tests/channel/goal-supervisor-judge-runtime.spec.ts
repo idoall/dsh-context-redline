@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'vitest'
 import { evaluateProgress, evaluateTask } from '../../src/host/goal-supervisor/evaluator'
-import { reviewMilestone } from '../../src/host/goal-supervisor/milestone'
+import { materialOf, reviewMilestone } from '../../src/host/goal-supervisor/milestone'
 import { runVisualWitness } from '../../src/host/goal-supervisor/visual'
 import {
   callJudge,
@@ -553,6 +553,43 @@ describe('judge runtime · milestone prompt segmentation', () => {
       assert.match(captured[0]?.[1] ?? '', /"round":1/)
       assert.notEqual(captured[0]?.[1], captured[1]?.[1], 'the batch segment carries the round')
       assert.match(captured[0]?.[1] ?? '', /文件存在/, 'the acceptance criteria still reach the reviewer')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('materialOf includes exact notes.md byte size, per-task review files, and empty-stdout probe annotation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-meta-'))
+    try {
+      const store = new GuardStore(root)
+      await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
+      await mkdir(join(root, 'review'), { recursive: true })
+      const notesText = '## 完成声明\nT1 完成，已验证。\n'
+      const notesBytes = Buffer.byteLength(notesText, 'utf8')
+      await writeFile(store.notesPath('T1'), notesText, 'utf8')
+      const reviewText = '# T1 review r1\npass\n'
+      const reviewBytes = Buffer.byteLength(reviewText, 'utf8')
+      await writeFile(join(root, 'review', 'T1-review-r1.md'), reviewText, 'utf8')
+      await writeFile(join(root, 'review', 'T2-review-r1.md'), '# T2 only\n', 'utf8')
+      const t1 = {
+        ...task(),
+        probeResults: { C1: { result: 'pass' as const, at: 1 } },
+        evidence: [{
+          id: 'probe-C1-1',
+          kind: 'probe' as const,
+          path: 'tasks/T1/evidence/C1-1.log',
+          probeId: 'C1',
+          sha256: '01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b',
+          exitCode: 0,
+          summary: 'exit 0 (expected 0)',
+          at: 1,
+        }],
+      }
+      const mat = await materialOf(store, [t1])
+      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(notesBytes)} B`), '必须报告 notes.md 精确字节数')
+      assert.match(mat.facts, new RegExp(`review/T1-review-r1\\.md \\(${String(reviewBytes)} B\\)`), '必须列出本任务评审文件与字节数')
+      assert.ok(!mat.facts.includes('T2-review-r1.md'), '不能混入其他任务的评审文件')
+      assert.match(mat.facts, /无 stdout，仅退出码判定/, '空输出探针必须标注仅退出码判定')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

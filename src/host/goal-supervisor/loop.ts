@@ -280,15 +280,31 @@ export function assistantSummaryOf(replies: readonly string[], budget: number = 
   return kept.reverse().join(SUMMARY_SEPARATOR)
 }
 
-export async function candidateOf(ctx: LoopDeps['ctx'], sessionId: string): Promise<EvalCandidate> {
+const SUBAGENT_COLLAB_TOOLS = new Set(['subagent', 'subagent_fork', 'send_message'])
+
+export async function candidateOf(
+  ctx: LoopDeps['ctx'],
+  sessionId: string,
+  options: { readonly sinceMs?: number } = {},
+): Promise<EvalCandidate> {
   const query = ctx.get('sessionQuery') as { readSession?(id: string): Promise<{ readonly events: readonly unknown[] }> } | undefined
   if (typeof query?.readSession !== 'function') return { summary: '', tools: [], writePaths: [], subagents: 0 }
-  let events: readonly unknown[] = []
-  try { events = (await query.readSession(sessionId)).events.slice(-80) } catch { return { summary: '', tools: [], writePaths: [], subagents: 0 } }
+  let allEvents: readonly unknown[] = []
+  try { allEvents = (await query.readSession(sessionId)).events } catch { return { summary: '', tools: [], writePaths: [], subagents: 0 } }
+  const events = allEvents.slice(-80)
   const assistant: string[] = []
   const tools: string[] = []
   const writePaths: string[] = []
   let subagents = 0
+  for (const raw of allEvents) {
+    if (raw === null || typeof raw !== 'object') continue
+    const event = raw as Record<string, unknown>
+    if (event.type !== 'tool/call') continue
+    if (options.sinceMs !== undefined && typeof event.time === 'number' && event.time < options.sinceMs) continue
+    const data = event.data !== null && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
+    const name = typeof data.name === 'string' ? data.name : ''
+    if (SUBAGENT_COLLAB_TOOLS.has(name)) subagents += 1
+  }
   for (const raw of events) {
     if (raw === null || typeof raw !== 'object') continue
     const event = raw as Record<string, unknown>
@@ -305,7 +321,6 @@ export async function candidateOf(ctx: LoopDeps['ctx'], sessionId: string): Prom
       const name = typeof data.name === 'string' ? data.name : ''
       if (name !== '') {
         tools.push(name)
-        if (name === 'subagent') subagents += 1
         if (name === 'write' || name === 'edit') {
           const args = toolArguments(data)
           if (typeof args.file_path === 'string') writePaths.push(args.file_path.slice(0, 240))

@@ -288,6 +288,7 @@ function candidateOf(candidate: EvalCandidate): Record<string, unknown> {
         images: candidate.visualWitness.images,
         findings: candidate.visualWitness.findings,
         ...(candidate.visualWitness.summary === undefined ? {} : { summary: candidate.visualWitness.summary }),
+        ...(candidate.visualWitness.artifact === undefined ? {} : { artifact: candidate.visualWitness.artifact }),
       }
       : {
         result: 'unavailable',
@@ -561,15 +562,32 @@ function fitDiffStat(candidate: EvalCandidate, mode: 'compact' | 'minimal'): Eva
   return { ...candidate, diffStat: `${kept.join('\n')}${note}` }
 }
 
+function visualArtifactPathOf(
+  taskId: string,
+  artifact: string | undefined,
+  evidenceRoot: string | undefined,
+): string | undefined {
+  if (artifact === undefined || artifact === '') return undefined
+  if (evidenceRoot === undefined || evidenceRoot === '' || isAbsolute(artifact)) return artifact
+  return join(resolve(evidenceRoot), 'tasks', taskId, 'evidence', artifact)
+}
+
 function renderFit(candidate: EvalCandidate, fit: PayloadFit): EvalCandidate {
   let next = candidate
-  if (fit.dropVisual === true && next.visualWitness !== undefined) {
+  if (fit.dropVisual === true && next.visualWitness !== undefined && next.visualWitness.result === 'ok') {
+    const artifact = next.visualWitness.artifact
+    const count = next.visualWitness.findings.length
     next = {
       ...next,
       visualWitness: {
-        result: 'unavailable',
-        reason: '视觉观察因初始 payload 8 KB 预算省略；本次不据此判视觉验收通过',
+        result: 'ok',
+        model: next.visualWitness.model,
         images: next.visualWitness.images,
+        findings: [],
+        summary: `视觉观察因初始 payload 8 KB 预算省略（共 ${String(count)} 条观察${
+          artifact === undefined ? '' : `；完整观察已落盘于 ${artifact}，需要时用 read_file_range 按行补读`
+        }）`,
+        ...(artifact === undefined ? {} : { artifact }),
       },
     }
   }
@@ -1745,8 +1763,18 @@ export async function evaluateTask(
   const prepareCall = llm.prepareCall.bind(llm)
   const system = systemPromptOf(state)
   const startedAt = Date.now()
+  const normalizedCandidate: EvalCandidate = candidate.visualWitness?.result === 'ok'
+    && candidate.visualWitness.artifact !== undefined
+    ? {
+      ...candidate,
+      visualWitness: {
+        ...candidate.visualWitness,
+        artifact: visualArtifactPathOf(task.id, candidate.visualWitness.artifact, options.evidenceRoot),
+      },
+    }
+    : candidate
   // Contract §4.9: the initial payload is capped at 8 KB before it is sent.
-  const fitted = fitCandidateToBudget(state, task, candidate)
+  const fitted = fitCandidateToBudget(state, task, normalizedCandidate)
   let messages: RequestMessage[] = evaluatorMessagesOf(state, task, fitted, options.prefixCache !== false)
   const budget = judgeBudget(options)
   // Read-only on-demand evidence (contract §4.9): only when the workspace is
