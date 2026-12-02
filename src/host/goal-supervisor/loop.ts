@@ -716,10 +716,15 @@ async function recordProbeEvidence(
   outcome: ProbeOutcome,
   at: number,
 ): Promise<EvidenceRef | undefined> {
-  if (outcome.output === undefined || outcome.output === '') return undefined
+  // Silent commands (e.g. `tsc --noEmit` exiting 0) produce empty stdout/stderr;
+  // still write a minimal deterministic log so every heavy/failed probe has a
+  // traceable evidence file and never looks "missing" to reviewers.
+  const body = outcome.output !== undefined && outcome.output !== ''
+    ? outcome.output
+    : `${outcome.detail}\n(no stdout/stderr)\n`
   const name = `${probeId}-${at}.log`
   try {
-    await writeFile(deps.store.evidencePath(taskId, name), outcome.output, 'utf8')
+    await writeFile(deps.store.evidencePath(taskId, name), body, 'utf8')
   } catch {
     return undefined
   }
@@ -1715,6 +1720,24 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // retry and should re-evaluate instead of idling on probes alone.
   const lastEvalVerdict = task.attempts.at(-1)?.evalVerdict
   const notesRetried = (lastEvalVerdict === 'insufficient' || lastEvalVerdict === 'fail') && completion.notesExtended
+  // A session that stopped solely to submit a scope-widening request has not
+  // edited any in-scope file yet and has not claimed completion. Once the
+  // adjudicator auto-approves that request, persist the widened scope and
+  // return immediately instead of running heavy probes + evaluator on an empty
+  // workspace and burning an attempt.
+  if (scopeOutcome.approved.length > 0 && !completion.declared && !notesRetried) {
+    const approvedTask = state.tasks.find(item => item.id === task.id) ?? base
+    const scopedChanged = (await taskPaths(deps, state, guardDir, approvedTask))
+      .filter(path => pathInScope(path, approvedTask.scope))
+    if (scopedChanged.length === 0) {
+      const resumed: GuardState = {
+        ...state,
+        tasks: updateTask(state, task.id, { status: 'IN_PROGRESS', idleStreak: undefined }),
+        updatedAt: Date.now(),
+      }
+      return await persist(deps, resumed, events)
+    }
+  }
   const lightAllPass = light.every(probe => outcomes[probe.id]?.result === 'pass')
   // A task with NO light probes is the common case, and `[].every(...)` is
   // `true`: that made the heavy gate a constant, so every idle turn re-ran the

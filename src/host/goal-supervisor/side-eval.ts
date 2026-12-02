@@ -32,6 +32,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import { callJudge } from './judge-runtime'
 import type { ConfigureJudgeCall, JudgePrepared, JudgeRoute, JudgeRouteResult, PrepareJudgeCall } from './judge-runtime'
+import type { EnforcementMode } from './schema'
 import { findJsonObject } from '../../shared/redline-json'
 
 /** Summary events the window retains (the contract's bounded memory). */
@@ -756,6 +757,7 @@ export const SIDE_EVAL_SYSTEM_PROMPT = [
   '字段：status（on_track|drifting|spinning|missing_verification|ready_to_claim）、',
   'confidence（high|medium|low）、alignment（aligned|partial|drifted）、',
   'finding（≤160 字，引用具体文件路径或工具现象）、nudge（≤240 字，具体可执行的下一步；status=on_track 时为空字符串）。',
+  '当卡片 enforcement=enforce（严格模式）时，主会话禁止直接修改业务代码或执行 shell/测试命令，编辑与验证由子会话完成且不会出现在主会话的 file_edits/verifications 中；此时严禁在 nudge 中要求主会话直接运行命令，也不要仅因主会话 file_edits/verifications 为空而判 missing_verification。',
   '没有证据时用 low confidence；不要编造路径、命令或测试结果。',
 ].join('\n')
 
@@ -795,6 +797,11 @@ export interface SideEvalFrozenCard {
   readonly acceptance: string
   readonly discipline: string
   readonly goalHash: string
+  /**
+   * The run's enforcement mode (`enforce` = strict). Absent for an L1 rule-only
+   * run; when absent the card text stays byte-identical to the pre-field form.
+   */
+  readonly enforcement?: EnforcementMode
   /** Present in L2 (supervised) mode; absent for an L1 rule-only run. */
   readonly task?: SideEvalTaskCard
 }
@@ -988,6 +995,7 @@ export function sideEvalCardText(card: SideEvalFrozenCard): string {
     acceptance: card.acceptance,
     discipline: card.discipline,
     goal_hash: card.goalHash,
+    ...(card.enforcement === undefined ? {} : { enforcement: card.enforcement }),
     ...(card.task === undefined ? {} : { task: card.task }),
   })
 }

@@ -1654,6 +1654,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     acceptance: initial.acceptance,
     discipline: initial.discipline,
     goalHash: initial.goalHash,
+    enforcement: initial.enforcement,
     get task(): SideEvalTaskCard | undefined {
       const task = runningTasks(live).at(0)
       return task === undefined

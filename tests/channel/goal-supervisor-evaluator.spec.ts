@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'vitest'
@@ -1142,6 +1142,51 @@ describe('goal-supervisor evaluator', () => {
       assert.equal(review.verdict, 'pass')
       assert.equal(review.model, 'p2/fallback')
       assert.deepEqual(review.fallbacks, [{ from: 'p/primary', to: 'p2/fallback', code: 'TIMEOUT' }])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('milestone reviewer and adjudicator prompts state that checkpoint commits/tags are automatic plugin actions (F2)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'guard-milestone-prompt-'))
+    try {
+      const store = new GuardStore(root)
+      await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
+      await writeFile(join(root, 'tasks', 'T1', 'notes.md'), '## 完成声明\nT1 ok\n', 'utf8')
+      const systems: string[] = []
+      const replies = [
+        JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] }),
+        JSON.stringify({ verdict: 'fail', reasons: ['no'], defects: ['d'] }),
+        JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] }),
+        JSON.stringify({ verdict: 'pass', why: 'adjudicated' }),
+      ]
+      let call = 0
+      const ctx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async () => ({
+              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 400 },
+              stream: (options: { system?: string }) => {
+                systems.push(options.system ?? '')
+                const reply = replies[call++] ?? replies[0]
+                return (async function* () {
+                  yield { type: 'text-delta', index: 0, text: reply }
+                  yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+                })()
+              },
+            }),
+          }
+        },
+      }
+      const review = await reviewMilestone(ctx as never, agent, state(), [task()], 1, store, { timeoutMs: 200 })
+      assert.ok(review !== null)
+      assert.equal(systems.length, 4, '3 reviewers + 1 adjudicator')
+      for (const reviewerSys of systems.slice(0, 3)) {
+        assert.match(reviewerSys, /插件督导自动完成/, 'reviewer prompt must explain automatic plugin checkpoint commits')
+        assert.match(reviewerSys, /手动 commit/, 'reviewer prompt must forbid blaming automatic commits as manual commits')
+      }
+      assert.match(systems[3], /插件督导自动完成/, 'adjudicator prompt must explain automatic plugin checkpoint commits')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

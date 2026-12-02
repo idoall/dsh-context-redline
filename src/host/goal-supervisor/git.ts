@@ -764,13 +764,15 @@ export async function scopeDiffStat(
   baseCommit: string | undefined,
   paths: readonly string[],
   untracked: readonly string[],
+  headRef?: string,
 ): Promise<string> {
   if (paths.length === 0 && untracked.length === 0) return ''
   const parts: string[] = []
   if (paths.length > 0 && await hasGit(cwd)) {
     const base = baseCommit ?? (await headCommit(cwd))
     if (base !== null) {
-      const stat = await run(cwd, ['diff', '--stat', '--no-color', '--no-ext-diff', base, '--', ...paths.slice(0, 40)])
+      const range = headRef !== undefined && headRef !== '' ? [base, headRef] : [base]
+      const stat = await run(cwd, ['diff', '--stat', '--no-color', '--no-ext-diff', ...range, '--', ...paths.slice(0, 40)])
       if (stat.code === 0 && stat.stdout.trim() !== '') parts.push(stat.stdout.trim())
     }
   }

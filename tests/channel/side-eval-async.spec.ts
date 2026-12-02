@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { scaledTimeout } from '../shared/test-budget'
-import { SideEvalController } from '../../src/host/goal-supervisor/side-eval'
+import {
+  SIDE_EVAL_SYSTEM_PROMPT,
+  SideEvalController,
+  sideEvalCardText,
+} from '../../src/host/goal-supervisor/side-eval'
 import type { PrepareJudgeCall } from '../../src/host/goal-supervisor/judge-runtime'
 
 type EventData = Record<string, unknown>
@@ -432,5 +436,17 @@ describe('side-eval async · negative paths', () => {
     assert.equal(delivered.length, 0)
     assert.ok(events.some(item => item.type === 'side_eval.skipped'))
     assert.equal(controller.evalUnavailableStreak, 0)
+  })
+
+  test('strict-mode enforcement is forwarded in the card and explained in SIDE_EVAL_SYSTEM_PROMPT (F3)', () => {
+    assert.match(SIDE_EVAL_SYSTEM_PROMPT, /enforcement=enforce/, 'system prompt must describe enforce mode')
+    assert.match(SIDE_EVAL_SYSTEM_PROMPT, /子会话/, 'system prompt must explain subagent edits/verifications are invisible to main window')
+    assert.match(SIDE_EVAL_SYSTEM_PROMPT, /严禁在 nudge 中要求主会话直接运行命令/, 'system prompt must forbid shell-command nudges to main session in enforce mode')
+
+    const withEnforce = JSON.parse(sideEvalCardText({ ...CARD, enforcement: 'enforce' })) as Record<string, unknown>
+    assert.equal(withEnforce.enforcement, 'enforce')
+
+    const withoutEnforce = JSON.parse(sideEvalCardText(CARD)) as Record<string, unknown>
+    assert.equal('enforcement' in withoutEnforce, false, 'omitting enforcement preserves existing card shape')
   })
 })

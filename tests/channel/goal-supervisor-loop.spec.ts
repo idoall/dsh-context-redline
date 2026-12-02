@@ -3034,3 +3034,178 @@ describe('goal-supervisor loop passes deps.cwd as evaluator workspaceRoot', () =
     assert.equal(after.tasks[0]?.status, 'DONE')
   })
 })
+
+describe('goal-supervisor loop: scope-approval skip (F4) & empty-stdout probe evidence (F5)', () => {
+  test('F4: auto-approving a scope request on an unchanged workspace persists the widened scope without burning an evaluator attempt', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd, 'a.ts')
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    // Mirror the real T2 scenario: heavy passing probe on clean workspace + explicit scope ['a.ts'].
+    await writeFile(join(store.root, 'probes', 'T1.json'), JSON.stringify({
+      version: 1,
+      taskId: 'T1',
+      confirmedAt: Date.now(),
+      probes: [{
+        id: 'C1',
+        taskId: 'T1',
+        weight: 'heavy',
+        spec: { kind: 'command', cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+        enabled: true,
+      }],
+    }, null, 2))
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+    await store.update({
+      ...initial,
+      tasks: initial.tasks.map(t => (t.id === 'T1' ? { ...t, scope: ['a.ts'], probes: ['C1'], requiredProbes: ['C1'] } : t)),
+    })
+    await mkdir(join(store.root, 'requests'), { recursive: true })
+    await writeFile(join(store.root, 'requests', 'scope-T1-1.json'), JSON.stringify({
+      version: 1,
+      id: 't1-widen',
+      taskId: 'T1',
+      requestedBy: 'main',
+      reason: 'shared helper lives in b.ts',
+      addedPaths: ['b.ts'],
+      evidenceIds: [],
+      requiresHuman: false,
+      status: 'pending',
+      createdAt: Date.now(),
+    }, null, 2))
+
+    let evaluatorCalls = 0
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => {
+            evaluatorCalls += 1
+            throw new Error('evaluator must not be called when scope was just approved on an empty workspace')
+          },
+        }
+      },
+    }
+    const agent = { id: 'sess-f4', model: { current: () => ({ provider: 'p', model: 'm' }) } }
+    const after = await auditTurn({ ctx: ctx as never, agent: agent as never, cwd, runId, store })
+    assert.ok(after !== null)
+    const t1 = after.tasks.find(t => t.id === 'T1')
+    assert.ok(t1 !== undefined)
+    assert.equal(t1.status, 'IN_PROGRESS')
+    assert.ok(t1.scope.includes('b.ts'), 'approved path must be merged into task scope')
+    assert.equal(t1.scopeApprovedCount, 1)
+    assert.equal(t1.attempts.length, 0, 'must not burn an attempt on empty workspace right after scope approval')
+    assert.equal(evaluatorCalls, 0, 'must not invoke evaluator right after scope approval with zero edits and no claim')
+  })
+
+  test('F4 negative: auto-approving a scope request when in-scope files already changed still runs evaluation', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd, 'a.ts')
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+    await store.update({
+      ...initial,
+      tasks: initial.tasks.map(t => (t.id === 'T1' ? { ...t, scope: ['a.ts'] } : t)),
+    })
+    await writeFile(join(cwd, 'a.ts'), 'export const changed = 1\n')
+    await mkdir(join(store.root, 'requests'), { recursive: true })
+    await writeFile(join(store.root, 'requests', 'scope-T1-1.json'), JSON.stringify({
+      version: 1,
+      id: 't1-widen-dirty',
+      taskId: 'T1',
+      requestedBy: 'main',
+      reason: 'need b.ts too',
+      addedPaths: ['b.ts'],
+      evidenceIds: [],
+      requiresHuman: false,
+      status: 'pending',
+      createdAt: Date.now(),
+    }, null, 2))
+
+    let evaluatorCalls = 0
+    const passReply = JSON.stringify({
+      goal_hash: initial.goalHash, goal_alignment: 'aligned', verdict: 'pass',
+      criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+    })
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => {
+            evaluatorCalls += 1
+            return {
+              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 400 },
+              stream: () => (async function* () {
+                yield { type: 'text-delta', index: 0, text: passReply }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: passReply } }
+              })(),
+            }
+          },
+        }
+      },
+    }
+    const agent = { id: 'sess-f4-neg', model: { current: () => ({ provider: 'p', model: 'm' }) } }
+    const after = await auditTurn({ ctx: ctx as never, agent: agent as never, cwd, runId, store })
+    assert.ok(after !== null)
+    assert.equal(evaluatorCalls, 1, 'real in-scope changes must still trigger evaluation even when scope was approved')
+    assert.equal(after.tasks[0]?.status, 'DONE')
+  })
+
+  test('F5: a passing heavy probe with empty stdout/stderr still writes a deterministic evidence .log file', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd, 'a.ts')
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    // Replace T1 probes with a heavy command that exits 0 with completely empty stdout and stderr (like tsc --noEmit).
+    await writeFile(join(store.root, 'probes', 'T1.json'), JSON.stringify({
+      version: 1,
+      taskId: 'T1',
+      confirmedAt: Date.now(),
+      probes: [{
+        id: 'C1',
+        taskId: 'T1',
+        weight: 'heavy',
+        spec: { kind: 'command', cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+        enabled: true,
+      }],
+    }, null, 2))
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+    await store.update({
+      ...initial,
+      tasks: initial.tasks.map(t => (t.id === 'T1' ? { ...t, probes: ['C1'], requiredProbes: ['C1'] } : t)),
+    })
+    await writeFile(join(cwd, 'a.ts'), 'export const silentOk = true\n')
+
+    const passReply = JSON.stringify({
+      goal_hash: initial.goalHash, goal_alignment: 'aligned', verdict: 'pass',
+      criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
+    })
+    const ctx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async () => ({
+            config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 400 },
+            stream: () => (async function* () {
+              yield { type: 'text-delta', index: 0, text: passReply }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: passReply } }
+            })(),
+          }),
+        }
+      },
+    }
+    const agent = { id: 'sess-f5', model: { current: () => ({ provider: 'p', model: 'm' }) } }
+    const after = await auditTurn({ ctx: ctx as never, agent: agent as never, cwd, runId, store })
+    assert.ok(after !== null)
+    const t1 = after.tasks.find(t => t.id === 'T1')
+    assert.ok(t1 !== undefined)
+    assert.equal(t1.probeResults.C1?.result, 'pass')
+    assert.ok(t1.probeResults.C1?.evidenceId !== undefined, 'silent passing heavy probe must record an evidenceId')
+    const ev = t1.evidence.find(item => item.probeId === 'C1')
+    assert.ok(ev !== undefined, 'silent passing heavy probe must append an EvidenceRef')
+    assert.equal(ev.exitCode, 0)
+    const logText = await readFile(join(store.root, ev.path), 'utf8')
+    assert.match(logText, /exit 0/, 'evidence log must contain exit status')
+    assert.match(logText, /no stdout\/stderr/, 'evidence log must explicitly note empty output')
+  })
+})

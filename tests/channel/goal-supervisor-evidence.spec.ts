@@ -357,10 +357,81 @@ describe('goal-supervisor milestone material: per-task quota', () => {
       await rm(cwd, { recursive: true, force: true })
     }
   })
+
+  test('sequential DONE tasks editing the same file isolate diff_stat to baseCommit..checkpointRef (F1)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'guard-material-iso-'))
+    const cwd = await mkdtemp(join(tmpdir(), 'guard-material-iso-repo-'))
+    try {
+      await run('git', ['init', '-q'], { cwd })
+      await run('git', ['config', 'user.email', 'test@example.com'], { cwd })
+      await run('git', ['config', 'user.name', 'Test'], { cwd })
+      // Base: 10 lines in shared.ts
+      await writeFile(join(cwd, 'shared.ts'), Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', 'utf8')
+      await run('git', ['add', 'shared.ts'], { cwd })
+      await run('git', ['commit', '-q', '-m', 'base'], { cwd })
+      const baseSha = await runStdout('git', ['rev-parse', 'HEAD'], { cwd })
+
+      // T1: deletes 2 lines (10 -> 8)
+      await writeFile(join(cwd, 'shared.ts'), Array.from({ length: 8 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', 'utf8')
+      await run('git', ['add', 'shared.ts'], { cwd })
+      await run('git', ['commit', '-q', '-m', 'T1'], { cwd })
+      const t1Sha = await runStdout('git', ['rev-parse', 'HEAD'], { cwd })
+      await run('git', ['tag', 'guard/run-iso/T1'], { cwd })
+
+      // T2: deletes 5 more lines (8 -> 3)
+      await writeFile(join(cwd, 'shared.ts'), Array.from({ length: 3 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', 'utf8')
+      await run('git', ['add', 'shared.ts'], { cwd })
+      await run('git', ['commit', '-q', '-m', 'T2'], { cwd })
+      await run('git', ['tag', 'guard/run-iso/T2'], { cwd })
+
+      const mkTask = (id: string, baseCommit: string, checkpointRef: string) => ({
+        id,
+        title: id,
+        status: 'DONE' as const,
+        scope: ['shared.ts'],
+        dependsOn: [],
+        acceptance: [`${id} ok`],
+        probes: [],
+        requiredProbes: [],
+        probeResults: {},
+        evidence: [],
+        attempts: [],
+        scopeApprovedCount: 0,
+        baselineDirty: {},
+        baseCommit,
+        checkpointRef,
+      })
+      await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
+      await mkdir(join(root, 'tasks', 'T2'), { recursive: true })
+      await writeFile(join(root, 'tasks', 'T1', 'notes.md'), '## 完成声明\nT1\n', 'utf8')
+      await writeFile(join(root, 'tasks', 'T2', 'notes.md'), '## 完成声明\nT2\n', 'utf8')
+
+      const material = await materialOf(
+        new GuardStore(root),
+        [mkTask('T1', baseSha, 'guard/run-iso/T1'), mkTask('T2', t1Sha, 'guard/run-iso/T2')] as never,
+        { cwd },
+      )
+      const [t1Block, t2Block] = material.facts.split('\n\n---\n\n')
+      // T1 must see ONLY its 2 deletions, NOT T1+T2 combined (7 deletions).
+      assert.match(t1Block, /2 deletions\(-\)/, `T1 diff_stat must isolate to T1 checkpoint: ${t1Block}`)
+      assert.doesNotMatch(t1Block, /7 deletions\(-\)/, 'T1 diff_stat must not bleed T2 deletions')
+      // T2 must see ONLY its 5 deletions.
+      assert.match(t2Block, /5 deletions\(-\)/, `T2 diff_stat must isolate to T2 checkpoint: ${t2Block}`)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
 })
 
 function run(cmd: string, args: readonly string[], options: { cwd: string }): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(cmd, [...args], options, error => (error === null ? resolve() : reject(error)))
+  })
+}
+
+function runStdout(cmd: string, args: readonly string[], options: { cwd: string }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, [...args], options, (error, stdout) => (error === null ? resolve(stdout.trim()) : reject(error)))
   })
 }
