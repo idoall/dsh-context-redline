@@ -42,7 +42,10 @@ jobs:
       - run: node scripts/check-workflows.mjs
       - run: pnpm run build
       - run: pnpm run test
-      - run: ./node_modules/.bin/vitest run
+      # 非门禁 lane（host / client / spike）：与上面 4 条门禁 lane 互补，
+      # 7 个 project 各跑一次。以前这里再跑一遍全量 `vitest run`，把最重的
+      # 真实 git 测试原封不动跑第二遍。
+      - run: pnpm run test:non-gate
       - run: node scripts/check-package.mjs
       - run: node demo/check-static.mjs
       - run: node demo/check-runtime.mjs

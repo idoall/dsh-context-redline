@@ -54,7 +54,7 @@
     "lint": "oxlint",
     "namespace-contract": "node scripts/namespace-contract.mjs",
     "test": "vitest run --project edit --project channel --project client-logic --project client-ui",
-    "test:upstream": "vitest run --project host --project client",
+    "test:non-gate": "vitest run --project host --project client --project spike",
     "verify": "pnpm run typecheck && pnpm run lint && node scripts/check-docs.mjs && pnpm run namespace-contract && node scripts/css-closure.mjs && node scripts/i18n-orphans.mjs && pnpm run build && pnpm run test"
   },
   "dsh": {

@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
+import { scaledTimeout } from '../shared/test-budget'
 import { Context } from '@deepseek-ai/cordis'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -246,12 +247,14 @@ function value(reply: Record<string, unknown>): Record<string, unknown> {
   return reply.value as Record<string, unknown>
 }
 
-/** Poll a fence without fixed-duration sleeps; only timers interleave the I/O. */
-async function until(predicate: () => boolean, label: string, attempts = 200): Promise<void> {
-  for (let index = 0; index < attempts; index += 1) {
+/** Poll a fence without fixed-duration sleeps; wait budget scales with testTimeout. */
+async function until(predicate: () => boolean, label: string, timeoutMs = scaledTimeout(1_000)): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
     if (predicate()) return
     await new Promise(resolve => setTimeout(resolve, 5))
   }
+  if (predicate()) return
   throw new Error(`timed out waiting for ${label}`)
 }
 

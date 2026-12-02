@@ -21,11 +21,11 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { afterEach, describe, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -65,8 +65,13 @@ async function tempRoot(label: string): Promise<string> {
   return root
 }
 
-async function initRepo(root: string): Promise<string> {
-  const repo = join(root, 'repo')
+/**
+ * 把一个空目录做成「`main` + 一个基线提交」的仓库。
+ *
+ * 这是模板仓库的唯一形状定义：`beforeAll` 只会执行它一次，之后每个夹具靠
+ * `fs.cp` 拿一份独立副本。
+ */
+async function seedRepository(repo: string): Promise<void> {
   await mkdir(join(repo, 'src'), { recursive: true })
   await git(repo, 'init', '-q', '-b', 'main', '.')
   await git(repo, 'config', 'user.email', 'req@test')
@@ -76,6 +81,36 @@ async function initRepo(root: string): Promise<string> {
   await writeFile(join(repo, 'src', 'app.ts'), 'export const base = 1\n')
   await git(repo, 'add', '.')
   await git(repo, 'commit', '-qm', 'base')
+}
+
+/**
+ * Template repo pattern：一次 `git init` + `config` + `add` + `commit`，之后每个
+ * 夹具只做一次 `fs.cp`。
+ *
+ * 为什么值得：这套用例的每个夹具原本都要重新 fork 6–7 次 `git`（init、3×config、
+ * add、commit），拆细 N3.2 之后一个文件里就有二十几次。低配机 / Windows 上
+ * 「进程创建」正是最贵的一段，重复的种子步骤只是把同一件事做很多遍。
+ *
+ * 隔离性不打折：副本有自己的目录、自己的 `.git`（refs / objects / config 全在副本里），
+ * 模板本身在 `beforeAll` 之后只被读取，任何用例都不可能改到兄弟用例的仓库。
+ */
+let templateRepo = ''
+
+beforeAll(async () => {
+  // 故意不进 `roots`：`afterEach` 会清空 `roots`，模板必须活过整个文件。
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'req-merge-template-')))
+  templateRepo = join(root, 'repo')
+  await seedRepository(templateRepo)
+})
+
+afterAll(async () => {
+  if (templateRepo !== '') await rm(dirname(templateRepo), { recursive: true, force: true })
+})
+
+/** 一份完全独立的仓库副本：独立目录、独立 `.git`，与模板和兄弟用例互不影响。 */
+async function initRepo(root: string): Promise<string> {
+  const repo = join(root, 'repo')
+  await cp(templateRepo, repo, { recursive: true })
   return repo
 }
 
@@ -790,73 +825,76 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
    * 后者会被「一律回 not-completed」的实现骗过。归属（`ownershipGate`）与轮次
    * （`anchorGate`）是 §4.5-1 第一条硬前置，只在通道层存在，所以单独走 RPC。
    */
-  it('N3.2 准入四项缺一即拒绝（未 completed / 任务非 DONE / 无 worktree / 无 branch），git 写 0 次', async () => {
-    // 判定表把四类归到两个 code：前两项是「还没完工」，后两项是「没有可合并的工作树」。
-    const engineCases: {
-      readonly slug: string
-      readonly code: 'not-completed' | 'no-worktree'
-      readonly patch: (state: GuardState) => GuardState
-      readonly patchMeta?: (meta: RunMeta) => RunMeta
-    }[] = [
-      {
-        slug: 'n32a-not-completed',
-        code: 'not-completed',
-        patch: state => ({ ...state, status: 'active' }),
-      },
-      {
-        slug: 'n32b-task-todo',
-        code: 'not-completed',
-        patch: state => ({
-          ...state,
-          tasks: state.tasks.map((task, index) => index === 0 ? { ...task, status: 'TODO' as const } : task),
-        }),
-      },
-      // 追加：状态是 completed 但记录里 phase 还不是 completed —— §4.5-1 要求两者同时成立。
-      {
-        slug: 'n32c-phase-running',
-        code: 'not-completed',
-        patch: state => state,
-        patchMeta: meta => ({ ...meta, phase: 'running' }),
-      },
-      // 追加：`tasks.length > 0` 是硬前置；空任务表没有「全部 DONE」可言。
-      {
-        slug: 'n32d-no-tasks',
-        code: 'not-completed',
-        patch: state => ({ ...state, tasks: [], activeTaskIds: [] }),
-      },
-      {
-        slug: 'n32e-no-worktree',
-        code: 'no-worktree',
-        patch: state => ({ ...state, worktree: { ...state.worktree, enabled: false } }),
-      },
-      {
-        slug: 'n32f-empty-branch',
-        code: 'no-worktree',
-        patch: state => ({ ...state, worktree: { ...state.worktree, branch: '' } }),
-      },
-    ]
+  // 判定表把四类准入归到两个 code：前两项是「还没完工」，后两项是「没有可合并的工作树」。
+  //
+  // 六个引擎子场景**彼此独立**——每个都自建夹具、自改台账——所以各占一个 `it()`：
+  // 一格失败只红一格并直接点名（`$slug`），兄弟场景照常执行。原来挤在一个 `it()` 里，
+  // 一次失败会吞掉后面所有子场景，报告里也看不出是哪一格坏的。
+  const n32EngineCases: {
+    readonly slug: string
+    readonly code: 'not-completed' | 'no-worktree'
+    readonly patch: (state: GuardState) => GuardState
+    readonly patchMeta?: (meta: RunMeta) => RunMeta
+  }[] = [
+    {
+      slug: 'n32a-not-completed',
+      code: 'not-completed',
+      patch: state => ({ ...state, status: 'active' }),
+    },
+    {
+      slug: 'n32b-task-todo',
+      code: 'not-completed',
+      patch: state => ({
+        ...state,
+        tasks: state.tasks.map((task, index) => index === 0 ? { ...task, status: 'TODO' as const } : task),
+      }),
+    },
+    // 追加：状态是 completed 但记录里 phase 还不是 completed —— §4.5-1 要求两者同时成立。
+    {
+      slug: 'n32c-phase-running',
+      code: 'not-completed',
+      patch: state => state,
+      patchMeta: meta => ({ ...meta, phase: 'running' }),
+    },
+    // 追加：`tasks.length > 0` 是硬前置；空任务表没有「全部 DONE」可言。
+    {
+      slug: 'n32d-no-tasks',
+      code: 'not-completed',
+      patch: state => ({ ...state, tasks: [], activeTaskIds: [] }),
+    },
+    {
+      slug: 'n32e-no-worktree',
+      code: 'no-worktree',
+      patch: state => ({ ...state, worktree: { ...state.worktree, enabled: false } }),
+    },
+    {
+      slug: 'n32f-empty-branch',
+      code: 'no-worktree',
+      patch: state => ({ ...state, worktree: { ...state.worktree, branch: '' } }),
+    },
+  ]
 
-    for (const item of engineCases) {
-      const fixture = await branchAFixture(item.slug)
-      await patchState(fixture.runRoot, item.patch)
-      if (item.patchMeta !== undefined) await patchMeta(fixture.runRoot, item.patchMeta)
-      await fixture.recorder.calls.splice(0)
+  it.each(n32EngineCases)('N3.2 准入四项缺一即拒绝 · $slug → $code（git 写 0 次）', async item => {
+    const fixture = await branchAFixture(item.slug)
+    await patchState(fixture.runRoot, item.patch)
+    if (item.patchMeta !== undefined) await patchMeta(fixture.runRoot, item.patchMeta)
+    await fixture.recorder.calls.splice(0)
 
-      const preview = await previewRunMerge(previewInputOf(fixture))
-      assert.equal(preview.canMerge, false, `${item.slug}: nothing to merge`)
-      assert.equal(preview.reasonCode, item.code, `${item.slug}: ${preview.reason ?? ''}`)
-      assert.deepEqual(writeCalls(fixture.recorder.calls), [], `${item.slug}: a refused preview writes nothing`)
+    const preview = await previewRunMerge(previewInputOf(fixture))
+    assert.equal(preview.canMerge, false, `${item.slug}: nothing to merge`)
+    assert.equal(preview.reasonCode, item.code, `${item.slug}: ${preview.reason ?? ''}`)
+    assert.deepEqual(writeCalls(fixture.recorder.calls), [], `${item.slug}: a refused preview writes nothing`)
 
-      // 跨入口一致：同一条台账、同一个目标，apply 必须给出**同一个** code 且同样零写。
-      const applied = await applyRunMerge({ ...applyInputOf(fixture, preview), mergeToken: 'not-a-preview-token' })
-      assert.equal(applied.ok, false, `${item.slug}: apply must refuse too`)
-      const refusedApply = applied as Extract<MergeApplyResult, { ok: false }>
-      assert.equal(refusedApply.reasonCode, item.code, `${item.slug}: apply said ${refusedApply.reasonCode} (${refusedApply.message})`)
-      assert.deepEqual(writeCalls(fixture.recorder.calls), [], `${item.slug}: a refused apply writes nothing`)
-    }
+    // 跨入口一致：同一条台账、同一个目标，apply 必须给出**同一个** code 且同样零写。
+    const applied = await applyRunMerge({ ...applyInputOf(fixture, preview), mergeToken: 'not-a-preview-token' })
+    assert.equal(applied.ok, false, `${item.slug}: apply must refuse too`)
+    const refusedApply = applied as Extract<MergeApplyResult, { ok: false }>
+    assert.equal(refusedApply.reasonCode, item.code, `${item.slug}: apply said ${refusedApply.reasonCode} (${refusedApply.message})`)
+    assert.deepEqual(writeCalls(fixture.recorder.calls), [], `${item.slug}: a refused apply writes nothing`)
+  })
 
-    // ⑤ 归属闸门（`ownershipGate`，§4.5-1 第一条）：台账属于另一个会话。
-    //    先证明同一夹具本来是 ready，否则「这条通道一律拒绝」也能过。
+  it('N3.2 ⑤ 归属闸门：台账属于另一个会话 → 预览与 apply 都 badRequest，目标 ref 不动', async () => {
+    // 先证明同一夹具本来是 ready，否则「这条通道一律拒绝」也能过。
     const foreignOps = await channelMergeFixture('n32-owner')
     const healthy = valueOf(await foreignOps.call({
       op: 'guard.merge.preview', sessionId: foreignOps.sessionId, runId: foreignOps.runId, targetBranch: 'dev',
@@ -874,8 +912,10 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
     }))
     assert.equal(foreignApply.code, REDLINE_ERROR.badRequest, foreignApply.message)
     assert.equal(await branchSha(foreignOps.cwd, 'dev'), devBefore, 'an unowned run must not move the target ref')
+  })
 
-    // ⑥ 开轮次闸门（`anchorGate`，§4.5-1 第一条）：合并必须落在轮次边界上。
+  it('N3.2 ⑥ 开轮次闸门：轮次未关闭 → 预览与 apply 都 turnOpen，目标 ref 不动', async () => {
+    // `anchorGate`，§4.5-1 第一条：合并必须落在轮次边界上。
     const busyOps = await channelMergeFixture('n32-turn', { turnOpen: true })
     const busyDevBefore = await branchSha(busyOps.cwd, 'dev')
     const busyPreview = failureOf(await busyOps.call({
@@ -1061,8 +1101,10 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
    * 格 N3.8 — 可观测期望：预览到确认之间**任何**一侧分支前进 → `guard.merge.apply` 拒绝
    * （通道答 `redline/conflict`），目标 ref 不动，未审提交没有并入。
    */
-  it('N3.8 令牌 CAS：预览后源或目标分支被推进 → 拒绝且目标 ref 不动', async () => {
-    // ① 通道入口：源（guard/<runId>）在预览后被推进。
+  // ①/② 是两条**独立**入口（各自的夹具、各自的分支、互不共享状态），所以各占一个
+  // `it()`：任何一条红都精确指向「哪一侧被推进后错了」，而不是「N3.8 错了」。
+  it('N3.8① 令牌 CAS（通道入口）：预览后源分支被推进 → conflict，目标 ref 不动', async () => {
+    // 源（guard/<runId>）在预览后被推进。
     const ops = await channelMergeFixture('n38')
     const preview = valueOf(await ops.call({
       op: 'guard.merge.preview', sessionId: ops.sessionId, runId: ops.runId, targetBranch: 'dev',
@@ -1083,8 +1125,10 @@ describe('N3 · 完工人工确认合并（docs/23 §4.5）', () => {
     assert.equal(await branchSha(ops.cwd, 'dev'), targetHead, 'the target ref must not move')
     assert.equal(await isAncestor(ops.cwd, unreviewed, targetHead), false, 'the unreviewed commit must not be merged')
     assert.equal(await isAncestor(ops.cwd, reviewedSourceSha, targetHead), false)
+  })
 
-    // ② 引擎入口：目标（dev）在预览后被推进。
+  it('N3.8② 令牌 CAS（引擎入口）：预览后目标分支被推进 → token-mismatch，不产生合并提交', async () => {
+    // 目标（dev）在预览后被推进。
     const fixture = await branchAFixture('n38b')
     const first = await previewRunMerge(previewInputOf(fixture))
     assert.equal(first.canMerge, true, first.reason ?? '')

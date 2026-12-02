@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
+import { scaledTimeout } from '../shared/test-budget'
 import {
   attachSupervisor, attachedSupervisorFor, forgetSessionAttachments, installExecutorFallback,
   SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
@@ -81,8 +82,13 @@ async function delay(ms: number): Promise<void> {
   await new Promise<void>(resolve => { setTimeout(resolve, ms) })
 }
 
-/** Poll so the controller's fire-and-forget evaluation can settle without sleeping blindly. */
-async function settle(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+/**
+ * Poll so the controller's fire-and-forget evaluation can settle without sleeping blindly.
+ *
+ * 2s 是**等待预算**，不是判定：它必须跟着 `testTimeout` 一起缩放，否则高负载下
+ * vitest 还没到点，轮询先放弃。基准留在这里，缩放由 `scaledTimeout` 统一负责。
+ */
+async function settle(predicate: () => boolean, timeoutMs = scaledTimeout(2_000)): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (predicate()) return

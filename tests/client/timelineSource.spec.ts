@@ -19,6 +19,7 @@ import {
 import type { ContextTimeline, ContextTimelineDetail } from '../../src/shared/types'
 import { TestClientCtx, asClientCtx } from './helpers/harness'
 import { mount, text, until } from './helpers/kit'
+import { scaledTimeout } from '../shared/test-budget'
 
 afterEach(() => {
   resetTimelineDetailStores()
@@ -220,7 +221,7 @@ describe('DetailStore', () => {
       return call === 1 ? first : Promise.resolve(detail(2))
     }, 0)
     store.request(1)
-    await vi.waitFor(() => { assert.equal(call, 1) })
+    await vi.waitFor(() => { assert.equal(call, 1) }, { timeout: scaledTimeout(1_000) })
     store.request(2)
     gate()
     await until(() => store.getSnapshot().detail?.rev === 2, 'the trailing read never landed')
@@ -336,7 +337,7 @@ describe('DetailStore', () => {
     const { fetcher, calls } = scriptedFetcher([new Error('offline'), detail(1)])
     const store = new DetailStore(fetcher, 1000)
     store.request(1)
-    await vi.waitFor(() => { assert.equal(calls.length, 1) }, { timeout: 3000 })
+    await vi.waitFor(() => { assert.equal(calls.length, 1) }, { timeout: scaledTimeout(3_000) })
     await until(() => store.getSnapshot().failed === true, 'the failure never settled')
     store.retry()
     await until(() => store.getSnapshot().detail?.rev === 1, 'the retry never refetched')
@@ -378,7 +379,7 @@ describe('DetailStore', () => {
       return Promise.resolve(detail(2))
     }, 0)
     store.request(1)
-    await vi.waitFor(() => { assert.equal(call, 1) })
+    await vi.waitFor(() => { assert.equal(call, 1) }, { timeout: scaledTimeout(1_000) })
     store.request(2)
     await settle()
     assert.equal(call, 1, 'no stacked read while the first is in flight')

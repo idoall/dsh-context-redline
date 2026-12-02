@@ -37,7 +37,7 @@ export const REQUIRED_GATES = [
   { gate: 'tsdown', why: '构建 lib/（宿主半边 + 客户端半边）' },
   { gate: 'package-contract', why: 'npm tarball 精确白名单、元数据、入口与 bundle 身份' },
   { gate: 'lanes', why: '4 个自有门禁 lane（edit / channel / client-logic / client-ui）' },
-  { gate: 'suite', why: '全量 vitest（含上游 lane，防止我改坏复制基线）' },
+  { gate: 'non-gate-lanes', why: 'host / client / spike 三条非门禁 lane：与 4 条门禁 lane 严格互补，7 个 project 零重复零漏测' },
   { gate: 'css-closure', why: 'CSS 闭包：我们的样式出不去、别人的样式删了也影响不到我们（用户 2026-10-05）' },
   { gate: 'i18n-orphans', why: 'i18n 里没有孤儿键（删卡/删功能留下的死文案，用户 2026-10-06 三轮清掉 145 个）' },
   { gate: 'demo-static', why: '交互 demo 的静态契约（id/class/讲解词）' },
@@ -63,10 +63,13 @@ export function planSteps(opts = {}) {
     {
       label: '门禁 lane ×4',
       gate: 'lanes',
-      command: './node_modules/.bin/vitest run --project edit --project channel --project client-logic --project client-ui',
+      command: 'pnpm run test',
       expect: 'Test Files',
     },
-    { label: '全量 vitest', gate: 'suite', command: './node_modules/.bin/vitest run', expect: 'Test Files' },
+    // 以前这一步跑全量 `vitest run`，把上面 4 条门禁 lane 原封不动又跑一遍：总耗时
+    // 与 flake 概率翻倍。现在两条步骤**严格互补**（4 门禁 + 3 非门禁 = 7 个 project，
+    // 各跑一次）。project 清单只有一份，在 package.json 的 `test` / `test:non-gate`。
+    { label: '非门禁 lane（host / client / spike）', gate: 'non-gate-lanes', command: 'pnpm run test:non-gate', expect: 'Test Files' },
     { label: 'CSS 闭包（出不去/进不来/自足）', gate: 'css-closure', command: 'node scripts/css-closure.mjs', expect: '✅ 通过' },
     { label: '孤儿 i18n 键（死文案）', gate: 'i18n-orphans', command: 'node scripts/i18n-orphans.mjs', expect: '✅ 通过' },
     { label: 'demo 静态契约', gate: 'demo-static', command: 'node demo/check-static.mjs', expect: '__EXIT0__' },

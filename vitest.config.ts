@@ -1,14 +1,25 @@
+import { availableParallelism } from 'node:os'
 import { defineConfig } from 'vitest/config'
+import {
+  boundedIntegrationWorkers,
+  ENV_INSPECTING,
+  FAST_TEST_TIMEOUT_MS,
+  INTEGRATION_TEST_TIMEOUT_MS,
+  isInspecting,
+  scaledTimeout,
+} from './tests/shared/test-budget.ts'
 
 // Specs import src/ directly (never the built lib/ artifacts), so the suite
 // runs with no build step.
 //
 // Project lanes:
 //   edit    — OUR pure-logic guardrails. Imports only `src/redline/**` and
-//             `src/shared/**`: no `node:*`, no DOM, no React. Must always be green.
+//             `src/shared/**` (plus `node:assert` and a few read-only `node:fs`
+//             reads): no DOM, no React, no subprocesses. Must always be green.
 //   channel — OUR route-level guardrails. Captures the exact Fetch route the
 //             Host half registers and calls it through the real RPC envelope.
 //             Allowed to import `src/host/redline-channel.ts`; never `src/client/**`.
+//             This is the heavy lane: 27 of its files fork real `git`.
 //   client-ui — OUR editing UI rendered with real React in jsdom (the demo's
 //             four confirmed behaviours: which action a row gets, the single
 //             `已改（本地）` marker, the inline editor's full-text prefill, and the
@@ -27,28 +38,57 @@ import { defineConfig } from 'vitest/config'
 //
 // A new test directory needs its own project here, or `vitest run <dir>`
 // reports "no test files found".
-
-// Vitest's 5s default aborts the heavy real-git fixtures in
-// `tests/channel/requirements-merge.spec.ts` (real `mkdtemp` repos, real
-// `git worktree add`, PATH shims) once 170+ files run in parallel: the suite
-// then fails 0-2 tests per run with a timeout, never with a wrong expectation.
 //
-// A timeout is not an assertion. Raising it only stops load-dependent aborts —
-// every expectation still has to hold, so no guard is weakened. The same spec
-// passes alone at the default, which is what proves this was load, not logic.
-// Set on the root AND on each lane: a project's `test` block is resolved per
-// lane, so inheriting from the root alone is not guaranteed.
-const TEST_TIMEOUT_MS = 30_000
+// ── Time budget: two classes, never one number ──────────────────────────────
+//
+// `df82f2d` raised every lane to 30s to stop the real-git fixtures in
+// `tests/channel/requirements-merge.spec.ts` from being aborted under 170-file
+// parallelism. That fixed the abort but taxed every millisecond-level unit test
+// with a 30s blind spot: a dead loop or a never-resolved promise took 30s to
+// report instead of 5s, and a genuine performance regression became invisible.
+//
+// So the budget is layered by RESOURCE SHAPE, not by convenience:
+//   · FAST (5s local / 10s CI / 300s debug) — pure memory: edit, client-ui,
+//     client-logic, host, client. No subprocess, no real disk git.
+//   · INTEGRATION (15s local / 30s CI / 300s debug) — real child processes and
+//     real temporary repositories: channel (27 files that fork `git`) and spike
+//     (the real session seed boundary).
+//
+// The numbers, the scaling factor and the debugger detection live in ONE place:
+// `tests/shared/test-budget.ts`. Read that file before changing anything here —
+// a literal here is a copy of a fact that is already owned there.
+// (The import above carries the real `.ts` extension because this config is
+// loaded natively; `allowImportingTsExtensions` in tsconfig.json exists for it.)
+//
+// `TEST_TIMEOUT_SCALE=2` (any finite positive number) scales both classes for an
+// unusually slow machine; `CI=true` already doubles them; `VITEST_MAX_WORKERS`
+// overrides the bounded worker count. A timeout is not an assertion: raising one
+// only stops load-dependent aborts, every expectation still has to hold.
+// A fork worker does not inherit the parent's `execArgv` (measured: a custom
+// `--max-old-space-size` never reaches the worker), and `vitest --inspect` puts
+// the flag in `process.argv` rather than `execArgv`. Combining both once here —
+// in the process that actually carries the flag — and publishing the result to
+// workers ensures both `testTimeout` and spec-internal poll helpers see it.
+const PROCESS_ARGS = [...process.execArgv, ...process.argv]
+const FAST = scaledTimeout(FAST_TEST_TIMEOUT_MS, { execArgv: PROCESS_ARGS })
+const INTEGRATION = scaledTimeout(INTEGRATION_TEST_TIMEOUT_MS, { execArgv: PROCESS_ARGS })
+const INSPECTING = isInspecting(PROCESS_ARGS, process.env.NODE_OPTIONS ?? '')
 
 export default defineConfig({
   test: {
-    testTimeout: TEST_TIMEOUT_MS,
+    // Strict by default: a lane added without a class gets FAST, not a silent 30s.
+    testTimeout: FAST,
+    // Real `git` fixtures fork per call; unbounded workers turn parallelism into
+    // a fork storm on slow disks and 2-4 vCPU runners. The bound lives in the
+    // budget module (cpu/2, capped, overridable).
+    maxWorkers: boundedIntegrationWorkers(availableParallelism()),
+    env: INSPECTING ? { [ENV_INSPECTING]: '1' } : {},
     reporters: ['dot'],
     projects: [
       {
         test: {
           name: 'edit',
-          testTimeout: TEST_TIMEOUT_MS,
+          testTimeout: FAST,
           include: ['tests/edit/**/*.spec.ts'],
           environment: 'node',
         },
@@ -56,7 +96,7 @@ export default defineConfig({
       {
         test: {
           name: 'channel',
-          testTimeout: TEST_TIMEOUT_MS,
+          testTimeout: INTEGRATION,
           include: ['tests/channel/**/*.spec.ts'],
           environment: 'node',
         },
@@ -65,7 +105,7 @@ export default defineConfig({
         logLevel: 'error',
         test: {
           name: 'client-ui',
-          testTimeout: TEST_TIMEOUT_MS,
+          testTimeout: FAST,
           include: ['tests/client-ui/**/*.spec.ts', 'tests/client-ui/**/*.spec.tsx'],
           environment: 'jsdom',
           setupFiles: ['tests/client/setup.ts'],
@@ -81,7 +121,7 @@ export default defineConfig({
       {
         test: {
           name: 'client-logic',
-          testTimeout: TEST_TIMEOUT_MS,
+          testTimeout: FAST,
           include: ['tests/client-logic/**/*.spec.ts'],
           environment: 'node',
         },
@@ -89,7 +129,7 @@ export default defineConfig({
       {
         test: {
           name: 'host',
-          testTimeout: TEST_TIMEOUT_MS,
+          testTimeout: FAST,
           include: ['tests/host/**/*.spec.ts', 'tests/shared/**/*.spec.ts'],
           environment: 'node',
         },
@@ -97,7 +137,7 @@ export default defineConfig({
       {
         test: {
           name: 'spike',
-          testTimeout: TEST_TIMEOUT_MS,
+          testTimeout: INTEGRATION,
           include: ['tests/spike/**/*.spec.ts'],
           environment: 'node',
         },
@@ -108,7 +148,7 @@ export default defineConfig({
         logLevel: 'error',
         test: {
           name: 'client',
-          testTimeout: TEST_TIMEOUT_MS,
+          testTimeout: FAST,
           include: ['tests/client/**/*.spec.ts', 'tests/client/**/*.spec.tsx'],
           environment: 'jsdom',
           setupFiles: ['tests/client/setup.ts'],

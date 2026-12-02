@@ -5,6 +5,7 @@
 
 import { act, type ReactElement, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { scaledTimeout } from '../../shared/test-budget'
 import { DICT_EN, DICT_ZH } from '../../../src/client/i18n'
 import type { Translate } from '../../../src/client/i18n'
 import { makeViewKit, type ViewKit } from '../../../src/client/viewkit'
@@ -73,7 +74,12 @@ export async function flush(): Promise<void> {
  * timers ride the store's own debounce; `message` labels the give-up failure.
  */
 export async function until(fn: () => boolean, message: string): Promise<void> {
-  for (let i = 0; i < 400; i++) {
+  // The budget used to be a fixed 400 ticks (~2s). Ticks are a copy of a time
+  // budget that drifts with machine speed: on a loaded or CI runner the loop
+  // gave up while `testTimeout` still had room. Now the 2s base is scaled by the
+  // same SSOT as every other wait, so "slow machine" is one decision, not two.
+  const deadline = Date.now() + scaledTimeout(2_000)
+  while (Date.now() < deadline) {
     await act(async () => {
       if (fn()) return
       await new Promise(resolve => setTimeout(resolve, 5))

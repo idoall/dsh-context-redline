@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
+import { scaledTimeout } from '../shared/test-budget'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   attachSupervisor,
@@ -107,8 +108,14 @@ async function delay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => { setTimeout(resolve, ms) })
 }
 
-/** Poll a predicate so a fire-and-forget bypass call can settle deterministically. */
-async function settle(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+/**
+ * Poll a predicate so a fire-and-forget bypass call can settle deterministically.
+ *
+ * 默认预算是 3s 的**等待**，不是判定：慢机器 / CI 上它必须跟着测试预算一起放大，
+ * 否则 vitest 的 `testTimeout` 还没到，这里的轮询先放弃（T2 期间这条用例真的因此
+ * 红过一次）。基准仍写在这里，缩放交给 `scaledTimeout`。
+ */
+async function settle(predicate: () => boolean, timeoutMs = scaledTimeout(3_000)): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (predicate()) return
@@ -239,7 +246,7 @@ async function eventsOf(fixture: L2Fixture): Promise<GuardEvent[]> {
  * failures are swallowed), so a test must poll the append-only file instead of
  * assuming the write landed with the delivery.
  */
-async function waitForEvent(fixture: L2Fixture, type: string, timeoutMs = 2_000): Promise<GuardEvent[]> {
+async function waitForEvent(fixture: L2Fixture, type: string, timeoutMs = scaledTimeout(2_000)): Promise<GuardEvent[]> {
   const deadline = Date.now() + timeoutMs
   let events: GuardEvent[] = []
   while (Date.now() < deadline) {
@@ -306,7 +313,10 @@ describe('side-eval steer · L2 closing pull-back', () => {
     assert.match(textOf(injected), /^<supervisor_nudge>/)
     assert.match(textOf(injected), /先补跑 tests\/channel 再继续/)
     assert.equal(fixture.steers.length, 0, 'a bypass nudge never wakes the turn')
-    const types = (await eventsOf(fixture)).map(item => item.type)
+    // `inject` 是同步的，`side_eval.done` 是它之后的一次**异步落盘**：只等 inject 再读一次
+    // 文件，是在赌磁盘 append 已经完成（高负载下真的赌输过，别处那条 skipped 用例早就
+    // 用了 waitForEvent）。断言不变：done 必须出现，只是给它一个有界等待。
+    const types = (await waitForEvent(fixture, 'side_eval.done')).map(item => item.type)
     assert.ok(types.includes('side_eval.done'), `expected side_eval.done in ${types.join(',')}`)
   })
 })

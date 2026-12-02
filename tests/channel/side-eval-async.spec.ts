@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
+import { scaledTimeout } from '../shared/test-budget'
 import { SideEvalController } from '../../src/host/goal-supervisor/side-eval'
 import type { PrepareJudgeCall } from '../../src/host/goal-supervisor/judge-runtime'
 
@@ -62,8 +63,13 @@ async function delay(ms: number): Promise<void> {
   await new Promise<void>(resolve => { setTimeout(resolve, ms) })
 }
 
-/** Poll a predicate so a fire-and-forget evaluation can settle deterministically. */
-async function settle(predicate: () => boolean, timeoutMs = 1_500): Promise<void> {
+/**
+ * Poll a predicate so a fire-and-forget evaluation can settle deterministically.
+ *
+ * 同一类等待预算：基准（1.5s）留在这里，缩放交给 `scaledTimeout`，否则 CI / 慢磁盘上
+ * 轮询会比 `testTimeout` 先放弃，红的原因看起来像产品缺陷。
+ */
+async function settle(predicate: () => boolean, timeoutMs = scaledTimeout(1_500)): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (predicate()) return
@@ -361,7 +367,7 @@ describe('side-eval async · negative paths', () => {
     assert.equal(calls.length, 1)
     const disposedAt = Date.now()
     controller.dispose()
-    await settle(() => events.some(item => item.type === 'side_eval.skipped'), 500)
+    await settle(() => events.some(item => item.type === 'side_eval.skipped'), scaledTimeout(500))
     const elapsed = Date.now() - disposedAt
     assert.ok(events.some(item => item.type === 'side_eval.skipped'), 'dispose records a skipped event')
     assert.equal(events.some(item => item.type === 'side_eval.done'), false)

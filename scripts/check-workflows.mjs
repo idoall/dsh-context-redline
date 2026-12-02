@@ -31,7 +31,10 @@ const ciRequired = [
   'node scripts/i18n-orphans.mjs',
   'pnpm run build',
   'pnpm run test',
-  './node_modules/.bin/vitest run',
+  // The two lane steps are complementary: 4 gate lanes + 3 non-gate lanes run
+  // exactly once each. A bare full `vitest run` here would re-run the heaviest
+  // real-git tests a second time (that was the pre-existing double run).
+  'pnpm run test:non-gate',
   'node scripts/check-package.mjs',
   'node scripts/check-workflows.mjs',
   'node demo/check-static.mjs',
@@ -39,6 +42,9 @@ const ciRequired = [
   'node scripts/check-release-ready.mjs',
 ]
 for (const command of ciRequired) if (!ci.includes(command)) problems.push(`CI is missing: ${command}`)
+if (/^\s*-\s+run:\s+\.\/node_modules\/\.bin\/vitest run\s*$/m.test(ci)) {
+  problems.push('CI runs the full test suite after the complementary lane steps; every project must run exactly once')
+}
 if (!/concurrency:[\s\S]*cancel-in-progress:\s*true/.test(ci)) problems.push('CI must cancel superseded runs')
 
 const releaseRequired = [
