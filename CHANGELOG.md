@@ -112,6 +112,16 @@
 - **T3 · 交接卡升级为目录页**：落点分工改为「大文档 / 扫描 / 回归报告落仓库内当前任务 `scope`，卡片只给路径指针」，并写明主会话评审按轮写 `${runDir}/review/<taskId>-review-r<n>.md`、子会话不写台账；7600 字符预算不放宽，等量精简。
 - **T4 · 用户指南与文档门禁收口**：`docs/12-user-guide.md` 新增「文件放哪里才不会丢 / 找不到」三域对照表、方案 A 说明、找不到文件时的三步查找与按轮评审命名；`scripts/check-docs.mjs` 把 `docs/25-file-layout-and-anti-drift-spec.md` 纳入 `required`（19 → 20 份当前文档），并新增「`required` 必须包含 `docs/25`」的守卫，让「被移出清单」这类回归重新变红。
 
+### v4.4 补记 · 本地 dev（2026-12-01，`redline-channel` 单文件零行为变化拆分）
+
+> 本节只记本轮（T1–T6）增量，不改写上面的 v4.3 补记。改动只落在本 run 的 guard worktree 分支，**未手动 commit / push / tag、未发布、未安装、未重启生产 `dsh web`**，`package.json` 版本仍是 `0.10.0`。
+
+- **`src/host/redline-channel.ts` 4667 → 178 行**：按严格单向 DAG 拆为 1 个共享领域层 + 5 个 op 子模块，主文件只剩对外 re-export、`OPS` 表组装、`reply` / `dispatch` 与 `watchRedlineChannel`。
+- **六个模块规模**：`redline-domain.ts` 766、`redline-draft-ops.ts` 192、`redline-anchor-ops.ts` 538、`redline-carrier-ops.ts` 982、`redline-guard-ops.ts` 1149、`redline-preflight-ops.ts` 1118（行）。
+- **纯搬移、零行为变化**：对外导出仍是原来的 8 个名字（`RedlineOpContext`、`RedlineOpHandler`、`PREFLIGHT_SLOW_ROUTE_MS`、`PREFLIGHT_PING_TOTAL_MS`、`PreflightLevel`、`PreflightCheck`、`PreflightReport`、`watchRedlineChannel`），原名原签名；`OPS` 25 个字面键 + `DIAGNOSTIC_OPS` 3 键 = **28 个有效键**，键与处理函数绑定逐一不变；`tests/` 零改动。
+- **依赖铁律**：5 个 op 模块零互相 import、零 import `./redline-channel`（同时检测 `from`、副作用 `import './x'` 与动态 `import()` 三形态，violations = 0），依赖只流向 `redline-domain.ts` 与外部/shared 模块。
+- **门禁**：`AGENTS.md` Required verification 全表 16 条逐条 exit 0，明细见 [docs/anti-drift-gates.md](<docs/anti-drift-gates.md>) 的 v4.4 追加节。
+
 ## [0.10.0] — 2026-11-25
 
 **兼容性 / Compatibility:** DeepSeek Harness `>=0.2.3-alpha.2 <0.3.0-0`; verified with `0.2.3-alpha.2`. Node.js `^24.22.3 || >=26.13.1`.
