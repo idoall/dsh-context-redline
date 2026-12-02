@@ -40,6 +40,12 @@
 - **DEV-41 只读工具循环之后的裁决调用错位且重复烧额度**：带工具的判官在转交无工具 `callJudge` 时可能以 `assistant`/`tool` 结尾，且第 0 步已失败后仍给主路由完整 2 次重试。现在统一补一条 `user` 收尾指令，并用 `firstRouteMaxAttempts` 让主路由严格只补 1 次，更快切到回退。
 - **DEV-42 并行批次下子会话护栏只认第一个活跃任务**：`checkTool` 与 `renderSubagentBoundary` 只取 `runningTasks(...).at(0)`，兄弟子会话被锁在同批任务的 scope 里。改为覆盖全部活跃任务的 scope 并集，台账与破坏性 git 禁令零削弱。
 - **DEV-31–DEV-38**（v4.1 交付后独立审查补记，详见 [docs/18 第 2.11 节](<docs/18-problem-register.md>)）：DSH 工作树链路的 8 类真实缺陷——首条消息标记写错仓库、复用检出不复位会话目录、合并按分支名而非锁定 SHA 合并、`git status` 失败被当成干净、历史 plugin 检出归属探测缺失与 preflight 自阻、L1 卡片徽标/状态/宿主目标错乱、跨仓软链逃逸（叶子与父目录）及 preflight 与 `anchor.start` 的真相分裂、合并弹窗在途请求跨会话污染。全部按 TDD 修复并有自动门禁。
+- **DEV-51–DEV-55**（MarketPilot 现货网格融合督导运行后补记，详见 [docs/18 第 2.14 节](<docs/18-problem-register.md>)）：督导自身的 5 处缺陷——视觉取证被预算裁剪伪造成 `unavailable` 导致 T4 连打回 6 轮、旁路窗口跨格保留旧截断读、后台子会话未结就重跑探针并 steer、子会话协作计数只看最近 80 条事件、里程碑材料缺 `notes.md` 字节数与 `review/` 清单。
+- **DEV-51 视觉取证被自己标成不可用**：判官 8 KB 初始 payload 裁剪的第一阶就是 `dropVisual`，旧实现把已成功的 `result: "ok"` 改写成 `unavailable` 并丢掉 `artifact` 路径，而 `VISUAL_RULE` 规定 `unavailable` 绝不可 `pass`——越补证据越必被裁剪，T4 因此耗约 57 分钟。现在只压缩 `findings`，保留 `ok`、观察条数与可 `read_file_range` 补读的落盘路径。
+- **DEV-52 旁路窗口跨任务保留旧截断读**：`prune()` 同步按 `editWindowSteps` 过期 `truncated`，任务切换时 `resetTaskWindow()` 清空上一格的截断读、编辑与验证，不再把几格前的历史报成当前增量。
+- **DEV-53 后台子会话未结就重跑探针**：`turnStopping` 追踪 `subagent/catalog`、`send_message` 与「`Background subagent <name> finished`」唤醒；无完成声明且有活跃子会话时直接放行，不再白跑重探针并注入无效 `<supervisor_steer>`。
+- **DEV-54 子会话协作计数只看最近 80 条事件**：`subagents` 改为扫描全量事件并计入 `subagent_fork` / `send_message` 续接，判官不再误报 `subagent_calls: 0`。
+- **DEV-55 里程碑材料缺元信息**：每格 facts 增完成声明精确字节数、`review/<taskId>-review*` 文件与字节数，并对空 stdout 探针标注「仅退出码判定」。
 
 ### 移除 / Removed
 
