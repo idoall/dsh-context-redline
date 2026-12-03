@@ -1846,4 +1846,35 @@ describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () =
       await m.unmount()
     }
   })
+
+  test('R7: 新建带规则对话弹窗显式告知使用 standard 模式，且全局为 ptc 时说明不改全局设置', async () => {
+    const m = await open({
+      planAnchor: () => Promise.resolve({
+        ok: true as const,
+        value: {
+          snapshot: '目标：目标\n\n验收：验收\n\n纪律：纪律', snapshotFingerprint: 'sf', requestFingerprint: 'rf',
+          title: '目标', workspaceId: 'workspace',
+          config: { agentPreset: 'standard', presetFrom: 'ptc', provider: 'provider-a', model: 'model-a' },
+          cwd: '/Volumes/SSD/Home/lionm4/my_project/_AI/mingpan-web',
+        },
+      }),
+    })
+    try {
+      const modal = await openModal(m)
+      await setArea(modal, '[data-redline-anchor-task]', '任务 A')
+      await setArea(modal, '[data-redline-anchor-goal]', '目标 A')
+      await setArea(modal, '[data-redline-anchor-acceptance]', '验收 A')
+      await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
+
+      const badge = query<HTMLElement>(modal, '[data-redline-anchor-preset]')
+      assert.equal(badge.getAttribute('data-redline-anchor-preset'), 'standard')
+      assert.equal(badge.getAttribute('data-redline-anchor-preset-from'), 'ptc')
+      const bodyText = text(modal)
+      assert.ok(bodyText.includes('standard'), '弹窗必须明示 standard 预设')
+      assert.ok(bodyText.includes('ptc'), '全局为 ptc 时弹窗必须说明由 ptc 切换而来')
+    } finally {
+      await m.unmount()
+    }
+  })
 })

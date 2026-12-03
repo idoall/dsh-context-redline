@@ -27,11 +27,13 @@ import {
   dshHomeOf,
   fail,
   guardTierArgOf,
+  isPtcPreset,
   isSafeRunId,
   messageOf,
   missingSourceWorkspaceError,
   probeGuardRunRoot,
   readTable,
+  resolveSupervisedConfig,
   sessionIdOf,
   turnStateOfSession,
   withSessionLock,
@@ -513,9 +515,18 @@ async function prepareCarrierPlan(
   const agents = ctx.get('agents') as { get?: (id: string) => CarrierSourceAgentFace | undefined } | undefined
   const sourceAgent = agents?.get?.(sessionId)
   if (sourceAgent === undefined) return fail(REDLINE_ERROR.notLive)
-  const config = confirmedConfigOf(ctx, sourceAgent)
+  const sourceConfig = confirmedConfigOf(ctx, sourceAgent)
   const cwd = sourceAgent.session?.header?.cwd
-  if (config === null || cwd === undefined) return fail(REDLINE_ERROR.internal, 'source session configuration is incomplete')
+  if (sourceConfig === null || cwd === undefined) return fail(REDLINE_ERROR.internal, 'source session configuration is incomplete')
+  const supervisedCarrier = guardTier === 'supervised' || guardRunId !== undefined
+  let config = sourceConfig
+  let presetFrom: string | undefined
+  if (supervisedCarrier) {
+    const effective = await resolveSupervisedConfig(ctx, sourceConfig)
+    if (!effective.ok) return effective.envelope
+    config = effective.config
+    presetFrom = effective.presetFrom
+  }
   const registry = ctx.get('workspaceRegistry') as CarrierWorkspaceRegistryFace | undefined
   if (typeof registry?.resolveByPath !== 'function') return fail(REDLINE_ERROR.internal, 'workspace registry is unavailable')
   const workspace = await registry.resolveByPath(cwd)
@@ -534,8 +545,8 @@ async function prepareCarrierPlan(
     workspaceId: workspace.id,
     cwd,
     confirmedConfig: config,
-    returnConfig: config,
-    returnConfigFingerprint: stableFingerprint(JSON.stringify(config)),
+    returnConfig: sourceConfig,
+    returnConfigFingerprint: stableFingerprint(JSON.stringify(sourceConfig)),
     ...(anchorMode === 'runtime' ? { runtimeAnchor: anchor, runtimeAnchorFingerprint: stableFingerprint(anchor) } : {}),
     // Frozen with the rest of the execution input: a recovery replays the ledger
     // alone, and dropping the tier would restore an L1/L2 session without its rules.
@@ -603,7 +614,10 @@ async function prepareCarrierPlan(
       : anchorMode === 'runtime'
         ? [{ label: '运行时规则（每次请求前提供）', text: anchor }]
         : [{ label: '锚点（首尾各一次）', text: anchor }]),
-    { label: '新会话配置与回程', text: `工作区 ${workspace.id}；预设 ${config.agentPreset}；模型 ${config.provider}/${config.model}；任务结束后原样回到当前会话。` },
+    {
+      label: '新会话配置与回程',
+      text: `工作区 ${workspace.id}；预设 ${config.agentPreset}${presetFrom === undefined ? '' : `（督导固定标准模式，原会话 ${presetFrom}）`}；模型 ${config.provider}/${config.model}；任务结束后原样回到当前会话。`,
+    },
     { label: '取消', text: '取消就是什么都不发生：不建会话、不写任何会话日志。' },
   ]
   return redlineOk({
@@ -617,6 +631,7 @@ async function prepareCarrierPlan(
     prompt,
     config: {
       agentPreset: config.agentPreset,
+      ...(presetFrom === undefined ? {} : { presetFrom }),
       provider: config.provider,
       model: config.model,
       ...(config.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: config.reasoningEffort }),
@@ -847,17 +862,23 @@ export const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
 
     const input = operation.executionInput
     if (input === undefined) return fail(REDLINE_ERROR.internal, 'carrier execution input is missing')
+    let effectiveStartConfig = input.confirmedConfig
+    if ((input.guardTier === 'supervised' || input.guardRunId !== undefined) && isPtcPreset(effectiveStartConfig.agentPreset)) {
+      const resolvedStart = await resolveSupervisedConfig(ctx, effectiveStartConfig)
+      if (!resolvedStart.ok) return resolvedStart.envelope
+      effectiveStartConfig = resolvedStart.config
+    }
     if (operation.taskState === 'authorized') operation = await advanceCarrierStore(store, operationId, 'creating')
     const request: CarrierSessionRequest = {
       carrierId: operation.carrierId,
       workspaceId: input.workspaceId,
       cwd: input.cwd ?? '',
       title: operation.plannedTitle,
-      agentPreset: input.confirmedConfig.agentPreset,
+      agentPreset: effectiveStartConfig.agentPreset,
       agentOptions: {
-        provider: input.confirmedConfig.provider,
-        model: input.confirmedConfig.model,
-        ...(input.confirmedConfig.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: input.confirmedConfig.reasoningEffort }),
+        provider: effectiveStartConfig.provider,
+        model: effectiveStartConfig.model,
+        ...(effectiveStartConfig.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: effectiveStartConfig.reasoningEffort }),
       },
       promptRequestId: operation.promptRequestId,
       promptText: input.deliveryContent,

@@ -1567,6 +1567,20 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
                     : '.guard/worktrees/<runId>'}`
                   : plan.cwd))
             : null,
+          plan !== null && plan.config?.agentPreset !== undefined
+            ? h('div', { className: 'redline-guard-row' },
+              h('div', { className: 'redline-guard-row-meta' },
+                h('div', { className: 'redline-guard-row-title' }, t('anchor.presetLabel')),
+                h('div', { className: 'redline-guard-row-hint' },
+                  plan.config.presetFrom !== undefined
+                    ? t('anchor.presetSwitchedHint', { from: plan.config.presetFrom, to: plan.config.agentPreset })
+                    : t('anchor.presetStandardHint'))),
+              h('div', {
+                className: 'redline-guard-run-dir',
+                'data-redline-anchor-preset': plan.config.agentPreset,
+                ...(plan.config.presetFrom === undefined ? {} : { 'data-redline-anchor-preset-from': plan.config.presetFrom }),
+              }, plan.config.agentPreset))
+            : null,
           h('div', { className: 'redline-guard-checks' },
             h('div', null,
               h('label', { className: 'redline-guard-check' },
@@ -2426,6 +2440,15 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     'data-redline-child-run-ready': childRunId,
                   }, t('guard.child.runReady', { runId: childRunId }))
                   : null),
+                plan !== null && plan.config?.agentPreset !== undefined
+                  ? h('div', {
+                    key: 'preset-note', className: 'redline-guard-run-hint',
+                    'data-redline-child-preset': plan.config.agentPreset,
+                    ...(plan.config.presetFrom === undefined ? {} : { 'data-redline-child-preset-from': plan.config.presetFrom }),
+                  }, plan.config.presetFrom !== undefined
+                    ? t('anchor.presetSwitchedHint', { from: plan.config.presetFrom, to: plan.config.agentPreset })
+                    : `${t('anchor.presetLabel')}：${plan.config.agentPreset} · ${t('anchor.presetStandardHint')}`)
+                  : null,
                 // 拿不到 runId 时的唯一出路：改走「新建带规则的对话」，而不是假装能挂载。
                 childRunId.trim() === ''
                   ? h('button', {
