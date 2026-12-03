@@ -32,7 +32,7 @@ import {
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
 import { mountL1AnchorRuntime } from './goal-supervisor/attach'
 import { markFirstMessageDelivered, recordActiveExecutor } from './goal-supervisor/create'
-import { checkoutUsability, type CheckoutUsability } from './goal-supervisor/git'
+import { checkoutUsability, dirtyRefusalOf, type CheckoutUsability } from './goal-supervisor/git'
 import { locateRunRoot } from './goal-supervisor/run-location'
 import { GuardStore } from './goal-supervisor/store'
 import { buildAnchorRecord, createRedlineAnchorStore, reportAnchorFailure } from './redline-anchor-store'
@@ -293,6 +293,13 @@ export const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   //   · 历史 plugin 工作树 / 普通 run：`undefined`，请求形状一字节不变。
   let dshWorktree: DshWorktreeIntent | undefined
   /**
+   * True when this start is the one that would ASK the host to create the run's
+   * checkout (`worktreePending`). A run that already has one takes the identical
+   * `dshWorktree` intent for the idempotent reuse path, so the two cannot be
+   * told apart by `dshWorktree !== undefined`.
+   */
+  let pendingDshWorktree = false
+  /**
    * The run's own ledger, when this start located it somewhere the legacy
    * `guardStoreFor(cwd, …)` cannot see (a DSH run that already moved into its
    * checkout keeps its ledger in plugin data with `workspace = created.path`).
@@ -354,6 +361,7 @@ export const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
         )
       }
       if (pending || usability === 'ok') {
+        pendingDshWorktree = pending
         dshWorktree = probed.worktree ?? { name: `guard/${guardRunId}` }
         probedStore = new GuardStore(probed.root)
         ledgerCwd = probed.path
@@ -416,6 +424,20 @@ export const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
       return fail(REDLINE_ERROR.badRequest, 'supervisor run is missing')
     }
     if (hasWorktreeLedger) runCwd = candidate
+  }
+  // ── A new checkout copies the SOURCE project's CURRENT state ───────────────
+  // Only the two shapes that really create one are gated: an L1 rule session
+  // with the option on, and an L2 ledger still waiting for `worktrees.create`.
+  // A historical plugin checkout and an already-finalized DSH one are NOT
+  // re-checked — they check out what the ledger froze, and adding a refusal
+  // there would change paths this requirement never mentions.
+  //
+  // The probe runs before `recordActiveExecutor` (the first ledger write below)
+  // and before `control.start`: a refusal must leave zero sessions, zero
+  // `worktrees.create` calls and an untouched ledger.
+  if (wantsL1Worktree || pendingDshWorktree) {
+    const refusal = await dirtyRefusalOf(sourceCwd)
+    if (refusal !== null) return fail(REDLINE_ERROR.badRequest, `${refusal.detail}；${refusal.fix}`)
   }
   const cwd = runCwd === '' ? sourceCwd : runCwd
   // A worktree run keeps the SOURCE project as its header directory: DSH groups

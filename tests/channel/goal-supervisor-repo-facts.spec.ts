@@ -480,3 +480,229 @@ describe('goal-supervisor run worktree base rev', () => {
     assert.equal(existsSync(second), false)
   })
 })
+
+// ── T2 · 源仓未提交内容（只读、fail-closed）────────────────────────────────────
+//
+// 判定表的每一格都在这里：A1 干净 / A2 staged / A3 unstaged / A4 untracked（含
+// 新目录里的深层文件，否则去掉 `--untracked-files=all` 也能过）/ A5 rename 双路径 /
+// A6 非 git 键完全省略 / A7 status 非零退出必须 fail-closed。
+//
+// 期望值全部来自需求（「新建工作树前必须能证明源仓干净」），不是从实现抄回来的：
+// 断言只看 `dirty` 与 `dirtyFiles`，不关心内部用了哪个 git 参数。
+
+/** A real `git` invocation in the module's own `{ code, stdout, stderr }` shape. */
+async function realRun(cwd: string, args: readonly string[]): Promise<GitResult> {
+  try {
+    const { stdout, stderr } = await exec('git', [...args], { cwd })
+    return { code: 0, stdout, stderr }
+  } catch (error) {
+    // `promisify(execFile)` rejects on a non-zero exit; the module reads a result
+    // object instead, so the failure is unfolded back into one.
+    const failed = error as { code?: number, stdout?: string, stderr?: string }
+    return {
+      code: typeof failed.code === 'number' ? failed.code : 1,
+      stdout: failed.stdout ?? '',
+      stderr: failed.stderr ?? '',
+    }
+  }
+}
+
+/**
+ * The same real runner, except `git status` fails the way a held `index.lock`
+ * fails. Every other probe still answers from the real repository, so the facts
+ * are otherwise complete — only the dirty question becomes unanswerable.
+ */
+function failingStatus(calls: string[][]): GitRunner {
+  return async (cwd, args) => {
+    calls.push([...args])
+    if (args[0] === 'status') return { code: 128, stdout: '', stderr: 'fatal: unable to read .git/index' }
+    return await realRun(cwd, args)
+  }
+}
+
+describe('goal-supervisor repo facts: uncommitted work (T2)', () => {
+  test('A1 a clean checkout reports dirty:false and no files', async () => {
+    const cwd = await repo()
+    const facts = await repoFacts(cwd)
+
+    assert.equal(facts.isGit, true)
+    // The key is PRESENT in a repository: "no commits yet" and "clean" are not
+    // the same answer, and a caller must not have to tell them apart by absence.
+    assert.equal('dirty' in facts, true)
+    assert.equal(facts.dirty, false)
+    assert.deepEqual(facts.dirtyFiles, [])
+  })
+
+  test('A2 a staged file makes the tree dirty and is named', async () => {
+    const cwd = await repo()
+    await writeFile(join(cwd, 'staged.txt'), 'staged\n')
+    await git(cwd, 'add', 'staged.txt')
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, true)
+    assert.deepEqual([...(facts.dirtyFiles ?? [])], ['staged.txt'])
+  })
+
+  test('A3 an unstaged modification makes the tree dirty and is named', async () => {
+    const cwd = await repo()
+    await writeFile(join(cwd, 'f.txt'), 'modified\n')
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, true)
+    assert.deepEqual([...(facts.dirtyFiles ?? [])], ['f.txt'])
+  })
+
+  test('A4 an untracked file INSIDE A NEW DIRECTORY is named by its real path', async () => {
+    const cwd = await repo()
+    await mkdir(join(cwd, 'newdir', 'deep'), { recursive: true })
+    await writeFile(join(cwd, 'newdir', 'deep', 'a.txt'), 'untracked\n')
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, true)
+    // `git status` without `--untracked-files=all` collapses the whole new
+    // directory into `newdir/`; the file the human must clean up would vanish
+    // from the list. This cell is the one that catches that shortcut.
+    assert.deepEqual([...(facts.dirtyFiles ?? [])], ['newdir/deep/a.txt'])
+    assert.ok(
+      !(facts.dirtyFiles ?? []).includes('newdir/'),
+      `untracked paths must be the real files, never the collapsed directory: ${JSON.stringify(facts.dirtyFiles)}`,
+    )
+  })
+
+  test('A5 a rename names the destination AND the source, like changedPaths does', async () => {
+    const cwd = await repo()
+    await git(cwd, 'mv', 'f.txt', 'moved.txt')
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, true)
+    // Moving a file out of a task's scope must stay visible: `changedPaths` has
+    // always reported both halves of a rename, and this field answers the same
+    // question, so it may not silently drop the source.
+    assert.deepEqual([...(facts.dirtyFiles ?? [])], ['f.txt', 'moved.txt'])
+  })
+
+  test('A1b the list is deduplicated and deterministically ordered', async () => {
+    const cwd = await repo()
+    await writeFile(join(cwd, 'f.txt'), 'modified\n')
+    await writeFile(join(cwd, 'b.txt'), 'untracked\n')
+    await mkdir(join(cwd, 'c'), { recursive: true })
+    await writeFile(join(cwd, 'c', 'd.txt'), 'untracked\n')
+
+    const facts = await repoFacts(cwd)
+    const forward = [...(facts.dirtyFiles ?? [])]
+    const again = [...((await repoFacts(cwd)).dirtyFiles ?? [])]
+    assert.deepEqual(forward, ['b.txt', 'c/d.txt', 'f.txt'])
+    assert.deepEqual(again, forward, 'two identical reads must answer in the same order')
+  })
+
+  test('A6 outside a repository both keys are ABSENT, never false and []', async () => {
+    const root = await tempRoot()
+    const facts = await repoFacts(root)
+
+    assert.equal(facts.isGit, false)
+    assert.equal('dirty' in facts, false, 'a non-git directory may not fabricate dirty:false')
+    assert.equal('dirtyFiles' in facts, false, 'a non-git directory may not fabricate an empty list')
+    assert.equal(JSON.stringify(facts), '{"isGit":false}', `the wire shape stays exactly this: ${JSON.stringify(facts)}`)
+  })
+
+  test('A7 a failing git status is dirty:true with an empty list, never clean (fail-closed)', async () => {
+    const cwd = await repo()
+    const calls: string[][] = []
+    const facts = await repoFacts(cwd, failingStatus(calls))
+
+    assert.equal(facts.isGit, true)
+    // DEV-34: "could not confirm" must never become "confirmed clean". The tree
+    // here really is clean; the probe simply cannot answer — and the answer is
+    // still the safe one.
+    assert.equal(facts.dirty, true, 'a failed git status must never be reported as clean')
+    assert.deepEqual([...(facts.dirtyFiles ?? ['sentinel'])], [], 'nothing is claimed about paths that could not be read')
+
+    const statusCall = calls.find(args => args[0] === 'status')
+    assert.deepEqual(
+      statusCall,
+      ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+      'the one porcelain read must ask for every untracked file',
+    )
+  })
+
+  test('A7-negative the same wrapper with a WORKING status still answers clean', async () => {
+    const cwd = await repo()
+    const facts = await repoFacts(cwd, realRun)
+    // Positive control: without it, an implementation that always says "dirty"
+    // would pass A7 and the whole refusal would block every start.
+    assert.equal(facts.dirty, false)
+    assert.deepEqual(facts.dirtyFiles, [])
+  })
+})
+
+// ── T2-A8 · 插件自己的台账不算「人的未提交内容」──────────────────────────────
+//
+// 新增判定表行（先登记再实现）：`.guard/` 与 `docs/guard/` 是插件写在工作区里的
+// 运行台账 / 兼容检出。它们不是用户作者的内容，也没有「提交或清理」这个动作可做；
+// 把它们算成脏，会让一个**曾经跑过 run 的仓库永远无法再开新工作树**。
+// 这与 `changedPaths(cwd, guardDir)` / `dirtyHashes()` 既有的排除规则是同一条。
+
+describe('goal-supervisor repo facts: the plugin\'s own records are not user dirt (T2-A8)', () => {
+  test('A8 a lone legacy ledger (.guard + docs/guard) leaves the tree clean', async () => {
+    const cwd = await repo()
+    await mkdir(join(cwd, '.guard', 'worktrees', 'old-run'), { recursive: true })
+    await writeFile(join(cwd, '.guard', 'worktrees', 'old-run', 'tasks.json'), '{}\n')
+    await mkdir(join(cwd, 'docs', 'guard', 'old-run', 'tasks', 'T1'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', 'old-run', 'run.json'), '{"runId":"old-run"}\n')
+    await writeFile(join(cwd, 'docs', 'guard', 'old-run', 'tasks', 'T1', 'notes.md'), 'notes\n')
+
+    // Positive control: git really sees those files (otherwise this cell would
+    // pass even if the fixture wrote nothing at all).
+    const raw = await git(cwd, 'status', '--porcelain', '--untracked-files=all')
+    assert.ok(raw.includes('docs/guard/old-run/run.json'), raw)
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, false, JSON.stringify(facts))
+    assert.deepEqual(facts.dirtyFiles, [])
+  })
+
+  test('A8b a user file NEXT TO the ledger still makes the tree dirty', async () => {
+    const cwd = await repo()
+    await mkdir(join(cwd, 'docs', 'guard', 'old-run'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', 'old-run', 'run.json'), '{}\n')
+    await writeFile(join(cwd, 'notes.md'), 'the human\'s own work\n')
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, true)
+    assert.deepEqual([...(facts.dirtyFiles ?? [])], ['notes.md'])
+  })
+})
+
+// ── T2-A8c · 排除必须锚定在仓库根，不能误伤嵌套同名目录 ─────────────────────
+//
+// `.guard/` / `docs/guard/` 是**仓库根**下的插件保留路径。排除规则若写成
+// `path.includes('.guard')` 或 `startsWith('docs/guard')`，就会连带放行
+// `sub/.guard`（别人的工具目录）与 `docs/guardian`（前缀撞车的普通目录）——
+// 那等于把人真正的未提交内容藏起来。两个反例都必须是红的。
+
+describe('goal-supervisor repo facts: the record exclusion is root-anchored (T2-A8c)', () => {
+  test('A8c nested `sub/.guard` and the prefix lookalike `docs/guardian` are NOT excluded', async () => {
+    const cwd = await repo()
+    for (const rel of ['sub/.guard/keep.txt', 'sub/docs/guard/keep.txt', 'docs/guardian/keep.txt']) {
+      await mkdir(dirname(join(cwd, rel)), { recursive: true })
+      await writeFile(join(cwd, rel), 'x\n')
+    }
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, true, JSON.stringify(facts))
+    assert.deepEqual(
+      [...(facts.dirtyFiles ?? [])],
+      ['docs/guardian/keep.txt', 'sub/.guard/keep.txt', 'sub/docs/guard/keep.txt'],
+    )
+  })
+
+  test('A8d `.agents/worktrees` is not a plugin record path and is reported', async () => {
+    const cwd = await repo()
+    await mkdir(join(cwd, '.agents', 'worktrees', 'wt1'), { recursive: true })
+    await writeFile(join(cwd, '.agents', 'worktrees', 'wt1', 'a.txt'), 'x\n')
+
+    const facts = await repoFacts(cwd)
+    assert.equal(facts.dirty, true, 'the DSH pool is not a ledger path: only its own .gitignore hides it')
+    assert.deepEqual([...(facts.dirtyFiles ?? [])], ['.agents/worktrees/wt1/a.txt'])
+  })
+})

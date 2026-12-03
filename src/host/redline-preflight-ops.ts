@@ -31,7 +31,7 @@ import { REDLINE_ERROR } from '../shared/redline-errors'
 import { redlineOk, type RedlineCall } from '../shared/redline-route'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
-import { checkoutUsability, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
+import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
 import { locateRunRoot, pluginDataRunRoot } from './goal-supervisor/run-location'
 import { probeEnv } from './goal-supervisor/probes'
 import { parseGuardTier, type GuardTier } from '../shared/redline-guard-tier'
@@ -940,6 +940,22 @@ async function preflightWorktreeCheck(
     // Gray means "not configured, skipped" — not "passed", and it has no repair
     // to suggest because the human simply did not ask for a worktree.
     return { id, level: 'gray', title, detail: '未启用独立工作树，跳过' }
+  }
+  // ── A dirty SOURCE project is RED, before any other worktree question ──────
+  // The new checkout copies the source's CURRENT state, so "is the tree clean"
+  // is the first fact that decides whether this dispatch may happen at all: a
+  // base branch that does not exist (or a branch collision) is moot while the
+  // content to be checked out was never confirmed. Red also has to win over the
+  // green/yellow "which pool will be used" answer below — a friendly pool hint
+  // on top of a dirty tree would promise a start that `guard.prepare` and
+  // `anchor.start` would refuse anyway.
+  //
+  // A failed `git status` is RED too (fail-CLOSED, DEV-34): "could not read"
+  // must never be displayed as permission to start. Read-only either way — one
+  // `git status`, no write, no `worktrees.create`.
+  const dirty = await dirtyRefusalOf(ownerCwd)
+  if (dirty !== null) {
+    return { id, level: 'red', title, detail: dirty.detail, fix: dirty.fix }
   }
   if (request.worktreeFrom !== undefined) {
     const from = request.worktreeFrom

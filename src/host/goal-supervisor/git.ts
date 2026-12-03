@@ -331,6 +331,8 @@ interface MutableRepoFacts {
   remoteHost?: string
   localBranches?: readonly string[]
   mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
+  dirty?: boolean
+  dirtyFiles?: readonly string[]
 }
 
 function linesOf(text: string): string[] {
@@ -427,6 +429,23 @@ export interface RepoFacts {
    */
   readonly mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
   /**
+   * Whether the checkout has any uncommitted work — staged, unstaged or
+   * untracked (`--untracked-files=all`, so a file inside a brand-new directory
+   * is named by its real path).
+   *
+   * READ-ONLY and fail-CLOSED. A new worktree copies the source checkout's
+   * CURRENT state into it, so "the source is clean" has to be proven before the
+   * human is allowed to start one; when `git status` itself cannot answer (a
+   * held `index.lock`, a corrupt index, a permission error) `dirty` is `true`
+   * and `dirtyFiles` is empty — "could not confirm" must never be reported as
+   * clean (DEV-34). Both keys are ABSENT outside a repository: there is no such
+   * question in a plain directory, and `false`/`[]` would be a fabricated
+   * answer an older host never gave.
+   */
+  readonly dirty?: boolean
+  /** The uncommitted paths (rename: destination AND source), deduplicated and sorted. */
+  readonly dirtyFiles?: readonly string[]
+  /**
    * Set by the `guard.repo` channel — never by {@link repoFacts} itself — when
    * the session's RUNTIME directory is no longer a usable checkout of this
    * project: deleted, not a checkout any more, or a checkout of another
@@ -449,6 +468,103 @@ function remoteHostOf(url: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * One `git status --porcelain=v1 -z` record.
+ *
+ * A rename/copy arrives as TWO NUL-separated records — the destination first,
+ * then the source — and the source record must be CONSUMED even when the caller
+ * does not want it, or the next entry would be parsed as a status line.
+ */
+interface StatusEntry {
+  /** The two-letter `XY` code. */
+  readonly status: string
+  readonly path: string
+  /** The original path of a rename/copy pair; absent on every other record. */
+  readonly source?: string
+}
+
+function statusEntriesOf(stdout: string): StatusEntry[] {
+  const records = stdout.split('\u0000').filter(record => record !== '')
+  const entries: StatusEntry[] = []
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index] ?? ''
+    if (record.length < 4) continue
+    const status = record.slice(0, 2)
+    const path = record.slice(3)
+    const paired = status.includes('R') || status.includes('C')
+    const source = paired ? records[++index] : undefined
+    entries.push({
+      status,
+      path,
+      ...(source === undefined || source === '' ? {} : { source }),
+    })
+  }
+  return entries
+}
+
+/**
+ * The ONE porcelain read of this module: `git status` in its NUL-separated
+ * machine form, with the exit code kept so each caller can pick its own policy.
+ *
+ * Callers differ on purpose, and the difference is the contract:
+ *   · {@link changedPaths} / {@link dirtyHashes} are fail-OPEN (a turn must not
+ *     fail because git could not read the index);
+ *   · {@link repoFacts} / {@link dirtyRefusalOf} are fail-CLOSED (DEV-34: a
+ *     merge or a new worktree must never treat "unknown" as "clean").
+ */
+async function statusScan(
+  cwd: string,
+  runner?: GitRunner,
+): Promise<{ readonly code: number; readonly entries: readonly StatusEntry[] }> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
+  if (result.code !== 0) return { code: result.code, entries: [] }
+  return { code: 0, entries: statusEntriesOf(result.stdout) }
+}
+
+/**
+ * Every path with uncommitted work, from parsed records: deduplicated, sorted.
+ *
+ * A RENAME contributes both halves (moving a file out of a task's scope must
+ * stay visible — the rule `changedPaths` has always applied). A COPY leaves its
+ * source in place, and git only reports a copy pair when the source is ALSO
+ * modified (which gives it its own record), so a copy contributes its
+ * destination only.
+ */
+function dirtyPathsOf(entries: readonly StatusEntry[]): string[] {
+  const paths: string[] = []
+  for (const entry of entries) {
+    paths.push(entry.path)
+    if (entry.status.includes('R') && entry.source !== undefined) paths.push(entry.source)
+  }
+  return [...new Set(paths)].sort()
+}
+
+/**
+ * Directories the PLUGIN owns inside a workspace: its run ledgers and its
+ * compatibility checkouts.
+ *
+ * Their content is bookkeeping, never the human's uncommitted work. Counting it
+ * as dirt would refuse a new worktree because of a record the plugin itself
+ * wrote — a repository still holding one legacy `docs/guard/<id>` ledger (or a
+ * `.guard` compatibility checkout) could then NEVER start another run, and no
+ * "commit or clean up" advice applies to files the user never authored. It is
+ * the same rule `changedPaths()` / `dirtyHashes()` already apply through their
+ * `guardDir` argument; without a run id, the two directory roots are the widest
+ * honest statement of it.
+ */
+const OWN_RECORD_DIRS: readonly string[] = ['.guard', 'docs/guard']
+
+/** True for a path inside one of the plugin's own record directories. */
+function inOwnRecords(path: string): boolean {
+  return OWN_RECORD_DIRS.some(dir => path === dir || path.startsWith(`${dir}/`))
+}
+
+/** The uncommitted paths a HUMAN owns, deduplicated and sorted. */
+function userDirtyPathsOf(entries: readonly StatusEntry[]): string[] {
+  return dirtyPathsOf(entries).filter(path => !inOwnRecords(path))
 }
 
 export async function repoFacts(cwd: string, runner?: GitRunner): Promise<RepoFacts> {
@@ -487,6 +603,18 @@ export async function repoFacts(cwd: string, runner?: GitRunner): Promise<RepoFa
   }
   facts.localBranches = await localBranchNames(cwd, facts.branch, exec)
   facts.mergeTargets = await mergeTargetsOf(cwd, facts.defaultBranch, exec)
+  // Fail-CLOSED (DEV-34): a `git status` that cannot answer leaves `dirty:true`
+  // with an empty list. Reporting it clean would let a new worktree be created
+  // on top of content nobody confirmed.
+  const scan = await statusScan(cwd, exec)
+  if (scan.code !== 0) {
+    facts.dirty = true
+    facts.dirtyFiles = []
+  } else {
+    const dirtyFiles = userDirtyPathsOf(scan.entries)
+    facts.dirty = dirtyFiles.length > 0
+    facts.dirtyFiles = dirtyFiles
+  }
   return facts
 }
 
@@ -499,26 +627,80 @@ export async function repoFacts(cwd: string, runner?: GitRunner): Promise<RepoFa
  * file out of the task's scope looked like a clean tree.
  */
 export async function changedPaths(cwd: string, guardDir: string): Promise<string[]> {
-  const result = await run(cwd, ['status', '--porcelain', '-z', '--untracked-files=all'])
-  if (result.code !== 0) return []
-  const entries = result.stdout.split('\u0000').filter(entry => entry !== '')
+  const scan = await statusScan(cwd)
+  // Fail-OPEN on purpose: this helper answers "what did the turn change", and
+  // every caller is a turn-time audit that must not fail because git could not
+  // read the index. The fail-CLOSED twins are `repoFacts().dirty` and
+  // `dirtyRefusalOf` (DEV-34).
+  if (scan.code !== 0) return []
   const paths: string[] = []
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index] ?? ''
-    if (entry.length < 4) continue
-    const status = entry.slice(0, 2)
-    const path = entry.slice(3)
-    const paired = status.includes('R') || status.includes('C')
-    // Always consume the paired source record, even when the destination is
-    // filtered out below, or the next entry would be parsed as a status line.
-    const source = paired ? entries[++index] : undefined
-    if (!inGuardDir(path, guardDir)) paths.push(path)
+  for (const entry of scan.entries) {
+    if (!inGuardDir(entry.path, guardDir)) paths.push(entry.path)
     // Only a RENAME removes the original. A COPY leaves it in place — and git
     // only reports a copy pair when the source is ALSO modified, which gives it
     // its own entry anyway — so the copy's source is never a change by itself.
-    if (status.includes('R') && source !== undefined && source !== '' && !inGuardDir(source, guardDir)) paths.push(source)
+    if (entry.status.includes('R') && entry.source !== undefined && !inGuardDir(entry.source, guardDir)) {
+      paths.push(entry.source)
+    }
   }
   return [...new Set(paths)]
+}
+
+/** How many dirty paths a refusal names before it starts counting the rest. */
+const DIRTY_FILES_SHOWN = 10
+
+/**
+ * The refusal one source checkout gets before a NEW worktree is created from it.
+ *
+ * `detail` is the observation (which files, or that git could not answer) and
+ * `fix` is the one repair — both are plain DISPLAY text. The paths come from
+ * `git status -z` byte for byte, so a file named `$(rm -rf …)` is shown as that
+ * name and never reaches a shell: nothing here builds a command from them.
+ *
+ * `null` means "go ahead": a clean checkout, or a directory that is not a
+ * repository at all (there is no uncommitted work to confirm, and the historical
+ * degrade-to-plain-run behaviour must stay exactly as it was).
+ */
+export interface DirtyRefusal {
+  /** The observation sentence: the files worth naming, or "cannot confirm". */
+  readonly detail: string
+  /** The one repair, worded once for every call site. */
+  readonly fix: string
+}
+
+/** The repair every dirty refusal offers; one wording, three call sites. */
+const DIRTY_REPAIR = '请在源仓提交或清理这些内容（含 untracked 文件），然后重新检查'
+/** The repair when git itself could not answer — that has to be fixed first. */
+const DIRTY_REPAIR_UNCONFIRMED = '先在源仓确认 git status 可用（如清理 index.lock 或损坏的索引），再提交或清理未提交内容（含 untracked 文件）后重新检查'
+
+/**
+ * Probe one SOURCE project before it is asked to grow a new checkout.
+ *
+ * One probe and one wording for the three entry points that really create a
+ * worktree (`guard.preflight` red light, `guard.prepare` and `anchor.start` hard
+ * refusals): the dialog and the RPC must name the same files and the same
+ * repair, or the human is told two different things about one tree.
+ *
+ * Fail-CLOSED: a `git status` that cannot answer is a refusal, never a pass.
+ */
+export async function dirtyRefusalOf(cwd: string, runner?: GitRunner): Promise<DirtyRefusal | null> {
+  const exec = runner ?? run
+  if (!(await hasGit(cwd, exec))) return null
+  const scan = await statusScan(cwd, exec)
+  if (scan.code !== 0) {
+    return {
+      detail: `无法确认源仓工作树状态：git status 未能完成（退出码 ${scan.code}），不能证明它是干净的`,
+      fix: DIRTY_REPAIR_UNCONFIRMED,
+    }
+  }
+  const files = userDirtyPathsOf(scan.entries)
+  if (files.length === 0) return null
+  const shown = files.slice(0, DIRTY_FILES_SHOWN)
+  const omitted = files.length - shown.length
+  return {
+    detail: `源仓存在未提交内容（含 untracked）：${shown.join('、')}${omitted > 0 ? `（另有 ${omitted} 个未列出）` : ''}`,
+    fix: DIRTY_REPAIR,
+  }
 }
 
 /**

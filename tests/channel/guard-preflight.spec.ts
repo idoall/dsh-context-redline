@@ -1036,3 +1036,30 @@ describe('guard channel · plugin-data 与老台账', () => {
     assert.match((rolled.error as { message: string }).message, /nothing to roll back/)
   })
 })
+
+// ── T2 · 脏源仓拦截的兼容面（非 git 工作区）────────────────────────────────
+//
+// 需求原文的兼容清单：**非 git 仓**、无 worktree 勾选、旧客户端不传字段，都必须
+// 保持原行为。`guard.prepare` 的脏检查只属于「真的要在仓库里新建工作树」的请求：
+// 一个非仓库目录没有「未提交内容」这个概念，历史行为是静默降级成普通 run
+// （`create.ts` 的 `wantWorktree` 要求 `gitRepo && headCommit !== null`），
+// 这条历史路径不得被新闸门改成硬拒。
+//
+// 本文件的工作区默认就是**非 git 目录**，所以这一格放在这里最真实。
+
+describe('T2 · 非 git 工作区的脏检查不参与（兼容）', () => {
+  test('非 git 目录 + worktree:true → 仍按历史行为准备成功，且不带工作树字段', async () => {
+    const ops = await boot()
+    const prepared = value(await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      ...CARD,
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+    }))
+    assert.equal(typeof prepared.runId, 'string', JSON.stringify(prepared))
+    assert.equal('worktreeMode' in prepared, false, '非仓库没有工作树模式：' + JSON.stringify(prepared))
+    assert.equal('worktreePending' in prepared, false)
+    assert.equal('worktreePath' in prepared, false)
+  })
+})
