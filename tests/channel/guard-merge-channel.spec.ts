@@ -2202,16 +2202,20 @@ describe('guard.repo · 事实属于源项目，不属于运行时检出（N6.8�
     assert.equal(ops.live.cwd, undefined, 'no working-directory answer: the header IS the current directory')
 
     const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
-    // The key set is the historical one, exactly — plus nothing.
+    // The key set is the historical one plus T2's fail-closed dirty scan — and
+    // nothing else. `dirty`/`dirtyFiles` are the admission facts `guard.prepare`
+    // now refuses on, so they belong to this contract too.
     assert.deepEqual(
       Object.keys(facts).sort(),
-      ['branch', 'defaultBranch', 'isGit', 'localBranches', 'mergeTargets', 'worktreeServiceAvailable'],
+      ['branch', 'defaultBranch', 'dirty', 'dirtyFiles', 'isGit', 'localBranches', 'mergeTargets', 'worktreeServiceAvailable'],
       JSON.stringify(facts),
     )
     assert.equal(facts.isGit, true)
     assert.equal(facts.branch, 'main')
     assert.equal(facts.defaultBranch, 'main')
     assert.equal(facts.worktreeServiceAvailable, false, 'no worktrees service composed in this boot')
+    assert.equal(facts.dirty, false, 'a fixture checkout with nothing uncommitted is reported clean')
+    assert.deepEqual(facts.dirtyFiles, [], 'and the dirty list is an exact empty list, never undefined')
     assert.equal(Object.hasOwn(facts, 'runCheckoutMissing'), false)
     const branches = (facts.localBranches as string[] | undefined) ?? []
     assert.deepEqual(branches, ['main', 'dev'], 'the pinned order is unchanged')

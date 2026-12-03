@@ -230,6 +230,17 @@ export interface GuardState {
     readonly path?: string
     readonly branch?: string
     readonly from?: string
+    /**
+     * The branch this checkout was STARTED from, frozen when the run was prepared.
+     *
+     * `from` only exists when the human picked a base; this field answers the
+     * question the completion card actually asks — "which branch do I merge back
+     * into?" — so an explicit `from` wins, otherwise it is the source checkout's
+     * HEAD branch at creation time. A detached HEAD names no branch, so the key is
+     * simply absent (never `''` or `'HEAD'`); a ledger written before this field
+     * existed is absent too and keeps its old meaning.
+     */
+    readonly originBranch?: string
     readonly baseCommit?: string
     readonly repositoryRoot?: string
   }

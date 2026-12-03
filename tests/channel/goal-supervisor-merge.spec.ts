@@ -23,6 +23,7 @@ import {
   applyRunMerge,
   previewRunMerge,
   type MergeApplyInput,
+  type MergeApplyResult,
   type MergePreview,
   type MergePreviewInput,
 } from '../../src/host/goal-supervisor/merge'
@@ -180,6 +181,8 @@ interface SeedInput {
   readonly taskStatuses?: readonly TaskStatus[]
   readonly worktreeEnabled?: boolean
   readonly branch?: string
+  /** The branch the run was STARTED from, as the completion card reports it. */
+  readonly originBranch?: string
 }
 
 /** Write a real `tasks.json` + `run.json` through the plugin's own store. */
@@ -203,6 +206,7 @@ async function seedRun(input: SeedInput): Promise<void> {
       pending: false,
       path: input.worktreePath,
       branch: input.branch ?? input.sourceBranch,
+      ...(input.originBranch === undefined ? {} : { originBranch: input.originBranch }),
     },
     milestoneEvery: 1,
     status: input.status ?? 'completed',
@@ -920,6 +924,93 @@ describe('goal-supervisor merge failure rollback (docs/23 §M4-3 branch A)', () 
     assert.equal((await git(fixture.worktree, 'rev-parse', 'dev')).trim(), preview.targetHeadSha)
     // No audit event may be written for a merge that never happened.
     assert.deepEqual((await readEventsIfAny(fixture.runRoot)).filter(event => event.type === 'run.merged'), [])
+  })
+})
+
+// ── 8.5 the run's own origin branch is a legal target ───────────────────────
+
+/**
+ * A finished run whose ledger froze `feature/base` as its START branch.
+ *
+ * `feature/base` is a real local branch (from `main`) that is checked out
+ * NOWHERE, so an apply must take the `commit-tree` + CAS `update-ref` path. The
+ * `dev` worktree of the other fixtures does not exist here: this card is about
+ * one custom target, and a missing extra checkout must not change the answer.
+ */
+async function originBranchFixture(label: string, originBranch = 'feature/base'): Promise<MergeFixture> {
+  const root = await tempRoot(label)
+  const repo = await initRepo(root)
+  await git(repo, 'branch', 'dev')
+  await git(repo, 'branch', originBranch, 'main')
+  const runId = `20261130-${label}`
+  const sourceBranch = `guard/${runId}`
+  const runCwd = join(root, 'wt-guard')
+  await git(repo, 'worktree', 'add', '-q', '-b', sourceBranch, runCwd, originBranch)
+  await writeFile(join(runCwd, 'feature.txt'), 'feature\n')
+  await git(runCwd, 'add', '.')
+  await git(runCwd, 'commit', '-qm', 'feature commit')
+  const runRoot = join(root, 'run')
+  await seedRun({ runRoot, runId, sourceBranch, worktreePath: runCwd, originBranch })
+  return { root, repo, worktree: '', runCwd, runRoot, runId, sourceBranch, recording: recording(label) }
+}
+
+describe("goal-supervisor merge to the run's origin branch (docs/23 §4.6-2)", () => {
+  test('a custom origin branch merges with --no-ff: two parents, target advanced, source untouched', async () => {
+    const fixture = await originBranchFixture('origin')
+    const preview = await previewRunMerge(previewInputOf(fixture, 'feature/base'))
+    assert.equal(preview.canMerge, true, preview.reason ?? '')
+    assert.equal(preview.reasonCode, 'ready')
+    assert.equal(preview.targetBranch, 'feature/base')
+    assert.notEqual(preview.mergeToken, '')
+    assert.deepEqual(writeCalls(fixture.recording.calls), [], 'a preview writes nothing')
+
+    const targetBefore = (await git(fixture.repo, 'rev-parse', 'refs/heads/feature/base')).trim()
+    const sourceBefore = (await git(fixture.repo, 'rev-parse', `refs/heads/${fixture.sourceBranch}`)).trim()
+    const applied = await applyRunMerge(applyInputOf(fixture, preview, 'feature/base'))
+    assert.ok(applied.ok, applied.ok ? '' : applied.message)
+    const mergeSha = (applied as Extract<MergeApplyResult, { ok: true }>).mergeSha
+
+    const parents = (await git(fixture.repo, 'rev-list', '--parents', '-n', '1', mergeSha)).trim().split(' ')
+    assert.deepEqual(parents.slice(1), [targetBefore, sourceBefore], 'the merge commit joins target and source heads')
+    assert.equal((await git(fixture.repo, 'rev-parse', 'refs/heads/feature/base')).trim(), mergeSha)
+    assert.equal((await git(fixture.repo, 'rev-parse', `refs/heads/${fixture.sourceBranch}`)).trim(), sourceBefore)
+    assert.equal((await git(fixture.repo, 'show', 'feature/base:feature.txt')).trim(), 'feature')
+
+    const audit = await readEvents(fixture.runRoot)
+    const merged = audit.filter(event => event.type === 'run.merged')
+    assert.equal(merged.length, 1, 'the merge is audited exactly once')
+    assert.equal((merged[0] as { readonly to?: string }).to, 'feature/base')
+
+    // The narrow whitelist for THIS scenario: no forbidden subcommand ran, and
+    // every write the engine used is one of the three controlled local ones.
+    const commands = fixture.recording.calls.map(argv => argv[0] ?? '')
+    for (const forbidden of ['push', 'tag', 'reset', 'clean', 'checkout', 'branch']) {
+      assert.equal(commands.filter(command => command === forbidden).length, 0, `git ${forbidden} must never run`)
+    }
+    assert.equal(commands.filter((command, index) => command === 'worktree' && fixture.recording.calls[index]?.[1] === 'remove').length, 0)
+    const writes = new Set(writeCalls(fixture.recording.calls).map(line => line.split(' ')[0]))
+    for (const write of writes) {
+      assert.ok(['merge', 'commit-tree', 'update-ref'].includes(write ?? ''), `unexpected write command: ${write}`)
+    }
+    assert.ok(writes.has('commit-tree') && writes.has('update-ref'), 'the unchecked-out target used the CAS path')
+  })
+
+  test('the same ledger without originBranch refuses the custom branch: the allowlist did not widen', async () => {
+    const fixture = await originBranchFixture('origin-legacy')
+    await seedRun({
+      runRoot: fixture.runRoot,
+      runId: fixture.runId,
+      sourceBranch: fixture.sourceBranch,
+      worktreePath: fixture.runCwd,
+    })
+    const preview = await previewRunMerge(previewInputOf(fixture, 'feature/base'))
+    assert.equal(preview.canMerge, false)
+    assert.equal(preview.reasonCode, 'invalid-target', preview.reason ?? '')
+    assert.match(preview.reason ?? '', /dev, main/, 'the refusal names the historical allowlist')
+    assert.deepEqual(writeCalls(fixture.recording.calls), [])
+    // Positive control on the SAME fixture: dev is still legal.
+    const ready = await previewRunMerge(previewInputOf(fixture, 'dev'))
+    assert.equal(ready.canMerge, true, ready.reason ?? '')
   })
 })
 

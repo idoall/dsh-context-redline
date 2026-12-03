@@ -130,8 +130,13 @@ const CONFIRMATION: string = 'merge'
 /** Merge targets that always count as a development branch when they exist. */
 const BASE_MERGE_TARGETS: readonly string[] = ['dev', 'main', 'master']
 
-/** Refuses a target that would merge the run back into its own isolated branch. */
-const GUARD_BRANCH_PREFIX = 'guard/'
+/**
+ * Refuses a target that would merge the run back into its own isolated branch.
+ *
+ * Exported because the completion card asks the same question as the engine
+ * ("is this a guard branch?") and both must answer from ONE literal.
+ */
+export const GUARD_BRANCH_PREFIX = 'guard/'
 
 /** A 40- or 64-hex commit id is worth handing to `merge-tree`; nothing else is. */
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
@@ -362,9 +367,21 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
   // let a run whose checkout had been swapped for another repository offer that
   // repository's branches as merge targets (R7 P1).
   const facts = await repoFacts(input.ownerCwd ?? input.runCwd, exec)
+  // The branch the run was STARTED from is a legal target too (`docs/23` §4.2):
+  // a run opened from `release/x` must be mergeable back into it, and a custom
+  // base is not in the historical candidate list. Only a WELL-FORMED value joins
+  // the set — the same three refusals below are re-applied here so a hand-edited
+  // ledger can never widen the allowlist through `originBranch` alone. Local
+  // existence is still proved by the `rev-parse --verify` gate further down.
+  const originBranch = state.worktree.originBranch
+  const originAllowed = typeof originBranch === 'string'
+    && isSafeBaseBranchRef(originBranch)
+    && originBranch !== sourceBranch
+    && !originBranch.startsWith(GUARD_BRANCH_PREFIX)
   const allowed = new Set<string>([
     ...BASE_MERGE_TARGETS,
     ...(facts.defaultBranch === undefined ? [] : [facts.defaultBranch]),
+    ...(originAllowed ? [originBranch] : []),
   ])
   if (!isSafeBaseBranchRef(targetBranch)) {
     return stop('invalid-target', `"${input.targetBranch}" is not a usable local branch name`)

@@ -141,6 +141,8 @@ describe('dsh worktree prepare (W03)', () => {
       mode: 'dsh',
       pending: true,
       branch: `guard/${prepared.runId}`,
+      // T3: the branch this run STARTED from (no explicit `from` → source HEAD).
+      originBranch: await currentBranch(cwd),
     })
 
     const meta = await metaOf(prepared.root)
@@ -254,6 +256,8 @@ describe('dsh worktree prepare (W03)', () => {
       enabled: true,
       path: worktree,
       branch: `guard/${prepared.runId}`,
+      // T3: no explicit `from`, so the frozen origin is the source HEAD branch.
+      originBranch: await currentBranch(cwd),
     })
 
     // An explicit `false` is the same fallback, never a half-enabled dsh run.
@@ -417,6 +421,8 @@ describe('dsh worktree prepare (W03)', () => {
       baseCommit: created.baseCommit,
       repositoryRoot: created.repositoryRoot,
       from,
+      // T3: the explicit base is the origin, and finalize must pass it through.
+      originBranch: from,
     })
     assert.equal(state.updatedAt, at)
 
@@ -450,6 +456,8 @@ describe('dsh worktree prepare (W03)', () => {
       enabled: true,
       path: worktree,
       branch: `guard/${prepared.runId}`,
+      // T3 additive field: still no `mode`, no `pending`, no `from`.
+      originBranch: await currentBranch(cwd),
     })
     const meta = await metaOf(prepared.root)
     assert.equal(meta.worktreeMode, undefined)
@@ -498,9 +506,10 @@ describe('dsh worktree prepare (W03)', () => {
     assert.equal((await run('git', ['rev-parse', 'HEAD'], { cwd: worktree })).stdout.trim(), sourceHead)
 
     const state = await stateOf(prepared.root)
-    // Exactly the historical keys, in any order: no `mode`, no `pending`, no
-    // `from` when the human did not pick a base branch.
-    assert.deepEqual(Object.keys(state.worktree).sort(), ['branch', 'enabled', 'path'])
+    // Exactly the historical keys plus T3's frozen origin branch, in any order:
+    // no `mode`, no `pending`, no `from` when the human did not pick a base.
+    assert.deepEqual(Object.keys(state.worktree).sort(), ['branch', 'enabled', 'originBranch', 'path'])
+    assert.equal(state.worktree.originBranch, await currentBranch(cwd))
     assert.equal('from' in state.worktree, false)
     assert.equal(state.worktree.mode, undefined)
     assert.equal(state.worktree.pending, undefined)

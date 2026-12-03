@@ -57,7 +57,7 @@ import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
 import { stableFingerprint } from '../../src/redline/manifest'
 import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
-import { finalizeDshWorktreeRun } from '../../src/host/goal-supervisor/create'
+import { finalizeDshWorktreeRun, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import {
   attachedL1For, forgetSessionAttachments, watchSessionGuards,
@@ -287,6 +287,12 @@ interface Ops {
   setCreateError(code: string | undefined): void
   createAttempts(): number
   goalCreates(): number
+  /**
+   * Move the live session into `path`, the way the HOST does after it created a
+   * DSH worktree (`workingDirectory.set`). The plugin never performs this move
+   * itself; a card that reads the effective directory needs it done.
+   */
+  moveInto(path: string): void
 }
 
 const CARD = {
@@ -532,6 +538,7 @@ async function boot(options: BootOptions = {}): Promise<Ops> {
     setCreateError(code) { createError = code },
     createAttempts() { return createAttempts },
     goalCreates() { return goals.creates },
+    moveInto(path) { effectiveCwd = path },
   }
 }
 
@@ -942,8 +949,22 @@ describe('A2 · 源仓脏文件不污染新检出基线（docs/24 §4 row 3）',
     // The user's own uncommitted work, exactly what must not be blamed on a task.
     writeFileSync(join(ops.cwd, 'dirty-in-source.txt'), 'unrelated local work\n')
 
-    const prepared = await prepareRun(ops, { from: 'dev', runId: '20261129-w12-a2' })
-    const pending = readState(prepared.runRoot)
+    // The channel entry point now REFUSES to start a worktree run on a dirty
+    // source checkout (T2), so this cell drives the library directly: the
+    // invariant under test is finalize's re-baseline, not the admission gate.
+    const prepared = await prepareGuardRun(ops.cwd, {
+      ...CARD,
+      tasks: TASKS,
+      worktree: true,
+      worktreeMode: 'dsh',
+      worktreeFrom: 'dev',
+      runId: '20261129-w12-a2',
+      dshHome: ops.home,
+    })
+    assert.equal(prepared.root, runRootOf(ops, prepared.runId),
+      'the ledger belongs to plugin data, never to the checkout')
+    assert.equal(existsSync(join(ops.cwd, '.guard')), false, 'prepare never writes a plugin checkout')
+    const pending = readState(prepared.root)
     assert.notEqual(pending.baselineDirty, undefined, 'the source dirt is recorded at prepare time')
     assert.ok(Object.hasOwn(pending.baselineDirty ?? {}, 'dirty-in-source.txt'),
       `the dirty file must be listed: ${JSON.stringify(pending.baselineDirty)}`)
@@ -966,7 +987,7 @@ describe('A2 · 源仓脏文件不污染新检出基线（docs/24 §4 row 3）',
       },
     })
 
-    const finalized = readState(prepared.runRoot)
+    const finalized = readState(prepared.root)
     assert.equal(Object.hasOwn(finalized, 'baselineDirty'), false,
       'the source repository\'s dirt must be gone from the run baseline')
     for (const task of finalized.tasks) {
@@ -1401,5 +1422,77 @@ describe('A6 · 零 push/tag/删分支（docs/24 §4 row 12）', () => {
     assert.deepEqual(removals, [], 'the merge never removes a worktree')
     // Every recorded invocation really is a git subcommand, not a stray fixture call.
     assert.equal(counts['(none)'] ?? 0, 0)
+  })
+})
+
+// ── E1 · merge back into the branch this very run started from ──────────────
+
+/**
+ * 周期 E1：从一条**自定义**分支 `feature/base` 开工作树，完工后合并回去。
+ *
+ * 这一格把「台账冻结启动分支 → 状态卡置顶目标 → preview → apply」串成一条链：
+ * 前四张卡各自只证明自己那一段，而「合不回启动分支」正是链条断在接缝上的病。
+ * `feature/base` 不在任何 worktree 检出（matrix row 11），所以合并必须走
+ * `commit-tree` + CAS `update-ref`，绝不能 checkout 到用户的任何检出。
+ */
+describe('E1 · 完工合并回启动原分支（自定义 feature/base）', () => {
+  test('feature/base 开树 → 卡片首个目标是它 → preview/apply 落成双亲合并提交，源分支与检出字节不动', async () => {
+    const ops = await boot()
+    // A local branch that is checked out NOWHERE. `update-ref` keeps the fixture
+    // free of `git branch`/`checkout`, which the file-wide A6 tally forbids.
+    await git(ops.cwd, 'update-ref', 'refs/heads/feature/base', await git(ops.cwd, 'rev-parse', 'main'))
+    const fixture = await startedRun(ops, { from: 'feature/base', runId: '20261129-w12-e1' })
+
+    // 1. The ledger froze the branch this run was STARTED from.
+    const preparedState = readState(fixture.runRoot)
+    assert.equal(preparedState.worktree.originBranch, 'feature/base', 'the run records its origin branch')
+    assert.equal(preparedState.worktree.from, 'feature/base', 'the explicit base keeps its own key too')
+
+    await commitFile(fixture.runCwd, 'feature.txt', 'feature\n', 'feature commit')
+    await finish(fixture.runRoot)
+
+    // 2. The completion card: the first offered target is the origin branch.
+    //    The host moved the session into its checkout; the card reads that pair.
+    ops.moveInto(fixture.runCwd)
+    const store = new GuardStore(fixture.runRoot)
+    const meta = readMeta(fixture.runRoot)
+    await store.writeMeta({ ...meta, sessionId: fixture.sessionId })
+    const card = value(await ops.call({ op: 'guard.supervisor', sessionId: fixture.sessionId }))
+    const targets = (card.mergeTargets as { readonly branch: string }[] | undefined) ?? []
+    assert.equal(card.originBranch, 'feature/base', 'the shared summary exposes the origin branch')
+    assert.equal(targets[0]?.branch, 'feature/base', `the origin branch must lead the card: ${JSON.stringify(card)}`)
+    assert.deepEqual(targets.map(target => target.branch), ['feature/base', 'dev', 'main'],
+      'the historical targets stay behind it')
+
+    const sourceBefore = await git(ops.cwd, 'rev-parse', `refs/heads/${fixture.sourceBranch}`)
+    const targetBefore = await git(ops.cwd, 'rev-parse', 'refs/heads/feature/base')
+    const runTreeBefore = treeOf(fixture.runCwd)
+    const recordedBefore = recordedCalls().length
+
+    // 3. Preview + confirmed apply through the real route.
+    const preview = value(await previewMerge(fixture, 'feature/base'))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+    const applied = value(await applyMerge(fixture, 'feature/base', { mergeToken: preview.mergeToken }))
+    const mergeSha = String(applied.mergeSha)
+    assert.match(mergeSha, /^[0-9a-f]{40,64}$/)
+
+    // 4. Real git facts: two parents, target advanced, source untouched, bytes intact.
+    const parents = (await git(ops.cwd, 'rev-list', '--parents', '-n', '1', mergeSha)).split(' ')
+    assert.deepEqual(parents.slice(1), [targetBefore, sourceBefore],
+      'the merge commit joins the old target head and the reviewed source head')
+    assert.equal(await git(ops.cwd, 'rev-parse', 'refs/heads/feature/base'), mergeSha,
+      'refs/heads/feature/base moved to the merge commit')
+    assert.equal(await git(ops.cwd, 'rev-parse', `refs/heads/${fixture.sourceBranch}`), sourceBefore,
+      'the run branch did not move')
+    assert.equal(await git(ops.cwd, 'show', 'feature/base:feature.txt'), 'feature',
+      'the target tree really carries the task bytes')
+    assert.deepEqual(treeOf(fixture.runCwd), runTreeBefore,
+      'the run checkout keeps every byte: no checkout/reset/clean happened')
+
+    // 5. Whitelist over exactly this scenario.
+    const calls = recordedCalls().slice(recordedBefore)
+    assert.ok(calls.length > 0, 'the recorder saw this scenario')
+    assert.deepEqual(forbiddenCalls(calls), [], 'no push/tag/reset/clean/checkout/branch')
+    assert.deepEqual(worktreeRemovals(calls), [], 'no worktree remove')
   })
 })
