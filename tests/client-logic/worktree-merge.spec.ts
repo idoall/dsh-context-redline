@@ -200,6 +200,25 @@ describe('W10 · guard.supervisor 新键严格解析', () => {
       'done', 'enforcement', 'goal', 'parallel', 'pendingRequests', 'phase', 'runId', 'status', 'tasks', 'total', 'updatedAt',
     ])
   })
+
+  // ── B2 · `originBranch`（完工合并卡"合并回原分支"的唯一来源）─────────────────
+  test('B2 originBranch 只接受非空字符串；缺失/非法都不让状态卡消失', () => {
+    const accepted = supervisorSummaryOf(summaryWire({ originBranch: 'release/1.x' }))
+    assert.equal((accepted as { originBranch?: unknown }).originBranch, 'release/1.x')
+
+    // 非法形状：卡本身仍然可读（老宿主/坏字段不许把整张卡变没），只是这个键缺省。
+    for (const raw of ['', 42, null, {}, [], true]) {
+      const parsed = supervisorSummaryOf(summaryWire({ originBranch: raw }))
+      assert.notEqual(parsed, null, 'a bad originBranch never makes the card unreadable')
+      assert.equal(
+        'originBranch' in (parsed as object),
+        false,
+        `only a non-empty string is a fact; ${JSON.stringify(raw)} must be dropped`,
+      )
+    }
+    // 老宿主：键不存在 ⟹ 也不存在（合并卡保持旧文案，见 D2）。
+    assert.equal('originBranch' in (supervisorSummaryOf(summaryWire()) as object), false)
+  })
 })
 
 // ── 2 · 红灯 B / C：preview 严格解析 ────────────────────────────────────────
@@ -378,6 +397,45 @@ describe('W10 · guard.repo 严格解析', () => {
         `only a boolean true is a fact; ${JSON.stringify(raw) ?? String(raw)} must be dropped`,
       )
     }
+  })
+
+  // ── B1 · `dirty` / `dirtyFiles`（新建规则弹窗的脏源拦截唯一来源）────────────
+  test('B1 dirty / dirtyFiles 按白名单解析：老宿主缺字段仍可读，坏形状整键缺省', () => {
+    // 旧宿主：两个键都没有 ⟹ 事实缺省（不是 false、不是 []），回答仍然可读。
+    const old = repoFactsOf({ isGit: true, branch: 'dev' })
+    assert.notEqual(old, null, 'a missing dirty field is an old host, not an unreadable answer')
+    assert.equal('dirty' in (old as object), false)
+    assert.equal('dirtyFiles' in (old as object), false)
+
+    // `false` 是一个**事实**（读到了、干净），必须保留：否则界面分不清"干净"和"没读到"。
+    const clean = repoFactsOf({ isGit: true, branch: 'dev', dirty: false, dirtyFiles: [] })
+    assert.equal((clean as { dirty?: unknown }).dirty, false)
+    assert.deepEqual((clean as { dirtyFiles?: unknown }).dirtyFiles, [])
+
+    // 脏：路径原样保留（空格 / 中文 / 看起来像 HTML 的字符都不加工）。
+    const files = ['src/a b.ts', '文档/需求.md', '<img src=x onerror=alert(1)>.txt']
+    const dirty = repoFactsOf({ isGit: true, dirty: true, dirtyFiles: files })
+    assert.equal((dirty as { dirty?: unknown }).dirty, true)
+    assert.deepEqual((dirty as { dirtyFiles?: unknown }).dirtyFiles, files)
+
+    // 「读不懂」不许被当成任何一种答案：非布尔 dirty、坏列表都缺省。
+    for (const raw of ['true', 1, {}, [], null]) {
+      const parsed = repoFactsOf({ isGit: true, dirty: raw })
+      assert.equal('dirty' in (parsed as object), false, `only a boolean is a fact; ${JSON.stringify(raw)} must be dropped`)
+    }
+    // 半份清单比没有清单更危险（会说"只有这些脏文件"），所以一项非法就整键缺省。
+    for (const raw of ['src/a.ts', [1], ['src/a.ts', ''], {}]) {
+      const parsed = repoFactsOf({ isGit: true, dirty: true, dirtyFiles: raw })
+      assert.equal(
+        'dirtyFiles' in (parsed as object),
+        false,
+        `a partially readable list is not a list; ${JSON.stringify(raw)} must be dropped`,
+      )
+    }
+    // 只有 dirty 没有清单：脏的事实保留，清单缺省（界面只说"有未提交改动"）。
+    const withoutList = repoFactsOf({ isGit: true, dirty: true })
+    assert.equal((withoutList as { dirty?: unknown }).dirty, true)
+    assert.equal('dirtyFiles' in (withoutList as object), false)
   })
 
   test('readRepo 对不可读回答返回 ok:false，message 带原因', async () => {

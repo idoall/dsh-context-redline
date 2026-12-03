@@ -15,6 +15,7 @@ import { describe, test, vi } from 'vitest'
 import { makeChildCard, type ChildCardProps } from '../../src/client/components/childCard'
 import { childRowsOf, type ChildRow } from '../../src/client/childSessions'
 import { DICT_EN } from '../../src/client/i18n'
+import { repoFactsOf, type RepoFacts } from '../../src/client/redlineChannel'
 import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 /** 确认框样式表原文：下面两条真机回归就是拿它判的。 */
@@ -1875,6 +1876,223 @@ describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () =
       assert.ok(bodyText.includes('ptc'), '全局为 ptc 时弹窗必须说明由 ptc 切换而来')
     } finally {
       await m.unmount()
+    }
+  })
+})
+
+// ── T4 · 新建规则弹窗的脏源拦截（验收 C1–C4）与样式闭包（E2）──────────────────
+//
+// 判定表：
+//   C1 `repo.dirty === true` → 展示未提交文件清单（前 N 条 + 省略计数）与「重新检查」，
+//      创建按钮 disabled 且有可访问原因。
+//   C2 点「重新检查」→ 重新调 `guard.repo`；仍脏则保持禁用、清单更新；变干净则恢复可创建。
+//   C3 `repo.dirty !== true` → 不显示脏清单/重新检查，创建行为与今天一致（正例，证明
+//      禁用真的是 dirty 造成的，而不是"永远禁用"）。
+//   C4 清单文本安全：路径原样展示、不拼命令、HTML 转义（渲染成文本，不是节点）。
+describe('T4 · 新建规则弹窗的脏源拦截（C1–C4）', () => {
+  /**
+   * The dialog's `readRepo` prop IS the channel's `readRepo`, i.e. the answer is
+   * the **parsed** `RepoFacts`. Building the stub through the real parser keeps
+   * this lane on the production path: a parser that drops `dirty` must turn
+   * these cells red, not just the parser's own unit test.
+   */
+  const wireRepo = (raw: Record<string, unknown>): { ok: true, value: RepoFacts } => {
+    const facts = repoFactsOf({ isGit: true, ...raw })
+    assert.ok(facts !== null, 'the stubbed wire answer must be readable')
+    return { ok: true as const, value: facts }
+  }
+
+  const DIRTY_FILES = [
+    'src/client/a.ts', 'src/host/b.ts', 'docs/c.md', 'tests/d.spec.ts',
+    'e.json', 'f.css', 'g.md', 'h.txt', 'i.log', 'j.yaml', 'k.yml', 'l.toml',
+  ]
+
+  const OPEN_ANCHOR = async (m: Mounted): Promise<HTMLElement> => {
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
+    return query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
+  }
+
+  const fillAnchor = async (modal: HTMLElement): Promise<void> => {
+    const set = async (selector: string, value: string): Promise<void> => {
+      const area = query<HTMLTextAreaElement>(modal, selector)
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+        setter?.call(area, value)
+        area.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    }
+    await set('[data-redline-anchor-task]', '任务 A')
+    await set('[data-redline-anchor-acceptance]', '验收 A')
+    await set('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
+  }
+
+  const confirmOf = (modal: HTMLElement): HTMLButtonElement => query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]')
+
+  test('C1 dirty:true → 清单（前 6 条 + 省略计数）+ 重新检查；创建按钮 disabled 且有原因', async () => {
+    const m = await open({
+      readRepo: () => Promise.resolve(wireRepo({
+        branch: 'dev', defaultBranch: 'main', localBranches: ['main', 'dev'],
+        worktreeServiceAvailable: true, dirty: true, dirtyFiles: DIRTY_FILES,
+      })),
+    })
+    const modal = await OPEN_ANCHOR(m)
+    await fillAnchor(modal)
+
+    const panel = query<HTMLElement>(modal, '[data-testid="anchor-dirty-files"]')
+    assert.ok(panel !== null, '脏源必须画出拦截清单')
+    const shown = queryAll(panel, '[data-redline-anchor-dirty-file]').map(row => row.getAttribute('data-redline-anchor-dirty-file'))
+    assert.deepEqual(shown, DIRTY_FILES.slice(0, 6), '只列前 6 条，顺序就是宿主给的顺序')
+    const more = query<HTMLElement>(panel, '[data-redline-anchor-dirty-more]')
+    assert.ok(more !== null)
+    assert.equal(text(more), DICT_EN['worktree.dirtyMore'].replace('{count}', String(DIRTY_FILES.length - 6)))
+    assert.ok(query<HTMLButtonElement>(panel, '[data-redline-anchor-recheck]') !== null, '必须给「重新检查」这一条出路')
+
+    const confirm = confirmOf(modal)
+    assert.equal(confirm.disabled, true, '脏源下创建按钮必须 disabled')
+    assert.equal(confirm.getAttribute('title'), DICT_EN['worktree.dirtyBlocked'], '禁用必须有可访问原因')
+    await m.unmount()
+  })
+
+  test('C2 重新检查：仍脏 → 保持禁用且清单更新；变干净 → 恢复可创建', async () => {
+    let reads = 0
+    const second = DIRTY_FILES.slice(2, 9)
+    const m = await open({
+      readRepo: () => {
+        reads += 1
+        return Promise.resolve(wireRepo(reads === 1
+          ? { branch: 'dev', worktreeServiceAvailable: true, dirty: true, dirtyFiles: DIRTY_FILES }
+          : reads === 2
+            ? { branch: 'dev', worktreeServiceAvailable: true, dirty: true, dirtyFiles: second }
+            : { branch: 'dev', worktreeServiceAvailable: true, dirty: false, dirtyFiles: [] }))
+      },
+    })
+    const modal = await OPEN_ANCHOR(m)
+    await fillAnchor(modal)
+    assert.equal(reads, 1)
+    assert.equal(confirmOf(modal).disabled, true)
+
+    await act(async () => { query<HTMLButtonElement>(modal, '[data-redline-anchor-recheck]').click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    assert.equal(reads, 2, '「重新检查」必须再问一次 guard.repo')
+    assert.equal(confirmOf(modal).disabled, true, '还脏就保持禁用')
+    assert.deepEqual(
+      queryAll(modal, '[data-redline-anchor-dirty-file]').map(row => row.getAttribute('data-redline-anchor-dirty-file')),
+      second.slice(0, 6),
+      '清单跟着新的读数更新',
+    )
+
+    await act(async () => { query<HTMLButtonElement>(modal, '[data-redline-anchor-recheck]').click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    assert.equal(reads, 3)
+    assert.equal(modal.querySelector('[data-testid="anchor-dirty-files"]'), null, '干净了就不再画拦截清单')
+    assert.equal(confirmOf(modal).disabled, false, '干净后恢复可创建')
+    await m.unmount()
+  })
+
+  test('C3 不脏（旧宿主缺字段）→ 没有清单/重新检查，创建行为与今天一致', async () => {
+    const prepared: unknown[] = []
+    const m = await open({
+      readRepo: () => Promise.resolve(wireRepo({ branch: 'dev', worktreeServiceAvailable: true })),
+      prepareGuard: (input) => {
+        prepared.push(input)
+        return Promise.resolve({
+          ok: true as const,
+          value: { runId: 'run-clean', root: '/repo/run-clean', files: ['tasks.json'], worktreePath: '/repo/wt' },
+        })
+      },
+    })
+    const modal = await OPEN_ANCHOR(m)
+    await fillAnchor(modal)
+    assert.equal(modal.querySelector('[data-testid="anchor-dirty-files"]'), null, '不脏就不许出现拦截清单')
+    assert.equal(modal.querySelector('[data-redline-anchor-recheck]'), null, '也不给一条无对象的「重新检查」')
+    const confirm = confirmOf(modal)
+    assert.equal(confirm.disabled, false, '不脏时创建按钮与今天一样可用（证明禁用确实由 dirty 造成）')
+    await act(async () => { confirm.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.equal(prepared.length, 1, '创建流程照旧先准备台账')
+    await m.unmount()
+  })
+
+  test('C1b 禁用不是装饰：体检面板的「仍要发车」也不能绕过发车前的脏源事实', async () => {
+    // 真实时序：打开时仓库读数还没回来（不脏），人先点了创建 → 体检在跑；
+    // 体检途中读数到手：脏。此时体检面板会亮红灯并给出「仍要发车」这一条**第二道门**，
+    // 它必须同样被脏源事实挡住，否则"禁用创建"只是把主按钮涂灰。
+    let resolveRepo: ((answer: { ok: true, value: RepoFacts }) => void) | undefined
+    const repoAnswer = new Promise<{ ok: true, value: RepoFacts }>((resolve) => { resolveRepo = resolve })
+    const prepared: unknown[] = []
+    const m = await open({
+      readRepo: () => repoAnswer,
+      preflight: () => Promise.resolve({
+        ok: true as const,
+        value: {
+          ok: true as const,
+          elapsedMs: 2,
+          checks: [{ id: 'worktree.service', level: 'red' as const, title: '工作树', detail: '源项目有未提交改动' }],
+        },
+      }),
+      prepareGuard: (input) => {
+        prepared.push(input)
+        return Promise.resolve({
+          ok: true as const,
+          value: { runId: 'run-bypass', root: '/repo/run-bypass', files: ['tasks.json'] },
+        })
+      },
+    })
+    const modal = await OPEN_ANCHOR(m)
+    await fillAnchor(modal)
+    await act(async () => { confirmOf(modal).click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+
+    await act(async () => { resolveRepo?.(wireRepo({ dirty: true, dirtyFiles: ['src/a.ts'] })) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.ok(modal.querySelector('[data-testid="anchor-dirty-files"]') !== null, '迟到的读数也算数')
+
+    const override = query<HTMLButtonElement>(modal, '[data-redline-preflight-override]')
+    await act(async () => { override.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.equal(prepared.length, 0, '「仍要发车」不许绕过发车前的脏源拦截')
+    await m.unmount()
+  })
+
+  test('C4 清单文本安全：路径原样文本化、不拼命令、HTML 不变成节点', async () => {
+    const files = ['<img src=x onerror=alert(1)>.txt', 'src/a; rm -rf /.ts', '文档/<b>粗体</b>.md']
+    const m = await open({
+      readRepo: () => Promise.resolve(wireRepo({ dirty: true, dirtyFiles: files })),
+    })
+    const modal = await OPEN_ANCHOR(m)
+    const panel = query<HTMLElement>(modal, '[data-testid="anchor-dirty-files"]')
+    assert.ok(panel !== null)
+    // 逐条路径是**文本**，不是被解析出来的节点。
+    assert.equal(panel.querySelector('img'), null, '文件名里的 HTML 绝不能被渲染成节点')
+    assert.equal(panel.querySelector('b'), null)
+    const rendered = queryAll(panel, '[data-redline-anchor-dirty-file]').map(row => row.textContent)
+    assert.deepEqual(rendered, files, '路径原样显示（空格/分号/尖括号都不加工）')
+    // 清单不是命令行：不许把路径拼成一句可执行的 git 命令。
+    assert.equal(panel.textContent?.includes('git '), false, '只展示文件，不拼命令')
+    await m.unmount()
+  })
+})
+
+describe('T4-E2 · 新样式闭包与 360px 窄屏', () => {
+  test('「合并回原分支」的强调与脏清单都只用既有令牌，并且会换行不溢出', () => {
+    const origin = ruleOf('.redline-merge-target-origin')
+    assert.ok(origin !== '', '.redline-merge-target-origin 必须有规则（css-closure ③ 自足）')
+    assert.ok(/var\(--dsw-alias-/.test(origin), '强调色必须取既有主题令牌，不写死颜色')
+
+    const dirty = ruleOf('.redline-dirty-files')
+    assert.ok(dirty !== '', '.redline-dirty-files 必须有规则')
+    assert.ok(dirty.includes('overflow-wrap: anywhere'), '长路径必须能断行')
+    assert.ok(/var\(--dsw-alias-/.test(dirty), '颜色取既有主题令牌')
+    assert.ok(ruleOf('.redline-dirty-files li').includes('overflow-wrap: anywhere'))
+
+    // 360px 落在既有 420px 断点里：既不固定宽度，也不 nowrap。
+    const mobile = CONFIRM_CSS.slice(CONFIRM_CSS.indexOf('@media (max-width: 420px)'))
+    assert.ok(mobile.includes('.redline-merge-actions { flex-direction: column;'), '合并按钮在窄屏纵向排布')
+    assert.ok(mobile.includes('.redline-dirty-files-head'), '脏清单头部在窄屏改为纵向')
+    for (const body of [origin, dirty]) {
+      assert.equal(/\bwidth:\s*\d{3,}px/.test(body), false, '不写死三位数宽度')
+      assert.equal(body.includes('white-space: nowrap'), false, '窄屏不许 nowrap')
     }
   })
 })

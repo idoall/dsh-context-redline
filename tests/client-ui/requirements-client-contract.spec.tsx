@@ -3,7 +3,7 @@
 // 这份文件**不参考实现**定预期值。每个格子先按判定表写出「可观测期望」，
 // 再设计输入/状态，最后才看实现能不能过：
 //
-//   N5.1 工作树选项 L2 渲染，L0 不显示（L1 已从界面移除：迁移弹窗不再提供它）
+//   N5.1 工作树选项：L0 可选（服务可用才渲染，缺服务禁用并说明）、L2 恒有，L1 已从界面移除
 //   N5.2 文案随 `guard.repo.worktreeServiceAvailable` 切换
 //   N5.3 基础分支下拉来自 `repo.localBranches`、默认当前分支、当前分支不回传
 //   N5.4 无服务时锚点（L2）仍可选（L1 那层“禁用承诺”随 L1 一起消失）
@@ -159,7 +159,7 @@ const REPO_COMPAT: RepoFacts = {
   worktreeServiceAvailable: false,
 }
 
-describe('N5.1 · 工作树选项：L2 渲染，L0 不显示（L1 已从界面移除）', () => {
+describe('N5.1 · 工作树选项：L0 可选、L2 恒有（L1 已从界面移除）', () => {
   test('N5.1a 带规则对话（L2）必须渲染工作树行', async () => {
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }) })
     const dialog = await openAnchorDialog(m)
@@ -189,11 +189,28 @@ describe('N5.1 · 工作树选项：L2 渲染，L0 不显示（L1 已从界面�
     await m.unmount()
   })
 
-  test('N5.1c L0（迁移弹窗默认纯净新会话）必须完全不渲染工作树行', async () => {
+  test('N5.1c L0（迁移弹窗默认纯净新会话）在服务可用时渲染**可选**的 DSH 工作树行，默认不勾', async () => {
     const m = await openCard({ readRepo: () => Promise.resolve({ ok: true, value: REPO_DSH }) })
     const dialog = await openChildDialog(m)
-    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 0, 'L0 不许出现工作树行')
-    assert.ok(dialog.querySelector('[data-redline-anchor-supervisor-worktree]') === null, 'L0 不许出现工作树复选框')
+    await settle(60)
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, 'L0 必须渲染工作树行（T4-C6）')
+    const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
+    assert.equal(box.disabled, false, '服务可用时 L0 的开关真的可用')
+    assert.equal(box.checked, false, 'L0 是可选：默认原地跑')
+
+    // 负例（否则「永远禁用/永远渲染」也能过）：L0 + 服务不可用 → 禁用并说明原因。
+    const noService = await openCard({
+      readRepo: () => Promise.resolve({ ok: true, value: REPO_COMPAT }),
+    })
+    const compatDialog = await openChildDialog(noService)
+    await settle(60)
+    const compatBox = query<HTMLInputElement>(compatDialog, '[data-redline-anchor-supervisor-worktree]')
+    assert.equal(compatBox.disabled, true, 'L0 没有兼容回落，缺服务必须禁用')
+    const reason = byTestId(compatDialog, 'anchor-worktree-disabled')
+    assert.ok(reason !== null, '禁用必须说明原因')
+    assert.ok(text(reason).includes('DSH'), '原因要点名缺的是 DSH 工作树服务：' + text(reason))
+    assert.ok(compatDialog.querySelector('[data-redline-anchor-worktree-base]') === null, '禁用时不许给基础分支')
+    await noService.unmount()
 
     // 正例（否则「永远不渲染」也能过这一格）：迁移弹窗的 L2 必须渲染同一行。
     await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="supervised"]'), 60)
@@ -211,11 +228,11 @@ describe('N5.1 · 工作树选项：L2 渲染，L0 不显示（L1 已从界面�
       0,
       '迁移弹窗不再渲染 L1 档位',
     )
-    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 0, 'L0 仍然不许出现工作树行')
-    assert.ok(
-      dialog.querySelector('[data-redline-anchor-supervisor-worktree]') === null,
-      'L0 也不许出现工作树复选框',
-    )
+    // L0/L2 各自只有一份控件：档位切换不许叠成两行（否则"哪一份生效"就说不清）。
+    await settle(60)
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, '默认档位 L0 只渲染一份')
+    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="supervised"]'), 60)
+    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, '切到 L2 仍然只有一份')
     await m.unmount()
   })
 })

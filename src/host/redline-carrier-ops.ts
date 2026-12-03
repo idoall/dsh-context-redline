@@ -82,6 +82,7 @@ import {
   type CarrierOperation,
 } from '../shared/redline-carrier'
 import { createRedlineCarrierStore } from './redline-carrier-store'
+import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
 import { runDiagnostic } from './redline-diagnostics'
 import { DiagnosticStoreError, createRedlineDiagnosticStore } from './redline-diagnostic-store'
 import type { CarrierSessionRequest } from './redline-session-control'
@@ -297,6 +298,24 @@ async function carrierGuardOf(
 ): Promise<{ readonly ok: true; readonly guard: CarrierGuardSelection } | { readonly ok: false; readonly message: string }> {
   const tier = guardTierArgOf(call)
   if (!tier.ok) return { ok: false, message: tier.message }
+  // ── L0 可选 DSH 工作树（`docs/23` §4.4.3，T4）─────────────────────────────
+  // L0 是纯净新会话，没有台账可以解析检出；T4 之后它可以**显式**要求一棵宿主
+  // 工作树。只有 `true` 才是意图（`false`/缺省 = 老形状，一个字节都不多发），
+  // 并且只在 L0（tier 缺省或 none）生效：L1 没有台账、也不该因为这次放开而
+  // 突然能建树；L2 的检出由台账决定，客户端的同值残留字段一律忽略。
+  const worktreeArg = call.worktree
+  if (worktreeArg !== undefined && typeof worktreeArg !== 'boolean') {
+    return { ok: false, message: 'worktree must be a boolean' }
+  }
+  const worktreeFromArg = call.worktreeFrom
+  if (worktreeFromArg !== undefined && typeof worktreeFromArg !== 'string') {
+    return { ok: false, message: 'worktreeFrom must be a string' }
+  }
+  const requestedFrom = typeof worktreeFromArg === 'string' ? worktreeFromArg.trim() : ''
+  const wantsL0Worktree = worktreeArg === true && (tier.tier === undefined || tier.tier === 'none')
+  if (worktreeArg === true && tier.tier === 'side-eval') {
+    return { ok: false, message: 'an L1 rule session cannot take a worktree; only L0 supports the optional DSH worktree' }
+  }
   const raw = call.guardRunId
   if (raw !== undefined && raw !== null && typeof raw !== 'string') {
     return { ok: false, message: 'guardRunId must be a string' }
@@ -306,7 +325,35 @@ async function carrierGuardOf(
     if (tier.tier === 'supervised') {
       return { ok: false, message: 'guardTier supervised needs the prepared run id (guardRunId)' }
     }
-    return { ok: true, guard: tier.tier === undefined ? {} : { tier: tier.tier } }
+    let dshWorktree: DshWorktreeIntent | undefined
+    if (wantsL0Worktree) {
+      // A base ref is handed to git: validate it BEFORE any ledger or session
+      // write, and keep the offending text so the dialog can show what to fix.
+      // (The guard narrows `requestedFrom` to `never` in this branch, so the
+      // offending text comes from the un-narrowed value.)
+      if (requestedFrom !== '' && !isSafeBaseBranchRef(requestedFrom)) {
+        return { ok: false, message: 'worktree base branch is invalid: ' + String(worktreeFromArg) }
+      }
+      // A host without the optional service cannot honour this at all: the
+      // historical `.guard/worktrees/<runId>` layout needs a guard run id, so
+      // L0 has no fallback. Refuse with the repair, never start in the source
+      // project instead of the checkout the human asked for.
+      if (dshWorktreeServiceOf(ctx) === undefined) {
+        return {
+          ok: false,
+          message: 'the host worktree service is unavailable; an L0 worktree cannot fall back to .guard/worktrees — '
+            + 'turn the option off or enable the DSH worktrees service',
+        }
+      }
+      dshWorktree = { ...(requestedFrom === '' ? {} : { from: requestedFrom }) }
+    }
+    return {
+      ok: true,
+      guard: {
+        ...(tier.tier === undefined ? {} : { tier: tier.tier }),
+        ...(dshWorktree === undefined ? {} : { dshWorktree }),
+      },
+    }
   }
   if (!isSafeRunId(runId)) return { ok: false, message: 'guardRunId is not a valid run id' }
   if (tier.tier !== 'supervised') {
