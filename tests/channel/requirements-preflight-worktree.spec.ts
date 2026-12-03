@@ -21,7 +21,7 @@ import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -1016,5 +1016,127 @@ describe('T2-C1e · 台账排除只锚定在仓库根', () => {
     assert.equal(check.level, 'red', JSON.stringify(check))
     assert.ok(check.detail.includes('sub/.guard/keep.txt'), check.detail)
     assert.ok(check.detail.includes('docs/guardian/keep.txt'), check.detail)
+  })
+})
+
+// ── T5-C · 勾工作树时的依赖安装提示（只读探测，绝不跑包管理器）───────────────
+//
+// 判定表（先冻结）：
+//
+//   C1 worktree:true + 源仓有 package.json **且有** lockfile → detail 追加对应的
+//      冻结安装命令（pnpm-lock.yaml → `pnpm install --frozen-lockfile`；
+//      package-lock.json → `npm ci`；yarn.lock → `yarn install --frozen-lockfile`；
+//      bun.lockb → `bun install --frozen-lockfile`）。灯色仍是提示（这里保持原来的
+//      绿灯，绝不因此变红），也绝不新增 fix（绿灯没有「一键修补」）。
+//   C2 未勾 worktree / 显式 false → 一个提示都不出现（既有 gray 逐字不变）。
+//   C3 有 package.json 无 lockfile → 明确降级文案（依赖没冻结，不能依赖冻结安装）。
+//      无 package.json → 没有任何安装提示，也绝不误报「需要 frozen install」。
+//   C4 只读：探测不写、不改 package.json / lockfile，仓库仍然干净。
+
+/** Commit fixture files so the source tree stays CLEAN (the dirty gate runs first). */
+async function commitFiles(cwd: string, files: Record<string, string>): Promise<void> {
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(cwd, name)), { recursive: true })
+    writeFileSync(join(cwd, name), content)
+  }
+  await git(cwd, 'add', '-A')
+  await git(cwd, 'commit', '-qm', 't5 fixture')
+}
+
+const MANIFEST = JSON.stringify({ name: 't5-fixture', private: true }, null, 2)
+
+describe('T5-C1 · 有 manifest + 有 lockfile → 给出对应的冻结安装命令', () => {
+  test('C1a pnpm-lock.yaml → `pnpm install --frozen-lockfile`，灯色仍是绿', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-pnpm' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(check.detail.includes('pnpm install --frozen-lockfile'), check.detail)
+    assert.ok(check.detail.includes('pnpm-lock.yaml'), check.detail)
+    assert.equal(check.detail.includes('npm ci'), false, '只提示真实存在的那把锁：' + check.detail)
+    assert.equal(check.fix, undefined, '绿灯不提供「一键修补」')
+    // 既有那句绿必须原样在前：提示是追加，不是替换。
+    assert.ok(
+      check.detail.startsWith('将使用 DSH 原生工作树池（.agents/worktrees，归档自动回收）'),
+      check.detail,
+    )
+  })
+
+  test('C1b npm / yarn / bun 三把锁各自给出正确命令', async () => {
+    const cases: { lock: string, install: string }[] = [
+      { lock: 'package-lock.json', install: 'npm ci' },
+      { lock: 'yarn.lock', install: 'yarn install --frozen-lockfile' },
+      { lock: 'bun.lockb', install: 'bun install --frozen-lockfile' },
+    ]
+    for (const item of cases) {
+      const ops = await boot({ worktrees: true })
+      await commitFiles(ops.cwd, { 'package.json': MANIFEST, [item.lock]: 'lock\n' })
+      const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-lock' })
+      assert.equal(check.level, 'green', `${item.lock}: ${JSON.stringify(check)}`)
+      assert.ok(check.detail.includes(item.install), `${item.lock} → ${item.install}: ${check.detail}`)
+      assert.ok(check.detail.includes(item.lock), `${item.lock}: ${check.detail}`)
+    }
+  })
+})
+
+describe('T5-C2 · 未勾工作树 → 不显示依赖提示', () => {
+  test('C2a 老调用方不传 worktree + 真有 lockfile → 仍是那条 gray，且没有一个 install 字样', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" })
+    const check = checkOf(reportOf(await ops.call({
+      op: 'guard.preflight',
+      cwd: ops.cwd,
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '所有任务 DONE',
+    })))
+    assert.equal(check.level, 'gray', JSON.stringify(check))
+    assert.equal(check.detail, '未启用独立工作树，跳过')
+    assert.equal(check.detail.includes('install'), false)
+  })
+
+  test('C2b 显式 worktree:false → 同样不提示', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'package-lock.json': 'lock\n' })
+    const check = await worktreeCheck(ops, { worktree: false })
+    assert.equal(check.level, 'gray', JSON.stringify(check))
+    assert.equal(check.detail, '未启用独立工作树，跳过')
+  })
+})
+
+describe('T5-C3 · 降级文案：不误报「需要 frozen install」', () => {
+  test('C3a 有 package.json 无 lockfile → 说明依赖没冻结，不能依赖冻结安装', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-nolock' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(check.detail.includes('没有锁文件'), check.detail)
+    assert.ok(check.detail.includes('不能依赖冻结安装'), check.detail)
+    assert.equal(check.detail.includes('--frozen-lockfile'), false, '没有锁就不许要求冻结安装：' + check.detail)
+  })
+
+  test('C3b 无 package.json → 没有任何安装提示（逐字等于历史绿灯）', async () => {
+    const ops = await boot({ worktrees: true })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-none' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.equal(check.detail, '将使用 DSH 原生工作树池（.agents/worktrees，归档自动回收）')
+    assert.equal(check.detail.includes('install'), false)
+  })
+})
+
+describe('T5-C4 · 依赖提示只读', () => {
+  test('C4a 探测前后 manifest / lockfile 逐字节不变，仓库仍干净，零 create', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" })
+    const manifestBefore = readFileSync(join(ops.cwd, 'package.json'), 'utf8')
+    const lockBefore = readFileSync(join(ops.cwd, 'pnpm-lock.yaml'), 'utf8')
+    const statusBefore = await statusOf(ops.cwd)
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-ro' })
+    assert.ok(check.detail.includes('pnpm install --frozen-lockfile'), check.detail)
+
+    assert.equal(readFileSync(join(ops.cwd, 'package.json'), 'utf8'), manifestBefore)
+    assert.equal(readFileSync(join(ops.cwd, 'pnpm-lock.yaml'), 'utf8'), lockBefore)
+    assert.equal(await statusOf(ops.cwd), statusBefore, '依赖探测在仓库里落了文件')
+    assert.deepEqual(ops.worktreeCreates, [], '依赖探测调用了 worktrees.create')
   })
 })
