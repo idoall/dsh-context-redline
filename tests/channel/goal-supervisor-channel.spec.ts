@@ -1325,6 +1325,32 @@ describe('guard.continue milestone gate', () => {
       ops.cleanup()
     }
   })
+
+  test('B3-4: guard.supervisor exposes goalBlockKind and guard.continue accepts explicit overrideMilestone', async () => {
+    const ops = await boot()
+    try {
+      const prepared = value(await ops.call({ op: 'guard.prepare', sessionId: ops.sessionId, ...TWO_TASK_BODY }))
+      const root = String(prepared.root)
+      milestoneBlockRun(root, ops.sessionId, true)
+
+      const summary = value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId }))
+      assert.equal(summary.goalBlockKind, 'milestone', '状态卡摘要必须透出 goalBlockKind=milestone')
+
+      const refused = await ops.call({ op: 'guard.continue', sessionId: ops.sessionId, runId: prepared.runId })
+      assert.equal(refused.ok, false, '不带 overrideMilestone 时仍拒绝直接继续')
+
+      const resumed = value(await ops.call({
+        op: 'guard.continue',
+        sessionId: ops.sessionId,
+        runId: prepared.runId,
+        overrideMilestone: true,
+      }))
+      assert.equal(resumed.status, 'active', '带 overrideMilestone: true 后应清除阻塞并恢复 active')
+      assert.equal(resumed.goalBlockKind, undefined, '恢复后 goalBlockKind 应清空')
+    } finally {
+      ops.cleanup()
+    }
+  })
 })
 
 describe('guard.switch resume preflight', () => {

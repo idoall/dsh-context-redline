@@ -1665,8 +1665,19 @@ const MILESTONE_REFUSAL = '里程碑审阅未通过：请先回退并重开相�
  *   - every other run-level block (`unrunnable`) is an ordinary stall a human
  *     may clear.
  */
+/** Options for clearing a blocked run. */
+export interface ResumeBlockedOptions {
+  /**
+   * Explicit human override for a failed milestone safety gate.
+   * Default `false`: ordinary `guard.continue` / `guard.switch(resume:true)`
+   * never bypasses a failed milestone review.
+   */
+  readonly overrideMilestone?: boolean
+}
+
 export function canResume(
   state: Pick<GuardState, 'status' | 'tasks' | 'goalBlocked' | 'goalBlockKind'>,
+  options?: ResumeBlockedOptions,
 ): ResumeEligibility {
   if (state.status === 'completed') return { ok: false, code: 'completed', reason: 'run 已全部完成，无需继续' }
   const blockedTasks = state.tasks.filter(task => task.status === 'BLOCKED')
@@ -1684,7 +1695,7 @@ export function canResume(
   // is all-DONE), so the all-DONE leg alone is not enough either.
   const legacyMilestone = state.goalBlocked?.includes('里程碑审阅未通过') === true
   const allDone = state.tasks.length > 0 && state.tasks.every(task => task.status === 'DONE')
-  if (state.goalBlockKind === 'milestone' || legacyMilestone || allDone) {
+  if ((state.goalBlockKind === 'milestone' || legacyMilestone || allDone) && options?.overrideMilestone !== true) {
     return { ok: false, code: 'milestone-pending', reason: MILESTONE_REFUSAL }
   }
   return { ok: true }
@@ -1699,22 +1710,29 @@ export function canResume(
  * would reopen the task and lose the "already started" context). The run-level
  * block is cleared in the same write so the host goal can be armed again.
  *
- * The resume gate is `canResume`: a milestone block is never cleared here,
- * whatever the task table looks like. The state transition and its
- * `task.unblocked` / `run.resumed` events are committed by ONE `store.mutate`,
- * so `state.jsonl` can never describe a resume the ledger does not have.
+ * The resume gate is `canResume`: a milestone block is only cleared when the
+ * human explicitly passes `{ overrideMilestone: true }`. The state transition
+ * and its `task.unblocked` / `run.resumed` events are committed by ONE
+ * `store.mutate`, so `state.jsonl` can never describe a resume the ledger does
+ * not have.
  */
 export async function resumeBlockedRun(
   store: GuardStore,
-  reason = '人工继续：清除阻断后重试',
+  reason?: string,
+  options?: ResumeBlockedOptions,
 ): Promise<ResumeBlockedOutcome> {
   const box: { refusal: { readonly code: ResumeRefusalCode; readonly reason: string } | null } = { refusal: null }
   const next = await store.mutate((state) => {
-    const eligibility = canResume(state)
+    const eligibility = canResume(state, options)
     if (!eligibility.ok) {
       box.refusal = { code: eligibility.code, reason: eligibility.reason }
       return state
     }
+    const isMilestoneBlock = state.goalBlockKind === 'milestone'
+      || state.goalBlocked?.includes('里程碑审阅未通过') === true
+    const effectiveReason = reason ?? (isMilestoneBlock && options?.overrideMilestone === true
+      ? '人工放行里程碑阻塞：清除阻断后继续运行'
+      : '人工继续：清除阻断后重试')
     const blockedTasks = state.tasks.filter(task => task.status === 'BLOCKED')
     const at = Date.now()
     return {
@@ -1742,8 +1760,8 @@ export async function resumeBlockedRun(
         updatedAt: at,
       },
       events: [
-        ...blockedTasks.map(task => ({ type: 'task.unblocked' as const, at, taskId: task.id, note: reason })),
-        { type: 'run.resumed' as const, at, reason },
+        ...blockedTasks.map(task => ({ type: 'task.unblocked' as const, at, taskId: task.id, note: effectiveReason })),
+        { type: 'run.resumed' as const, at, reason: effectiveReason },
       ],
     }
   })

@@ -565,7 +565,7 @@ describe('judge runtime · milestone prompt segmentation', () => {
       await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
       await mkdir(join(root, 'review'), { recursive: true })
       const notesText = '## 完成声明\nT1 完成，已验证。\n'
-      const notesBytes = Buffer.byteLength(notesText, 'utf8')
+      const declBytes = Buffer.byteLength(notesText.trimEnd(), 'utf8')
       await writeFile(store.notesPath('T1'), notesText, 'utf8')
       const reviewText = '# T1 review r1\npass\n'
       const reviewBytes = Buffer.byteLength(reviewText, 'utf8')
@@ -586,10 +586,50 @@ describe('judge runtime · milestone prompt segmentation', () => {
         }],
       }
       const mat = await materialOf(store, [t1])
-      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(notesBytes)} B`), '必须报告 notes.md 精确字节数')
+      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(declBytes)} B`), '必须报告完成声明段精确字节数')
       assert.match(mat.facts, new RegExp(`review/T1-review-r1\\.md \\(${String(reviewBytes)} B\\)`), '必须列出本任务评审文件与字节数')
       assert.ok(!mat.facts.includes('T2-review-r1.md'), '不能混入其他任务的评审文件')
       assert.match(mat.facts, /无 stdout，仅退出码判定/, '空输出探针必须标注仅退出码判定')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('materialOf counts only the latest ## 完成声明 section, never the plugin-generated header', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-decl-only-'))
+    try {
+      const store = new GuardStore(root)
+      await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
+      await mkdir(join(root, 'tasks', 'T2'), { recursive: true })
+      await mkdir(join(root, 'tasks', 'T3'), { recursive: true })
+
+      // B1-1: plugin header (~700 B) + declaration (~3500 B) => full file > 4096 B, declaration <= 4096 B.
+      const header = `# T1 · 任务头\n\n- 状态：TODO\n- 验收：${'验收条目。'.repeat(50)}\n\n`
+      const decl = `## 完成声明\n\n${'已核验通过。'.repeat(190)}`
+      const full1 = `${header}${decl}\n`
+      const full1Bytes = Buffer.byteLength(full1, 'utf8')
+      const decl1Bytes = Buffer.byteLength(decl, 'utf8')
+      assert.ok(full1Bytes > 4096, `fixture full file must exceed 4096 B, got ${full1Bytes}`)
+      assert.ok(decl1Bytes <= 4096, `fixture declaration must fit 4096 B, got ${decl1Bytes}`)
+      await writeFile(store.notesPath('T1'), full1, 'utf8')
+
+      // B1-2: two declarations appended -> only the latest one is measured.
+      const latestDecl = '## 完成声明\n\nr2 最终复核通过。'
+      const full2 = `${header}## 完成声明\n\nr1 初版被退回。${'细节'.repeat(100)}\n\n${latestDecl}\n`
+      const decl2Bytes = Buffer.byteLength(latestDecl, 'utf8')
+      await writeFile(store.notesPath('T2'), full2, 'utf8')
+
+      // B1-3 (negative): header only, no ## 完成声明 heading.
+      await writeFile(store.notesPath('T3'), header, 'utf8')
+
+      const t1 = { ...task(), id: 'T1' }
+      const t2 = { ...task(), id: 'T2' }
+      const t3 = { ...task(), id: 'T3' }
+      const mat = await materialOf(store, [t1, t2, t3])
+      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl1Bytes)} B（上限 4096 B）`), 'B1-1: 只计完成声明段字节数')
+      assert.ok(!mat.facts.includes(`完成声明字节数：${String(full1Bytes)} B`), 'B1-1: 不得把插件头部计入完成声明字节数')
+      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl2Bytes)} B（上限 4096 B）`), 'B1-2: 多段声明只计最新一段')
+      assert.match(mat.facts, /完成声明字节数：（未找到「## 完成声明」段）/, 'B1-3: 缺失声明段时不得把头部字节冒充为声明')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

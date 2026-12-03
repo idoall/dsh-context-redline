@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import type { GuardState, GuardTask, Verdict } from './schema'
 import { EVALUATOR_TIMEOUT_MS, resolveEvaluatorRoutes, routeLabel } from './evaluator'
 import { failureAction } from './failure-policy'
-import { notesExcerptOf } from './evidence'
+import { notesExcerptOf, notesSnapshot } from './evidence'
 import { hasRef, scopeDiffStat, untrackedPaths } from './git'
 import { callJudgeRoute, downgradedRouteLabel, judgeTimeoutFailure, type JudgeDowngrade, type PrepareJudgeCall } from './judge-runtime'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -202,9 +202,12 @@ export async function materialOf(
       ? ['- diff_stat：（未采集）']
       : ['- diff_stat：', ...statText.split('\n').map(line => `  ${line}`)]
     const noteText = rawNotes[index]
+    const declaration = noteText === null ? null : notesSnapshot(noteText).declaration
     const notesSizeLine = noteText === null
       ? '- 完成声明字节数：（notes.md 不可读）'
-      : `- 完成声明字节数：${String(byteLengthOf(noteText))} B（上限 4096 B）`
+      : declaration === null
+        ? '- 完成声明字节数：（未找到「## 完成声明」段）'
+        : `- 完成声明字节数：${String(byteLengthOf(declaration))} B（上限 4096 B）`
     const reviewFiles = await taskReviewFilesOf(store, task.id)
     return [
       `## ${task.id} · ${task.title}`,

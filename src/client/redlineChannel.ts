@@ -441,6 +441,7 @@ export interface SupervisorStatusFields {
   readonly suggestedAction?: string
   /** 稳定动作 id：界面据此绑按钮，不解析文案。 */
   readonly suggestedActionId?: string
+  readonly goalBlockKind?: 'milestone' | 'unrunnable'
   readonly trajectory?: readonly SupervisorTrajectoryEntry[]
 }
 
@@ -451,6 +452,7 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'blockCategory',
   'suggestedAction',
   'suggestedActionId',
+  'goalBlockKind',
   'trajectory',
   // W10 · DSH 工作树与完工合并（`docs/23` §4.6-2）。它们是**白名单**的一部分，
   // 所以既不会随 `rest` 原样透传，也不会被静默丢掉：下面逐字段重新证明后才回填。
@@ -559,6 +561,9 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     : undefined
   const suggestedAction = boundedString(bag.suggestedAction)
   const suggestedActionId = boundedString(bag.suggestedActionId)
+  const goalBlockKind: 'milestone' | 'unrunnable' | undefined = bag.goalBlockKind === 'milestone'
+    ? 'milestone'
+    : bag.goalBlockKind === 'unrunnable' ? 'unrunnable' : undefined
   const trajectory = supervisorTrajectoryOf(bag.trajectory)
   // W10 · 工作树与合并五件：逐字段重新证明，缺省就是"老宿主没有这个能力"，
   // 界面据此不画选项，而不是拿一个猜出来的值渲染。
@@ -579,6 +584,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(blockCategory === undefined ? {} : { blockCategory }),
     ...(suggestedAction === undefined ? {} : { suggestedAction }),
     ...(suggestedActionId === undefined ? {} : { suggestedActionId }),
+    ...(goalBlockKind === undefined ? {} : { goalBlockKind }),
     ...(trajectory === undefined ? {} : { trajectory }),
     ...(worktreeMode === undefined ? {} : { worktreeMode }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
@@ -642,8 +648,17 @@ async function supervisorReply(body: Record<string, unknown>): Promise<RedlineRe
   return { ok: true, value: answer.value === null ? null : supervisorSummaryOf(answer.value) }
 }
 
-export async function resumeSupervisor(sessionId: string, runId: string): Promise<RedlineResult<SupervisorStatusSummary | null>> {
-  return await supervisorReply({ op: 'guard.continue', sessionId, runId })
+export async function resumeSupervisor(
+  sessionId: string,
+  runId: string,
+  options?: { readonly overrideMilestone?: boolean },
+): Promise<RedlineResult<SupervisorStatusSummary | null>> {
+  return await supervisorReply({
+    op: 'guard.continue',
+    sessionId,
+    runId,
+    ...(options?.overrideMilestone === true ? { overrideMilestone: true } : {}),
+  })
 }
 
 /** Switch one role's model (optionally clearing a block in the same action). */

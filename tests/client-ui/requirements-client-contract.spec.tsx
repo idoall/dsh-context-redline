@@ -875,12 +875,22 @@ describe('N5.7 · 迟到回答不跨会话落地', () => {
 // ── 状态卡（N5.8 / N5.9 需要「回滚」「继续运行」按钮的真实宿主）──────────────
 
 /** Route the plugin channel by op; `guard.supervisor` answers the given summary. */
-function stubSupervisor(summary: Record<string, unknown>): void {
+function stubSupervisor(
+  summary: Record<string, unknown>,
+  onCall?: (body: Record<string, unknown>) => Record<string, unknown> | undefined,
+): void {
   vi.stubGlobal('fetch', (url: unknown, init?: { body?: unknown }) => {
     if (!String(url).includes(REDLINE_CHANNEL_ROUTE)) {
       return Promise.resolve({ ok: false, status: 404, json: async () => ({}) } as Response)
     }
-    const body = JSON.parse(String(init?.body ?? '{}')) as { op?: string }
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    const custom = onCall?.(body)
+    if (custom !== undefined) {
+      return Promise.resolve({
+        ok: true,
+        json: async () => custom,
+      } as Response)
+    }
     if (body.op === 'guard.supervisor') {
       return Promise.resolve({
         ok: true,
@@ -900,8 +910,11 @@ const TIMELINE = {
   requests: [], events: [], nodes: [], droppedNodes: 0, archive: [],
 }
 
-async function mountStatusCard(summary: Record<string, unknown>): Promise<Mounted> {
-  stubSupervisor(summary)
+async function mountStatusCard(
+  summary: Record<string, unknown>,
+  options?: { readonly onCall?: (body: Record<string, unknown>) => Record<string, unknown> | undefined },
+): Promise<Mounted> {
+  stubSupervisor(summary, options?.onCall)
   const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
   const m = await mount(h(View, {
     sessionId: 'session-card',
@@ -1029,6 +1042,57 @@ describe('N5.9 · L1 卡片只有徽标', () => {
       m.container.querySelector('[data-redline-supervisor-resume]') !== null,
       'L2 阻塞运行必须给出「继续运行」，否则 N5.9a 无法区分「L1 被规则挡住」与「组件永远不渲染」',
     )
+    await m.unmount()
+  })
+
+  test('B3-5: 里程碑阻塞时点击继续需二次确认放行并发送 overrideMilestone: true', async () => {
+    const calls: Record<string, unknown>[] = []
+    const m = await mountStatusCard(cardSummaryOf({
+      status: 'blocked',
+      phase: 'running',
+      blockedReason: '里程碑审阅未通过（第 1 轮）：见 review/round-1.md',
+      goalBlockKind: 'milestone',
+      blockCategory: 'human-gate',
+      suggestedActionId: 'review',
+      tasks: [
+        { id: 'T1', title: '一', status: 'DONE' },
+        { id: 'T2', title: '二', status: 'TODO' },
+      ],
+      agentLive: true,
+    }), {
+      onCall: (body) => {
+        calls.push(body)
+        if (body.op === 'guard.continue') {
+          return {
+            ok: true,
+            value: cardSummaryOf({
+              status: 'active',
+              phase: 'running',
+              tasks: [
+                { id: 'T1', title: '一', status: 'DONE' },
+                { id: 'T2', title: '二', status: 'TODO' },
+              ],
+              agentLive: true,
+            }),
+          }
+        }
+        return undefined
+      },
+    })
+    const btn = m.container.querySelector('[data-redline-supervisor-resume]') as HTMLButtonElement | null
+    assert.ok(btn !== null, '里程碑阻塞必须展示人工放行按钮')
+    assert.match(text(btn), /人工放行并继续|Override milestone & continue/, '按钮文案必须明确提示人工放行而非普通继续')
+
+    // First click arms confirmation; must NOT send guard.continue yet.
+    await click(btn)
+    assert.equal(calls.filter(c => c.op === 'guard.continue').length, 0, '首次点击仅进入二次确认态')
+    assert.match(text(btn), /再次点击确认放行|Click again to override milestone block/)
+
+    // Second click sends guard.continue with overrideMilestone: true.
+    await click(btn)
+    const sent = calls.filter(c => c.op === 'guard.continue')
+    assert.equal(sent.length, 1, '二次点击发送一次 guard.continue')
+    assert.equal(sent[0]?.overrideMilestone, true, '必须携带 overrideMilestone: true')
     await m.unmount()
   })
 })

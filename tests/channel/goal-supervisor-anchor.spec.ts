@@ -308,6 +308,41 @@ describe('goal-supervisor anchor completion claims', () => {
     assert.ok(!renderAnchor(state()).includes('运行目录：'))
   })
 
+  test('B2-1/B2-2: blocked run shows goalBlocked reason instead of advancing to the next TODO task', () => {
+    const first = state().tasks[0]!
+    const blockedRun = state({
+      status: 'blocked',
+      goalBlocked: '里程碑审阅未通过（第 1 轮）：见 review/round-1.md',
+      goalBlockKind: 'milestone',
+      activeTaskIds: [],
+      goal: `${'很长的目标描述。'.repeat(60)}`,
+      tasks: [
+        { ...first, id: 'T1', status: 'DONE', scope: ['src/a.ts'] },
+        { ...first, id: 'T2', title: '下一条任务', status: 'TODO', scope: ['src/b.ts'] },
+      ],
+    })
+    const blockedText = renderAnchor(blockedRun)
+    assert.match(blockedText, /当前任务：（已阻塞，等待人工介入）/, 'B2-1: 阻塞态不得把下一条 TODO 标成当前任务')
+    assert.ok(!blockedText.includes('当前任务：T2'), `B2-1: 阻塞态不得提前切到 T2:\n${blockedText}`)
+    assert.match(blockedText, /阻塞原因：里程碑审阅未通过（第 1 轮）：见 review\/round-1\.md/, 'B2-1: 必须透出 goalBlocked 原因')
+    assert.ok(Buffer.byteLength(blockedText, 'utf8') <= ANCHOR_BUDGET_BYTES)
+
+    // B2-2 (negative): normal active run still advances to T2 and omits 阻塞原因.
+    const activeRun = state({
+      status: 'active',
+      goalBlocked: undefined,
+      goalBlockKind: undefined,
+      activeTaskIds: [],
+      tasks: [
+        { ...first, id: 'T1', status: 'DONE', scope: ['src/a.ts'] },
+        { ...first, id: 'T2', title: '下一条任务', status: 'TODO', scope: ['src/b.ts'] },
+      ],
+    })
+    const activeText = renderAnchor(activeRun)
+    assert.match(activeText, /当前任务：T2/)
+    assert.ok(!activeText.includes('阻塞原因：'))
+  })
+
   test('a long run directory is clipped and never squeezes out the task or the rules', () => {
     const text = renderAnchor(state(), { cwd: `/very/${'long/'.repeat(80)}workspace` })
     assert.ok(Buffer.byteLength(text, 'utf8') <= ANCHOR_BUDGET_BYTES, String(Buffer.byteLength(text, 'utf8')))

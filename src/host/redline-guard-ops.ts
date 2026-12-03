@@ -551,7 +551,8 @@ export const resumeSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
     const { store } = await guardStoreFor(ctx, cwd, runId)
     const owner = await ownershipGate(store, sessionId)
     if (owner !== null) return owner
-    const outcome = await resumeBlockedRun(store)
+    const overrideMilestone = call.overrideMilestone === true
+    const outcome = await resumeBlockedRun(store, undefined, { overrideMilestone })
     const hostGoal = hostGoalOf(ctx, agent)
     // The ledger and the host goal can disagree. A run whose tasks are all open
     // but whose goal stopped on its own (round limit, or the session-start

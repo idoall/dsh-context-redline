@@ -311,6 +311,8 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   readonly guardTier?: GuardTier
   /** 结构化中断分类；没有阻塞时缺省。 */
   readonly blockCategory?: BlockCategory
+  /** 运行级阻塞来源（`milestone` 需显式人工放行或回退，不能无确认直接继续）。 */
+  readonly goalBlockKind?: 'milestone' | 'unrunnable'
   /** 一键建议动作的展示文案；与 blockCategory 同生同灭。 */
   readonly suggestedAction?: string
   /** 稳定动作 id（switch-evaluator / switch-executor / resume / rollback / review）。 */
@@ -386,6 +388,8 @@ function summaryOf(
   // 旧台账的 run.json 可能没有（或带着非法的）guardTier：如实留空，不替它选档。
   const guardTier = isGuardTier(meta.guardTier) ? meta.guardTier : undefined
   const block = blockClassificationOf(state, events)
+  const goalBlockKind = state.goalBlockKind
+    ?? (state.goalBlocked?.includes('里程碑审阅未通过') === true ? 'milestone' as const : undefined)
   const trajectory = sideEvalTrajectoryOf(events)
   // Worktree facts, in this order: what the ledger declares, then what the host
   // recorded at prepare time, then the historical meaning of "enabled". A run
@@ -410,6 +414,7 @@ function summaryOf(
         suggestedAction: block.suggestedAction.label,
         suggestedActionId: block.suggestedAction.id,
       }),
+    ...(goalBlockKind === undefined ? {} : { goalBlockKind }),
     trajectory,
     done,
     total: state.tasks.length,

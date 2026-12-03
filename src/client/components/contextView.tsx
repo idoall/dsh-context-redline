@@ -784,6 +784,7 @@ export function makeContextView(
     // It resets whenever the model or the session changes.
     const [switchEffort, setSwitchEffort] = useState('')
     const [rollbackArmed, setRollbackArmed] = useState(false)
+    const [overrideArmed, setOverrideArmed] = useState(false)
     // Which action failed, so the card never labels a failed "continue" as a
     // failed rollback.
     const [supervisorError, setSupervisorError] = useState<{
@@ -947,6 +948,7 @@ export function makeContextView(
       // does the card: showing session A's run while session B is selected is
       // worse than showing nothing.
       setRollbackArmed(false)
+      setOverrideArmed(false)
       setSupervisorError(null)
       setSupervisor(null)
       setSupervisorBusy(false)
@@ -1126,6 +1128,7 @@ export function makeContextView(
       if (supervisor === null || supervisorBusy || typeof sessionId !== 'string' || sessionId === '') return
       if (!rollbackArmed) { setRollbackArmed(true); return }
       setRollbackArmed(false)
+      setOverrideArmed(false)
       // A poll in flight read the pre-rollback ledger; this action's reply is
       // newer than anything that request can return.
       supervisorPollGen.current += 1
@@ -1153,15 +1156,23 @@ export function makeContextView(
     // A blocked run is one click away from continuing: the block exists to stop
     // an unusable judge from passing anything, not to make the human roll the
     // task back (which would reopen it and lose its base commit).
+    // A milestone block is a safety gate: require a two-click confirmation
+    // before sending `overrideMilestone: true`, so a stray click never bypasses
+    // a failed milestone review while a human can still override a false positive.
+    const milestoneBlocked = supervisor !== null
+      && (supervisor.goalBlockKind === 'milestone' || supervisor.blockedReason?.includes('里程碑审阅未通过') === true)
+
     const resumeSupervisorRun = (): void => {
       if (supervisor === null || supervisorBusy || typeof sessionId !== 'string' || sessionId === '') return
+      if (milestoneBlocked && !overrideArmed) { setOverrideArmed(true); return }
+      setOverrideArmed(false)
       supervisorPollGen.current += 1
       setSupervisorBusy(true)
       setSupervisorError(null)
       setGoalResumeHint(false)
       setResumeRefused(null)
       const generation = rollbackGeneration.current
-      void resumeSupervisor(sessionId, supervisor.runId).then((answer) => {
+      void resumeSupervisor(sessionId, supervisor.runId, milestoneBlocked ? { overrideMilestone: true } : undefined).then((answer) => {
         if (rollbackGeneration.current !== generation) return
         setSupervisorBusy(false)
         if (answer.ok) { applySupervisorAnswer(answer.value); return }
@@ -1386,7 +1397,9 @@ export function makeContextView(
             h('button', {
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-resume': '1',
               disabled: supervisorBusy || supervisor.agentLive === false, onClick: resumeSupervisorRun,
-            }, t('supervisor.resume')),
+            }, milestoneBlocked
+              ? (overrideArmed ? t('supervisor.overrideMilestoneArmed') : t('supervisor.overrideMilestone'))
+              : t('supervisor.resume')),
             supervisor.executorFallbackModel === undefined || executorOnFallback
               ? null
               : h('button', {

@@ -2501,6 +2501,49 @@ describe('goal-supervisor milestone gate', () => {
     assert.equal(outcome.ok, true)
     assert.equal((await store.readState())?.goalBlockKind, undefined, 'the resume flag does not survive recovery')
   })
+
+  test('B3-2/B3-3: explicit overrideMilestone clears a milestone block while still refusing completed/not-blocked', async () => {
+    const { cwd, runId } = await milestoneBlockedRun(['fail'])
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const before = await store.readState()
+    assert.ok(before !== null)
+    // Mid-run milestone block: T1 DONE, T2 TODO.
+    await store.update({
+      ...before,
+      status: 'blocked',
+      goalBlocked: '里程碑审阅未通过（第 1 轮）：见 review/round-1.md',
+      goalBlockKind: 'milestone',
+      tasks: [
+        { ...before.tasks[0]!, status: 'DONE' },
+        { ...before.tasks[1]!, status: 'TODO' },
+      ],
+      activeTaskIds: [],
+    })
+    // Default (no override) still refuses.
+    const refused = await resumeBlockedRun(store)
+    assert.equal(refused.ok, false)
+    assert.equal(refused.ok === false ? refused.code : '', 'milestone-pending')
+
+    // Explicit human override clears the milestone block and writes an auditable event.
+    const overridden = await resumeBlockedRun(store, undefined, { overrideMilestone: true })
+    assert.equal(overridden.ok, true, 'explicit milestone override must succeed')
+    const after = await store.readState()
+    assert.equal(after?.status, 'active')
+    assert.equal(after?.goalBlocked, undefined)
+    assert.equal(after?.goalBlockKind, undefined)
+    const eventsRaw = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
+    assert.match(eventsRaw, /"type":"run\.resumed".*里程碑/, 'override resume must be auditable in state.jsonl')
+
+    // B3-3 (negative): overrideMilestone must NOT bypass not-blocked or completed.
+    const notBlocked = await resumeBlockedRun(store, undefined, { overrideMilestone: true })
+    assert.equal(notBlocked.ok, false)
+    assert.equal(notBlocked.ok === false ? notBlocked.code : '', 'not-blocked')
+
+    await store.update({ ...after!, status: 'completed' })
+    const completed = await resumeBlockedRun(store, undefined, { overrideMilestone: true })
+    assert.equal(completed.ok, false)
+    assert.equal(completed.ok === false ? completed.code : '', 'completed')
+  })
 })
 
 describe('goal-supervisor runtime config merge', () => {

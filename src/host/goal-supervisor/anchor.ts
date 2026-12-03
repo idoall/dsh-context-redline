@@ -75,6 +75,7 @@ export interface RenderedAnchor {
 
 /** Every task this turn may write, in ledger order (a parallel batch has several). */
 function runningTasks(state: GuardState): GuardTask[] {
+  if (state.status === 'blocked' || state.goalBlocked !== undefined) return []
   const live = state.activeTaskIds
     .map(id => state.tasks.find(task => task.id === id))
     .filter((task): task is GuardTask => task !== undefined)
@@ -225,6 +226,9 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   const idleLines = tasks
     .filter(task => (task.idleStreak ?? 0) > 0)
     .map(task => `待验收（${task.id}）：探针已通过，但已连续 ${task.idleStreak} 轮无代码改动且未新增「## 完成声明」。请审查产物后在 ${ledgerLabel}/tasks/${task.id}/notes.md 追加「## 完成声明」并立刻结束本回合。`)
+  const goalBlockedLine = state.goalBlocked !== undefined && state.goalBlocked.trim() !== ''
+    ? `阻塞原因：${state.goalBlocked.trim()}`
+    : ''
   const progressLine = `进度：${passed}/${state.tasks.length}；状态：${state.status}`
 
   // Display order is fixed; the budget is spent in PRIORITY order instead, so a
@@ -234,6 +238,7 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   // lines were dropped when it happened to fill the budget.
   const display: Segment[] = [
     ...taskLines.map((text, index) => ({ key: `task-${index}`, text })),
+    ...(goalBlockedLine === '' ? [] : [{ key: 'goal-blocked', text: goalBlockedLine }]),
     ...(otherScopes === '' ? [] : [{ key: 'other-scopes', text: otherScopes }]),
     { key: 'goal', text: `目标：${goalLine}` },
     { key: 'progress', text: progressLine },
@@ -243,6 +248,7 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   ]
   const priority = [
     ...taskLines.map((_, index) => `task-${index}`),
+    ...(goalBlockedLine === '' ? [] : ['goal-blocked']),
     ...evalLines.map((_, index) => `eval-${index}`),
     ...corrections.map((_, index) => `correction-${index}`),
     ...idleLines.map((_, index) => `idle-${index}`),

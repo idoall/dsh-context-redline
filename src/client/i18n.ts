@@ -213,6 +213,8 @@ export const DICT_ZH: Record<string, string> = {
   'anchor.cancel': '取消',
   'anchor.confirm': '创建并进入',
   'supervisor.resume': '继续运行',
+  'supervisor.overrideMilestone': '人工放行并继续',
+  'supervisor.overrideMilestoneArmed': '再次点击确认放行里程碑阻塞',
   'supervisor.rollback': '回退到最近检查点',
   'supervisor.worktreeBranch': '隔离分支 {branch}：提交在这个分支上，不会自动合入，需要手动 merge。',
   // ── v4.1 · 工作树选项（L2；迁移 L0 无此项）与完工合并确认（`docs/23` §4.6）──
@@ -820,6 +822,8 @@ export const DICT_EN: Record<string, string> = {
   'anchor.cancel': 'Cancel',
   'anchor.confirm': 'Create and enter',
   'supervisor.resume': 'Continue run',
+  'supervisor.overrideMilestone': 'Override milestone & continue',
+  'supervisor.overrideMilestoneArmed': 'Click again to override milestone block',
   'supervisor.rollback': 'Roll back to the last checkpoint',
   'supervisor.agentDown': 'This session is not loaded right now, so the card is a read-only view of disk. Reopen the session to roll back.',
   'supervisor.worktreeBranch': 'Isolated branch {branch}: commits land there and are not merged back — merge it yourself.',
