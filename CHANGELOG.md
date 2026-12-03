@@ -147,6 +147,24 @@
 - 新增 7 条回归用例（F1–F5，含 F4 负例），均先红后绿；`tsc` / `oxlint` / `tsdown` exit 0，`node scripts/release-check.mjs` 15/15 步通过，`pnpm pack --dry-run` exit 0。
 - 生产 `dsh web` 尚未重启，宿主侧修复是否已在运行进程生效**待用户重启后的下一次督导运行确认**；本文不声称该项通过。
 
+### v4.7 补记 · 本地 dev（2026-12-04，工作树脏源闸门、合回原分支与预检静态体检）
+
+> 本节只记本轮 T1–T6 增量，不改写上面的 v4.1–v4.5 记录。改动只落在本 run 的 guard worktree 分支，**未手动 commit / push / tag、未发布、未安装、未改 profile、未重启生产 `dsh web`**；`package.json` 版本仍是 `0.10.0`，生产人工视觉/真机验收待用户执行。
+
+#### v4.7 · 新增 / Added
+
+- **可选 `forgePanel` 点亮（T1）**：宿主提供 `forgePanel` 服务时，新建 DSH 工作树前先 `requestWorktree(session, refs/heads/<from> | null, name | null, signal)`，让侧栏分支图标、悬浮卡、Diff 基准与恢复提前指向计划中的检出；创建失败或返回非法检出时 best-effort `cancelWorktree`；缺服务或请求被拒一律无操作。零静态 import，检出仍只由 `worktrees.create` 创建。
+- **脏源闸门（T2）**：`guard.repo` 新增只读 `dirty` / `dirtyFiles`（staged / unstaged / untracked 全算，rename 列目标与源文件；`git status` 失败按脏处理，非 git 仓库不带这两个键）；`guard.preflight` 先亮红灯；`guard.prepare` 与 `anchor.start` 在写台账、建分支、开会话之前硬拒，绝不回落到源项目。仓库根 `.guard/` 与 `docs/guard/` 是插件自己的记录，不计入脏内容。
+- **合回启动原分支（T3）**：准备阶段把启动分支冻结为 `originBranch`（显式 `worktreeFrom` 优先，否则源仓 `HEAD` 分支；detached HEAD 缺席）；完工 `mergeTargets[0]` 为该分支并显示「合并回原分支」，同时保留 `dev` / `main` / `master` / 默认分支；合并引擎允许自定义原分支作为本地目标（同样要求安全 ref、非运行分支、非 `guard/*`、本地存在），并继续保持零 `push` / `tag` / `checkout` / `reset` / `clean` / `branch -D` / `worktree remove`。
+- **工作树 UI 收口（T4）**：L0 迁移在宿主有 `worktrees` 服务时可选 DSH 原生工作树，缺服务则禁用（没有 `.guard/worktrees` 回落）；新建规则弹窗遇到 `repo.dirty` 显示文件清单 + 「重新检查」并禁用创建；工作树文案精简；完工合并卡把首位原分支标成「合并回原分支」。
+- **预检只读静态体检（T5）**：探针里的 shell 操作符（红）/ 边缘引号（黄）、`node` / `pnpm` 指向不存在的脚本（红，`package.json` 无法核对为黄）；整仓通配 / `.git` scope（黄，发车后新建的合法目录仍绿）；全局或任务显式空验收（黄，只在有话可说时追加一行）；勾选工作树时按锁文件追加安装提示（`pnpm install --frozen-lockfile` / `npm ci` / `yarn install --frozen-lockfile` / `bun install --frozen-lockfile`），只提示、不改灯色。全部只读。
+- **交接技能升级（T6）**：新增 Step 1 只读实证（路径 + 行号 + 退出码）、Step 2 歧义先问、垂直切片铁律（坏/好拆法对照）与出卡前自检；正文 7599 字符 ≤ 7600，治理预算 8400 不变。
+
+#### v4.7 · 验证 / Verification
+
+- 按 `AGENTS.md` Required verification 与 `docs/24` 第 5 节逐条执行；`lib/` 由 `pnpm exec tsdown` 重建，未运行 `scripts/clean-lib.mjs`。
+- 生产 `dsh web` 未重启；视觉/真机验收（脏源清单、重新检查、L0 工作树开关、预检静态提示、「合并回原分支」）**待用户重启后确认**，本文不声称该项通过。
+
 ## [0.10.0] — 2026-11-25
 
 **兼容性 / Compatibility:** DeepSeek Harness `>=0.2.3-alpha.2 <0.3.0-0`; verified with `0.2.3-alpha.2`. Node.js `^24.22.3 || >=26.13.1`.
