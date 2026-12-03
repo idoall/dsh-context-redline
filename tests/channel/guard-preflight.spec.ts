@@ -4,7 +4,7 @@
 // What this file pins, and why each assertion is worth a test:
 //   - the preflight op answers a structured green/yellow/red/gray list in ONE
 //     read-only call: a missing probe command, a slow/failed judge route, a
-//     misspelled scope path and a contradictory rule card all have to be visible
+//     scope that can never be written and a contradictory rule card all have to be visible
 //     BEFORE the human confirms, not on the first failed turn;
 //   - the call has ZERO side effects: no file, no session, no ledger, and five
 //     concurrent calls answer the same thing;
@@ -564,26 +564,60 @@ describe('guard.preflight · 只读发车前检查（M5）', () => {
     assert.equal(checkOf(withFallback, 'rules.evaluator-fallback').level, 'green')
   })
 
-  test('a misspelled scope path is YELLOW; the real top-level path is GREEN', async () => {
+  // A scope entry is a WRITE GRANT, not a claim that the path already exists: the
+  // handoff card deliberately sends deliverables to a new `evidence/<topic>/<task>/`
+  // tree, and the task is what creates it. The first version of this check demanded
+  // the top-level path up front, so every skill-generated card containing
+  // `evidence/...` came back YELLOW and blocked the launch until the human clicked
+  // "ignore the yellow light" (2026-12-03, three consecutive cards). The red case is
+  // narrower and provable: an ancestor that is already a regular FILE can never be
+  // traversed.
+  test('a not-yet-created output directory is GREEN (a scope may name a path the run creates)', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'docs'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [
+        { id: 'T1', title: '证据', scope: ['evidence/result-page-upgrade/T1'] },
+        { id: 'T2', title: '证据', scope: ['evidence/result-page-upgrade/T2'] },
+        { id: 'T3', title: '收尾', scope: ['evidence/result-page-upgrade/final-regression', 'docs/plan.md'] },
+      ],
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'tasks.scope')
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.match(check.detail, /新建/, 'the green row still names the paths it will create')
+    assert.match(check.detail, /evidence/, 'the hint names the real path, not a count only')
+    assert.equal(check.fix, undefined, 'a legal new path has nothing to repair')
+  })
+
+  test('a scope whose ancestor is a regular file is YELLOW with a fix', async () => {
+    const ops = await boot()
+    writeFileSync(join(ops.cwd, 'CHANGELOG.md'), '# changes\n')
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [
+        { id: 'T1', title: '附录', scope: ['CHANGELOG.md/appendix'] },
+        { id: 'T2', title: '把文件当目录', scope: ['CHANGELOG.md/'] },
+      ],
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'tasks.scope')
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.match(check.detail, /CHANGELOG\.md\/appendix.*CHANGELOG\.md\//)
+    assert.ok((check.fix ?? '').trim() !== '', 'an impossible scope must offer a fix')
+  })
+
+  test('existing scope paths stay GREEN', async () => {
     const ops = await boot()
     mkdirSync(join(ops.cwd, 'src'), { recursive: true })
-    const misspelled = value(await ops.call({
+    const healthy = value(await ops.call({
       op: 'guard.preflight',
       sessionId: ops.sessionId,
       tasks: [
         { id: 'T1', title: '落盘', scope: ['src/**'] },
-        { id: 'T2', title: '文档', scope: ['nope-dir/**'] },
+        { id: 'T2', title: '文档', scope: ['src/a.ts'] },
       ],
-    })) as unknown as PreflightReport
-    const check = checkOf(misspelled, 'tasks.scope')
-    assert.equal(check.level, 'yellow', JSON.stringify(check))
-    assert.match(check.detail, /nope-dir/)
-    assert.ok((check.fix ?? '').trim() !== '', 'a typo scope must offer a fix')
-
-    const healthy = value(await ops.call({
-      op: 'guard.preflight',
-      sessionId: ops.sessionId,
-      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
     })) as unknown as PreflightReport
     assert.equal(checkOf(healthy, 'tasks.scope').level, 'green')
   })

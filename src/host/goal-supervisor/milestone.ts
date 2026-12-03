@@ -414,13 +414,23 @@ export async function reviewMilestone(
     fallbacks.push({ from, to, code: downgraded })
   }
   let review: MilestoneReview | null = null
+  // Keep passing reviewer outcomes across route switches so 1 failing seat
+  // does not discard 2 already-passing reviewers and re-run all 3 from scratch.
+  const settledOutcomes: (CallOutcome | undefined)[] = [undefined, undefined, undefined]
   for (let index = 0; index < routes.length; index += 1) {
     const route = routes[index]
     const hasAlternate = index + 1 < routes.length
-    const outcomes = await Promise.all([0, 1, 2].map(reviewer => callModel(
-      llm, route, `${REVIEWER_SYSTEM}\n你是第 ${reviewer + 1} 位审阅者。`,
-      reviewerMessages, ['reasons', 'defects'], options, hasAlternate,
-    )))
+    const outcomes = await Promise.all([0, 1, 2].map(async (reviewer) => {
+      const prior = settledOutcomes[reviewer]
+      if (prior?.ok === true) return prior
+      return await callModel(
+        llm, route, `${REVIEWER_SYSTEM}\n你是第 ${reviewer + 1} 位审阅者。`,
+        reviewerMessages, ['reasons', 'defects'], options, hasAlternate,
+      )
+    }))
+    outcomes.forEach((outcome, reviewer) => {
+      if (outcome.ok) settledOutcomes[reviewer] = outcome
+    })
     for (const outcome of outcomes) recordDowngrade(route, outcome.downgraded)
     // A partial outage still leaves the batch unproven, so the fallback route is
     // tried whenever ANY reviewer failed for a switchable reason — not only when
@@ -464,6 +474,7 @@ export async function reviewMilestone(
     } else if (resolved.some(item => item.verdict !== resolved[0]?.verdict)) {
       const adjudicatorMessages = [
         head,
+        messageOf(JSON.stringify({ round, batch: material.facts })),
         messageOf(JSON.stringify({ reviewers: resolved })),
         messageOf(JSON.stringify({ notes: material.notes })),
       ]

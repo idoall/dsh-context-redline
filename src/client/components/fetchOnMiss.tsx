@@ -9,7 +9,7 @@
  * history is immutable, so a resolved key never refetches.
  */
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Translate } from '../i18n'
 
 export type FetchMissState = 'idle' | 'loading' | 'absent' | 'failed'
@@ -51,12 +51,25 @@ export function useFetchMany<T>(
   const [values, setValues] = useState<Map<number, T>>(() => new Map())
   const [state, setState] = useState<FetchMissState>('idle')
   const [attempt, setAttempt] = useState(0)
+  const valuesRef = useRef(values)
+  valuesRef.current = values
+  const prevFetcherRef = useRef(fetcher)
+  // Clear cached seq -> value entries whenever the bound session fetcher changes
+  // so Session B can never render Session A's colliding seqs.
+  if (prevFetcherRef.current !== fetcher) {
+    prevFetcherRef.current = fetcher
+    if (valuesRef.current.size > 0) {
+      valuesRef.current = new Map()
+      setValues(valuesRef.current)
+      setState('idle')
+    }
+  }
   // The list identity changes every render (map over the wire nodes); the
   // joined seqs are the stable dependency the machine reacts to.
   const keyList = keys.join(',')
   useEffect(() => {
     if (fetcher === undefined || keyList === '') return
-    const missing = keyList.split(',').map(Number).filter(key => !values.has(key))
+    const missing = keyList.split(',').map(Number).filter(key => !valuesRef.current.has(key))
     if (missing.length === 0) return
     let live = true
     setState('loading')
@@ -71,21 +84,19 @@ export function useFetchMany<T>(
       if (!live) return
       const failed = landed.some(entry => entry.failed)
       const absent = landed.some(entry => !entry.failed && entry.value === null)
-      // Land only real values: re-creating the map on an absent/failed batch
-      // would change the `values` dependency and refetch on the next render —
-      // an absent read must settle, and a failure must wait for the retry.
       const values_ = landed.filter(entry => entry.value !== null)
       if (values_.length > 0) {
         setValues((prev) => {
           const next = new Map(prev)
           for (const entry of values_) next.set(entry.key, entry.value as T)
+          valuesRef.current = next
           return next
         })
       }
       setState(failed ? 'failed' : absent ? 'absent' : 'idle')
     })
     return () => { live = false }
-  }, [keyList, fetcher, attempt, values, warn])
+  }, [keyList, fetcher, attempt, warn])
   return { values, state, retry: () => { setAttempt(a => a + 1) } }
 }
 

@@ -964,19 +964,34 @@ export function makeContextView(
       supervisorPollGen.current += 1
       if (typeof sessionId !== 'string' || sessionId === '') return
       let cancelled = false
+      let inFlight = false
+      let lastSerialized: string | null = null
+      let timer: ReturnType<typeof setInterval> | null = null
+      const stopPolling = (): void => {
+        if (timer !== null) {
+          clearInterval(timer)
+          timer = null
+        }
+      }
       const load = (): void => {
+        if (cancelled || inFlight) return
+        if (typeof document !== 'undefined' && document.hidden) return
+        inFlight = true
         const generation = supervisorPollGen.current
         void readSupervisor(sessionId).then((answer) => {
+          inFlight = false
           if (cancelled || supervisorPollGen.current !== generation) return
-          // a refusal here is "this session has no live run", not an error to show
-          const value = answer.ok ? answer.value : null
+          // On a transient transport error, keep the currently rendered card
+          // (and any open merge dialog) intact instead of unmounting it.
+          if (!answer.ok) return
+          const value = answer.value
           const previous = lastProgress.current
           // A finished run cannot still be waiting to be resumed, and a run that
           // advanced to another task has already been driven again: both make
           // the previous action's notice stale. A FAILED poll proves neither, so
           // it leaves the notice alone.
-          const stale = answer.ok && (value === null || value.status === 'completed'
-            || (previous !== null && value.done > previous.done))
+          const stale = value === null || value.status === 'completed'
+            || (previous !== null && value.done > previous.done)
           if (stale) {
             setGoalResumeHint(false)
             setResumeRefused(null)
@@ -987,19 +1002,40 @@ export function makeContextView(
           // multi-tab rollback can even lower `done` — neither is visible to the
           // progress comparison above. The baseline's status is what makes this
           // a real transition: without one there is no notice to clear.
-          const unblocked = answer.ok && value !== null
+          const unblocked = value !== null
             && value.status !== 'blocked'
             && value.blockedReason === undefined
             && !value.tasks.some(task => task.status === 'BLOCKED')
             && previous?.status === 'blocked'
           if (unblocked) setResumeRefused(null)
-          if (answer.ok) lastProgress.current = value === null ? null : { status: value.status, done: value.done }
-          setSupervisor(value)
+          lastProgress.current = value === null ? null : { status: value.status, done: value.done }
+          // Once a supervised run has completed, stop 3-second polling so the
+          // host is not repeatedly spawning git probes while the tab sits idle.
+          if (value !== null && value.status === 'completed') stopPolling()
+          const serialized = JSON.stringify(value)
+          if (serialized !== lastSerialized) {
+            lastSerialized = serialized
+            setSupervisor(value)
+          }
+        }, () => {
+          inFlight = false
         })
       }
       load()
-      const timer = setInterval(load, 3000)
-      return () => { cancelled = true; clearInterval(timer) }
+      timer = setInterval(load, 3000)
+      const onVisibility = (): void => {
+        if (typeof document !== 'undefined' && !document.hidden) load()
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', onVisibility)
+      }
+      return () => {
+        cancelled = true
+        stopPolling()
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onVisibility)
+        }
+      }
     }, [sessionId])
 
     // A blocked run without a configured fallback is the zenspace case: the card
@@ -1728,6 +1764,7 @@ export function makeContextView(
     )
     const browserCard = (
       <ContextBrowser
+        key={sessionId ?? ''}
         redline={redline}
         data={data}
         headers={headers}

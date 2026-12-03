@@ -268,9 +268,10 @@ describe('context handoff skill (v4.1)', () => {
     for (const template of ['pnpm exec tsc --noEmit', 'pnpm exec oxlint', 'pnpm exec vitest run', 'node scripts/']) {
       assert.ok(content.includes(template), `missing deterministic probe template ${template}`)
     }
-    for (const check of ['探活', 'scope', '视觉']) {
+    for (const check of ['探活', 'scope 可写性', '视觉']) {
       assert.ok(content.includes(check), `preflight must cover ${check}`)
     }
+    assert.ok(content.includes('写域互斥，禁顶层通配'), 'scope guidance must forbid overlapping and top-level wildcards')
   })
 
   test('retired v3 failure-mode copy cannot come back and the runtime-rule boundary holds', () => {

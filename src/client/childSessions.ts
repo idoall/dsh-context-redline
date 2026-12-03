@@ -199,7 +199,7 @@ export function useChildSessions(
     const rows = payload !== null && typeof payload === 'object' && Array.isArray((payload as { rows?: unknown }).rows)
       ? (payload as { rows: { id?: unknown; label?: unknown; mode?: unknown; createdAt?: unknown; via?: unknown }[] }).rows
       : []
-    setCarriers(rows.flatMap((row) => {
+    const nextRows = rows.flatMap((row) => {
       if (typeof row.id !== 'string' || row.id === '') return []
       return [{
         id: row.id,
@@ -211,7 +211,8 @@ export function useChildSessions(
         live: null,
         open: null,
       }]
-    }))
+    })
+    setCarriers(prev => (prev.length === 0 && nextRows.length === 0 ? prev : nextRows))
   }, [sessionId])
   useEffect(() => { void refreshCarriers() }, [refreshCarriers])
   const base = useMemo(() => {

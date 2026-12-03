@@ -1034,7 +1034,11 @@ export function createRedlineSessionControl(
       content: [{ type: 'text', text: request.promptText }],
       source: { kind: 'user', rpcId: request.promptRequestId } as never,
     }) as unknown as CarrierUserMessage
-    agent.followup(message)
+    try {
+      agent.followup(message)
+    } catch (error) {
+      return { ok: false, state: 'unknown', cause: failureCause(error) }
+    }
     const flushed = await ctx.sessions.flush(agent.session)
     if (!flushed) return { ok: false, state: 'unknown', cause: 'prompt-flush-unconfirmed' }
     const cold = await coldMatchWithRetry(ctx, request.carrierId, request.promptRequestId, request.promptText, coldDelays, coldSleep)
@@ -1059,7 +1063,11 @@ export function createRedlineSessionControl(
           agentOptions: request.agentOptions,
           setup,
         })
+        const previousHandle = handles.get(request.sessionId)
         handles.set(request.sessionId, handle)
+        if (previousHandle !== undefined && previousHandle !== handle) {
+          void Promise.resolve(previousHandle.dispose()).catch(() => undefined)
+        }
         agent = handle.agent
       }
       before ??= await ctx.sessionQuery.readSession(SessionId(request.sessionId))
@@ -1079,7 +1087,11 @@ export function createRedlineSessionControl(
         content: [{ type: 'text', text: request.text }],
         source: { kind: 'user', rpcId: request.requestId } as never,
       }) as unknown as CarrierUserMessage
-      agent.followup(message)
+      try {
+        agent.followup(message)
+      } catch (error) {
+        return { ok: false, state: 'unknown', cause: failureCause(error) }
+      }
       const flushed = await ctx.sessions.flush(agent.session)
       if (!flushed) return { ok: false, state: 'unknown', cause: 'return-flush-unconfirmed' }
       const cold = await coldMatchWithRetry(ctx, request.sessionId, request.requestId, request.text, coldDelays, coldSleep)

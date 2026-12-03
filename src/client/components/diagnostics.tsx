@@ -89,9 +89,13 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
     const [locateFailed, setLocateFailed] = useState<Record<string, boolean>>({})
     const [texts, setTexts] = useState<Partial<Record<string, BodyState | null>>>({})
     const cancelRef = useRef<HTMLButtonElement | null>(null)
+    const loadGenRef = useRef<Map<string, number>>(new Map())
+    const sessionRef = useRef(props.sessionId)
+    sessionRef.current = props.sessionId
 
     // 切会话/重新体检：局部展开状态不跨会话残留。
     useEffect(() => {
+      loadGenRef.current.clear()
       setExpanded(false)
       setConfirm(null)
       setConfirmBody(null)
@@ -120,7 +124,11 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
       ) => void,
       single: ((value: BodyState | null) => void) | null,
     ): Promise<void> => {
+      const gen = (loadGenRef.current.get(slot) ?? 0) + 1
+      loadGenRef.current.set(slot, gen)
+      const sessionAtStart = props.sessionId
       const apply = (value: BodyState | null): void => {
+        if (loadGenRef.current.get(slot) !== gen || sessionRef.current !== sessionAtStart) return
         if (single !== null) { single(value); return }
         set(prev => ({ ...prev, [slot]: value }))
       }
@@ -128,7 +136,7 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
       const answer = await readFullText(seq)
       if (answer.ok) { apply({ state: 'ready', text: answer.value.text }); return }
       apply({ state: 'error', code: answer.code, message: answer.message })
-    }, [readFullText])
+    }, [readFullText, props.sessionId])
 
     const runCheckup = useCallback(() => { diagnostics.run() }, [diagnostics])
 

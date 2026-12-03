@@ -1,6 +1,6 @@
 /** Locate and summarize the supervisor run attached to one session. */
 
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GuardState, RunMeta, ScopeChangeRequest, WorktreeMode } from './schema'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
@@ -191,9 +191,6 @@ function textField(bag: Record<string, unknown>, key: string): TextField {
 function traceOf(raw: unknown): SupervisorSideEvalTrace | null {
   const bag = plainRecord(raw)
   if (bag === null) return null
-  // 跨不过 JSON 的值（循环引用、BigInt、函数）不能进摘要：整条事件跳过，
-  // 让缺的是一条轨迹，而不是让整个状态卡崩掉。
-  try { JSON.stringify(raw) } catch { return null }
   const kind = bag.type === 'side_eval.done'
     ? 'done' as const
     : bag.type === 'side_eval.nudge'
@@ -202,6 +199,9 @@ function traceOf(raw: unknown): SupervisorSideEvalTrace | null {
         ? 'skipped' as const
         : null
   if (kind === null) return null
+  // 跨不过 JSON 的值（循环引用、BigInt、函数）不能进摘要：整条事件跳过，
+  // 让缺的是一条轨迹，而不是让整个状态卡崩掉。
+  try { JSON.stringify(raw) } catch { return null }
   const at = bag.at
   if (typeof at !== 'number' || !Number.isFinite(at)) return null
   const finding = textField(bag, 'finding')
@@ -262,15 +262,30 @@ const STATE_EVENT_TAIL_BYTES = 1_048_576
  * 切，宁可少看几条老事件，也不能让一次读卡把面板拖死。
  */
 async function readStateEvents(root: string): Promise<unknown[]> {
-  let text: string
+  let text = ''
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
-    text = await readFile(join(root, 'state.jsonl'), 'utf8')
+    handle = await open(join(root, 'state.jsonl'), 'r')
+    const info = await handle.stat()
+    if (info.size === 0) return []
+    const readSize = Math.min(info.size, STATE_EVENT_TAIL_BYTES)
+    const offset = info.size - readSize
+    const buffer = Buffer.allocUnsafe(readSize)
+    let filled = 0
+    while (filled < readSize) {
+      const { bytesRead } = await handle.read(buffer, filled, readSize - filled, offset + filled)
+      if (bytesRead <= 0) break
+      filled += bytesRead
+    }
+    text = buffer.subarray(0, filled).toString('utf8')
+    if (offset > 0) {
+      const cut = text.indexOf('\n')
+      text = cut < 0 ? '' : text.slice(cut + 1)
+    }
   } catch {
     return []
-  }
-  if (text.length > STATE_EVENT_TAIL_BYTES) {
-    const cut = text.indexOf('\n', text.length - STATE_EVENT_TAIL_BYTES)
-    text = cut < 0 ? '' : text.slice(cut + 1)
+  } finally {
+    await handle?.close().catch(() => undefined)
   }
   const events: unknown[] = []
   for (const line of text.split('\n')) {
@@ -516,6 +531,9 @@ export async function recallSupervisorRun(
  * without spawning git at all, and a run that declares no worktree is not asked.
  * `checkoutUsability` itself spawns nothing for a path that is not there.
  */
+const WORKTREE_USABLE_CACHE_TTL_MS = 10_000
+const WORKTREE_USABLE_CACHE = new Map<string, { readonly at: number; readonly ok: boolean }>()
+
 async function worktreeMissingOf(state: GuardState, owner: string): Promise<boolean> {
   if (!state.worktree.enabled) return false
   const path = textOf(state.worktree.path)
@@ -526,7 +544,26 @@ async function worktreeMissingOf(state: GuardState, owner: string): Promise<bool
   // An owner that cannot be named (a hand-edited ledger) can never prove the two
   // repositories equal, and the whole probe is a proof: not provable is missing.
   if (owner === '') return true
-  return await checkoutUsability(owner, path) !== 'ok'
+  // Fast stat check catches deleted worktrees immediately without spawning git;
+  // cache the expensive `checkoutUsability` result briefly keyed on resolved
+  // realpath so 3s polls do not spawn 2 git processes every tick.
+  let realPath: string | null = null
+  try {
+    await lstat(path)
+    realPath = await realpath(path)
+  } catch {
+    return true
+  }
+  const cacheKey = `${owner}\u0000${realPath}`
+  const now = Date.now()
+  const cached = WORKTREE_USABLE_CACHE.get(cacheKey)
+  if (cached !== undefined && now - cached.at < WORKTREE_USABLE_CACHE_TTL_MS) {
+    return !cached.ok
+  }
+  const ok = await checkoutUsability(owner, path) === 'ok'
+  if (WORKTREE_USABLE_CACHE.size > 256) WORKTREE_USABLE_CACHE.clear()
+  WORKTREE_USABLE_CACHE.set(cacheKey, { at: now, ok })
+  return !ok
 }
 
 /**
@@ -586,53 +623,35 @@ export async function findSupervisorRun(
   ownerCwd?: string,
 ): Promise<SupervisorStatusSummary | null> {
   const runs = await scanRuns({ cwd, home, workspace: cwd })
-  let best: SupervisorStatusSummary | null = null
+  // Pick the newest run for this session FIRST before reading `state.jsonl`
+  // and running git probes, so historical runs for the same session do not
+  // multiply I/O on every status poll.
+  let bestCandidate: { readonly run: (typeof runs)[number]; readonly state: GuardState } | null = null
   for (const run of runs) {
     if (run.meta.sessionId !== sessionId) continue
     const state = await readJson<GuardState>(join(run.root, 'tasks.json'))
     if (state === null) continue
-    // The bypass trace and the run-level block explanation live in the
-    // append-only audit, not in `tasks.json`; read a bounded tail of it.
-    const events = await readStateEvents(run.root)
-    let pendingRequests = 0
-    try {
-      const files = await readdir(join(run.root, 'requests'))
-      for (const file of files) {
-        const request = await readJson<ScopeChangeRequest>(join(run.root, 'requests', file))
-        if (request?.status === 'pending') pendingRequests += 1
-      }
-    } catch { /* no requests directory */ }
-    const base = summaryOf(run.runId, state, run.meta, pendingRequests, events)
-    // Both questions below need IO and belong HERE, not in `summaryOf`: that one
-    // is a pure synchronous assembly the card polls.
-    //
-    // The owner is the SOURCE project, in this order:
-    //
-    //  1. `meta.sourceWorkspace` — the only field a DSH run ever proves with;
-    //  2. `ownerCwd` — what the CALLER knows the project to be (the session
-    //     header). This is the one that makes a plugin run answerable:
-    //     `prepareGuardRun` records `workspace: <repo>/.guard/worktrees/<runId>`
-    //     for it (the checkout ITSELF), so without this link the fallback below
-    //     named the checkout and `checkoutUsability(owner, path)` compared one
-    //     directory with itself — an intact tree and a tree retargeted at ANOTHER
-    //     repository both answered `'ok'`, which is how a foreign `dev`/`main`
-    //     reached the completion card;
-    //  3. `meta.workspace` — the ledger's own claim, which `finalizeDshWorktreeRun`
-    //     rewrites to the checkout, so it is a fallback for a ledger that predates
-    //     `sourceWorkspace` and for a caller that has no session at all;
-    //  4. `cwd` — the caller's directory, the last resort for a hand-edited ledger.
-    const owner = textOf(run.meta.sourceWorkspace) ?? textOf(ownerCwd) ?? textOf(run.meta.workspace) ?? cwd
-    const worktreeMissing = await worktreeMissingOf(state, owner)
-    const marked = worktreeMissing ? { ...base, worktreeMissing: true } : base
-    // A checkout that is already KNOWN to be gone costs zero git probes: the card
-    // polls this read every 3 seconds, and nothing can be merged out of a directory
-    // nobody can see. The same short-circuit covers the retargeted checkout: its
-    // `dev`/`main` belong to another repository and must never reach the card.
-    const targets = worktreeMissing
-      ? undefined
-      : await mergeTargetsOfRun(state, owner)
-    const summary = targets === undefined ? marked : { ...marked, mergeTargets: targets }
-    if (best === null || summary.updatedAt > best.updatedAt) best = summary
+    if (bestCandidate === null || state.updatedAt > bestCandidate.state.updatedAt) {
+      bestCandidate = { run, state }
+    }
   }
-  return best
+  if (bestCandidate === null) return null
+  const { run, state } = bestCandidate
+  const events = await readStateEvents(run.root)
+  let pendingRequests = 0
+  try {
+    const files = await readdir(join(run.root, 'requests'))
+    for (const file of files) {
+      const request = await readJson<ScopeChangeRequest>(join(run.root, 'requests', file))
+      if (request?.status === 'pending') pendingRequests += 1
+    }
+  } catch { /* no requests directory */ }
+  const base = summaryOf(run.runId, state, run.meta, pendingRequests, events)
+  const owner = textOf(run.meta.sourceWorkspace) ?? textOf(ownerCwd) ?? textOf(run.meta.workspace) ?? cwd
+  const worktreeMissing = await worktreeMissingOf(state, owner)
+  const marked = worktreeMissing ? { ...base, worktreeMissing: true } : base
+  const targets = worktreeMissing
+    ? undefined
+    : await mergeTargetsOfRun(state, owner)
+  return targets === undefined ? marked : { ...marked, mergeTargets: targets }
 }

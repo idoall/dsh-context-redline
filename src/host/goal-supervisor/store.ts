@@ -11,8 +11,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { RunClaim } from './run-location'
 import type { GuardEvent, GuardState, RunMeta, TaskProbeFile } from './schema'
 
@@ -47,7 +48,7 @@ async function writeFileAtomic(file: string, data: string): Promise<void> {
   try {
     await rename(temp, file)
   } catch (error) {
-    await rm(temp, { force: true })
+    await rm(temp, { force: true }).catch(() => undefined)
     throw error
   }
 }
@@ -132,8 +133,19 @@ export function renderTasksMarkdown(state: GuardState): string {
  */
 const LOCKS = new Map<string, SerialLock>()
 
+function canonicalLockKey(root: string): string {
+  const normalized = resolve(root).replace(/\/+$/, '')
+  try {
+    const native = (realpathSync as unknown as { native?: (p: string) => string }).native
+    const real = typeof native === 'function' ? native(normalized) : realpathSync(normalized)
+    return real.replace(/\/+$/, '')
+  } catch {
+    return normalized
+  }
+}
+
 function lockFor(root: string): SerialLock {
-  const key = root.replace(/\/+$/, '')
+  const key = canonicalLockKey(root)
   const existing = LOCKS.get(key)
   if (existing !== undefined) return existing
   const created = new SerialLock()
@@ -194,7 +206,7 @@ export class GuardStore {
   async update(state: GuardState, events: readonly GuardEvent[] = []): Promise<void> {
     await this.lock.run(async () => {
       await writeFileAtomic(this.tasksPath, serialize(state))
-      for (const event of events) await this.appendEventUnlocked(event)
+      await this.appendEventsUnlocked(events)
       await writeFileAtomic(this.renderedPath, renderTasksMarkdown(state))
     })
   }
@@ -235,15 +247,16 @@ export class GuardStore {
       const events = mutationEventsOf(applied)
       if (next === state && events.length === 0) return state
       await writeFileAtomic(this.tasksPath, serialize(next))
-      for (const event of events) await this.appendEventUnlocked(event)
+      await this.appendEventsUnlocked(events)
       await writeFileAtomic(this.renderedPath, renderTasksMarkdown(next))
       return next
     })
   }
 
   async appendEvents(events: readonly GuardEvent[]): Promise<void> {
+    if (events.length === 0) return
     await this.lock.run(async () => {
-      for (const event of events) await this.appendEventUnlocked(event)
+      await this.appendEventsUnlocked(events)
     })
   }
 
@@ -295,17 +308,19 @@ export class GuardStore {
 
   /** Cold start: regenerate the rendered page from the ledger unconditionally. */
   async refreshRendered(): Promise<GuardState | null> {
-    const state = await this.readState()
-    if (state === null) return null
-    await this.lock.run(async () => {
+    return await this.lock.run(async () => {
+      const state = await this.readState()
+      if (state === null) return null
       await writeFileAtomic(this.renderedPath, renderTasksMarkdown(state))
+      return state
     })
-    return state
   }
 
-  private async appendEventUnlocked(event: GuardEvent): Promise<void> {
+  private async appendEventsUnlocked(events: readonly GuardEvent[]): Promise<void> {
+    if (events.length === 0) return
     await mkdir(dirname(this.eventsPath), { recursive: true })
-    await appendFile(this.eventsPath, `${JSON.stringify(event)}\n`, 'utf8')
+    const payload = events.map(event => `${JSON.stringify(event)}\n`).join('')
+    await appendFile(this.eventsPath, payload, 'utf8')
   }
 
   private async readJson<T>(file: string): Promise<T | null> {

@@ -318,17 +318,23 @@ const SHOWING_LINES = /showing lines (?<start>\d+)-(?<end>\d+)(?: of (?<total>\d
 const END_OF_FILE = /end of file - total (?<total>\d+) lines/i
 const READ_PATH = /<path>([\s\S]*?)<\/path>/i
 
+function positiveIntIn(value: string | undefined): number | undefined {
+  if (value === undefined || value === '') return undefined
+  const parsed = Number.parseInt(value, 10)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
 function parseReadFooter(text: string): ReadFooter {
   const showing = SHOWING_LINES.exec(text)
   const eof = END_OF_FILE.exec(text)
   const showingGroups = showing === null ? undefined : showing.groups
   const eofGroups = eof === null ? undefined : eof.groups
   return {
-    startLine: showingGroups === undefined ? undefined : numberIn(showingGroups.start),
-    endLine: showingGroups === undefined ? undefined : numberIn(showingGroups.end),
+    startLine: showingGroups === undefined ? undefined : positiveIntIn(showingGroups.start),
+    endLine: showingGroups === undefined ? undefined : positiveIntIn(showingGroups.end),
     totalLines: eofGroups !== undefined
-      ? numberIn(eofGroups.total)
-      : showingGroups === undefined ? undefined : numberIn(showingGroups.total),
+      ? positiveIntIn(eofGroups.total)
+      : showingGroups === undefined ? undefined : positiveIntIn(showingGroups.total),
     eof: eof !== null,
     capped: /output capped/i.test(text),
   }
@@ -952,13 +958,15 @@ const SIDE_EVAL_CONFIDENCES: readonly SideEvalConfidence[] = ['high', 'medium', 
 
 const SIDE_EVAL_ALIGNMENTS: readonly SideEvalAlignment[] = ['aligned', 'partial', 'drifted']
 
+const UTF8_ENCODER = new TextEncoder()
+
 /** Keep at most `max` bytes of UTF-8 without cutting a code point in half. */
 export function clipUtf8(text: string, max: number): string {
-  if (new TextEncoder().encode(text).length <= max) return text
+  if (UTF8_ENCODER.encode(text).length <= max) return text
   let kept = ''
   let used = 0
   for (const char of text) {
-    const bytes = new TextEncoder().encode(char).length
+    const bytes = UTF8_ENCODER.encode(char).length
     if (used + bytes > max) break
     kept += char
     used += bytes
@@ -1156,8 +1164,15 @@ export class SideEvalController {
     this.window.markEvaluated()
   }
 
+  /** Abort any currently in-flight async side-eval call without disposing the controller. */
+  abortInFlight(): void {
+    this.abort?.abort()
+    this.abort = undefined
+  }
+
   /** Clear per-task sliding activity (truncated reads, edits, checks) on task switch. */
   resetTaskWindow(): void {
+    this.abortInFlight()
     this.window.resetTaskWindow()
   }
 

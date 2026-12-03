@@ -373,6 +373,9 @@ export async function callJudgeRoute<T>(request: JudgeRequest<T>): Promise<Judge
     const clock = startClock(budget)
     let iterator: AsyncIterator<unknown> | undefined
     try {
+      // Arm the idle clock before `prepareCall` so a wedged provider/auth init
+      // fails at `idleTimeoutMs` instead of hanging for the full `totalTimeoutMs`.
+      clock.armIdle()
       const prepared = await clock.race(request.prepareCall(
         { provider: route.provider, model: route.model, temperature: 0 },
         clock.signal,
@@ -460,7 +463,7 @@ export async function callJudgeRoute<T>(request: JudgeRequest<T>): Promise<Judge
       // Best effort: an abandoned stream never gets to run its own cleanup,
       // and a broken iterator must not replace the real classification.
       try {
-        void iterator?.return?.()
+        void Promise.resolve(iterator?.return?.()).catch(() => undefined)
       } catch { /* the timeout/error classification stands */ }
       const kind = clock.expired()
       if (kind !== undefined) {

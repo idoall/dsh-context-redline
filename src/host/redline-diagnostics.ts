@@ -656,9 +656,15 @@ async function assemble(
   if (identityOk && events.length > 0 && previous !== cursor) identityOk = false
   const capturedThroughSeq = cursor !== null && cursor >= 0 ? cursor : null
 
+  const prefix = Math.min(events.length, DIAGNOSTIC_MAX_SURFACE_EVENTS)
+  const boundedEvents = events.length <= DIAGNOSTIC_MAX_SURFACE_EVENTS ? events : events.slice(0, prefix)
   let surfaceFingerprint: string
   try {
-    surfaceFingerprint = diagnosticFingerprint(JSON.stringify({ sessionId, capturedThroughSeq, events }))
+    surfaceFingerprint = diagnosticFingerprint(JSON.stringify(
+      events.length <= DIAGNOSTIC_MAX_SURFACE_EVENTS
+        ? { sessionId, capturedThroughSeq, events: boundedEvents }
+        : { sessionId, capturedThroughSeq, totalEvents: events.length, events: boundedEvents },
+    ))
   } catch {
     identityOk = false
     surfaceFingerprint = diagnosticFingerprint(`${sessionId}:unserializable:${events.length}`)
@@ -666,7 +672,7 @@ async function assemble(
 
   // ② the call ledger is order-independent, exactly like the strict capture.
   const calls = new Map<string, ToolCallFace>()
-  for (const event of events) {
+  for (const event of boundedEvents) {
     const data = recordOf(recordOf(event)?.data)
     if (data === null || typeOf(event) !== 'tool/call') continue
     if (typeof data.callId === 'string' && data.callId !== '' && typeof data.name === 'string' && data.name !== '') {
@@ -679,7 +685,6 @@ async function assemble(
   }
 
   // ③ check whole entries in surface order under the two fixed limits.
-  const prefix = Math.min(events.length, DIAGNOSTIC_MAX_SURFACE_EVENTS)
   const eventLimitHit = events.length > DIAGNOSTIC_MAX_SURFACE_EVENTS
   const entries: DiagnosticEntry[] = []
   let checked = 0

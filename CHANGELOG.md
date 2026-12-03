@@ -10,7 +10,7 @@
 - **Side-Eval 旁路引擎**：三条 0ms 确定性规则（截断漏读、连续 3 次工具报错、8 步内同一文件改 4 次未验证）+ 每 6 步/子会话完成的异步状态判定；45s 冷却、5 步去重、每回合最多 2 条 `<supervisor_nudge>`；收尾时最多 2 次 `steer` 拉回。故障一律 fail-open，只记 `side_eval.skipped`，不阻塞主线、不增加评估不可用连续计数。
 - **运行存储三布局**：`plugin-data`（新 run 默认，`<dshHome>/dsh-context-redline/runs/<runId>/`）、`workspace-ignored`（`<cwd>/.guard/runs/<runId>` 并写 `.git/info/exclude`）、`legacy-docs`（旧 `docs/guard/<runId>`）。读取顺序固定，旧台账缺 `storageMode` 按 legacy 读取。
 - **结构化短声明**：每任务 `claim.json` 硬上限 4 KB（最新完成声明 + 改动路径 + 证据指针），`declarationHash` 覆盖完整声明，31 KB 的 `notes.md` 不再被整份复制。
-- **发车前预检（`guard.preflight`）**：一次只读调用返回绿/黄/红/跳过清单——评估模型与回退最小 JSON 探活（实测 ms）、探针命令在 `probeEnv()` 下可解析、任务 scope 顶层路径存在、视觉验收未开见证、评估 `effort=max` 无回退。红/黄默认挡住发车，可明确放行；一键修补只做客户端真能做的动作。
+- **发车前预检（`guard.preflight`）**：一次只读调用返回绿/黄/红/跳过清单——评估模型与回退最小 JSON 探活（实测 ms）、探针命令在 `probeEnv()` 下可解析、任务 scope 路径可写（新路径照常通过并在详情点名，父级是文件才黄）、视觉验收未开见证、评估 `effort=max` 无回退。红/黄默认挡住发车，可明确放行；一键修补只做客户端真能做的动作。
 - **判官有界只读查证三工具**：`read_file_range`（≤120 行 / 6 KB）、`search_in_scope`（≤30 条命中，±1 行）、`read_probe_log`（≤120 行），最多 3 步；`goal_hash` 必填、`goal_alignment` 必须为 `aligned` 才可能 `pass`。
 - **`executorFallback` 真正自动切换**：`agent/request-error` 上对限流/超时/5xx/传输/空回复自动切执行回退并返回 `{ kind: 'retry' }`，落 `executor.switched`；每 (turn, step) 最多一次，鉴权/非法请求/同 provider 额度不足交还宿主。
 - **子会话护栏继承**：沿 `parentSession`（≤5 跳）识别受督导子会话，物理禁写台账（`docs/guard/**`、`.guard/**`、插件运行目录）与破坏性 git 写命令；`enforce` 下禁 scope 外写并给出允许列表与 `requests/` 指引；注入 ≤400 B 边界说明。
@@ -46,6 +46,7 @@
 - **DEV-53 后台子会话未结就重跑探针**：`turnStopping` 追踪 `subagent/catalog`、`send_message` 与「`Background subagent <name> finished`」唤醒；无完成声明且有活跃子会话时直接放行，不再白跑重探针并注入无效 `<supervisor_steer>`。
 - **DEV-54 子会话协作计数只看最近 80 条事件**：`subagents` 改为扫描全量事件并计入 `subagent_fork` / `send_message` 续接，判官不再误报 `subagent_calls: 0`。
 - **DEV-55 里程碑材料缺元信息**：每格 facts 增完成声明精确字节数、`review/<taskId>-review*` 文件与字节数，并对空 stdout 探针标注「仅退出码判定」。
+- **DEV-56 任务 scope 预检把「发车后才新建的目录」当成拼写错误**：旧判据只探 scope 顶层的**存在性**，而交接卡要求把证据写到运行中新建的 `evidence/<topic>/<task>/`，于是连续三张 skill 卡在「新建带规则对话」都被黄灯挡下，必须点「忽略黄灯，继续发车」；同时 `CHANGELOG.md/appendix` 这种父级是文件的不可写路径反而报绿。现在逐段比对最长已存在前缀：缺失前缀 = 发车后新建（绿，详情点名），父级是普通文件 = 不可写（黄，给修补文案），通配符处停止探测。
 
 ### 移除 / Removed
 

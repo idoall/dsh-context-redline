@@ -30,7 +30,7 @@ import {
   scopeDiffPieces, scopeDiffStat, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint, untrackedPaths,
 } from './git'
 import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, probeOutputExcerpt } from './evidence'
-import { isNetworkUse, probeEnv, runProbe, type ProbeOutcome } from './probes'
+import { isNetworkUse, PROBE_CONCURRENCY, runCommand as runProbeCommand, runProbe, runWithConcurrency, type ProbeOutcome } from './probes'
 import { processScopeRequests } from './scope'
 import { buildClaimPayload } from './run-location'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
@@ -140,6 +140,38 @@ export interface LoopDeps {
   readonly guardDir?: string
   /** Path label the model may be shown for record files (never hard-code docs/guard). */
   readonly runLabel?: string
+  /**
+   * When true (live attached sessions), mirror CLI calls run on a per-run
+   * background serial queue instead of blocking `auditTurn`.
+   */
+  readonly mirrorAsync?: boolean
+}
+
+/** Per-audit memoization of expensive git/filesystem snapshots within one `auditTask`. */
+interface AuditCache {
+  hasGit?: Promise<boolean>
+  taskPaths?: Promise<string[]>
+  ignoredScope?: ReturnType<typeof ignoredScopeSnapshot>
+  notesText?: string
+}
+
+function cachedHasGit(cwd: string, cache?: AuditCache): Promise<boolean> {
+  if (cache === undefined) return hasGit(cwd)
+  cache.hasGit ??= hasGit(cwd)
+  return cache.hasGit
+}
+
+function cachedIgnoredScope(
+  cwd: string,
+  scope: readonly string[],
+  guardDir: string,
+  cache?: AuditCache,
+): ReturnType<typeof ignoredScopeSnapshot> {
+  if (cache === undefined) return ignoredScopeSnapshot(cwd, scope, guardDir)
+  if (cache.ignoredScope === undefined) {
+    cache.ignoredScope = ignoredScopeSnapshot(cwd, scope, guardDir)
+  }
+  return cache.ignoredScope
 }
 
 /** The ledger directory to exclude from every change view, defaulting to the old layout. */
@@ -447,16 +479,20 @@ async function buildEvalCandidate(
   probes: readonly ProbeDef[],
   outcomes: Readonly<Record<string, ProbeOutcome | undefined>>,
   durations: Readonly<Record<string, number>>,
+  cache?: AuditCache,
 ): Promise<{
   readonly candidate: EvalCandidate
   readonly imagePaths: readonly string[]
 }> {
-  const base = await candidateOf(deps.ctx, deps.agent.id)
+  const [base, rawChanged, ignored] = await Promise.all([
+    candidateOf(deps.ctx, deps.agent.id),
+    taskPaths(deps, state, guardDir, task, cache),
+    cachedIgnoredScope(deps.cwd, task.scope, guardDir, cache),
+  ])
   const probeEvidence = probeEvidenceOf(probes, outcomes, durations)
-  const changed = (await taskPaths(deps, state, guardDir, task))
+  const changed = rawChanged
     .filter(path => pathInScope(path, task.scope))
     .sort()
-  const ignored = await ignoredScopeSnapshot(deps.cwd, task.scope, guardDir)
   const ignoredRecent = sortIgnoredScopeByRecency(ignored)
   // Git-visible work first, ignored artifacts after it. Sorting both pools
   // together put `tmp/**` ahead of `x9-sim/**` and the 30-entry cap cut every
@@ -468,12 +504,16 @@ async function buildEvalCandidate(
   // Untracked files come from git, not from the text excerpt: a binary (a
   // screenshot) has no excerpt and no `git diff --stat` row, so deriving the
   // list from `pieces` erased it from every deterministic surface at once.
-  const untracked = await untrackedPaths(deps.cwd, changed)
+  const priorityText = [task.title, ...task.acceptance, ...task.scope].join('\n')
+  const [untracked, pieces, ignoredExcerpt, newestImages] = await Promise.all([
+    untrackedPaths(deps.cwd, changed),
+    scopeDiffPieces(deps.cwd, task.baseCommit, changed),
+    ignoredScopeExcerpt(deps.cwd, ignored, IGNORED_EXCERPT_BUDGET),
+    newestFirst(deps.cwd, imagesIn(changed)),
+  ])
   // Per-file pieces first: the budget is decided per file (floor + rank + cap),
   // not by clipping one concatenated blob from the front. The old shape let a
   // 10 KB README diff hide `config.rs` for six consecutive evaluations.
-  const priorityText = [task.title, ...task.acceptance, ...task.scope].join('\n')
-  const pieces = await scopeDiffPieces(deps.cwd, task.baseCommit, changed)
   const plan = planEvidence(pieces, {
     total: DIFF_EXCERPT_BUDGET,
     trackedShare: EVIDENCE_TRACKED_SHARE,
@@ -482,16 +522,21 @@ async function buildEvalCandidate(
     priorityText,
   })
   const diffStat = await scopeDiffStat(deps.cwd, task.baseCommit, changed, untracked)
-  const ignoredExcerpt = await ignoredScopeExcerpt(deps.cwd, ignored, IGNORED_EXCERPT_BUDGET)
   const diffExcerpt = [plan.text, ignoredExcerpt].filter(part => part !== '').join('\n\n')
   let notesExcerpt = ''
-  try {
-    // The declaration sits at the END of notes.md; an over-budget excerpt gives
-    // up its head, never its claim (contract §4.8 / §4.9).
-    notesExcerpt = notesExcerptOf(await readFile(deps.store.notesPath(task.id), 'utf8'), {
-      budget: NOTES_EXCERPT_BYTES,
-    }).text
-  } catch { /* notes may be absent */ }
+  if (cache?.notesText !== undefined) {
+    if (cache.notesText !== '') {
+      notesExcerpt = notesExcerptOf(cache.notesText, { budget: NOTES_EXCERPT_BYTES }).text
+    }
+  } else {
+    try {
+      // The declaration sits at the END of notes.md; an over-budget excerpt gives
+      // up its head, never its claim (contract §4.8 / §4.9).
+      notesExcerpt = notesExcerptOf(await readFile(deps.store.notesPath(task.id), 'utf8'), {
+        budget: NOTES_EXCERPT_BYTES,
+      }).text
+    } catch { /* notes may be absent */ }
+  }
   return {
     candidate: {
       ...base,
@@ -511,7 +556,7 @@ async function buildEvalCandidate(
     // crowd out the screenshot this task just rendered — but within each set the
     // newest file wins, or a directory with more than `MAX_IMAGES` screenshots
     // would keep handing the witness the alphabetically first ones.
-    imagePaths: imageCandidates(await newestFirst(deps.cwd, imagesIn(changed)), ignoredRecent),
+    imagePaths: imageCandidates(newestImages, ignoredRecent),
   }
 }
 
@@ -612,17 +657,29 @@ async function excludeBaseline(
  * reopened task, not to whoever retries first — unless the file no longer has
  * the recorded content, which means somebody actually wrote it.
  */
-async function taskPaths(deps: LoopDeps, state: GuardState, guardDir: string, task: GuardTask): Promise<string[]> {
-  const raw = task.baseCommit === undefined
-    ? await changedPaths(deps.cwd, guardDir)
-    : await changedPathsSince(deps.cwd, task.baseCommit, guardDir, { runId: deps.runId, taskId: task.id })
-  const nonBaseline = await excludeBaseline(deps.cwd, state, task, raw)
-  const kept: string[] = []
-  for (const path of nonBaseline) {
-    if (await explainedByRollbackResidue(deps.cwd, state, task, path)) continue
-    kept.push(path)
+async function taskPaths(
+  deps: LoopDeps,
+  state: GuardState,
+  guardDir: string,
+  task: GuardTask,
+  cache?: AuditCache,
+): Promise<string[]> {
+  if (cache?.taskPaths !== undefined) return await cache.taskPaths
+  const compute = async (): Promise<string[]> => {
+    const raw = task.baseCommit === undefined
+      ? await changedPaths(deps.cwd, guardDir)
+      : await changedPathsSince(deps.cwd, task.baseCommit, guardDir, { runId: deps.runId, taskId: task.id })
+    const nonBaseline = await excludeBaseline(deps.cwd, state, task, raw)
+    const kept: string[] = []
+    for (const path of nonBaseline) {
+      if (await explainedByRollbackResidue(deps.cwd, state, task, path)) continue
+      kept.push(path)
+    }
+    return kept
   }
-  return kept
+  const promise = compute()
+  if (cache !== undefined) cache.taskPaths = promise
+  return await promise
 }
 
 /**
@@ -756,11 +813,20 @@ async function recordProbeEvidence(
 }
 
 /** Fingerprint of the current task's changed files, used to decide whether to re-evaluate. */
-async function scopeFingerprint(deps: LoopDeps, state: GuardState, guardDir: string, task: GuardTask): Promise<string> {
-  const changed = (await taskPaths(deps, state, guardDir, task)).filter(path => pathInScope(path, task.scope)).sort()
-  const parts: string[] = []
-  for (const path of changed) parts.push(`${path}:${await hashOf(deps.cwd, path)}`)
-  const ignored = await ignoredScopeSnapshot(deps.cwd, task.scope, guardDir)
+async function scopeFingerprint(
+  deps: LoopDeps,
+  state: GuardState,
+  guardDir: string,
+  task: GuardTask,
+  cache?: AuditCache,
+): Promise<string> {
+  const [rawChanged, ignored] = await Promise.all([
+    taskPaths(deps, state, guardDir, task, cache),
+    cachedIgnoredScope(deps.cwd, task.scope, guardDir, cache),
+  ])
+  const changed = rawChanged.filter(path => pathInScope(path, task.scope)).sort()
+  const hashed = await runWithConcurrency(changed, 16, async path => `${path}:${await hashOf(deps.cwd, path)}`)
+  const parts: string[] = [...hashed]
   for (const file of ignored) parts.push(`ignored:${file.path}:${file.fingerprint}`)
   return digest(parts.join('\n'))
 }
@@ -816,11 +882,12 @@ async function recordClaim(
   deps: LoopDeps,
   state: GuardState,
   task: GuardTask,
-  completion: { readonly declarationHash: string; readonly notesText: string },
+  completion: { readonly declared: boolean; readonly declarationHash: string; readonly notesText: string },
   guardDir: string,
+  cache?: AuditCache,
 ): Promise<void> {
-  if (completion.declarationHash === '' || completion.notesText === '') return
-  const changed = (await taskPaths(deps, state, guardDir, task))
+  if (!completion.declared || completion.declarationHash === '' || completion.notesText === '') return
+  const changed = (await taskPaths(deps, state, guardDir, task, cache))
     .filter(path => pathInScope(path, task.scope))
   const pointers = [
     ...task.probes,
@@ -867,9 +934,65 @@ function updateTask(state: GuardState, id: string, patch: Partial<GuardTask>): G
  * log said it had been switched. These fields always come from the CURRENT
  * ledger; everything else is what this audit computed.
  */
-export function mergeRuntimeConfig(next: GuardState, current: GuardState): GuardState {
+export function mergeRuntimeConfig(
+  next: GuardState,
+  current: GuardState,
+  options?: { readonly base?: GuardState; readonly auditedTaskId?: string },
+): GuardState {
+  const base = options?.base
+  const auditedTaskId = options?.auditedTaskId
+  let tasks = next.tasks
+  let status = next.status
+  let activeTaskIds = next.activeTaskIds
+  let doneOrder = next.doneOrder
+  let goalBlocked = next.goalBlocked
+  let goalBlockKind = next.goalBlockKind
+  if (base !== undefined && auditedTaskId !== undefined && current.updatedAt !== base.updatedAt) {
+    const baseById = new Map(base.tasks.map(task => [task.id, task]))
+    const currentById = new Map(current.tasks.map(task => [task.id, task]))
+    tasks = next.tasks.map((nextTask) => {
+      const baseTask = baseById.get(nextTask.id)
+      const currentTask = currentById.get(nextTask.id)
+      if (currentTask === undefined || baseTask === undefined) return nextTask
+      if (nextTask.id !== auditedTaskId) {
+        // Preserve any concurrent human mutation (rollback, unblock, scope approval) on sibling tasks.
+        const humanChanged = currentTask.status !== baseTask.status
+          || currentTask.reopenedAt !== baseTask.reopenedAt
+          || currentTask.scopeApprovedCount !== baseTask.scopeApprovedCount
+          || currentTask.scope.length !== baseTask.scope.length
+          || currentTask.checkpointRef !== baseTask.checkpointRef
+        return humanChanged ? currentTask : nextTask
+      }
+      // If a human rolled back the audited task while this audit was in flight, do not clobber the rollback.
+      if (currentTask.reopenedAt !== baseTask.reopenedAt) return currentTask
+      // Preserve any concurrent human scope widening on the audited task.
+      if (currentTask.scopeApprovedCount > nextTask.scopeApprovedCount) {
+        return {
+          ...nextTask,
+          scope: [...new Set([...nextTask.scope, ...currentTask.scope])],
+          scopeApprovedCount: currentTask.scopeApprovedCount,
+        }
+      }
+      return nextTask
+    })
+    const currentAudited = currentById.get(auditedTaskId)
+    const baseAudited = baseById.get(auditedTaskId)
+    if (currentAudited !== undefined && baseAudited !== undefined && currentAudited.reopenedAt !== baseAudited.reopenedAt) {
+      status = current.status
+      activeTaskIds = current.activeTaskIds
+      doneOrder = current.doneOrder
+      goalBlocked = current.goalBlocked
+      goalBlockKind = current.goalBlockKind
+    }
+  }
   return {
     ...next,
+    tasks,
+    status,
+    activeTaskIds,
+    ...(doneOrder === undefined ? {} : { doneOrder }),
+    ...(goalBlocked === undefined ? { goalBlocked: undefined } : { goalBlocked }),
+    ...(goalBlockKind === undefined ? { goalBlockKind: undefined } : { goalBlockKind }),
     evaluator: current.evaluator,
     evaluatorFallback: current.evaluatorFallback,
     executor: current.executor,
@@ -879,21 +1002,14 @@ export function mergeRuntimeConfig(next: GuardState, current: GuardState): Guard
   }
 }
 
-/**
- * Commit one audit result through the store's read-modify-write.
- *
- * The state and its events travel in one atomic commit, and the runtime config
- * fields are re-read from the latest ledger so a completed audit cannot revert
- * a model switch that happened while it was running.
- *
- * `null` is a real outcome: `mutate` answers it when `tasks.json` disappeared
- * while the audit was running. Returning the computed state instead would let
- * the caller commit and tag a task whose ledger no longer exists, so every
- * caller must abort on it.
- */
-async function persist(deps: LoopDeps, next: GuardState, events: readonly GuardEvent[] = []): Promise<GuardState | null> {
+async function persist(
+  deps: LoopDeps,
+  next: GuardState,
+  events: readonly GuardEvent[] = [],
+  mergeOptions?: { readonly base?: GuardState; readonly auditedTaskId?: string },
+): Promise<GuardState | null> {
   return await deps.store.mutate(current => ({
-    state: mergeRuntimeConfig(next, current),
+    state: mergeRuntimeConfig(next, current, mergeOptions),
     ...(events.length === 0 ? {} : { events }),
   }))
 }
@@ -907,8 +1023,11 @@ function nextAttemptIndex(task: GuardTask): number {
   return (task.attempts.at(-1)?.index ?? 0) + 1
 }
 
+/** Per-run serial background queues for async mirror syncing. */
+const MIRROR_QUEUES = new Map<string, Promise<void>>()
+
 /** One-way mirror: create the issue once, then append a status comment. Best effort. */
-async function syncMirror(deps: LoopDeps, state: GuardState, note: string): Promise<void> {
+async function syncMirrorNow(deps: LoopDeps, state: GuardState, note: string): Promise<void> {
   const config = deps.mirror
   if (config?.mode !== 'auto') return
   const meta = await deps.store.readMeta()
@@ -986,6 +1105,25 @@ async function syncMirror(deps: LoopDeps, state: GuardState, note: string): Prom
     updatedAt: commentedAt,
   }))
   await deps.store.appendEvents([{ type: 'mirror.synced', at: commentedAt }])
+}
+
+/** Dispatch mirror sync either inline (tests/direct callers) or on a per-run background queue (live sessions). */
+async function syncMirror(deps: LoopDeps, state: GuardState, note: string): Promise<void> {
+  if (deps.mirror?.mode !== 'auto') return
+  if (deps.mirrorAsync !== true) {
+    await syncMirrorNow(deps, state, note)
+    return
+  }
+  const key = deps.store.root
+  const previous = MIRROR_QUEUES.get(key) ?? Promise.resolve()
+  const next = previous
+    .catch(() => undefined)
+    .then(() => syncMirrorNow(deps, state, note))
+    .catch(() => undefined)
+    .finally(() => {
+      if (MIRROR_QUEUES.get(key) === next) MIRROR_QUEUES.delete(key)
+    })
+  MIRROR_QUEUES.set(key, next)
 }
 
 /** Mark `run.json` completed once every task is DONE and final milestone review passed. */
@@ -1068,7 +1206,11 @@ async function finishTurn(deps: LoopDeps, state: GuardState): Promise<GuardState
 /** Create an empty checkpoint commit; a failure keeps the historical shape (no tag). */
 function commitEmpty(cwd: string, message: string): Promise<{ readonly created: boolean; readonly sha: string | null }> {
   return new Promise((resolve) => {
-    execFile('git', ['commit', '--allow-empty', '-q', '-m', message], { cwd }, (error) => {
+    execFile('git', ['commit', '--allow-empty', '-q', '-m', message], {
+      cwd,
+      timeout: 30_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' },
+    }, (error) => {
       if (error !== null) {
         resolve({ created: false, sha: null })
         return
@@ -1264,25 +1406,22 @@ function selectBatch(state: GuardState, limit: number): GuardTask[] {
   return chosen
 }
 
-function runSmoke(cwd: string, smoke: NonNullable<GuardState['smokeCommand']>): Promise<{ ok: boolean; detail: string }> {
+async function runSmoke(cwd: string, smoke: NonNullable<GuardState['smokeCommand']>): Promise<{ ok: boolean; detail: string }> {
   // The smoke command is configured by the run, so it gets the same network
-  // refusal as a probe instead of reaching out silently.
+  // refusal and process-group timeout cleanup as a probe.
   if (isNetworkUse(smoke.cmd, smoke.args)) {
-    return Promise.resolve({ ok: false, detail: 'smoke command would use the network' })
+    return { ok: false, detail: 'smoke command would use the network' }
   }
-  return new Promise((resolve) => {
-    execFile(smoke.cmd, [...smoke.args], {
-      cwd,
-      timeout: smoke.timeoutMs ?? 120_000,
-      maxBuffer: 8 * 1024 * 1024,
-      env: probeEnv(),
-    }, (error) => {
-      if (error === null) { resolve({ ok: true, detail: 'smoke ok' }); return }
-      const code = (error as { code?: unknown }).code
-      const killed = (error as { killed?: boolean }).killed === true || code === 'ETIMEDOUT'
-      resolve({ ok: false, detail: killed ? 'smoke timed out' : error.message.slice(0, 300) })
-    })
-  })
+  const outcome = await runProbeCommand(smoke.cmd, smoke.args, cwd, smoke.timeoutMs ?? 120_000, 8 * 1024 * 1024)
+  if (outcome.kind === 'ok') {
+    if (outcome.code === 0) return { ok: true, detail: 'smoke ok' }
+    const detail = (outcome.stderr.trim() || outcome.stdout.trim() || `smoke exited ${outcome.code}`).slice(0, 300)
+    return { ok: false, detail }
+  }
+  if (outcome.kind === 'timeout') return { ok: false, detail: 'smoke timed out' }
+  if (outcome.kind === 'missing') return { ok: false, detail: `${smoke.cmd} is unavailable` }
+  if (outcome.kind === 'overflow') return { ok: false, detail: 'smoke output exceeded the buffer' }
+  return { ok: false, detail: outcome.detail.slice(0, 300) }
 }
 
 /** Why the run cannot advance without a human. */
@@ -1631,6 +1770,7 @@ async function blockTask(
   next: string,
   events: GuardEvent[],
   attempts?: readonly Attempt[],
+  mergeOptions?: { readonly base?: GuardState; readonly auditedTaskId?: string },
 ): Promise<GuardState | null> {
   const blocked: GuardState = {
     ...state,
@@ -1644,7 +1784,7 @@ async function blockTask(
     updatedAt: Date.now(),
   }
   events.push({ type: 'task.blocked', at: Date.now(), taskId: task.id, reason })
-  return await persist(deps, blocked, events)
+  return await persist(deps, blocked, events, mergeOptions)
 }
 
 /**
@@ -1692,17 +1832,23 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   if (starting) {
     events.push({ type: 'task.started', at: Date.now(), taskId: task.id, ...(head === null ? {} : { baseCommit: head }) })
   }
+  const cache: AuditCache = {}
+  const mergeOptions = { base: initial, auditedTaskId: task.id }
   const probeFile = await deps.store.readProbeFile(task.id)
   const probes = probeFile?.probes ?? []
   const light = probes.filter(probe => probe.enabled && probe.weight === 'light')
   // Measured per probe, not per batch: `durationMs` is what tells a judge that
-  // a silent probe actually ran. Same sequential order `runProbes` used.
+  // a silent probe actually ran. Bounded concurrency keeps independent probes fast.
   const probeDurations: Record<string, number> = {}
   const lightOutcomes: Record<string, ProbeOutcome> = {}
-  for (const probe of light) {
+  const lightMeasured = await runWithConcurrency(light, PROBE_CONCURRENCY, async (probe) => {
     const startedAt = Date.now()
-    lightOutcomes[probe.id] = await runProbe(deps.cwd, probe)
-    probeDurations[probe.id] = Date.now() - startedAt
+    const outcome = await runProbe(deps.cwd, probe)
+    return { probe, outcome, durationMs: Date.now() - startedAt }
+  })
+  for (const entry of lightMeasured) {
+    lightOutcomes[entry.probe.id] = entry.outcome
+    probeDurations[entry.probe.id] = entry.durationMs
   }
   const outcomes: Record<string, ProbeOutcome | undefined> = { ...lightOutcomes }
   // A sibling audited in this same turn shares the worktree; its scope must not
@@ -1715,7 +1861,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   events.push(...scopeOutcome.events)
   if (scopeOutcome.pending.length > 0) {
     const currentTask = state.tasks.find(item => item.id === task.id) ?? base
-    return await blockTask(deps, state, currentTask, '范围变更等待人工批准', '在界面上批准或拒绝该请求', events)
+    return await blockTask(deps, state, currentTask, '范围变更等待人工批准', '在界面上批准或拒绝该请求', events, undefined, mergeOptions)
   }
   const at = Date.now()
   for (const [probeId, outcome] of Object.entries(lightOutcomes)) {
@@ -1726,10 +1872,11 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   }
 
   const completion = await completionOffset(deps.store, task)
+  cache.notesText = completion.notesText
   // Derived state, written before the (possibly model-backed) evaluation so a
   // judge outage can never make the claim disappear. A failure here must not
   // fail the audit: the ledger remains the only source of truth.
-  await recordClaim(deps, state, task, completion, guardDir).catch(() => undefined)
+  await recordClaim(deps, state, task, completion, guardDir, cache).catch(() => undefined)
   // After an `insufficient` or `fail` evaluation, adding evidence directly to
   // `notes.md` (without repeating "## 完成声明" or touching code) is a real
   // retry and should re-evaluate instead of idling on probes alone.
@@ -1742,7 +1889,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // workspace and burning an attempt.
   if (scopeOutcome.approved.length > 0 && !completion.declared && !notesRetried) {
     const approvedTask = state.tasks.find(item => item.id === task.id) ?? base
-    const scopedChanged = (await taskPaths(deps, state, guardDir, approvedTask))
+    const scopedChanged = (await taskPaths(deps, state, guardDir, approvedTask, cache))
       .filter(path => pathInScope(path, approvedTask.scope))
     if (scopedChanged.length === 0) {
       const resumed: GuardState = {
@@ -1750,31 +1897,35 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         tasks: updateTask(state, task.id, { status: 'IN_PROGRESS', idleStreak: undefined }),
         updatedAt: Date.now(),
       }
-      return await persist(deps, resumed, events)
+      return await persist(deps, resumed, events, mergeOptions)
     }
   }
   const lightAllPass = light.every(probe => outcomes[probe.id]?.result === 'pass')
-  // A task with NO light probes is the common case, and `[].every(...)` is
-  // `true`: that made the heavy gate a constant, so every idle turn re-ran the
-  // whole heavy probe set (256 runs in the zenspace run). A zero-light task
-  // measures its own scope instead and only probes when something moved.
+  // Whether a task has light probes or not, once required probes already pass
+  // and the scope fingerprint has not moved (nor was a completion/retry
+  // declared), re-running heavy probes on an idle turn is pure wasted latency.
   const priorRequiredPass = task.requiredProbes.every(id => task.probeResults[id]?.result === 'pass')
-  const earlyFingerprint = light.length === 0
-    ? await scopeFingerprint(deps, state, guardDir, base)
+  const taskForFingerprint = state.tasks.find(item => item.id === task.id) ?? base
+  const earlyFingerprint = (light.length === 0 || (lightAllPass && priorRequiredPass))
+    ? await scopeFingerprint(deps, state, guardDir, taskForFingerprint, cache)
     : undefined
   const scopeMoved = earlyFingerprint !== undefined && earlyFingerprint !== task.lastEvalScopeHash
-  const runHeavy = light.length === 0
+  const runHeavy = (light.length === 0 || lightAllPass)
     ? (!priorRequiredPass || scopeMoved || completion.declared || notesRetried)
-    : (lightAllPass || completion.declared || notesRetried)
+    : (completion.declared || notesRetried)
   if (runHeavy) {
-    for (const probe of probes.filter(item => item.enabled && item.weight === 'heavy')) {
+    const heavyProbes = probes.filter(item => item.enabled && item.weight === 'heavy')
+    const heavyMeasured = await runWithConcurrency(heavyProbes, PROBE_CONCURRENCY, async (probe) => {
       const startedAt = Date.now()
       const heavy = await runProbe(deps.cwd, probe)
-      probeDurations[probe.id] = Date.now() - startedAt
-      outcomes[probe.id] = heavy
+      return { probe, heavy, durationMs: Date.now() - startedAt }
+    })
+    for (const entry of heavyMeasured) {
+      probeDurations[entry.probe.id] = entry.durationMs
+      outcomes[entry.probe.id] = entry.heavy
       events.push({
-        type: 'probe.run', at, taskId: task.id, probeId: probe.id, weight: 'heavy', result: heavy.result,
-        ...(heavy.sha256 === undefined ? {} : { sha256: heavy.sha256 }),
+        type: 'probe.run', at, taskId: task.id, probeId: entry.probe.id, weight: 'heavy', result: entry.heavy.result,
+        ...(entry.heavy.sha256 === undefined ? {} : { sha256: entry.heavy.sha256 }),
       })
     }
   }
@@ -1859,12 +2010,13 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     && (committedInRange.has(path) || !upcomingScopes.some(scope => pathInScope(path, scope)))
 
   if (allRequiredPass) {
-    const scopeHash = earlyFingerprint ?? await scopeFingerprint(deps, state, guardDir, liveTask)
-    // The project smoke command is a deterministic gate, so it runs whenever the
-    // required probes pass — not only on turns where the evaluator would also
-    // run. Advancing `lastEvalScopeHash` here would make a failed smoke command
-    // invisible to every later turn that does not touch the scope again.
-    if (state.smokeCommand !== undefined) {
+    const scopeHash = earlyFingerprint ?? await scopeFingerprint(deps, state, guardDir, liveTask, cache)
+    const shouldEvaluate = scopeHash !== task.lastEvalScopeHash || completion.declared || notesRetried
+    // The project smoke command is a deterministic gate: skip it on idle turns
+    // only when smoke ALREADY passed for this exact unchanged scope.
+    const priorSmokePass = Object.hasOwn(task.probeResults, 'smoke') && task.probeResults.smoke.result === 'pass'
+    const shouldRunSmoke = state.smokeCommand !== undefined && (shouldEvaluate || !priorSmokePass)
+    if (shouldRunSmoke && state.smokeCommand !== undefined) {
       const smoke = await runSmoke(deps.cwd, state.smokeCommand)
       if (!smoke.ok) {
         events.push({ type: 'probe.run', at: Date.now(), taskId: task.id, probeId: 'smoke', weight: 'heavy', result: 'fail' })
@@ -1890,14 +2042,18 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         const reason = decision.blockedReason
           ?? (nextAttemptIndex(task) >= ATTEMPT_LIMIT ? `冒烟命令连续失败，已达 ${ATTEMPT_LIMIT} 次上限` : null)
         if (reason !== null) {
-          return await blockTask(deps, failed, liveTask, reason, decision.blockedReason === null ? '检查项目是否能编译/自测' : decision.blockedNext, events, attempts)
+          return await blockTask(deps, failed, liveTask, reason, decision.blockedReason === null ? '检查项目是否能编译/自测' : decision.blockedNext, events, attempts, mergeOptions)
         }
-        return await persist(deps, failed, events)
+        return await persist(deps, failed, events, mergeOptions)
+      }
+      probeResults.smoke = { result: 'pass', at: Date.now() }
+      state = {
+        ...state,
+        tasks: updateTask(state, task.id, { probeResults }),
       }
     }
-    const shouldEvaluate = scopeHash !== task.lastEvalScopeHash || completion.declared || notesRetried
     if (shouldEvaluate) {
-      const { candidate, imagePaths } = await buildEvalCandidate(deps, state, guardDir, liveTask, probes, outcomes, probeDurations)
+      const { candidate, imagePaths } = await buildEvalCandidate(deps, state, guardDir, liveTask, probes, outcomes, probeDurations, cache)
       // Visual evidence is observation only: the witness never decides anything.
       // It only runs when this task actually claims visual acceptance or touched
       // a screenshot — a run-level toggle must not turn a pure refactor into a
@@ -2001,7 +2157,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         )
       }
       if (evaluated.verdict === 'pass') {
-        const changedAll = await taskPaths(deps, state, guardDir, liveTask)
+        const changedAll = await taskPaths(deps, state, guardDir, liveTask, cache)
         const committedInRange = liveTask.baseCommit === undefined
           ? new Set<string>()
           : new Set(await committedPathsSince(deps.cwd, liveTask.baseCommit, guardDir, { runId: deps.runId, taskId: task.id }))
@@ -2010,14 +2166,14 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         if (outside.length > 0) {
           events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: outside, enforcement: state.enforcement })
           if (state.enforcement === 'enforce') {
-            return await blockTask(deps, state, liveTask, 'scope 外改动', '回退或把范围变更交给用户批准', events)
+            return await blockTask(deps, state, liveTask, 'scope 外改动', '回退或把范围变更交给用户批准', events, undefined, mergeOptions)
           }
         }
         const allDone = state.tasks.every(item => item.id === task.id || item.status === 'DONE')
         // A workspace that is not a repository has no commit and no tag. Writing
         // the ref name into the ledger there would be a fiction the rollback path
         // then chases (`checkpoint ... does not exist`), so it stays undefined.
-        const gitRepo = await hasGit(deps.cwd)
+        const gitRepo = await cachedHasGit(deps.cwd, cache)
         const checkpointRef = checkpointRefOf(deps.runId, task.id)
         // A tag that already exists (a rolled-back retry, or a hand-made tag)
         // cannot be re-created; refs are unique. Stop and let a human decide
@@ -2064,10 +2220,12 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
           updatedAt: Date.now(),
         }
         events.push({ type: 'task.done', at: Date.now(), taskId: task.id, checkpointRef: gitRepo ? checkpointRef : '' })
-        const persisted = await persist(deps, doneState, events)
+        const persisted = await persist(deps, doneState, events, mergeOptions)
         // The ledger vanished between this audit's read and its write: do NOT
         // commit, tag or complete a task the ledger no longer knows about.
         if (persisted === null) return null
+        // If a human concurrently rolled back this task mid-audit, honor the rollback and skip commit/tag.
+        if (persisted.tasks.find(item => item.id === task.id)?.status !== 'DONE') return persisted
         return await finishTask(deps, persisted, rollbackState, { ...liveTask, checkpointRef }, changed, allDone)
       }
       // State-based signature: omit model phrasing (`correction`) and verdict
@@ -2137,7 +2295,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   }
 
   const signature = signatureOf(
-    await taskPaths(deps, state, guardDir, liveTask),
+    await taskPaths(deps, state, guardDir, liveTask, cache),
     (await candidateOf(deps.ctx, deps.agent.id)).tools,
     failedDetails(task, outcomes),
   )

@@ -40,11 +40,14 @@ export function makeContextModal(
 
   function ContextModalBody(props: ContextModalProps): ReactElement | null {
     const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-    const redline = useRedlineDrafts(sessionId !== '' ? sessionId : undefined)
     const open = typeof props.useContextModal === 'function' ? props.useContextModal(s => s) : false
+    // Gate draft/detail hooks when closed so an unopened `/redline` modal
+    // never fetches `/detail`, `draft.list`, or `turnState` in the background.
+    const activeSessionId = open && sessionId !== '' ? sessionId : undefined
+    const redline = useRedlineDrafts(activeSessionId)
     // The timeline source (timelineSource.ts) — shares the tab's per-session
     // detail store, so an open tab's detail serves the modal with no refetch.
-    const source = useTimelineSource(ctx, props)
+    const source = useTimelineSource(ctx, open ? props : { ...props, sessionId: undefined })
     const data = source.data
     const pressure = projectionOf(props, 'contextPressure', contextPressureOf)
     const breakdown = projectionOf(props, 'contextBreakdown', contextBreakdownOf)
@@ -137,6 +140,7 @@ export function makeContextModal(
                 onHoverKey={setHoverCat}
               />
               <ContextBrowser
+                key={sessionId}
                 redline={redline}
                 data={data}
                 headers={headers}

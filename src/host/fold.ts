@@ -997,7 +997,14 @@ export function applyTimeline(state: TimelineState, event: TimelineEvent, bounds
           // tool, or the run_code root whose description the flush reads.
           // Skipping the stringify for the rest keeps a large bash/pwsh call's
           // arguments out of the persisted state.
-          const argsRaw = rawArgsNeeded(data.name) ? argsRawOf(data.arguments) : undefined
+          const raw = rawArgsNeeded(data.name) ? argsRawOf(data.arguments) : undefined
+          const argsRaw = raw !== undefined && raw.length > 16_384 ? raw.slice(0, 16_384) : raw
+          const callKeys = Object.keys(s.callNames)
+          if (callKeys.length >= 256) {
+            const kept: Record<string, (typeof s.callNames)[string]> = {}
+            for (const key of callKeys.slice(-255)) kept[key] = s.callNames[key]
+            s.callNames = kept
+          }
           s.callNames[data.callId] = {
             name: data.name,
             start: event.time,

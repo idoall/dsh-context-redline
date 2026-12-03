@@ -13,7 +13,7 @@
  *   - commands that reach the network are refused outright.
  */
 
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { lstatSync, realpathSync } from 'node:fs'
 import { access, readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
@@ -330,40 +330,132 @@ export type CommandOutcome =
   | { readonly kind: 'overflow' }
   | { readonly kind: 'failed'; readonly detail: string }
 
+/** Default bounded concurrency for independent read-only probes. */
+export const PROBE_CONCURRENCY = 4
+
+/** Run items with a bounded worker pool, preserving deterministic index order. */
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const concurrency = Math.max(1, Math.min(Math.trunc(limit), items.length))
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const runWorker = async (): Promise<void> => {
+    for (;;) {
+      const current = nextIndex
+      if (current >= items.length) return
+      nextIndex += 1
+      results[current] = await worker(items[current], current)
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()))
+  return results
+}
+
+/** Terminate a spawned process and its entire POSIX process group when detached. */
+function killProcessTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (pid !== undefined && process.platform !== 'win32') {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch { /* fall back to direct child kill */ }
+  }
+  try {
+    child.kill(signal)
+  } catch { /* process already exited */ }
+}
+
 /** Run one command with the scrubbed environment; never throws and never guesses an exit code. */
 export function runCommand(
   cmd: string,
   args: readonly string[],
   cwd: string,
   timeoutMs: number,
+  maxBuffer: number = MAX_OUTPUT,
 ): Promise<CommandOutcome> {
   return new Promise((resolvePromise) => {
-    execFile(cmd, [...args], {
-      cwd,
-      timeout: timeoutMs,
-      maxBuffer: MAX_OUTPUT,
-      env: probeEnv(),
-    }, (error, stdout, stderr) => {
-      if (error === null) {
-        resolvePromise({ kind: 'ok', code: 0, stdout, stderr })
-        return
+    let settled = false
+    let timedOut = false
+    let overflowed = false
+    let killGrace: ReturnType<typeof setTimeout> | undefined
+    const finish = (outcome: CommandOutcome): void => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      if (killGrace !== undefined) clearTimeout(killGrace)
+      resolvePromise(outcome)
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(cmd, [...args], {
+        cwd,
+        env: probeEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      })
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === 'ENOENT') { finish({ kind: 'missing' }); return }
+      finish({ kind: 'failed', detail: clip(error instanceof Error ? error.message : String(error)) })
+      return
+    }
+    const abortChild = (): void => {
+      killProcessTree(child, 'SIGTERM')
+      killGrace = setTimeout(() => { killProcessTree(child, 'SIGKILL') }, 500)
+      killGrace.unref()
+    }
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+        timedOut = true
+        abortChild()
+      }, timeoutMs)
+      : undefined
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    let stdoutBytes = 0
+    let stderrBytes = 0
+    const collect = (target: Buffer[], chunk: Buffer, isStdout: boolean): void => {
+      if (overflowed || timedOut || settled) return
+      if (isStdout) {
+        stdoutBytes += chunk.length
+        if (stdoutBytes > maxBuffer) {
+          overflowed = true
+          abortChild()
+          return
+        }
+      } else {
+        stderrBytes += chunk.length
+        if (stderrBytes > maxBuffer) {
+          overflowed = true
+          abortChild()
+          return
+        }
       }
-      const code = (error as { code?: unknown }).code
-      if (code === 'ENOENT') { resolvePromise({ kind: 'missing' }); return }
-      if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') { resolvePromise({ kind: 'overflow' }); return }
-      // `signal` is `null` on a plain non-zero exit and a string only when the
-      // child was actually killed; treating `null` as a signal would turn every
-      // ordinary failure into a timeout.
-      const signal = (error as { signal?: unknown }).signal
-      const killed = (error as { killed?: boolean }).killed === true
-        || (typeof signal === 'string' && signal !== '')
-        || code === 'ETIMEDOUT'
-      if (killed) { resolvePromise({ kind: 'timeout' }); return }
+      target.push(chunk)
+    }
+    child.stdout?.on('data', (chunk: Buffer) => { collect(stdoutChunks, chunk, true) })
+    child.stderr?.on('data', (chunk: Buffer) => { collect(stderrChunks, chunk, false) })
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') { finish({ kind: 'missing' }); return }
+      finish({ kind: 'failed', detail: clip(error.message) })
+    })
+    child.on('close', (code, signal) => {
+      if (overflowed) { finish({ kind: 'overflow' }); return }
+      if (timedOut || signal !== null) { finish({ kind: 'timeout' }); return }
       if (typeof code === 'number') {
-        resolvePromise({ kind: 'ok', code, stdout, stderr })
+        finish({
+          kind: 'ok',
+          code,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        })
         return
       }
-      resolvePromise({ kind: 'failed', detail: clip(error.message) })
+      finish({ kind: 'failed', detail: 'process closed without exit code' })
     })
   })
 }
@@ -544,9 +636,16 @@ async function runSpec(cwd: string, spec: ProbeSpec, timeoutMs: number): Promise
   }
 }
 
-/** Run a task's probes; returns the per-probe outcomes keyed by probe id. */
-export async function runProbes(cwd: string, probes: readonly ProbeDef[]): Promise<Record<string, ProbeOutcome>> {
+/** Run a task's probes with bounded concurrency; returns the per-probe outcomes keyed by probe id. */
+export async function runProbes(
+  cwd: string,
+  probes: readonly ProbeDef[],
+  concurrency: number = PROBE_CONCURRENCY,
+): Promise<Record<string, ProbeOutcome>> {
   const outcomes: Record<string, ProbeOutcome> = {}
-  for (const probe of probes) outcomes[probe.id] = await runProbe(cwd, probe)
+  const results = await runWithConcurrency(probes, concurrency, probe => runProbe(cwd, probe))
+  probes.forEach((probe, index) => {
+    outcomes[probe.id] = results[index]
+  })
   return outcomes
 }

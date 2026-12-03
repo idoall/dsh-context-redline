@@ -137,7 +137,10 @@ export class DetailStore {
     private readonly baseDelay: number = DETAIL_DEBOUNCE_MS,
   ) {}
 
+  private hadSubscribers = false
+
   readonly subscribe = (fn: () => void): (() => void) => {
+    this.hadSubscribers = true
     this.listeners.add(fn)
     return () => this.listeners.delete(fn)
   }
@@ -224,8 +227,12 @@ export class DetailStore {
     }
     this.inFlight = false
     // The head moved while the read settled (or an earlier read lost the
-    // race): trail once more, debounced.
-    if (this.wantedRev > this.acceptedRev) this.schedule()
+    // race): trail once more, debounced — but stop retrying once all mounted
+    // subscribers have detached or after MAX_DETAIL_RETRIES consecutive failures.
+    const orphaned = this.hadSubscribers && this.listeners.size === 0
+    if (this.wantedRev > this.acceptedRev && !orphaned && this.failures < 5) {
+      this.schedule()
+    }
     this.emit()
   }
 
@@ -238,15 +245,27 @@ export class DetailStore {
   }
 }
 
-/** Page-lifetime per-session stores (the tab and the modal share one). */
+/** Page-lifetime per-session stores (the tab and the modal share one), bounded LRU. */
+const MAX_STORED_SESSIONS = 32
 const stores = new Map<string, DetailStore>()
 
 export function detailStoreOf(ctx: ClientCtx, sessionId: string): DetailStore {
   let store = stores.get(sessionId)
-  if (store === undefined) {
-    store = new DetailStore(makeDetailFetcher(ctx, sessionId))
+  if (store !== undefined) {
+    // Refresh LRU order.
+    stores.delete(sessionId)
     stores.set(sessionId, store)
+    return store
   }
+  if (stores.size >= MAX_STORED_SESSIONS) {
+    for (const [id, candidate] of stores) {
+      if (candidate.getSnapshot().pending) continue
+      stores.delete(id)
+      if (stores.size < MAX_STORED_SESSIONS) break
+    }
+  }
+  store = new DetailStore(makeDetailFetcher(ctx, sessionId))
+  stores.set(sessionId, store)
   return store
 }
 

@@ -13,8 +13,8 @@
  * `checks`, never as an RPC failure (`ok` stays true), and the whole list is
  * read-only by construction — which is what makes concurrent calls safe.
  */
-import { access, realpath } from 'node:fs/promises'
-import { constants } from 'node:fs'
+import { access, realpath, stat } from 'node:fs/promises'
+import { constants, type Stats } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import {
@@ -170,7 +170,8 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
               + ' must be a workspace-relative path without ..',
           }
         }
-        scope.push(normalizeScopePath(raw))
+        const normalized = normalizeScopePath(raw)
+        scope.push(/[\\/]$/.test(raw.trim()) ? `${normalized}/` : normalized)
       }
     }
     tasks.push({ ...(typeof bag.id === 'string' ? { id: bag.id } : {}), scope })
@@ -323,7 +324,7 @@ async function pingJudgeRoute(ctx: Context, route: PreflightRoute): Promise<Pref
         else if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string') text += chunk.block.text
       }
     } finally {
-      try { void iterator.return?.() } catch { /* the classification below stands */ }
+      try { void Promise.resolve(iterator.return?.()).catch(() => undefined) } catch { /* the classification below stands */ }
     }
     const trimmed = text.trim()
     if (trimmed === '') return { ok: false, failure: '模型返回空响应（EMPTY_RESPONSE）' }
@@ -450,38 +451,85 @@ async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[
   return { id, level: 'green', title, detail: String(probes.length) + ' 个探针命令都能在 probeEnv() 下解析' }
 }
 
-/** The top-level anchor of a scope entry, or null when it is a wildcard. */
-function scopeTopPath(entry: string): string | null {
-  const head = normalizeScopePath(entry).split('/')[0] ?? ''
-  if (head === '' || head === '.' || head === '..' || /[*?]/.test(head)) return null
-  return head
+/** Where one declared scope path stands against the workspace as it is today. */
+type ScopePathState =
+  | { readonly kind: 'present' }
+  | { readonly kind: 'new' }
+  | { readonly kind: 'blocked'; readonly at: string }
+
+async function statsOrNull(path: string): Promise<Stats | null> {
+  try { return await stat(path) } catch { return null }
+}
+
+/**
+ * Classify one scope entry by the longest existing prefix of its path.
+ *
+ * A scope is a WRITE GRANT, not a claim that the path already exists. The handoff
+ * card deliberately sends deliverables to `evidence/<topic>/<task>/`, which the
+ * task itself creates, so "not there yet" is a legal new path — the run creates
+ * it. Demanding the top-level path up front made every skill-generated card end
+ * in a yellow light (2026-12-03), and the only shape that is provably unwritable
+ * is an ancestor that is ALREADY a regular file.
+ *
+ * A wildcard segment ends the walk: nothing below a pattern can be probed, and
+ * the existing prefix above it is enough to answer the question.
+ */
+async function scopePathStateOf(cwd: string, entry: string): Promise<ScopePathState> {
+  const wantsDir = /[\\/]$/.test(entry.trim())
+  const segments = normalizeScopePath(entry)
+    .split('/')
+    .filter(segment => segment !== '' && segment !== '.')
+  if (segments.length === 0) return { kind: 'present' }
+  let current = cwd
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index] ?? ''
+    if (segment === '..' || /[*?]/.test(segment)) return { kind: 'present' }
+    const found = await statsOrNull(join(current, segment))
+    // A missing component is the boundary between "already there" and "the run
+    // will create it": everything below it is created together with it.
+    if (found === null) return { kind: 'new' }
+    if (index === segments.length - 1) {
+      if (wantsDir && !found.isDirectory()) return { kind: 'blocked', at: segments.join('/') }
+      return { kind: 'present' }
+    }
+    // A regular file cannot have children; this path can never be written.
+    if (!found.isDirectory()) return { kind: 'blocked', at: segments.slice(0, index + 1).join('/') }
+    current = join(current, segment)
+  }
+  return { kind: 'present' }
 }
 
 async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[]): Promise<PreflightCheck> {
   const id = 'tasks.scope'
   const title = '任务 scope 路径'
-  const entries = tasks.flatMap(task => task.scope)
+  const entries = [...new Set(tasks.flatMap(task => task.scope))]
   if (entries.length === 0) return { id, level: 'gray', title, detail: '任务表没有声明 scope 路径，已跳过' }
-  const missing: string[] = []
+  const present: string[] = []
+  const fresh: string[] = []
+  const blocked: string[] = []
   for (const entry of entries) {
-    const top = scopeTopPath(entry)
-    if (top === null) continue
-    try {
-      await access(join(cwd, top))
-    } catch {
-      missing.push(entry + '（顶层 ' + top + '）')
-    }
+    const state = await scopePathStateOf(cwd, entry)
+    if (state.kind === 'blocked') blocked.push(entry + '（上级 ' + state.at + ' 是文件）')
+    else if (state.kind === 'new') fresh.push(entry)
+    else present.push(entry)
   }
-  if (missing.length > 0) {
+  if (blocked.length > 0) {
     return {
       id,
       level: 'yellow',
       title,
-      detail: '这些 scope 的顶层路径在工作区里不存在：' + missing.join('、'),
-      fix: '检查是否拼错：把 scope 改成工作区里真实存在的顶层目录或文件',
+      detail: '这些 scope 的上级已经是文件，永远写不进去：' + blocked.join('、'),
+      fix: '把这些 scope 改到真实目录下（或删掉这条路径）；新目录本身不需要预先创建',
     }
   }
-  return { id, level: 'green', title, detail: String(entries.length) + ' 条 scope 的顶层路径都存在' }
+  if (fresh.length > 0) {
+    const detail = present.length === 0
+      ? String(fresh.length) + ' 条 scope 还不存在，将在发车后新建（若是拼写错误，请先改 scope）：' + fresh.join('、')
+      : String(present.length) + ' 条 scope 已存在；' + String(fresh.length)
+        + ' 条将在发车后新建（若是拼写错误，请先改 scope）：' + fresh.join('、')
+    return { id, level: 'green', title, detail }
+  }
+  return { id, level: 'green', title, detail: String(entries.length) + ' 条 scope 路径都存在' }
 }
 
 /** 验收点名截图/视觉证据的口径，中英文都认。 */

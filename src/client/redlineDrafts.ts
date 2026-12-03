@@ -93,9 +93,11 @@ export function useRedlineDrafts(sessionId: string | undefined): RedlineDraftCon
 
   const save = useCallback(async (seq: number, edit: DraftEdit): Promise<boolean> => {
     if (sessionId === undefined || sessionId === '') return false
+    const gen = generation.current
     setBusySeq(seq)
     setRowError(null)
     const result = await saveDraft(sessionId, seq, edit)
+    if (generation.current !== gen) return false
     setBusySeq(current => (current === seq ? null : current))
     if (!result.ok) { setRowError({ seq, code: result.code }); return false }
     setTable(result.value)
@@ -104,9 +106,11 @@ export function useRedlineDrafts(sessionId: string | undefined): RedlineDraftCon
 
   const exclude = useCallback(async (seq: number, on: boolean): Promise<boolean> => {
     if (sessionId === undefined || sessionId === '') return false
+    const gen = generation.current
     setBusySeq(seq)
     setRowError(null)
     const result = await excludeDraft(sessionId, seq, on)
+    if (generation.current !== gen) return false
     setBusySeq(current => (current === seq ? null : current))
     if (!result.ok) { setRowError({ seq, code: result.code }); return false }
     setTable(result.value)
@@ -115,9 +119,11 @@ export function useRedlineDrafts(sessionId: string | undefined): RedlineDraftCon
 
   const drop = useCallback(async (seq: number): Promise<boolean> => {
     if (sessionId === undefined || sessionId === '') return false
+    const gen = generation.current
     setBusySeq(seq)
     setRowError(null)
     const result = await dropDraft(sessionId, seq)
+    if (generation.current !== gen) return false
     setBusySeq(current => (current === seq ? null : current))
     if (!result.ok) { setRowError({ seq, code: result.code }); return false }
     setTable(result.value)

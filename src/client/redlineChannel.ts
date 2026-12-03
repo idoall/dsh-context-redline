@@ -73,9 +73,15 @@ function envelopeOf(body: unknown): RedlineEnvelope<unknown> | null {
   return null
 }
 
+const DEFAULT_RPC_TIMEOUT_MS = 60_000
+
 /** POST one op and normalize every possible outcome into a {@link RedlineResult}. */
-async function call<T>(body: Record<string, unknown>): Promise<RedlineResult<T>> {
+async function call<T>(body: Record<string, unknown>, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS): Promise<RedlineResult<T>> {
   let response: Response
+  const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+  const timer = controller !== undefined && timeoutMs > 0
+    ? setTimeout(() => { controller.abort() }, timeoutMs)
+    : undefined
   try {
     response = await fetch(REDLINE_CHANNEL_ROUTE, {
       method: 'POST',
@@ -84,9 +90,12 @@ async function call<T>(body: Record<string, unknown>): Promise<RedlineResult<T>>
       // lie the user cannot get rid of by saving again.
       cache: 'no-store',
       body: JSON.stringify(body),
+      ...(controller === undefined ? {} : { signal: controller.signal }),
     })
   } catch (error) {
     return { ok: false, code: REDLINE_ERROR.transport, message: error instanceof Error ? error.message : String(error) }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
   let parsed: unknown
   try {

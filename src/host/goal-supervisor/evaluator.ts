@@ -26,6 +26,7 @@ import {
   UNPARSEABLE_MESSAGE,
 } from './judge-runtime'
 import type { JudgeRoute, JudgeUsage, PrepareJudgeCall } from './judge-runtime'
+import { failureAction, isDefinitiveFailure } from './failure-policy'
 export { configureEvaluatorReasoning, configureLowestReasoning, timeoutNextStep } from './judge-runtime'
 import { pathInScope } from './git'
 import { insideWorkspace } from './probes'
@@ -978,12 +979,18 @@ async function searchWithRg(pattern: string, roots: readonly string[], cwd: stri
     const events = new Map<string, Row[]>()
     let matches = 0
     let stopped = false
+    let timedOut = false
     let pending = ''
     const stop = (): void => {
       if (stopped) return
       stopped = true
       child.kill()
     }
+    const rgTimer = setTimeout(() => {
+      timedOut = true
+      stop()
+    }, 15_000)
+    rgTimer.unref()
     const consume = (line: string): void => {
       let parsed: unknown
       try {
@@ -1017,12 +1024,17 @@ async function searchWithRg(pattern: string, roots: readonly string[], cwd: stri
       pending = lines.pop() ?? ''
       for (const line of lines) consume(line)
     })
-    child.on('error', () => { settle(undefined) })
+    child.on('error', () => {
+      clearTimeout(rgTimer)
+      settle(undefined)
+    })
     child.on('close', (code: number | null) => {
+      clearTimeout(rgTimer)
       // rg exits 0 (hits), 1 (no hits) or 2 (bad pattern / unsupported flag /
-      // unreadable root). Only 0 and 1 are answers; anything else degrades to
-      // the pure-Node scan instead of reporting a false "no hits".
-      if (code !== 0 && code !== 1) {
+      // unreadable root). When we stopped `rg` ourselves after exceeding
+      // TOOL_SEARCH_MAX_HITS, `code` is `null` (SIGTERM) — treat that as a
+      // valid truncated hit set instead of falling back to pure-Node scan.
+      if (timedOut || (!stopped && code !== 0 && code !== 1)) {
         settle(undefined)
         return
       }
@@ -1364,7 +1376,7 @@ async function streamJudgeStep(input: {
     }
   } catch (error) {
     try {
-      void iterator?.return?.()
+      void Promise.resolve(iterator?.return?.()).catch(() => undefined)
     } catch {
       /* the classification stands */
     }
@@ -1415,6 +1427,10 @@ interface ToolLoopContinue {
   readonly messages: readonly RequestMessage[]
   /** True when the tool loop already spent one failed call on `routes[0]`. */
   readonly primaryAttemptSpent?: boolean
+  /** Accumulated token usage across completed tool-loop steps. */
+  readonly usage?: JudgeUsage
+  /** Step-0 terminal failure details so definitive/switchable errors don't re-hit routes[0]. */
+  readonly primaryFailure?: { readonly failure: string; readonly code?: string }
 }
 
 type ToolLoopResult = ToolLoopAnswer | ToolLoopContinue
@@ -1451,12 +1467,16 @@ async function runReadOnlyToolLoop(input: {
   const model = judgeRouteLabel(input.route)
   const system = `${systemPromptOf(input.state)}${TOOL_RULE}`
   let messages: RequestMessage[] = [...input.messages]
+  let totalInputTokens = 0
+  let totalOutputTokens = 0
+  const accumulatedUsage = (): JudgeUsage => ({ inputTokens: totalInputTokens, outputTokens: totalOutputTokens })
   for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
     const remaining = input.deadline - Date.now()
     if (remaining <= 0) {
       return {
         kind: 'continue',
         messages: messages.at(-1)?.role === 'user' ? messages : handoffMessages(messages, TOOL_LOOP_JSON_REMINDER),
+        usage: accumulatedUsage(),
       }
     }
     const outcome = await streamJudgeStep({
@@ -1473,8 +1493,19 @@ async function runReadOnlyToolLoop(input: {
         kind: 'continue',
         messages: messages.at(-1)?.role === 'user' ? messages : handoffMessages(messages, TOOL_LOOP_JSON_REMINDER),
         primaryAttemptSpent: step === 0,
+        usage: accumulatedUsage(),
+        ...(step === 0
+          ? {
+            primaryFailure: {
+              failure: outcome.failure,
+              ...(outcome.code === undefined ? {} : { code: outcome.code }),
+            },
+          }
+          : {}),
       }
     }
+    totalInputTokens += outcome.usage.inputTokens
+    totalOutputTokens += outcome.usage.outputTokens
     if (outcome.calls.length === 0) {
       const parsed = parse(outcome.text)
       if (parsed === null) {
@@ -1482,16 +1513,20 @@ async function runReadOnlyToolLoop(input: {
           kind: 'continue',
           messages: handoffMessages([...messages, assistantStep(input.route, outcome.text, [])], TOOL_LOOP_UNPARSEABLE_REMINDER),
           primaryAttemptSpent: true,
+          usage: accumulatedUsage(),
         }
       }
-      return { kind: 'answered', parsed, model, usage: outcome.usage }
+      return { kind: 'answered', parsed, model, usage: accumulatedUsage() }
     }
     messages = [...messages, assistantStep(input.route, outcome.text, outcome.calls)]
-    for (const call of outcome.calls) {
-      messages.push(toolResultStep(call, await runReadOnlyTool(input.tools, call.name, call.arguments)))
-    }
+    const toolOutcomes = await Promise.all(
+      outcome.calls.map(call => runReadOnlyTool(input.tools, call.name, call.arguments)),
+    )
+    outcome.calls.forEach((call, index) => {
+      messages.push(toolResultStep(call, toolOutcomes[index]))
+    })
   }
-  return { kind: 'continue', messages: handoffMessages(messages, TOOL_LOOP_JSON_REMINDER) }
+  return { kind: 'continue', messages: handoffMessages(messages, TOOL_LOOP_JSON_REMINDER), usage: accumulatedUsage() }
 }
 
 /**
@@ -1802,7 +1837,19 @@ export async function evaluateTask(
       })
     }
     messages = [...loop.messages]
+    const priorUsage = loop.usage
     if (loop.primaryAttemptSpent === true) firstRouteMaxAttempts = 1
+    if (loop.primaryFailure !== undefined && isDefinitiveFailure(loop.primaryFailure.code)) {
+      const primaryModel = judgeRouteLabel(routes[0])
+      const next = routes.at(1)
+      if (next === undefined || failureAction(loop.primaryFailure.code, routes[0].provider, next.provider) !== 'switch') {
+        return insufficient(`评估调用失败：${loop.primaryFailure.failure}`, {
+          unavailable: true,
+          model: primaryModel,
+          latencyMs: Date.now() - startedAt,
+        })
+      }
+    }
     toolBudget = startedAt + budget.totalTimeoutMs - Date.now()
     if (toolBudget <= 0) {
       // The tools consumed the whole ceiling: never spend a second full budget
@@ -1812,6 +1859,7 @@ export async function evaluateTask(
         { unavailable: true, model: judgeRouteLabel(routes[0]), latencyMs: Date.now() - startedAt },
       )
     }
+    void priorUsage
   }
   const outcome = await callJudge<ParsedEval>({
     prepareCall,

@@ -136,10 +136,15 @@ const GUARD_BRANCH_PREFIX = 'guard/'
 /** A 40- or 64-hex commit id is worth handing to `merge-tree`; nothing else is. */
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
 
-/** Default runner: one real `git` process per argv, bounded output. */
+/** Default runner: one real `git` process per argv, bounded output and timeout. */
 function realGit(cwd: string, args: readonly string[]): Promise<GitResult> {
   return new Promise((resolve) => {
-    execFile('git', [...args], { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile('git', [...args], {
+      cwd,
+      timeout: 30_000,
+      maxBuffer: 32 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' },
+    }, (error, stdout, stderr) => {
       const code = error === null
         ? 0
         : typeof (error as { readonly code?: unknown }).code === 'number'

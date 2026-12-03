@@ -12,8 +12,9 @@
  * (`phase: running`, or `sessionId` present) refuses to be overwritten.
  */
 
+import { realpathSync } from 'node:fs'
 import { access, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { carrierContentFingerprint } from '../../shared/redline-carrier'
 import { parseGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
 import { splitTaskRow } from '../../shared/redline-supervisor'
@@ -348,9 +349,20 @@ async function withPrepareLock<T>(key: string, task: () => Promise<T>): Promise<
   }
 }
 
+function prepareLockKey(cwd: string): string {
+  const normalized = resolve(cwd).replace(/\/+$/, '')
+  try {
+    const native = (realpathSync as unknown as { native?: (p: string) => string }).native
+    const real = typeof native === 'function' ? native(normalized) : realpathSync(normalized)
+    return real.replace(/\/+$/, '')
+  } catch {
+    return normalized
+  }
+}
+
 /** Prepare the run directory. Throws a plain Error with a user-readable message. */
 export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Promise<PreparedRun> {
-  return await withPrepareLock(cwd, async () => await prepareGuardRunLocked(cwd, input))
+  return await withPrepareLock(prepareLockKey(cwd), async () => await prepareGuardRunLocked(cwd, input))
 }
 
 async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promise<PreparedRun> {

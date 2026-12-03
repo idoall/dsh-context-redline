@@ -11,5 +11,7 @@ lib/
 .playwright-mcp/
 .dsh-code-index/
 coverage/
+# Local pnpm content-addressable store (opt-in --store-dir); machine cache, never source.
+.pnpm-store/
 .DS_Store
 *.log

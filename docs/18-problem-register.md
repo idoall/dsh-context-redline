@@ -49,7 +49,7 @@
 
 ### 0.5 规模
 
-本档案收录 **71** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记 + 7 条 v4.0 补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
+本档案收录 **72** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记 + 7 条 v4.0 补记 + 1 条 v4.6 预检补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
 
 ### 0.6 在 dev 上的读法
 
@@ -290,7 +290,7 @@ v4.4 的 `redline-channel` 拆分（督导运行 `20261201-v4-4-redline-channel-
 | DEV-49 · P2 | `C1/C4/C7/C10/C13/C16`（都是 `pnpm exec tsc --noEmit`）通过时没有 `.log` 与 `evidenceId`；第 2 轮审阅者 3 与裁决把「C10/C13/C16 缺证据日志」记为扣分项。 | `recordProbeEvidence` 在 `output` 为空串时直接 `return undefined`；成功且静默的命令天然没有 stdout/stderr。 | 重探针与失败探针在输出为空时仍写确定性极简日志（`<detail>` + `(no stdout/stderr)`），返回带 `exitCode` / `sha256` / 路径的 `EvidenceRef`；成功的轻探针仍不落日志（`1962c70`）。 | `tests/channel/goal-supervisor-loop.spec.ts`「F5: a passing heavy probe with empty stdout/stderr still writes a deterministic evidence .log file」。 | 已修复·现行（自动门禁） |
 | DEV-50 · P2 | 第 2 轮审阅者 3 看到 T4/T5 有 `src/` 的 diff_stat，而 T6 自述「`git diff HEAD -- src/` 为空、未手动 commit」，于是判定模型私自 commit、违反验收 9；实际那是插件在 T1–T5 通过时自动打的检查点提交。 | 审阅者与裁决者的系统提示没有说明「每格通过后的 commit 与 tag 是插件动作」，审阅材料里也看不出提交方。 | `REVIEWER_SYSTEM` / `ADJUDICATOR_SYSTEM` 写明每格通过后的 git commit 与 `guard/<runId>/<taskId>` tag 由插件督导自动完成，不属模型违规手动提交（`1962c70`）。 | `tests/channel/goal-supervisor-evaluator.spec.ts`「milestone reviewer and adjudicator prompts state that checkpoint commits/tags are automatic plugin actions (F2)」。 | 已修复·现行（范围受限） |
 
-### 2.14 v4.6 督导机制补记（DEV-51–DEV-55）
+### 2.14 v4.6 督导与预检补记（DEV-51–DEV-56）
 
 MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能完整融合进-MarketPilot-主项目-补齐主后端-recov`，会话 `session-anchor-cfd6268c85bec60b5a85abb9`）6/6 格 `pass`、147 文件零越界提交，但台账暴露 5 处督导自身的实现缺陷：视觉取证被自己标成不可用、旁路窗口跨格不清、后台子会话未结就重跑探针、子会话协作计数只看最近 80 条事件、里程碑材料缺关键元信息。全部一次修复，每条带先红后绿的回归用例。
 
@@ -301,6 +301,7 @@ MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能�
 | DEV-53 · P1 | T1–T5 全部同型：主会话刚 `subagent` 派单并准备结束回合等唤醒，督导立刻在 `agent/turn-stopping` 重跑重探针，因产物尚未生成而失败，记入 `attempts[0]` 并注入 `<supervisor_steer>`，把主会话逼成 `list_agents` + `wait_agent` 同步干等；5 轮重复 `go test` / `pnpm web:typecheck` 白跑并污染尝试计数。 | `turnStopping` 只认 `## 完成声明`，不知道后台子会话仍在运行；主会话让出回合的合法等待被当成停工。 | 由 `session/event` 追踪 `subagent/catalog`、`send_message` 成功返回与「`Background subagent <name> finished`」唤醒消息，维护活跃子会话集合；无完成声明且有活跃子会话时 `turnStopping` 直接放行，写声明或子会话结束后照常审计。 | `tests/channel/goal-supervisor-attach.spec.ts` 正例（后台运行中跳过探针与 steer，结束后恢复）+ 负例（已写完成声明时立即审计）。 | 已修复·现行（自动门禁） |
 | DEV-54 · P2 | T4 返工轮用 `send_message` + `wait_agent` 复用已有子会话，判官却多次收到 `subagent_calls: 0`，据此质疑「每格至少派一个子会话」的纪律。 | `candidateOf` 固定 `events.slice(-80)`，且只对 `name === 'subagent'` 计数；长任务里派单事件早被挤出窗口，`send_message` 续接完全不计。 | `summary` / `tools` / `writePaths` 仍只取最近 80 条事件；`subagents` 改为扫描全量事件（可选 `sinceMs` 下限），并计入 `subagent`、`subagent_fork`、`send_message`。 | `tests/channel/goal-supervisor-candidate.spec.ts`「counts subagent calls beyond the last 80 events and counts send_message continuations」+ 零调用负例。 | 已修复·现行（自动门禁） |
 | DEV-55 · P2 | 两轮里程碑审阅都 `insufficient`：审阅者误判「T4/T6 的 `notes.md` 明显超过 4 KB」（实际 3741 B / 3336 B），也看不到 `review/` 独立评审文件清单；同时 6 个 `test -f` 探针共享空输出哈希，被反复点名为弱证据却无任何标注。 | `materialOf` 的 facts 既不给 `notes.md` 精确字节数，也不列 `review/` 文件，探针摘要只打 `sha256` 前缀，空 stdout 与「真没跑」无法区分。 | 每格 facts 增「完成声明字节数：N B（上限 4096 B）」「独立评审记录：`review/<taskId>-review*` 及字节数」，并对空输出探针（`01ba4719c80b` / `e3b0c44298fc`）标注「无 stdout，仅退出码判定」；`notes.md` 只读一次，facts 与摘录共用。 | `tests/channel/goal-supervisor-judge-runtime.spec.ts`「materialOf includes exact notes.md byte size, per-task review files, and empty-stdout probe annotation」。 | 已修复·现行（自动门禁） |
+| DEV-56 · P1 | 连续三张 skill 交接卡在「新建带规则对话」都被「任务 scope 路径」黄灯挡下：卡片把证据写到 `evidence/result-page-upgrade/T1`–`T5`，工作区顶层还没有 `evidence/`，每次都要人点「忽略黄灯，继续发车」；用户手工提交一个 `.gitkeep` 才换到一次绿灯（2026-12-03 12:56）。 | `preflightScopeCheck` 把 scope 当成「必须已存在」的路径，只探顶层存在性；而 scope 是写权限白名单，交接卡本身就要求把交付物放进运行中新建的 `evidence/<topic>/<task>/`。同一判据还有反向漏洞：`CHANGELOG.md/appendix` 这种父级是文件的不可写路径反而报绿。 | scope 逐段比对最长已存在前缀：缺失前缀 = 发车后新建（绿，详情点名将新建的路径）；父级是普通文件 = 不可写（黄，给修补文案）；通配符处停止探测。契约 `docs/21` §4.11 与用户指南同步改成「可写性」判据。 | `tests/channel/guard-preflight.spec.ts`「a not-yet-created output directory is GREEN」+「a scope whose ancestor is a regular file is YELLOW」+ 既有路径绿；旧实现在新断言下变红（变异证据）。 | 已修复·现行（自动门禁） |
 
 ## 3. 过程性教训
 
@@ -445,6 +446,12 @@ MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能�
 | 候选 | 当前规模 | 拆分顺序 | 排期 | 判据 |
 |---|---|---|---|---|
 | `src/host/redline-channel.ts` | ~~4667 行~~ → **178 行**（见下「v4.4 完成登记」） | 先抽 SSOT 领域真相层 → 再按入口拆薄路由 → 拆分批零行为变化 | **已按 v4.4 拆分完成**（T1–T6） | 拆分前先补行为格/矩阵断言；拆分批内零行为变化（本批按此执行：`tests/` 零改动） |
+| `src/host/goal-supervisor/attach.ts` | ~2366 行 | 先抽 L1/L2 公共路径与钩子注册 → 再按 L1 / L2 / 冷启动拆子模块 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
+| `src/host/goal-supervisor/loop.ts` | ~2320 行 | 先抽探针/指纹/候选证据与镜像辅助层 → 再保留薄主循环 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
+| `src/host/goal-supervisor/evaluator.ts` | ~2015 行 | 先抽只读工具集（`rg`/Node 扫描）与 payload 裁剪阶梯 → 复用 `judge-runtime.ts` 单一流式内核 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
+| `src/host/goal-supervisor/git.ts` | ~1899 行 | 先统一单一 git runner → 按只读探测 / diff-scope / 临时索引提交 / 回退与 worktree 拆分 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
+| `src/host/fold.ts` | ~1647 行 | 先抽 per-event reducer 辅助与视图组装器 → 保留薄状态机 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
+| `src/host/goal-supervisor/side-eval.ts` | ~1578 行 | 先拆 `LiveActivityWindow` 与规则层 → 再拆异步 `SideEvalController` 与提示词解析 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
 
 - **目标**：`src/host/redline-channel.ts`（拆分前 4667 行；v4.4 拆分后 178 行，见下「v4.4 完成登记」）。它已经超过 `AGENTS.md` 开发者防偏移规程里的「业务编排文件 >1500 行登记拆分阈值」，且是当前最大的单文件编排面。
 - **顺序不可交换**：① 先抽 SSOT 领域真相层——把领域事实与真相源收进独立一层，编排文件只依赖它；② 再按入口拆薄路由——`redline-channel.ts` 收缩为注册与转发；③ 拆分批零行为变化——不接受顺手行为修正、顺手重命名、顺手补功能。

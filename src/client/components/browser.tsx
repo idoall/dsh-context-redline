@@ -959,11 +959,9 @@ export function makeContextBrowser(
       setEditorError(null)
       void (async () => {
         const result = await props.redline.loadRow(seq)
-        setEditorRow((current) => {
-          // Ignore a late answer for a row the user already left.
-          if (editingSeqRef.current !== seq) return current
-          return result.ok ? result.value : null
-        })
+        // Ignore a late answer for a row the user already left.
+        if (editingSeqRef.current !== seq) return
+        setEditorRow(result.ok ? result.value : null)
         if (!result.ok) setEditorError(result.code)
       })()
     }
@@ -1032,7 +1030,7 @@ export function makeContextBrowser(
           onSubmit={(edit: RedlineSubmit) => {
             void (async () => {
               const ok = await props.redline.save(n.seq, edit)
-              if (ok) closeEditor()
+              if (ok && editingSeqRef.current === n.seq) closeEditor()
             })()
           }}
           onCancel={closeEditor}

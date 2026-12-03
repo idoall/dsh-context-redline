@@ -8,7 +8,8 @@
 
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
@@ -20,12 +21,24 @@ export interface GitResult {
   readonly stderr: string
 }
 
+const GIT_TIMEOUT_MS = 30_000
+
+function nonInteractiveGitEnv(base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...(base ?? process.env),
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: 'true',
+    LC_ALL: 'C',
+  }
+}
+
 function run(cwd: string, args: readonly string[], env?: NodeJS.ProcessEnv): Promise<GitResult> {
   return new Promise((resolve) => {
     execFile('git', [...args], {
       cwd,
+      timeout: GIT_TIMEOUT_MS,
       maxBuffer: 32 * 1024 * 1024,
-      ...(env === undefined ? {} : { env }),
+      env: nonInteractiveGitEnv(env),
     }, (error, stdout, stderr) => {
       const code = error === null
         ? 0
@@ -576,25 +589,36 @@ export async function committedPathsSince(
   for (const path of netDiff.stdout.split('\u0000').filter(entry => entry !== '')) {
     if (!inGuardDir(path, guardDir)) net.add(path)
   }
-  const log = await run(cwd, ['log', '--format=%H%x09%s', `${baseCommit}..HEAD`])
+  const log = await run(cwd, [
+    'log',
+    '--format=%x1e%H%x09%s%x1f',
+    '--name-only',
+    '-z',
+    '--no-renames',
+    '-m',
+    '--first-parent',
+    `${baseCommit}..HEAD`,
+  ])
   if (log.code !== 0) {
     for (const path of net) paths.add(path)
     return [...paths]
   }
-  for (const line of log.stdout.split('\n')) {
-    const [sha = '', subject = ''] = line.split('\t')
+  for (const record of log.stdout.split('\u001e')) {
+    if (record === '') continue
+    const sep = record.indexOf('\u001f')
+    if (sep < 0) continue
+    const [sha = '', subject = ''] = record.slice(0, sep).split('\t')
     // Only a missing sha skips a commit. An empty SUBJECT is a commit with
     // `--allow-empty-message`, and skipping it hid every path it changed from
     // the `enforce` audit entirely.
     if (sha === '') continue
     // The plugin's own commit for a different task is a sibling's work. A commit
     // counts only when its tag says so: a matching message alone is forgeable.
-    if (sha !== '' && ownShas.has(sha) && subject !== ownSubject) continue
-    // `-m` also lists a merge commit's own changes; without it a merge brings in
-    // files that no ordinary `show` ever reports.
-    const files = await run(cwd, ['show', '--pretty=format:', '--name-only', '-z', '--no-renames', '-m', '--first-parent', sha])
-    if (files.code !== 0) continue
-    for (const path of files.stdout.split('\u0000').filter(entry => entry !== '')) {
+    if (ownShas.has(sha) && subject !== ownSubject) continue
+    const body = record.slice(sep + 1)
+    for (const rawPath of body.split('\u0000')) {
+      const path = rawPath.replace(/^\r?\n+/, '')
+      if (path === '') continue
       // Only a path this range still differs in counts; a reverted one does not.
       if (!inGuardDir(path, guardDir) && net.has(path)) paths.add(path)
     }
@@ -1347,7 +1371,7 @@ async function commitTargets(
     if (restore.code !== 0) return restore
     return await commitIndex(cwd, message, env)
   } finally {
-    await rm(temporary, { force: true })
+    await rm(temporary, { force: true }).catch(() => undefined)
   }
 }
 
@@ -1821,6 +1845,7 @@ export async function excludeRunWorktreeRoot(cwd: string, relative: string): Pro
   let current = ''
   try {
     current = await readFile(file, 'utf8')
+    await access(file, constants.W_OK)
   } catch (error) {
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
   }
@@ -1829,7 +1854,14 @@ export async function excludeRunWorktreeRoot(cwd: string, relative: string): Pro
   const lines = current.split(/\r?\n/).map(line => line.trim())
   if (lines.some(line => line === entry || line === bare || line === `/${entry}` || line === `/${bare}`)) return
   const prefix = current === '' || current.endsWith('\n') ? current : `${current}\n`
-  await writeFile(file, `${prefix}${entry}\n`, 'utf8')
+  const temp = join(dirname(file), `.exclude.${process.pid}.${randomUUID()}.tmp`)
+  await writeFile(temp, `${prefix}${entry}\n`, 'utf8')
+  try {
+    await rename(temp, file)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined)
+    throw error
+  }
 }
 
 /**

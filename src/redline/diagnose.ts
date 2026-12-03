@@ -80,8 +80,11 @@ interface FindingDraft {
   readonly actions: readonly DiagnosticAction[]
 }
 
+const SURROGATE_PAIR = /[\uD800-\uDFFF]/
+
 /** Unicode 码点数（emoji 算 1，不是 UTF-16 单元）。 */
 function codepointsOf(text: string): number {
+  if (!SURROGATE_PAIR.test(text)) return text.length
   let count = 0
   for (const _ of text) count += 1
   return count
@@ -346,6 +349,7 @@ function diagnoseRules(input: DiagnosticInput): Diagnosis {
   }
   const groups: Targeted[][] = []
   for (const bucket of buckets.values()) {
+    if (bucket.length < 2) continue
     // 桶哈希只加速；相等必须比对完整有效正文、reasoning、角色与来源形态。
     const exact = new Map<string, Targeted[]>()
     for (const item of bucket) {
@@ -506,19 +510,20 @@ function diagnoseRules(input: DiagnosticInput): Diagnosis {
  * `readOnly` 时**撤掉所有 `trim`**：只读报告不得提供一个随后必被拒绝的动作。
  */
 function finalizeFindings(drafts: readonly FindingDraft[], orderByKey: Map<string, number>, readOnly: boolean): DiagnosticFinding[] {
-  const surfaceOrderOf = (draft: FindingDraft): number => {
+  const orderCache = new Map<FindingDraft, number>()
+  for (const draft of drafts) {
     let minimum: number | null = null
     for (const key of draft.sourceKeys) {
       const order = orderByKey.get(key)
       if (order !== undefined && (minimum === null || order < minimum)) minimum = order
     }
-    return minimum ?? -1
+    orderCache.set(draft, minimum ?? -1)
   }
   return [...drafts]
     .sort((left, right) =>
       SEVERITY_RANK[left.severity] - SEVERITY_RANK[right.severity]
       || left.ruleId.localeCompare(right.ruleId)
-      || surfaceOrderOf(left) - surfaceOrderOf(right)
+      || (orderCache.get(left) ?? -1) - (orderCache.get(right) ?? -1)
       || left.id.localeCompare(right.id))
     .map(draft => ({
       id: draft.id,

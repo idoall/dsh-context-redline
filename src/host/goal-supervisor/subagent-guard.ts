@@ -598,9 +598,9 @@ export async function installSubagentGuard(
     const scopes = [...new Set(tasks.flatMap(item => item.scope))]
     const taskIds = tasks.map(item => item.id).join('、')
     for (const path of paths) {
-      const relativeToWorkspace = isAbsolute(path) ? relative(info.cwd, path) : path
-      const normalized = relativeToWorkspace.split(sep).join('/')
-      if (normalized === '' || normalized === '..' || normalized.startsWith('../') || isAbsolute(normalized)) {
+      const absolute = isAbsolute(path) ? path : join(info.cwd, path)
+      const normalized = realRelativeOf(info.cwd, absolute)
+      if (normalized === null || normalized === '' || normalized === '..' || normalized.startsWith('../') || isAbsolute(normalized)) {
         return `guard: 只允许写工作区内、且在当前任务（${taskIds}）scope 内的文件；允许：${scopes.join('、') || '（未声明）'}。`
       }
       if (tasks.some(item => pathInScope(normalized, item.scope))) continue
@@ -644,13 +644,14 @@ export async function installSubagentGuard(
   // one that is guaranteed to exist for a subagent created outside the watcher.
   if (typeof ctx?.on === 'function') {
     try {
-      ctx.on('agent/disposed', (payload: unknown) => {
+      const dispose = disposerOf(ctx.on('agent/disposed', (payload: unknown) => {
         const disposed = (payload as { agent?: { readonly id?: unknown } } | undefined)?.agent
         // Only OUR disposal is a reason to tear the guard down: an unknown payload
         // must never remove protection that is still in force.
         if (disposed === undefined || typeof disposed.id !== 'string' || disposed.id !== sessionId) return
         detach()
-      })
+      }))
+      if (dispose !== undefined) disposers.push(dispose)
     } catch {
       /* an inert ctx is a degrade, not a failure */
     }

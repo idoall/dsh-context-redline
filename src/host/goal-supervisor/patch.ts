@@ -21,7 +21,12 @@ import type { GuardStore } from './store'
 
 function run(cwd: string, args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile('git', [...args], { cwd, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile('git', [...args], {
+      cwd,
+      timeout: 30_000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' },
+    }, (error, stdout, stderr) => {
       const code = error === null ? 0 : typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : 1
       resolve({ code, stdout, stderr })
     })
@@ -84,13 +89,20 @@ async function captureWorktreePatch(
   if (paths.length === 0) return null
   const present = await existing(cwd, paths)
   const staged = await stagedBefore(cwd)
+  const toAdd = present.filter(path => !staged.has(path))
   const added: string[] = []
-  for (const path of present) {
-    // A path the human already staged keeps its content; `add -N` would reset it
-    // to intent-to-add and silently unstage their work.
-    if (staged.has(path)) continue
-    const result = await run(cwd, ['add', '-N', '--', path])
-    if (result.code === 0) added.push(path)
+  if (toAdd.length > 0) {
+    // Batch all unstaged existing paths into a single `git add -N` call; fall
+    // back to per-path only if git refuses one entry (e.g. an ignored path).
+    const batch = await run(cwd, ['add', '-N', '--', ...toAdd])
+    if (batch.code === 0) {
+      added.push(...toAdd)
+    } else {
+      for (const path of toAdd) {
+        const result = await run(cwd, ['add', '-N', '--', path])
+        if (result.code === 0) added.push(path)
+      }
+    }
   }
   try {
     // `git diff` alone compares worktree against INDEX, so a change a subagent

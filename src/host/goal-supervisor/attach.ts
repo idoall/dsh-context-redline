@@ -1181,6 +1181,9 @@ export function installL1TurnStopping(deps: L1TurnStoppingDeps): () => void {
       const outcome = await withTimeout(deps.controller.evaluate('manual'), timeoutMs)
         .catch(() => undefined)
       if (outcome === undefined) {
+        // Cancel the timed-out background eval so it does not keep running or
+        // inject a stale nudge after the turn has already ended.
+        deps.controller.abortInFlight()
         // The bypass missed its budget: record the skip and let the turn end.
         try {
           deps.onEvent?.({
@@ -1636,6 +1639,11 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   }
 
   const auditLock = new SerialLock()
+  // Track when `agent/pre-step` already audited a completion declaration and
+  // advanced to a brand-new task in the same turn, so the closing
+  // `agent/turn-stopping` does not immediately run failing heavy probes on
+  // that untouched next task.
+  let preStepAdvancedTo: string | null = null
   const handler = async (): Promise<void> => {
     await auditLock.run(async () => {
       const next = await auditTurn({
@@ -1645,6 +1653,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         runId: deps.runId,
         store,
         mirror,
+        mirrorAsync: true,
         guardDir,
         runLabel,
       })
@@ -1677,7 +1686,19 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         : { id: task.id, acceptance: task.acceptance, scope: task.scope }
     },
   }
-  const sideEvalLlm = sideEvalLlmOf(deps.ctx, initial, deps.agent)
+  const baseSideEvalLlm = sideEvalLlmOf(deps.ctx, initial, deps.agent)
+  const sideEvalLlm: SideEvalLlm | undefined = baseSideEvalLlm === undefined
+    ? undefined
+    : {
+      prepareCall: baseSideEvalLlm.prepareCall,
+      // Read routes dynamically from `live` so mid-run `guard.switch` updates side-eval too.
+      get routes() {
+        return resolveEvaluatorRoutes(live, deps.agent as {
+          model?: { current?(): { provider?: string; model?: string } | undefined }
+          options?: { provider?: string; model?: string }
+        })
+      },
+    }
   const sideEval = new SideEvalController({
     ...(sideEvalLlm === undefined ? {} : { llm: sideEvalLlm }),
     frozenCard: sideEvalCard,
@@ -1742,10 +1763,26 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       }
     }
   }
+  let detached = false
+  const l2Disposers: (() => void)[] = []
+  const registerDisposer = (raw: unknown): void => {
+    if (typeof raw === 'function') {
+      l2Disposers.push(raw as () => void)
+      return
+    }
+    if (raw !== null && typeof raw === 'object' && typeof (raw as { dispose?: unknown }).dispose === 'function') {
+      l2Disposers.push(() => { (raw as { dispose(): void }).dispose() })
+    }
+  }
   const detach = (): void => {
+    if (detached) return
+    detached = true
     activeSubagents.clear()
     pendingSendMessages.clear()
     sideEval.dispose()
+    for (const dispose of l2Disposers.splice(0)) {
+      try { dispose() } catch { /* disposer error must not break detach */ }
+    }
   }
 
   const steerBudget = new SteerBudget(SUPERVISOR_STEER_LIMIT)
@@ -1782,6 +1819,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   }
   /** Audit first (unchanged semantics), then the best-effort pull-back. */
   const turnStopping = async (payload: unknown): Promise<void> => {
+    if (detached) return
     let claimed: string | undefined
     try {
       claimed = pendingCompletionTaskSync(store, live)?.id
@@ -1792,6 +1830,15 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     // written, the main session is yielding to wait for the subagent's wakeup:
     // running heavy probes and steering now burns an attempt on empty work.
     if (claimed === undefined && activeSubagents.size > 0) return
+    // When `agent/pre-step` just completed the previous task and advanced to
+    // a new task in this same turn, and the model merely emitted its closing
+    // text without touching the new task yet, skip the premature failing audit.
+    const focusNow = runningTasks(live).at(0)?.id
+    if (claimed === undefined && preStepAdvancedTo !== null && focusNow === preStepAdvancedTo) {
+      preStepAdvancedTo = null
+      return
+    }
+    preStepAdvancedTo = null
     if (claimed !== undefined) activeSubagents.clear()
     await handler()
     try {
@@ -1808,6 +1855,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
 
   /** The tool guard's decision; `undefined` means the call is allowed. */
   const checkTool = (exec: Record<string, unknown>): string | undefined => {
+    if (detached) return undefined
     const caller = (exec as { agent?: { readonly id?: unknown } }).agent
     if (caller !== undefined && typeof caller.id === 'string' && caller.id !== deps.agent.id) return undefined
     // Once the supervised run has completed, stand down completely so follow-up
@@ -1889,31 +1937,33 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   const tools = (deps.agentCtx as unknown as { get?(name: string): unknown; tools?: unknown }).get?.('tools')
     ?? (deps.agentCtx as unknown as { tools?: unknown }).tools
   if (typeof (tools as { guard?: unknown } | undefined)?.guard === 'function') {
-    ;(tools as { guard(fn: (exec: Record<string, unknown>) => string | undefined): unknown }).guard(checkTool)
+    registerDisposer((tools as { guard(fn: (exec: Record<string, unknown>) => string | undefined): unknown }).guard(checkTool))
   }
 
   if (typeof deps.agentCtx.on === 'function') {
     // The host emits `session/event` with TWO positional arguments; wiring the
     // controller method directly keeps that signature without an adapter.
-    deps.agentCtx.on('session/event', (session: unknown, event: unknown) => {
+    registerDisposer(deps.agentCtx.on('session/event', (session: unknown, event: unknown) => {
+      if (detached) return
+      if (event !== null && typeof event === 'object' && (event as { type?: unknown }).type === 'tool/call') {
+        preStepAdvancedTo = null
+      }
       trackSubagentEvent(event)
       sideEval.handleSessionEvent(session, event)
-    })
-    deps.agentCtx.on('agent/turn-stopping', (payload: unknown) => turnStopping(payload))
-    // Also advance the audit between steps whenever the current sequential task
-    // writes a new `## 完成声明`: a model that stays inside turn 1 after writing
-    // its completion note cannot starve probes, checkpoints and anchor updates.
-    // `agent/pre-step` is a waterfall: `reject` closes the turn without a step,
-    // `enter` supplies the messages the step runs on, and anything else must come
-    // from `next()`. A host goal round is never rewritten here — the round
-    // driver re-checks the queued message byte-for-byte — only navigated by one
-    // message appended after it.
-    deps.agentCtx.on('agent/pre-step', async (payload: unknown, next: unknown) => {
+    }))
+    registerDisposer(deps.agentCtx.on('agent/turn-stopping', (payload: unknown) => turnStopping(payload)))
+    registerDisposer(deps.agentCtx.on('agent/pre-step', async (payload: unknown, next: unknown) => {
+      if (detached) return typeof next === 'function' ? await (next as () => unknown)() : undefined
       // A blocked run must not burn a model round on a step the audit refuses
       // anyway: a milestone rejection, a human red line, a dead batch.
       if (stepRejected(live)) return { kind: 'reject' }
-      if (pendingCompletionTaskSync(store, live) !== undefined) {
+      const pendingClaim = pendingCompletionTaskSync(store, live)
+      if (pendingClaim !== undefined) {
         await handler()
+        const afterTask = runningTasks(live).at(0)
+        if (afterTask !== undefined && afterTask.id !== pendingClaim.id && afterTask.status === 'TODO') {
+          preStepAdvancedTo = afterTask.id
+        }
       }
       const incoming = stepMessages(payload)
       const base = typeof next === 'function' ? await (next as () => unknown)() : undefined
@@ -1926,14 +1976,14 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       })
       const outbound = enteredMessages(base) ?? incoming
       return { kind: 'enter' as const, messages: [...outbound, override] }
-    })
+    }))
   }
 
   // A failed model request is where `executorFallback` used to be a promise with
   // no mechanism: the ledger recorded it and nothing ever selected it. The
   // listener lives on the session's own ctx, so a restart re-installs it from
   // the same attach path.
-  installExecutorFallback(deps.agentCtx, deps.agent as unknown as ExecutorFallbackAgent, {
+  registerDisposer(installExecutorFallback(deps.agentCtx, deps.agent as unknown as ExecutorFallbackAgent, {
     // Getter, not a snapshot: a rollback can rewrite the fallback mid-run.
     fallback: () => live.executorFallback,
     current: () => live.activeExecutor ?? live.executor,
@@ -1966,7 +2016,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         message: `自动回退未执行：${code}（provider=${provider}，turn=${turn}，step=${step}）：${why}`,
       }])
     },
-  })
+  }))
 
   const attached: AttachedSupervisor = {
     store,

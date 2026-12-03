@@ -713,6 +713,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   // directory instead of leaving an orphan behind. It resets with the dialog.
   const preparedRunId = useRef<string | null>(null)
   const generation = useRef(0)
+  // Invalidates any in-flight preflight/prepare/launch when the dialog closes or unmounts.
+  const dialogGen = useRef(0)
   /** The one scrollable body: a blocked create must bring the preflight lights into view. */
   const confirmBodyRef = useRef<HTMLDivElement | null>(null)
   const supervisorRawLines = supervisorTasks.split(/\r?\n/)
@@ -878,6 +880,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     modelTouched.current = false
     preparedRunId.current = null
     operationId.current = randomUuid()
+    dialogGen.current += 1
+    return () => { dialogGen.current += 1 }
   }, [props.open])
 
   // Ask the host whether this workspace is a git repository. The answer decides
@@ -1034,8 +1038,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const runPreflight = async (override?: Partial<GuardPreflightInput>): Promise<PreflightReport | null> => {
     const check = props.preflight
     if (check === undefined) return null
+    const mine = dialogGen.current
     setPreflightState({ status: 'running' })
     const answer = await check({ ...preflightInput(), ...override })
+    if (dialogGen.current !== mine) return null
     if (!answer.ok) {
       // RPC 失败不是绿灯：原句留给界面，重试由人决定。
       setPreflightState({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
@@ -1054,8 +1060,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     if (typeof body.scrollTo === 'function') body.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const rerunPreflight = (override: Partial<GuardPreflightInput>): void => {
+    const mine = dialogGen.current
     void (async () => {
       const report = await runPreflight(override)
+      if (dialogGen.current !== mine) return
       if (report === null || blockedByPreflight(report)) { revealPreflightTop(); return }
       preflightAck.current = true
       launch()
@@ -1103,14 +1111,18 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       launch()
       return
     }
+    const mine = dialogGen.current
     void (async () => {
       const report = await runPreflight()
+      if (dialogGen.current !== mine) return
       if (report === null || blockedByPreflight(report)) { revealPreflightTop(); return }
       launch()
     })()
   }
   const launch = (): void => {
     if (busy || !valid || plan === null) return
+    const mine = dialogGen.current
+    void mine
     const frozen = plan
     setBusy(true)
     setError(null)
@@ -1644,12 +1656,15 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     // Late plan/start answers for an older task or selected session must not overwrite the new view.
     const generation = useRef(0)
     const startGeneration = useRef(0)
+    const preflightGen = useRef(0)
 
     const blockedKey = !props.live
       ? 'redline.blocked.notLive'
       : props.turnOpen ? 'redline.blocked.turnOpen' : null
 
     const close = useCallback(() => {
+      preflightGen.current += 1
+      startGeneration.current += 1
       setOpen(false)
       setPlan(null)
       setError(null)
@@ -1673,6 +1688,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     useEffect(() => {
       generation.current += 1
       startGeneration.current += 1
+      preflightGen.current += 1
       setOpen(false)
       setAnchorOpen(false)
       setTask('')
@@ -1909,6 +1925,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const runChildPreflight = async (): Promise<PreflightReport | null> => {
       const check = props.preflight
       if (check === undefined) return null
+      const mine = preflightGen.current
       setChildPreflight({ status: 'running' })
       const evaluator = selectedModel === undefined
         ? undefined
@@ -1929,6 +1946,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         ...(childTier === 'supervised' && childWorktree && childWorktreeFrom !== undefined ? { worktreeFrom: childWorktreeFrom } : {}),
         ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
       })
+      if (preflightGen.current !== mine) return null
       if (!answer.ok) {
         setChildPreflight({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
         return null
@@ -1947,6 +1965,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       if (childTier !== 'supervised' || childPrepare.status === 'preparing') return
       if (childGoal.trim() === '' || childAcceptance.trim() === '' || childDiscipline.trim() === ''
         || childTasks.trim() === '') return
+      const mine = preflightGen.current
       setChildPrepare({ status: 'preparing' })
       setError(null)
       void (async () => {
@@ -1964,6 +1983,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
             : {}),
           ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
         })
+        if (preflightGen.current !== mine) return
         if (!answer.ok) {
           setChildPrepare({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
           return
@@ -1988,28 +2008,30 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       launchChild()
     }
     const retryChildPreflight = (): void => {
+      const mine = preflightGen.current
       void (async () => {
         const report = await runChildPreflight()
-        if (report === null) return
+        if (preflightGen.current !== mine || report === null) return
         if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
         childPreflightAck.current = true
         launchChild()
       })()
     }
     const confirm = useCallback(() => {
-      if (busy || plan === null || refused) return
+      if (busy || plan === null || refused || childPreflight.status === 'running') return
       if (!childAnchored || props.preflight === undefined || childPreflightAck.current) {
         launchChild()
         return
       }
+      const mine = preflightGen.current
       void (async () => {
         const report = await runChildPreflight()
-        if (report === null) return
+        if (preflightGen.current !== mine || report === null) return
         // 红/黄必须先被人看见：绿灯/灰灯才直接发车。
         if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
         launchChild()
       })()
-    }, [busy, childAnchored, launchChild, plan, props.preflight, refused])
+    }, [busy, childAnchored, childPreflight.status, launchChild, plan, props.preflight, refused])
 
     // ⚠️ 口径跟 demo（`renderOrch()` 的 `state === 'running' || state === 'idle'`）：
     // 「活跃」= **在场的子会话**（运行中 + 空闲），**不是**"只有正在跑的" ——
