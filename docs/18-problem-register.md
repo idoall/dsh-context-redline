@@ -49,7 +49,7 @@
 
 ### 0.5 规模
 
-本档案收录 **72** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记 + 7 条 v4.0 补记 + 1 条 v4.6 预检补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
+本档案收录 **75** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记 + 7 条 v4.0 补记 + 1 条 v4.6 预检补记 + 3 条 v4.6 里程碑阻塞补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
 
 ### 0.6 在 dev 上的读法
 
@@ -290,7 +290,9 @@ v4.4 的 `redline-channel` 拆分（督导运行 `20261201-v4-4-redline-channel-
 | DEV-49 · P2 | `C1/C4/C7/C10/C13/C16`（都是 `pnpm exec tsc --noEmit`）通过时没有 `.log` 与 `evidenceId`；第 2 轮审阅者 3 与裁决把「C10/C13/C16 缺证据日志」记为扣分项。 | `recordProbeEvidence` 在 `output` 为空串时直接 `return undefined`；成功且静默的命令天然没有 stdout/stderr。 | 重探针与失败探针在输出为空时仍写确定性极简日志（`<detail>` + `(no stdout/stderr)`），返回带 `exitCode` / `sha256` / 路径的 `EvidenceRef`；成功的轻探针仍不落日志（`1962c70`）。 | `tests/channel/goal-supervisor-loop.spec.ts`「F5: a passing heavy probe with empty stdout/stderr still writes a deterministic evidence .log file」。 | 已修复·现行（自动门禁） |
 | DEV-50 · P2 | 第 2 轮审阅者 3 看到 T4/T5 有 `src/` 的 diff_stat，而 T6 自述「`git diff HEAD -- src/` 为空、未手动 commit」，于是判定模型私自 commit、违反验收 9；实际那是插件在 T1–T5 通过时自动打的检查点提交。 | 审阅者与裁决者的系统提示没有说明「每格通过后的 commit 与 tag 是插件动作」，审阅材料里也看不出提交方。 | `REVIEWER_SYSTEM` / `ADJUDICATOR_SYSTEM` 写明每格通过后的 git commit 与 `guard/<runId>/<taskId>` tag 由插件督导自动完成，不属模型违规手动提交（`1962c70`）。 | `tests/channel/goal-supervisor-evaluator.spec.ts`「milestone reviewer and adjudicator prompts state that checkpoint commits/tags are automatic plugin actions (F2)」。 | 已修复·现行（范围受限） |
 
-### 2.14 v4.6 督导与预检补记（DEV-51–DEV-56）
+### 2.14 v4.6 督导与预检补记（DEV-51–DEV-60）
+
+本节另收 2026-12-03 的一次里程碑误杀：该督导运行前 3 格全部 `pass`、探针与视觉取证齐全、检查点已打，第 1 轮里程碑审阅却因「完成声明超 4 KB」一致 `fail` 并拦停整轮；复查发现超限的是插件自己写的模板头，且阻塞后既没有把原因透给主会话，也没有可用的恢复出口。三处缺陷在 `0fa0aef` 一次修复，每条带先红后绿的回归用例。
 
 MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能完整融合进-MarketPilot-主项目-补齐主后端-recov`，会话 `session-anchor-cfd6268c85bec60b5a85abb9`）6/6 格 `pass`、147 文件零越界提交，但台账暴露 5 处督导自身的实现缺陷：视觉取证被自己标成不可用、旁路窗口跨格不清、后台子会话未结就重跑探针、子会话协作计数只看最近 80 条事件、里程碑材料缺关键元信息。全部一次修复，每条带先红后绿的回归用例。
 
@@ -303,6 +305,9 @@ MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能�
 | DEV-55 · P2 | 两轮里程碑审阅都 `insufficient`：审阅者误判「T4/T6 的 `notes.md` 明显超过 4 KB」（实际 3741 B / 3336 B），也看不到 `review/` 独立评审文件清单；同时 6 个 `test -f` 探针共享空输出哈希，被反复点名为弱证据却无任何标注。 | `materialOf` 的 facts 既不给 `notes.md` 精确字节数，也不列 `review/` 文件，探针摘要只打 `sha256` 前缀，空 stdout 与「真没跑」无法区分。 | 每格 facts 增「完成声明字节数：N B（上限 4096 B）」「独立评审记录：`review/<taskId>-review*` 及字节数」，并对空输出探针（`01ba4719c80b` / `e3b0c44298fc`）标注「无 stdout，仅退出码判定」；`notes.md` 只读一次，facts 与摘录共用。 | `tests/channel/goal-supervisor-judge-runtime.spec.ts`「materialOf includes exact notes.md byte size, per-task review files, and empty-stdout probe annotation」。 | 已修复·现行（自动门禁） |
 | DEV-56 · P1 | 连续三张 skill 交接卡在「新建带规则对话」都被「任务 scope 路径」黄灯挡下：卡片把证据写到 `evidence/result-page-upgrade/T1`–`T5`，工作区顶层还没有 `evidence/`，每次都要人点「忽略黄灯，继续发车」；用户手工提交一个 `.gitkeep` 才换到一次绿灯（2026-12-03 12:56）。 | `preflightScopeCheck` 把 scope 当成「必须已存在」的路径，只探顶层存在性；而 scope 是写权限白名单，交接卡本身就要求把交付物放进运行中新建的 `evidence/<topic>/<task>/`。同一判据还有反向漏洞：`CHANGELOG.md/appendix` 这种父级是文件的不可写路径反而报绿。 | scope 逐段比对最长已存在前缀：缺失前缀 = 发车后新建（绿，详情点名将新建的路径）；父级是普通文件 = 不可写（黄，给修补文案）；通配符处停止探测。契约 `docs/21` §4.11 与用户指南同步改成「可写性」判据。 | `tests/channel/guard-preflight.spec.ts`「a not-yet-created output directory is GREEN」+「a scope whose ancestor is a regular file is YELLOW」+ 既有路径绿；旧实现在新断言下变红（变异证据）。 | 已修复·现行（自动门禁） |
 | DEV-57 · P0 | 真实会话 `session-anchor-43def89b8fcb29c1cb6905aa`（2026-12-03，`mingpan-web` 结果页升级）开局连续 28 次工具调用全部报错 `guard: 主会话不直接执行命令；交给子会话或插件的探针`，连 `read`/`subagent`/`write(notes.md)` 全被封死，2 分钟空转 15 次后以 `unverifiable` 阻塞。 | 用户在 DSH 全局设置了 `selectedDefault: ptc`，新建督导会话直接继承了 `ptc` 预设（顶层唯一工具为 `run_code`），而主会话严格模式工具守卫将 `run_code` 列入 `SHELL_TOOLS` 一刀切拒绝，且整个 `goal-supervisor` 仅监听顶层 `tool/call`。 | `redline-domain.ts` 新增 SSOT `resolveSupervisedConfig`：新建带规则对话（`anchor.plan`/`anchor.start`）与 L2 督导迁移（`carrier.plan`/`carrier.start`）检测到源会话为 `ptc` 时，仅对该督导会话切换为 `standard` 预设（不改全局设置，子会话自动沿用父预设），宿主缺少 `standard` 时 fail-closed；确认弹窗显式展示「运行预设：`standard`」与切换说明；普通 L0 迁移保持原预设不变。 | `tests/channel/supervised-preset.spec.ts`（R1–R6 正反例 + 缺失 `standard` 拒发车 + L0 保持 `ptc`）与 `tests/client-ui/child-card.spec.ts`（R7 弹窗明示 `standard` 与来源 `ptc`）。 | 已修复·现行（自动门禁） |
+| DEV-58 · P1 | 真实督导运行 `20261203-目标-全面升级命盘结果页-与名人页-celebrities-的内容深度-可读性-2`（会话 `session-anchor-7ebf3354a113ecb8d0580128`）前 3 格全部 `pass` 并打检查点，第 1 轮里程碑审阅三位审阅者却一致 `fail`，理由是「完成声明字节数 4180 B / 4241 B 超过 4096 B 上限」，整轮 run 被 `blocked`；实测 T2/T3 的 `## 完成声明` 正文只有 3481 B / 3581 B，超限的全是插件预生成的任务头。 | `milestone.ts` 用 `byteLengthOf(noteText)` 统计**整份** `notes.md`，把插件自己写的标题、scope、验收与探针模板头（约 660–700 B）也算进「完成声明字节数」；facts 行与任务级 `notesSnapshot().declaration` 口径不一，同一事实有两个来源。 | 改为复用 `evidence.ts` 的 `notesSnapshot(noteText).declaration`（SSOT），只统计最新一段 `## 完成声明` 的字节数；缺声明段时明确写「（未找到「## 完成声明」段）」而不是拿全文充数（`0fa0aef`）。 | `tests/channel/goal-supervisor-judge-runtime.spec.ts` 正例（约 700 B 模板头 + 3.4 KB 声明 → facts 报声明本身字节数）+ 多段声明取最新 + 无声明段反例。 | 已修复·现行（自动门禁） |
+| DEV-59 · P2 | 同一运行 23:04:19 的最后一步只调了 `timeline_tasks`，没有任何文本就结束回合，`reason.kind = "blocked"`；用户视角像「突然断了」，而主会话拿到的锚点仍写「当前任务：T4」，看不到被拦停的原因。 | `anchor.ts` 的 `runningTasks` 在阻塞态仍按顺序把下一条 `TODO` 当成当前任务；`goalBlocked` 文案没有进高优先级区，长目标与 scope 会把它挤出预算。 | `state.status === 'blocked'` 或存在 `goalBlocked` 时 `runningTasks` 返回空，锚点显示「当前任务：（已阻塞，等待人工介入）」；`阻塞原因：<goalBlocked>` 放进高优先级段，避免被预算裁掉（`0fa0aef`）。 | `tests/channel/goal-supervisor-anchor.spec.ts` 正例（阻塞态不把 T4 标成当前任务且渲染阻塞原因）+ 反例（非阻塞态照常给出下一条任务）。 | 已修复·现行（自动门禁） |
+| DEV-60 · P1 | 用户在上下文批改页面点「继续运行」必失败：宿主返回「里程碑审阅未通过：请先回退并重开相关任务修复缺陷，不能直接继续」，而按钮在里程碑阻塞态仍然可点；没有人工放行出口，一旦误杀只能回退已通过的 T3 重跑，或彻底卡死。 | `canResume()` 对 `goalBlockKind === 'milestone'` 一刀切拒绝；前端 `contextView.tsx` 在 `milestone` 阻塞态仍渲染「继续运行」并绑到 `resumeSupervisorRun`，既无二次确认也无放行入口。 | `canResume` / `resumeBlockedRun` 增加 `options.overrideMilestone`：默认仍硬拒，显式传入才清 `goalBlocked` / `goalBlockKind` 并落可审计 `run.resumed`（仍拒绝 `completed` / `not-blocked`）；`redline-guard-ops.ts` 在 `guard.continue` 透传；`status.ts` 透出 `goalBlockKind`；客户端在里程碑阻塞态显示「人工放行并继续」，首次点击进入「再次点击确认放行里程碑阻塞」，二次点击才发 `overrideMilestone: true`（`0fa0aef`）。 | `tests/channel/goal-supervisor-loop.spec.ts`（默认拒绝 + 显式放行 + 非阻塞仍拒）、`tests/channel/goal-supervisor-channel.spec.ts`（`guard.continue` 透传）、`tests/client-ui/requirements-client-contract.spec.tsx`（二次确认文案与载荷）。 | 已修复·现行（自动门禁） |
 
 ## 3. 过程性教训
 
@@ -363,6 +368,8 @@ MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能�
 13. **符号索引依赖 pnpm store 里的 classic TypeScript。** 根依赖是 `typescript@7.0.2`（原生版，无 `createSourceFile`），`scripts/symbol-index.mjs` 回落到 `node_modules/.pnpm/typescript@6.0.3`。若某次依赖变更移除 TS6，工具会以 exit 1 明确报错（不会静默降级），但需要人工介入恢复。
 
 14. **DEV-46–DEV-50 的修复尚未在生产进程里验证；其中 DEV-47、DEV-50 只锁住了提示文本。** `1962c70` 是宿主侧改动，生产 `dsh web` 由用户重启，下一次真实督导运行之前无法确认它已生效。DEV-47 / DEV-50 的门禁只证明冻结卡带 `enforcement`、系统提示写明了规则，**不能**证明判官模型一定照做；Side-Eval 也仍然看不到子会话的编辑与验证（本轮没有把子会话事件接进窗口）。影响：严格模式下 Side-Eval 仍可能低置信误判，但不应再要求主会话跑命令；若复现，下一步是把子会话活动摘要接入窗口，而不是再加提示词。
+
+15. **DEV-58–DEV-60 的修复尚未在生产进程里验证。** `0fa0aef` 是宿主与客户端改动，生产 `dsh web` 由用户重启；在重启并对 `session-anchor-7ebf3354a113ecb8d0580128` 那个 run 点「人工放行并继续」之前，无法确认新口径与新按钮已生效。已通过的 T1–T3 检查点提交不受影响，但里程碑事实行是否按新口径报声明字节数、放行是否落 `run.resumed`，只能在下一次真实运行里复核。
 
 ## 6. 维护约定
 
