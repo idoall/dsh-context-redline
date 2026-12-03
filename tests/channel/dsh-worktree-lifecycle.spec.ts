@@ -194,6 +194,20 @@ interface RigKnobs {
   readonly stubFinalizeOnce?: boolean
   /** Error code the fake `worktrees.create` rejects with. */
   readonly createError?: string
+  /**
+   * Mount the optional `forgePanel` host service (`docs/23` §4.1).
+   *
+   * `true` = a full face (request + cancel); `'request-only'` = a host that can
+   * light the UI but exposes no `cancelWorktree`; `'invalid'` = a face with no
+   * `requestWorktree` (it must be treated as "no panel at all").
+   */
+  readonly forgePanel?: true | 'request-only' | 'invalid'
+  /** The fake `requestWorktree` rejects with this error code (UI-only failure). */
+  readonly forgeRequestError?: string
+  /** The fake `cancelWorktree` rejects with this error code (must not mask the create cause). */
+  readonly forgeCancelError?: string
+  /** `create()` answers this instead of a created worktree, like a broken host face. */
+  readonly createInvalid?: boolean
   /** Makes the injected supervisor mount reject. */
   readonly attachError?: string
   /** First `sessions.flush` answers false, exactly like an unconfirmed write. */
@@ -263,6 +277,17 @@ interface Rig {
   readonly agentCreates: Record<string, unknown>[]
   readonly agentResumes: Record<string, unknown>[]
   readonly worktreeRequests: Record<string, unknown>[]
+  /** Every optional `forgePanel.requestWorktree` call, in order. */
+  readonly forgeRequests: {
+    readonly session: unknown
+    readonly from: unknown
+    readonly name: unknown
+    readonly signal: unknown
+  }[]
+  /** Every optional `forgePanel.cancelWorktree` call, in order. */
+  readonly forgeCancels: { readonly session: unknown; readonly signal: unknown }[]
+  /** The session object the fake host agent really carries (`requestWorktree`'s first arg). */
+  readonly session: unknown
   readonly attachCalls: { readonly cwd: string; readonly runId: string; readonly agentCtx: unknown }[]
   readonly finalizeCalls: { readonly home: string | null; readonly runId: string; readonly created: DshCreatedWorktree }[]
   readonly failureCalls: { readonly cwd: string; readonly runId: string; readonly step: string; readonly message: string }[]
@@ -305,6 +330,8 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
   const agentCreates: Record<string, unknown>[] = []
   const agentResumes: Record<string, unknown>[] = []
   const worktreeRequests: Record<string, unknown>[] = []
+  const forgeRequests: Rig['forgeRequests'] = []
+  const forgeCancels: Rig['forgeCancels'] = []
   const attachCalls: Rig['attachCalls'] = []
   const finalizeCalls: Rig['finalizeCalls'] = []
   const failureCalls: Rig['failureCalls'] = []
@@ -352,6 +379,7 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       if (knobs.createError !== undefined) {
         throw Object.assign(new Error('worktree already exists'), { code: knobs.createError })
       }
+      if (knobs.createInvalid === true) return {} as DshCreatedWorktree
       // The host creates its checkout from the REPOSITORY, the way it reports
       // `created.repositoryRoot`: the source session may sit in a subdirectory or
       // in another linked checkout of the same repository.
@@ -359,6 +387,41 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
       createdPath = created.path
       records.push(created)
       return created
+    },
+  }
+
+  // The optional panel: recording only, exactly like the host's remote face
+  // (session, from|null, name|null, signal). Nothing here creates a checkout.
+  const forgePanel = {
+    async requestWorktree(
+      session: unknown,
+      from: string | null,
+      name: string | null,
+      signal: AbortSignal,
+    ): Promise<void> {
+      calls.push('forge-request')
+      forgeRequests.push({ session, from, name, signal })
+      if (knobs.forgeRequestError !== undefined) {
+        throw Object.assign(new Error('forge request failed'), { code: knobs.forgeRequestError })
+      }
+    },
+    ...(knobs.forgePanel === 'request-only'
+      ? {}
+      : {
+        async cancelWorktree(session: unknown, signal: AbortSignal): Promise<void> {
+          calls.push('forge-cancel')
+          forgeCancels.push({ session, signal })
+          if (knobs.forgeCancelError !== undefined) {
+            throw Object.assign(new Error('forge cancel failed'), { code: knobs.forgeCancelError })
+          }
+        },
+      }),
+  }
+  /** A face that must be rejected by the adapter: no `requestWorktree` at all. */
+  const forgeWithoutRequest = {
+    async cancelWorktree(session: unknown, signal: AbortSignal): Promise<void> {
+      calls.push('forge-cancel')
+      forgeCancels.push({ session, signal })
     },
   }
 
@@ -451,6 +514,10 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
     },
     get(name: string): unknown {
       if (name === 'worktrees') return knobs.serviceAvailable === false ? undefined : worktrees
+      if (name === 'forgePanel') {
+        if (knobs.forgePanel === undefined) return undefined
+        return knobs.forgePanel === 'invalid' ? forgeWithoutRequest : forgePanel
+      }
       if (name === 'permissionPresets') return knobs.presetAvailable === false ? undefined : presets
       if (name === 'goals') return goals
       // The production host resolves `sessionQuery` through the registry, and the
@@ -517,6 +584,9 @@ async function makeRig(knobs: RigKnobs = {}): Promise<Rig> {
     agentCreates,
     agentResumes,
     worktreeRequests,
+    forgeRequests,
+    forgeCancels,
+    session: agent.session,
     attachCalls,
     finalizeCalls,
     failureCalls,
@@ -1663,5 +1733,202 @@ describe('W04 · control.start 的 DSH 工作树 7 步编排', () => {
     // Nothing to arm: without a home no ledger is reachable, and that is not a failure.
     assert.equal(rig.calls.includes('goal'), false)
     assert.equal(rig.attachCalls[0].cwd, rig.createdPath)
+  })
+})
+
+/**
+ * T1 · 可选宿主 `forgePanel` 点亮（`docs/23` §4.1）。
+ *
+ * ── 需求判定表（先冻结，再写断言；期望值只来自需求与宿主契约） ──────────────
+ *
+ *   T1-A1  `dshForgePanelOf`：face 含 `requestWorktree` ⇒ 返回该 face；缺
+ *          `cancelWorktree` 仍返回（调用方跳过 cancel）。—— 见 adapter spec。
+ *   T1-A2  无服务 / get 抛错 / 非对象 / 缺 `requestWorktree` / 非函数 ⇒ `undefined`
+ *          且不抛。—— 见 adapter spec。
+ *   T1-B1  新建 L2（name='guard/<runId>'，from='dev'）：`requestWorktree` 在
+ *          `worktrees.create` **之前**被调用，参数恰为
+ *          `(session, 'refs/heads/dev', 'guard/<runId>', signal)`。
+ *   T1-B2  新建 L1（name/from 均省略）：参数为 `(session, null, null, signal)`。
+ *   T1-B3  `from` 为空字符串：按 `null` 传（宿主对空串抛 invalid-branch）。
+ *   T1-B4  `name` 为空字符串：按 `null` 传（与 create 的省略语义一致；不允许把
+ *          空串交给宿主换一个 invalid-name）。
+ *   T1-C1  `worktrees.create` 抛错 ⇒ `cancelWorktree` 恰 1 次，最终仍返回原
+ *          `worktree-create-failed:<原 cause>`，零 followup / 零 attach / 零 goal。
+ *   T1-C2  `create` 返回非法对象 ⇒ `cancelWorktree` 恰 1 次，返回
+ *          `worktree-create-failed:the host returned an invalid worktree`。
+ *   T1-D1  无 `forgePanel` 宿主 ⇒ create 照常成功，零报错（行为与今天一致）。
+ *   T1-D2  `requestWorktree` 抛错 ⇒ create 照常成功（UI 增强不得阻断建树）。
+ *   T1-D3  `cancelWorktree` 抛错 ⇒ 原始 create 失败 cause 不被覆盖。
+ *   T1-E1  幂等复用路径（reusable 命中）⇒ 该次 start 的 request 与 cancel 均 0 次
+ *          （累计 request 仍只有首次建树那 1 次）。
+ */
+describe('T1 · 可选宿主 forgePanel 点亮（docs/23 §4.1）', () => {
+  const signaled = (value: unknown): boolean => value instanceof AbortSignal
+
+  test('T1-B1 新建 L2：request 先于 create，参数为 (session, refs/heads/dev, guard/<runId>, signal)', async () => {
+    const rig = await makeRig({ forgePanel: true })
+    const result = await rig.start(dshRequest(rig, { dshWorktree: { name: rig.ledger.branch, from: 'dev' } }))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.forgeRequests.length, 1, 'one announcement per brand-new checkout')
+    const [request] = rig.forgeRequests
+    assert.equal(request.session, rig.session, 'the host session object, not the agent wrapper')
+    assert.equal(request.from, 'refs/heads/dev', 'a LOCAL branch travels as a full ref')
+    assert.equal(request.name, rig.ledger.branch, 'the frozen run branch reaches the panel verbatim')
+    assert.equal(signaled(request.signal), true, 'the request carries an AbortSignal')
+
+    const announce = rig.calls.indexOf('forge-request')
+    const create = rig.calls.indexOf('create')
+    assert.ok(announce >= 0, 'the panel must really be announced')
+    assert.ok(announce < create, 'the request must precede worktrees.create')
+    assert.equal(rig.createCount, 1)
+    assert.equal(rig.forgeCancels.length, 0, 'a successful creation is never cancelled')
+
+    // …and the rest of the seven-step order is untouched.
+    assert.deepEqual(rig.calls, [
+      'preset',
+      'forge-request',
+      'create',
+      'finalize',
+      `attach:${rig.createdPath}`,
+      'followup',
+      'goal',
+    ])
+  })
+
+  test('T1-B2 新建 L1（name/from 均省略）：参数为 (session, null, null, signal)', async () => {
+    const rig = await makeRig({ forgePanel: true })
+    const result = await rig.start({ dshWorktree: {} })
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.forgeRequests.length, 1)
+    const [request] = rig.forgeRequests
+    assert.equal(request.session, rig.session)
+    assert.equal(request.from, null, 'an omitted base is HEAD: null, never an empty string')
+    assert.equal(request.name, null, 'the host generates the L1 branch')
+    assert.equal(signaled(request.signal), true)
+    assert.equal(rig.forgeCancels.length, 0)
+  })
+
+  test('T1-B3 from 为空字符串：按 null 传（宿主的 invalid-branch 边界）', async () => {
+    const rig = await makeRig({ forgePanel: true })
+    const result = await rig.start(dshRequest(rig, { dshWorktree: { name: rig.ledger.branch, from: '' } }))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.forgeRequests.length, 1)
+    assert.equal(rig.forgeRequests[0].from, null, 'an empty base must never reach the host')
+    assert.equal(rig.forgeRequests[0].name, rig.ledger.branch)
+    // The create call keeps its historical shape: no `from` key at all.
+    assert.equal(Object.hasOwn(rig.worktreeRequests[0], 'from'), false)
+  })
+
+  test('T1-B4 name 为空字符串：按 null 传，不让宿主抛 invalid-name', async () => {
+    const rig = await makeRig({ forgePanel: true })
+    const result = await rig.start(dshRequest(rig, { dshWorktree: { name: '', from: 'dev' } }))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.forgeRequests.length, 1)
+    assert.equal(rig.forgeRequests[0].name, null)
+    assert.equal(rig.forgeRequests[0].from, 'refs/heads/dev')
+    assert.equal(Object.hasOwn(rig.worktreeRequests[0], 'name'), false, 'create also omits an empty name')
+  })
+
+  test('T1-C1 create 抛错：cancel 恰 1 次，原 cause / setup-failed 判据不变', async () => {
+    const rig = await makeRig({ forgePanel: true, createError: 'WORKTREE_ALREADY_EXISTS' })
+    const result = await rig.start(dshRequest(rig))
+
+    assert.equal(result.ok, false)
+    if (result.ok) assert.fail('a failed checkout must not report success')
+    assert.match(result.cause, /^worktree-create-failed:/)
+    assert.match(result.cause, /WORKTREE_ALREADY_EXISTS/, 'the original cause survives the cancel')
+
+    assert.equal(rig.forgeCancels.length, 1, 'the dangling request is withdrawn exactly once')
+    assert.equal(rig.forgeCancels[0].session, rig.session)
+    assert.equal(signaled(rig.forgeCancels[0].signal), true)
+
+    assert.deepEqual(rig.calls.filter(call => call.startsWith('attach:')), [], 'never half-attached')
+    assert.equal(rig.calls.includes('followup'), false, 'never sends the first message')
+    assert.equal(rig.goalCount, 0, 'never arms a goal')
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    assert.equal(rig.failureCalls[0].cwd, rig.sourceCwd)
+    assert.equal((await rig.meta())?.phase, 'setup-failed')
+  })
+
+  test('T1-C2 create 返回非法对象：cancel 恰 1 次并返回 worktree-create-failed', async () => {
+    const rig = await makeRig({ forgePanel: true, createInvalid: true })
+    const result = await rig.start(dshRequest(rig))
+
+    assert.equal(result.ok, false)
+    if (result.ok) assert.fail('an invalid worktree must not report success')
+    assert.equal(result.cause, 'worktree-create-failed:the host returned an invalid worktree')
+    assert.equal(rig.forgeCancels.length, 1)
+    assert.equal(rig.calls.includes('followup'), false)
+    assert.equal(rig.goalCount, 0)
+  })
+
+  test('T1-D1 无 forgePanel 宿主：create 照常成功，零报错（兼容路径）', async () => {
+    const rig = await makeRig()
+    const result = await rig.start(dshRequest(rig))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.createCount, 1)
+    assert.deepEqual(rig.forgeRequests, [])
+    assert.deepEqual(rig.forgeCancels, [])
+    assert.equal(rig.attachCalls.length, 1)
+  })
+
+  test('T1-D1b forgePanel 缺 requestWorktree：视同无宿主，行为零变化', async () => {
+    const rig = await makeRig({ forgePanel: 'invalid' })
+    const result = await rig.start(dshRequest(rig))
+    if (!result.ok) assert.fail(`start failed: ${result.cause}`)
+
+    assert.equal(rig.createCount, 1)
+    assert.deepEqual(rig.forgeRequests, [])
+    assert.deepEqual(rig.forgeCancels, [], 'a face without requestWorktree is never called at all')
+    assert.deepEqual(rig.calls, ['preset', 'create', 'finalize', `attach:${rig.createdPath}`, 'followup', 'goal'])
+  })
+
+  test('T1-D2 requestWorktree 抛错：不阻断建树，create 照常成功', async () => {
+    const rig = await makeRig({ forgePanel: true, forgeRequestError: 'forgePanel/session-started' })
+    const result = await rig.start(dshRequest(rig))
+
+    if (!result.ok) assert.fail(`a UI-only failure must not block the checkout: ${result.cause}`)
+    assert.equal(rig.createCount, 1)
+    assert.equal(rig.createdPath, result.createdWorktree?.path)
+    assert.equal(rig.forgeCancels.length, 0, 'a failed request does not need a cancel')
+    assert.equal(rig.attachCalls[0].cwd, rig.createdPath, 'the seven-step order still ran to the end')
+    assert.equal(rig.goalCount, 1)
+  })
+
+  test('T1-D3 cancelWorktree 抛错：原始 create 失败 cause 不被覆盖', async () => {
+    const rig = await makeRig({
+      forgePanel: true,
+      createError: 'WORKTREE_TIMEOUT',
+      forgeCancelError: 'forgePanel/session-busy',
+    })
+    const result = await rig.start(dshRequest(rig))
+
+    assert.equal(result.ok, false)
+    if (result.ok) assert.fail('a failed checkout must not report success')
+    assert.match(result.cause, /^worktree-create-failed:/)
+    assert.match(result.cause, /WORKTREE_TIMEOUT/, 'the create cause is the one that is reported')
+    assert.equal(result.cause.includes('forgePanel/session-busy'), false, 'the cancel error never leaks into the cause')
+    assert.equal(rig.forgeCancels.length, 1, 'the cancel was attempted')
+    assert.deepEqual(rig.failureCalls.map(call => call.step), ['worktree'])
+    assert.match(rig.failureCalls[0].message, /WORKTREE_TIMEOUT/)
+  })
+
+  test('T1-E1 复用已有检出：该次 start 的 request / cancel 均为 0 次', async () => {
+    const rig = await makeRig({ forgePanel: true })
+    const first = await rig.start(dshRequest(rig))
+    if (!first.ok) assert.fail(`start failed: ${first.cause}`)
+    assert.equal(rig.forgeRequests.length, 1, 'the one real creation is announced once')
+
+    const second = await rig.start(dshRequest(rig, { promptRequestId: 'prompt-t1-forge-reuse' }))
+    if (!second.ok) assert.fail(`reuse failed: ${second.cause}`)
+
+    assert.equal(rig.createCount, 1, 'the reuse path really ran (no second create)')
+    assert.equal(rig.forgeRequests.length, 1, 'a reused checkout must not be announced again')
+    assert.equal(rig.forgeCancels.length, 0, 'a successful reuse is never cancelled')
   })
 })

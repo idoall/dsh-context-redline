@@ -275,6 +275,17 @@ interface ChannelOps {
   readonly sessionId: string
   readonly creates: Record<string, unknown>[]
   readonly worktreeRequests: Record<string, unknown>[]
+  /** 可选 forgePanel 的 request 调用，按时间顺序。 */
+  readonly forgeRequests: {
+    readonly session: unknown
+    readonly from: unknown
+    readonly name: unknown
+    readonly signal: unknown
+  }[]
+  /** 可选 forgePanel 的 cancel 调用，按时间顺序。 */
+  readonly forgeCancels: { readonly session: unknown; readonly signal: unknown }[]
+  /** 只记录编排序（`forge-request` / `create` / `forge-cancel`）。 */
+  readonly calls: string[]
   readonly created: DshCreatedWorktree[]
   readonly workingDirectorySets: { readonly agent: unknown, readonly path: string }[]
   readonly attachments: string[]
@@ -292,7 +303,9 @@ interface ChannelOps {
  * `baseCommit` 是所选基线的真实 sha，所以「卡落在检出上」「baseCommit 等于 dev」
  * 都是真判据，而不是把实现返回值抄回来的同义反复。
  */
-async function bootChannel(options: { readonly worktrees?: boolean, readonly home?: boolean } = {}): Promise<ChannelOps> {
+async function bootChannel(
+  options: { readonly worktrees?: boolean, readonly home?: boolean, readonly forge?: true | 'request-only' } = {},
+): Promise<ChannelOps> {
   const home = tempRoot('req-home-')
   const pool = tempRoot('req-pool-')
   const cwd = await gitRepo()
@@ -300,6 +313,9 @@ async function bootChannel(options: { readonly worktrees?: boolean, readonly hom
   const routes: CapturedRoute[] = []
   const creates: Record<string, unknown>[] = []
   const worktreeRequests: Record<string, unknown>[] = []
+  const forgeRequests: ChannelOps['forgeRequests'] = []
+  const forgeCancels: ChannelOps['forgeCancels'] = []
+  const calls: string[] = []
   const created: DshCreatedWorktree[] = []
   const workingDirectorySets: { agent: unknown, path: string }[] = []
   const attachments: string[] = []
@@ -453,6 +469,7 @@ async function bootChannel(options: { readonly worktrees?: boolean, readonly hom
   if (options.worktrees === true) {
     ctx.provide('worktrees', {
       async create(_agent: unknown, request?: { readonly name?: string, readonly from?: string }) {
+        calls.push('create')
         worktreeRequests.push({ ...(request ?? {}) })
         createCount += 1
         const ops = channelHandle
@@ -477,6 +494,24 @@ async function bootChannel(options: { readonly worktrees?: boolean, readonly hom
     })
   }
 
+  if (options.forge !== undefined) {
+    // The optional panel only lights its UI; it never creates the checkout.
+    ctx.provide('forgePanel', {
+      async requestWorktree(session: unknown, from: string | null, name: string | null, signal: AbortSignal) {
+        calls.push('forge-request')
+        forgeRequests.push({ session, from, name, signal })
+      },
+      ...(options.forge === 'request-only'
+        ? {}
+        : {
+          async cancelWorktree(session: unknown, signal: AbortSignal) {
+            calls.push('forge-cancel')
+            forgeCancels.push({ session, signal })
+          },
+        }),
+    })
+  }
+
   const sessions = ctx.sessions as unknown as { flush(session: unknown): Promise<boolean> }
   sessions.flush = async () => true
 
@@ -492,6 +527,9 @@ async function bootChannel(options: { readonly worktrees?: boolean, readonly hom
     sessionId,
     creates,
     worktreeRequests,
+    forgeRequests,
+    forgeCancels,
+    calls,
     created,
     workingDirectorySets,
     attachments,
@@ -1871,3 +1909,77 @@ async function mergeRejectCase(mode: 'dsh' | 'plugin', breakage: 'empty' | 'fore
   // 会话没有被搬进坏目录。
   assert.equal(ops.workingDirectorySets.every(entry => entry.path !== checkout), true)
 }
+
+/**
+ * N8 · 可选宿主 `forgePanel` 点亮（T1，`docs/23` §4.1）—— 通道级端到端。
+ *
+ * 与编排级 `T1-B*` 的分工：那组直接驱动 `control.start`，这一组走**真实入口**
+ * `anchor.start`（L1）与完整 RPC 通道，证明 `dshWorktree` 从通道到编排一路不被改写、
+ * 且面板失败/缺失都不改变建树结果。
+ *
+ *   N8.1 L1 + worktree:true + 面板存在 ⇒ `requestWorktree` 恰 1 次、先于 create、
+ *        参数 `(session, 'refs/heads/dev', null, signal)`；成功路径零 cancel。
+ *   N8.2 无面板 ⇒ 同一条 L1 发车照常成功（旧宿主逐字不变）。
+ *   N8.3 L2 create 失败 ⇒ `cancelWorktree` 恰 1 次；通道错误仍以原
+ *        `worktree-create-failed:<code>` 为原因，零挂载 / 零 goal。
+ */
+describe('N8 · 可选 forgePanel 点亮（T1）', () => {
+  test('N8.1 L1 发车：requestWorktree 先于 create，参数为 (session, refs/heads/dev, null, signal)', async () => {
+    const ops = await bootChannel({ worktrees: true, forge: true })
+    value(await startAnchorL1(ops, {
+      guardTier: 'side-eval',
+      operationId: 'req-n81',
+      worktree: true,
+      worktreeFrom: 'dev',
+    }))
+
+    assert.equal(ops.forgeRequests.length, 1, JSON.stringify(ops.forgeRequests))
+    const request = ops.forgeRequests[0]!
+    assert.equal(typeof request.session, 'object', 'the host session object is passed, never a string id')
+    assert.notEqual(request.session, null)
+    assert.equal(request.from, 'refs/heads/dev', 'a local base branch becomes a full ref')
+    assert.equal(request.name, null, 'L1 never invents a branch name; the host generates it')
+    assert.ok(request.signal instanceof AbortSignal)
+
+    const announce = ops.calls.indexOf('forge-request')
+    const create = ops.calls.indexOf('create')
+    assert.ok(announce >= 0 && create >= 0)
+    assert.ok(announce < create, `the panel is announced before the checkout: ${JSON.stringify(ops.calls)}`)
+    assert.equal(ops.forgeCancels.length, 0, 'a successful start is never cancelled')
+    assert.equal(ops.worktreeRequests.length, 1)
+  })
+
+  test('N8.2 无 forgePanel 宿主：L1 发车照常成功，零面板调用（兼容路径）', async () => {
+    const ops = await bootChannel({ worktrees: true })
+    const started = value(await startAnchorL1(ops, {
+      guardTier: 'side-eval',
+      operationId: 'req-n82',
+      worktree: true,
+      worktreeFrom: 'dev',
+    }))
+
+    assert.equal(ops.worktreeRequests.length, 1, 'the checkout is still created')
+    assert.equal(ops.created.length, 1)
+    assert.equal(ops.forgeRequests.length, 0)
+    assert.equal(ops.forgeCancels.length, 0)
+    const card = anchorCardOf(ops, String(started.sessionId))
+    assert.equal(card.cwd, ops.created[0]!.path, 'the L1 card still lands on the checkout')
+  })
+
+  test('N8.3 L2 create 失败：cancel 恰 1 次，通道原因仍是原 worktree-create-failed', async () => {
+    const ops = await bootChannel({ worktrees: true, forge: true })
+    const runId = 'req-n83'
+    await prepareDshRun(ops, runId)
+    ops.createError = 'WORKTREE_TIMEOUT'
+
+    const error = failure(await startAnchorL2(ops, runId))
+    assert.equal(error.code, REDLINE_ERROR.internal)
+    assert.match(error.message, /worktree-create-failed:WORKTREE_TIMEOUT/, 'the host cause survives the cancel')
+
+    assert.equal(ops.forgeRequests.length, 1, 'the request was made before the failed create')
+    assert.equal(ops.forgeCancels.length, 1, 'the dangling request is withdrawn exactly once')
+    assert.equal(ops.created.length, 0, 'no checkout on disk')
+    assert.equal(ops.attachments.length, 0, 'never half-attached')
+    assert.equal(ops.goalCreates.count, 0, 'never arms a goal')
+  })
+})

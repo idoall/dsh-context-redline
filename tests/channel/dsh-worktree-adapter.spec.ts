@@ -17,11 +17,13 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, test } from 'vitest'
 import {
+  dshForgePanelOf,
   dshWorktreeServiceOf,
   isDshCreatedWorktree,
   isSafeBaseBranchRef,
   readSessionCreatedWorktrees,
   type DshCreatedWorktree,
+  type DshForgePanelFace,
   type DshWorktreeServiceFace,
 } from '../../src/host/dsh-worktree'
 import {
@@ -176,6 +178,84 @@ describe('dshWorktreeServiceOf (optional host service)', () => {
       get() { throw new Error('service registry is unavailable') },
     }
     assert.equal(dshWorktreeServiceOf(ctx), undefined)
+  })
+})
+
+// ── dshForgePanelOf ─────────────────────────────────────────────────────────
+
+/**
+ * T1-A1 / T1-A2 · 可选 `forgePanel` 宿主适配（`docs/23` §4.1）。
+ *
+ * 判定表（先冻结，再写断言；期望值不来自实现）：
+ *
+ *   T1-A1  `ctx.get('forgePanel')` 返回含 `requestWorktree` 的 face ⇒ 返回该 face（同一引用）。
+ *   T1-A1c 只有 `requestWorktree`、没有 `cancelWorktree` ⇒ 仍返回该 face（取消是可选的）。
+ *   T1-A1r `ctx.get` 必须绑定 `ctx` 为接收者（宿主服务按 this 解析）。
+ *   T1-A2  无服务 / get 抛错 / 非对象 / 缺 requestWorktree / requestWorktree 非函数
+ *          ⇒ `undefined`，且**绝不抛**。
+ */
+describe('dshForgePanelOf (optional forge panel service)', () => {
+  const face: DshForgePanelFace = {
+    async requestWorktree() {},
+    async cancelWorktree() {},
+  }
+
+  const ctxWith = (service: unknown) => ({
+    get(name: string) { return name === 'forgePanel' ? service : undefined },
+  })
+
+  test('T1-A1 returns the very face when requestWorktree is a function', () => {
+    assert.equal(dshForgePanelOf(ctxWith(face)), face, 'the face must travel by identity, not a copy')
+  })
+
+  test('T1-A1c keeps a request-only face: cancelWorktree is optional', () => {
+    const requestOnly: DshForgePanelFace = { async requestWorktree() {} }
+    assert.equal(
+      dshForgePanelOf(ctxWith(requestOnly)),
+      requestOnly,
+      'a host that lights the UI but cannot cancel is still usable',
+    )
+    // A cancel that is present but not callable is not part of the request
+    // contract either; the caller skips the cancel (typeof check), it must not
+    // invalidate the whole face.
+    const oddCancel = { requestWorktree: async () => {}, cancelWorktree: 'not-a-function' }
+    assert.equal(dshForgePanelOf(ctxWith(oddCancel)), oddCancel)
+  })
+
+  test('T1-A1r reads ctx.get with ctx as its receiver', () => {
+    const bound = {
+      serviceName: 'forgePanel',
+      get(this: { serviceName: string }, name: string) {
+        return name === this.serviceName ? face : undefined
+      },
+    }
+    assert.equal(dshForgePanelOf(bound), face)
+  })
+
+  test('T1-A2 answers undefined (never throws) when the service is unusable', () => {
+    assert.equal(dshForgePanelOf(ctxOf(undefined)), undefined, 'absent service')
+    assert.equal(dshForgePanelOf({}), undefined, 'ctx without get')
+    assert.equal(dshForgePanelOf(null), undefined)
+    assert.equal(dshForgePanelOf(undefined), undefined)
+    for (const service of [null, 7, 'face', [], {}, { cancelWorktree: async () => {} }]) {
+      assert.equal(
+        dshForgePanelOf(ctxWith(service)),
+        undefined,
+        'unusable service: ' + JSON.stringify(service),
+      )
+    }
+    assert.equal(
+      dshForgePanelOf(ctxWith({ requestWorktree: 'not-a-function' })),
+      undefined,
+      'requestWorktree must be callable',
+    )
+  })
+
+  test('T1-A2 returns undefined when ctx.get itself throws', () => {
+    const ctx = {
+      get() { throw new Error('service registry is unavailable') },
+    }
+    assert.equal(dshForgePanelOf(ctx), undefined)
   })
 })
 
@@ -341,6 +421,53 @@ describe('optional host dependency boundary', () => {
       if (text.includes(literal)) offenders.push(file.slice(REPO_ROOT.length + 1))
     }
     assert.deepEqual(offenders, [])
+  })
+
+  /**
+   * T1-F1 · 真正的零静态依赖门禁。
+   *
+   * 上一条断言的拼接结果是 `@deepseek-ai-dsh-experimental-worktree`（用 `-` 连接），
+   * 真实包名是 `@deepseek-ai/dsh-experimental-worktree`，所以那条扫描永远匹配不到任何
+   * 文件——它是装饰，不是守卫。
+   *
+   * 这一条按**真实 scope 前缀**扫描 `src/` 的每一个文件，但只认 import 形态：
+   * `from '…'` / `import '…'` / `import('…')` / `require('…')`（含 `export … from`）。
+   * 产品文案与注释里提到包名（`src/host/redline-preflight-ops.ts` 的修复提示、
+   * `src/shared/redline-capacity.ts` 的容量注释）不是依赖，不得被这条门禁误判。
+   */
+  test('T1-F1 no file under src/ imports any experimental host package', async () => {
+    const files = await sourceFiles(join(REPO_ROOT, 'src'))
+    assert.ok(files.length > 0, 'the static scan must actually read the source tree')
+    const scope = ['@deepseek-ai', ['dsh', 'experimental'].join('-')].join('/')
+    const specifier = new RegExp(
+      String.raw`(?:from\s*|import\s*\(\s*|require\s*\(\s*|import\s+)['"](${scope}-[^'"]+)['"]`,
+    )
+    const offenders: string[] = []
+    for (const file of files) {
+      const text = await readFile(file, 'utf8')
+      if (specifier.test(text)) offenders.push(file.slice(REPO_ROOT.length + 1))
+    }
+    assert.deepEqual(offenders, [], 'src/ must consume host faces structurally, never by import')
+
+    // A positive control: the scanner really does see a forbidden import. Without
+    // this, a broken scanner (wrong root, empty file list) would also be green.
+    assert.equal(
+      specifier.test('import { create } from ' + JSON.stringify(scope + '-worktree') + '\n'),
+      true,
+      'a static import must be caught',
+    )
+    assert.equal(
+      specifier.test('await import(' + JSON.stringify(scope + '-worktree') + ')'),
+      true,
+      'a dynamic import must be caught',
+    )
+    // …and the negative control: UI copy that merely names the package (the shape
+    // the two pre-existing src files use) is not a dependency.
+    assert.equal(
+      specifier.test('fix: ' + JSON.stringify('在 profile 中启用 ' + scope + '-worktree')),
+      false,
+      'product copy mentioning a package name is not an import',
+    )
   })
 })
 
