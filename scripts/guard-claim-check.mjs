@@ -22,7 +22,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 /** The plugin's own `notes.md` skeleton sentence; kept literal, like evidence.ts. */
 const TEMPLATE_MARKER = '本段只能由主会话审查子会话产物后亲自写入'
 const DECLARATION_HEADER = /^#{2,}\s*完成声明\s*$/gm
-const BLOCKING_HEADER = /^#{2,}\s*阻塞\s*$/m
+const BLOCKING_HEADER = /^#{2,}\s*阻塞(?:$|[\s（(:：—-])/m
 /** The anti-drift protocol's split threshold for business-orchestration files. */
 export const SPLIT_THRESHOLD_LINES = 1500
 const CODE_EXT = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|rs|py|go)$/

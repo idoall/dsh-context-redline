@@ -462,11 +462,35 @@ describe('goal-supervisor declaration validity gate (阶段1 D1–D6)', () => {
 
   test('D3: a 阻塞 section after the latest declaration invalidates it', () => {
     assert.equal(notesSnapshot(blocked).declarationState, 'blocked')
+    // Real-world headings carry a parenthetical, colon or dash qualifier.
+    assert.equal(
+      notesSnapshot(`${real}\n## 阻塞（待扩范围批准，非完成声明）\n\n原因说明。\n`).declarationState,
+      'blocked',
+    )
+    assert.equal(
+      notesSnapshot(`${real}\n## 阻塞：等待审批\n\n原因说明。\n`).declarationState,
+      'blocked',
+    )
+    assert.equal(
+      notesSnapshot(`${real}\n## 阻塞 - 等待审批\n\n原因说明。\n`).declarationState,
+      'blocked',
+    )
+    // Negative case: a heading that merely starts with 阻塞 as part of a noun/resolved phrase is not a block.
+    assert.equal(
+      notesSnapshot(`${real}\n### 阻塞已解除\n\n问题已关闭。\n`).declarationState,
+      'real',
+    )
+    assert.equal(
+      notesSnapshot(`${real}\n### 阻塞项复盘\n\n历史复盘记录。\n`).declarationState,
+      'real',
+    )
   })
 
   test('D4: a newer real declaration supersedes an older blocking section', () => {
     assert.equal(notesSnapshot(recovered).declarationState, 'real')
     assert.ok(notesSnapshot(recovered).declaration?.includes('b.ts'))
+    const recoveredQualified = `${real}\n## 阻塞（待扩范围批准，非完成声明）\n\n等待。\n\n## 完成声明\n\n已补齐。\n`
+    assert.equal(notesSnapshot(recoveredQualified).declarationState, 'real')
   })
 
   test('D5: no declaration at all is reported as none (the existing idle path)', () => {

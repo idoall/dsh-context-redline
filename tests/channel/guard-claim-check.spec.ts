@@ -217,6 +217,9 @@ describe('guard-claim-check · declarations that are not claims', () => {
       { notes: DECLARATION, state: 'real', code: null },
       { notes: '## 完成声明\n\n（本段只能由主会话审查子会话产物后亲自写入；占位）\n', state: 'template', code: 'claim.template' },
       { notes: `${DECLARATION}\n## 阻塞\n\n等待人工确认 scope 扩容。\n`, state: 'blocked', code: 'claim.blocked' },
+      { notes: `${DECLARATION}\n## 阻塞（待扩范围批准，非完成声明）\n\n等待人工确认 scope 扩容。\n`, state: 'blocked', code: 'claim.blocked' },
+      { notes: `${DECLARATION}\n## 阻塞：等待审批\n\n等待人工确认 scope 扩容。\n`, state: 'blocked', code: 'claim.blocked' },
+      { notes: `${DECLARATION}\n### 阻塞已解除\n\n历史问题已解决。\n`, state: 'real', code: null },
     ] as const
     for (const item of cases) {
       const { runDir } = await fixture({ notes: item.notes })

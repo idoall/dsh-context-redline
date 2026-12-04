@@ -596,7 +596,7 @@ export function mergeCandidatePaths(
 }
 
 const DECLARATION_HEADER = /^#{2,}\s*完成声明\s*$/gm
-const BLOCKING_HEADER = /^#{2,}\s*阻塞\s*$/m
+const BLOCKING_HEADER = /^#{2,}\s*阻塞(?:$|[\s（(:：—-])/m
 
 /**
  * The placeholder paragraph `create.ts` seeds into every `notes.md`.
