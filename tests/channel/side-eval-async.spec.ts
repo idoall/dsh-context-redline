@@ -21,6 +21,7 @@ interface AsyncCard {
   readonly acceptance: string
   readonly discipline: string
   readonly goalHash: string
+  readonly enforcement?: 'warn-only' | 'enforce'
   readonly task?: { readonly id: string; readonly acceptance: readonly string[]; readonly scope: readonly string[] }
 }
 
@@ -48,9 +49,10 @@ function toolCall(callId: string, name: string, args: EventData): EventData {
   return event('tool/call', { callId, name, arguments: args })
 }
 
-function toolResult(callId: string, text: string): EventData {
+function toolResult(callId: string, text: string, extra: EventData = {}): EventData {
   return event('tool/result', {
     message: { role: 'tool', content: [{ type: 'text', text, toolCallId: callId }] },
+    ...extra,
   })
 }
 
@@ -124,7 +126,12 @@ interface CapturedEvent {
   readonly failure?: string
 }
 
-function harnessOf(replyBody: string, now?: () => number, cooldownMs = 0) {
+function harnessOf(
+  replyBody: string,
+  now?: () => number,
+  cooldownMs = 0,
+  extra: { readonly card?: AsyncCard; readonly completed?: () => boolean } = {},
+) {
   const calls: StreamCall[] = []
   const delivered: string[] = []
   const events: CapturedEvent[] = []
@@ -141,11 +148,12 @@ function harnessOf(replyBody: string, now?: () => number, cooldownMs = 0) {
   })
   const controller = new SideEvalController({
     llm: { prepareCall, routes: [{ provider: 'p', model: 'm' }] },
-    frozenCard: CARD,
+    frozenCard: extra.card ?? CARD,
     deliver: (message: string) => { delivered.push(message) },
     onEvent: (item: CapturedEvent) => { events.push(item) },
     cooldownMs,
     ...(now === undefined ? {} : { now }),
+    ...(extra.completed === undefined ? {} : { completed: extra.completed }),
   })
   return { calls, delivered, events, controller }
 }
@@ -448,5 +456,191 @@ describe('side-eval async · negative paths', () => {
 
     const withoutEnforce = JSON.parse(sideEvalCardText(CARD)) as Record<string, unknown>
     assert.equal('enforcement' in withoutEnforce, false, 'omitting enforcement preserves existing card shape')
+  })
+})
+
+describe('side-eval · 阶段1 hard brake and low-noise watchdog (S1–S4)', () => {
+  const drifting = verdict({
+    status: 'drifting',
+    confidence: 'high',
+    alignment: 'drifted',
+    finding: '主会话仍在修改 docs/',
+    nudge: '回到冻结卡里的业务范围',
+  })
+  const spinning = verdict({
+    status: 'spinning',
+    confidence: 'high',
+    alignment: 'partial',
+    finding: '同一处改动重复两次',
+    nudge: '换一种做法，不要原地打转',
+  })
+  const missingVerification = verdict({
+    status: 'missing_verification',
+    confidence: 'high',
+    alignment: 'partial',
+    finding: '主会话没有 file_edits/verifications',
+    nudge: '请运行 pnpm exec tsc --noEmit',
+  })
+
+  function explicitUser(text: string): EventData {
+    return event('user/message', { content: [{ type: 'text', text }], source: { kind: 'user' } })
+  }
+
+  function threeErrors(controller: SideEvalController): void {
+    controller.observe(turnStart())
+    for (let index = 0; index < 3; index += 1) {
+      const id = `e${index}`
+      controller.observe(toolCall(id, 'bash', { command: 'false' }))
+      controller.observe(toolResult(id, 'command failed', { error: 'exit 1' }))
+    }
+  }
+
+  test('S1: a completed run never calls the model, injects, or records a nudge', async () => {
+    let completed = true
+    const h = harnessOf(drifting, undefined, 0, { completed: () => completed })
+    feedSixSteps(h.controller)
+    await delay(80)
+    assert.equal(h.calls.length, 0, 'no side-eval call after completion')
+    assert.equal(h.delivered.length, 0)
+    assert.equal(h.events.length, 0, 'a completed run is completely silent')
+    const outcome = await h.controller.evaluate('manual')
+    assert.equal(outcome.ok, false)
+    assert.equal(h.calls.length, 0)
+    assert.equal(h.events.length, 0)
+    completed = false
+  })
+
+  test('S1\': the same controller still evaluates while the run is active (positive control)', async () => {
+    const h = harnessOf(drifting)
+    feedSixSteps(h.controller)
+    await settle(() => h.delivered.length > 0)
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.delivered.length, 1)
+  })
+
+  test('S2: a fresh explicit user message suppresses reverse nudges until an anomaly', async () => {
+    const h = harnessOf(spinning)
+    h.controller.observe(turnStart())
+    h.controller.observe(explicitUser('先把范围扩到 docs/，暂时不要跑测试'))
+    for (let index = 0; index < 6; index += 1) h.controller.observe(stepStart(index + 1))
+    await settle(() => h.calls.length > 0)
+    assert.equal(h.calls.length, 1, 'the evaluator may still look')
+    assert.equal(h.delivered.length, 0, 'but the new user instruction is not second-guessed')
+    assert.ok(!h.events.some(item => item.type === 'side_eval.nudge'))
+
+    threeErrors(h.controller)
+    for (let index = 0; index < 3; index += 1) h.controller.observe(stepStart(index + 1))
+    await settle(() => h.delivered.some(message => message.includes('不要原地打转')))
+    assert.ok(h.delivered.some(message => message.includes('不要原地打转')),
+      `an anomaly re-enables the nudge; got ${JSON.stringify(h.delivered)}`)
+  })
+
+  test('S3: enforce mode ignores empty file_edits/verifications and normal planning steps', async () => {
+    const h = harnessOf(missingVerification, undefined, 0, {
+      card: { ...CARD, enforcement: 'enforce' },
+    })
+    feedSixSteps(h.controller)
+    await settle(() => h.calls.length > 0)
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.delivered.length, 0, 'enforce mode must not demand main-session verification')
+    assert.ok(!h.events.some(item => item.type === 'side_eval.nudge'))
+  })
+
+  test('S3\': enforce mode still nudges on spinning or three consecutive errors', async () => {
+    const h = harnessOf(spinning, undefined, 0, {
+      card: { ...CARD, enforcement: 'enforce' },
+    })
+    threeErrors(h.controller)
+    for (let index = 0; index < 3; index += 1) h.controller.observe(stepStart(index + 1))
+    await settle(() => h.delivered.some(message => message.includes('不要原地打转')))
+    assert.ok(h.delivered.some(message => message.includes('不要原地打转')),
+      `watchdog keeps real signals; got ${JSON.stringify(h.delivered)}`)
+  })
+
+  test('S4: the supervisor\'s own injected wrapper is not a new user instruction', async () => {
+    const h = harnessOf(drifting)
+    h.controller.observe(turnStart())
+    h.controller.observe(explicitUser('<supervisor_nudge>\n上一轮的提示\n</supervisor_nudge>'))
+    feedSixSteps(h.controller)
+    await settle(() => h.delivered.length > 0)
+    assert.equal(h.delivered.length, 1, 'injected nudges must not silence future legitimate nudges')
+  })
+})
+
+describe('side-eval · 阶段1 in-flight completion race (P2)', () => {
+  test('a run finishing while the verdict call is in flight never delivers', async () => {
+    let completed = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let started = 0
+    const delivered: string[] = []
+    const events: CapturedEvent[] = []
+    const prepareCall: PrepareJudgeCall = async (config) => ({
+      config,
+      stream: () => (async function* () {
+        started += 1
+        await gate
+        const body = verdict({
+          status: 'drifting',
+          confidence: 'high',
+          alignment: 'drifted',
+          finding: '调用期间完工',
+          nudge: '这条判词不应投递',
+        })
+        yield { type: 'text-delta', index: 0, text: body }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+      })(),
+    })
+    const controller = new SideEvalController({
+      llm: { prepareCall, routes: [{ provider: 'p', model: 'm' }] },
+      frozenCard: CARD,
+      deliver: (message: string) => { delivered.push(message) },
+      onEvent: (event: CapturedEvent) => { events.push(event) },
+      cooldownMs: 0,
+      completed: () => completed,
+    })
+    feedSixSteps(controller)
+    await settle(() => started === 1)
+    completed = true
+    release()
+    await delay(80)
+    assert.equal(delivered.length, 0, 'an in-flight reply must not land on a finished run')
+    assert.ok(!events.some(event => event.type === 'side_eval.nudge'))
+    assert.ok(!events.some(event => event.type === 'side_eval.done'), 'no verdict is recorded after completion')
+  })
+})
+
+describe('side-eval · 阶段1 completion abort is silent (P2)', () => {
+  test('aborting an in-flight call because the run finished records nothing', async () => {
+    let completed = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let started = 0
+    const events: CapturedEvent[] = []
+    const prepareCall: PrepareJudgeCall = async (config) => ({
+      config,
+      stream: () => (async function* () {
+        started += 1
+        await gate
+        const body = verdict({ status: 'drifting', nudge: '不应投递' })
+        yield { type: 'text-delta', index: 0, text: body }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+      })(),
+    })
+    const controller = new SideEvalController({
+      llm: { prepareCall, routes: [{ provider: 'p', model: 'm' }] },
+      frozenCard: CARD,
+      deliver: () => {},
+      onEvent: (event: CapturedEvent) => { events.push(event) },
+      cooldownMs: 0,
+      completed: () => completed,
+    })
+    feedSixSteps(controller)
+    await settle(() => started === 1)
+    completed = true
+    controller.abortInFlight()
+    release()
+    await delay(80)
+    assert.equal(events.length, 0, 'a completion-triggered abort is not a skipped event')
   })
 })

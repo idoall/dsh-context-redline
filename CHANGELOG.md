@@ -4,6 +4,17 @@
 
 > 状态：**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
 
+### 阶段 1 · 督导控制面止血降噪（本批）
+
+> 复审修复（Gemini 4 Neon / high 对第 1 轮的 P1/P2/P3）：完成声明门禁补齐“模板原样未改”路径（D2b），`declarationWritten` 收敛到 `declarationState === 'real'`；side-eval 增加在途完工竞态检查、回滚后 `runPhase` 复位与非 `user` source 过滤；里程碑 `insufficient` 独立 severity，英文红线词不被 process 标签洗白；lib 提醒落台账/事件并在刷新后保留，目标检出自身命中同样提醒。对应测试：D2b、S5/S6/S7、M6/M7、L1b/④c。
+
+> 需求判定表与逐格正反例见 [docs/17 §23](<docs/17-goal-supervisor-design.md>)。本轮只做行为收口，不重启生产 `dsh web`。
+
+- **完成声明有效性 0ms 前置门禁**：`notesSnapshot()` 返回 `declarationState`（`none` / `template` / `blocked` / `real`），模板标记只在 `evidence.ts` 定义一次，`create.ts` 与 `attach.ts` 共用。`auditTask` 在跑任何探针/评估前读取它：最新声明仍是模板占位、或被其后的 `## 阻塞` 压住且没有更新的真实声明时，任务保持 `IN_PROGRESS`，不提交、不打 tag，落 `declaration.invalid` 事件，锚点显示「声明未就绪」并要求补写正式声明；更晚的真实声明以最后一段为准。这也避免「半残 notes.md 进 DONE 后被里程碑炸车」。
+- **Side-Eval 硬刹车与 Watchdog 降级**：`completed` 谓词同时看 `tasks.json.status` 与 `run.json.phase`，完工后不调模型、不注入、不写 nudge；新的显式用户消息（排除督导自己的 `<supervisor_nudge>` / `<supervisor_round_override>` 注入）在出现异常前不被反向提醒；`enforce` 模式下只有连续错误达到阈值、`spinning` 或卡片外写入才允许异步判词提醒，不再因主会话 `file_edits` / `verifications` 为空或正常规划步数而打扰。
+- **里程碑默认软审阅**：审阅者/裁决者输出新增 `defects: [{kind: 'functional' | 'process', detail}]`。`blockingOf()` 只在「判 fail + 必选探针未全部通过 + 缺陷为空或含 functional/红线」时阻断；探针全绿且缺陷全为 process 时落 `review/round-<n>.md`、事件记 `severity: 'advisory'`，不写 `run.blocked`、不锁后续任务与完工合并。旧的字符串缺陷按 functional 保守处理。
+- **完工合并后 `lib/` 防滞后提醒**：`applyRunMerge` 成功返回时只读检查目标仓库 `package.json` 的 build 脚本是否含 `tsdown` 且存在 `lib/`，命中则结果带 `libRebuildRequired: true`；RPC 与客户端透传，合并成功徽标下方中英文提示「合并仅更新源码，请先在主仓执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`」。合并模块仍然只做本地 `--no-ff` / `merge-tree` / `commit-tree` / `update-ref`，绝不自动构建或重启。
+
 ### 新增 / Added
 
 - **三档护栏（L0 / L1 / L2）**：迁移批改与新建带规则对话共用一组档位选择器。L0 保持旧路径；L1 把目标/验收/纪律冻结成每轮运行时规则并由 Side-Eval 护航；L2 仍是独立可选的督导运行。宿主、客户端与磁盘共用 `'none' | 'side-eval' | 'supervised'`，非法档位直接拒绝，不再静默降级成 L0。

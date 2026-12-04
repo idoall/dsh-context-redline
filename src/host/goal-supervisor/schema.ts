@@ -164,6 +164,15 @@ export interface GuardTask {
    * forever.
    */
   readonly idleStreak?: number
+  /**
+   * Why the latest `## 完成声明` cannot be accepted yet (docs/17 §23.1).
+   *
+   * A template placeholder or a declaration overridden by a later `## 阻塞`
+   * section stops the audit BEFORE probes/evaluation, so a half-written notes
+   * file can never reach DONE and only fail later in a milestone review. The
+   * field is cleared by the next audit that sees a real declaration.
+   */
+  readonly declarationIssue?: 'template' | 'blocked'
 }
 
 export interface SmokeCommand {
@@ -253,6 +262,8 @@ export interface GuardState {
     readonly mergeSha: string
     readonly at: number
     readonly targetWorktreePath?: string
+    /** The merged project ships a tsdown-built lib/; the card must ask for a rebuild. */
+    readonly libRebuildRequired?: boolean
   }
   /** Optional project-level compile/smoke command for the merge queue. */
   readonly smokeCommand?: SmokeCommand
@@ -470,6 +481,7 @@ export type GuardEvent =
   | { readonly type: 'setup.failed'; readonly at: number; readonly step: string; readonly message: string }
   | { readonly type: 'anchor.truncated'; readonly at: number; readonly side: 'head' | 'tail'; readonly originalBytes: number; readonly keptBytes: number }
   | { readonly type: 'task.started'; readonly at: number; readonly taskId: string; readonly baseCommit?: string }
+  | { readonly type: 'declaration.invalid'; readonly at: number; readonly taskId: string; readonly reason: 'template' | 'blocked' }
   | { readonly type: 'probe.run'; readonly at: number; readonly taskId: string; readonly probeId: string; readonly weight: 'light' | 'heavy'; readonly result: ProbeResult; readonly sha256?: string }
   | { readonly type: 'eval.done'; readonly at: number; readonly taskId: string; readonly verdict: Verdict; readonly model: string; readonly latencyMs: number; readonly reason?: string }
   | { readonly type: 'eval.unavailable'; readonly at: number; readonly taskId: string; readonly reason: string; readonly model: string; readonly latencyMs: number; readonly streak: number }
@@ -493,7 +505,7 @@ export type GuardEvent =
   | { readonly type: 'executor.switched'; readonly at: number; readonly from: string; readonly to: string; readonly reason: string }
   | { readonly type: 'evaluator.switched'; readonly at: number; readonly from: string; readonly to: string; readonly reason: string }
   | { readonly type: 'visual.witness'; readonly at: number; readonly taskId: string; readonly model: string; readonly images: readonly { readonly path: string; readonly sha256: string }[]; readonly result: 'ok' | 'unavailable'; readonly findings: number; readonly reason?: string; readonly artifact?: string }
-  | { readonly type: 'review.milestone'; readonly at: number; readonly round: number; readonly verdict: Verdict; readonly path?: string; readonly reason?: string }
+  | { readonly type: 'review.milestone'; readonly at: number; readonly round: number; readonly verdict: Verdict; readonly path?: string; readonly reason?: string; readonly severity?: 'pass' | 'advisory' | 'blocking' | 'insufficient'; readonly blocking?: boolean }
   | { readonly type: 'run.blocked'; readonly at: number; readonly reason: string }
   | { readonly type: 'task.reopened'; readonly at: number; readonly taskId: string; readonly reason: string }
   | {
@@ -581,4 +593,5 @@ export type GuardEvent =
     readonly toSha: string
     readonly mergeSha: string
     readonly targetWorktreePath?: string
+    readonly libRebuildRequired?: boolean
   }

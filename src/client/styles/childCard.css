@@ -346,6 +346,7 @@
    需要在同一排按钮里被一眼认出来。强调只用既有状态色令牌 + 加粗，不写死颜色。 */
 .redline-merge-target-origin { border-color: var(--dsw-alias-state-success-primary, var(--dsw-alias-border-l4)); box-shadow: inset 0 0 0 1px var(--dsw-alias-state-success-primary, var(--dsw-alias-border-l4)); font-weight: 650; }
 .redline-merge-note { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+.redline-merge-lib { margin-top: 2px; padding: 5px 8px; border-left: 3px solid var(--dsw-alias-state-warn-primary); border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 7%, transparent); color: var(--dsw-alias-label-primary); }
 .redline-merge-applied { display: inline-flex; align-self: flex-start; padding: 4px 9px; font-size: 11px; font-weight: 650; line-height: 1.4; color: var(--dsw-alias-label-primary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-interactive-bg-hover-solid); }
 .redline-merge-error { font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover-solid); border: 1px solid var(--dsw-alias-border-l2); border-left-width: 3px; border-radius: 6px; padding: 6px 8px; overflow-wrap: anywhere; }
 .redline-merge-missing { margin-top: 4px; }

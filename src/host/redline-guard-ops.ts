@@ -1026,6 +1026,8 @@ export const applyMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
       sourceBranch: outcome.sourceBranch,
       targetBranch: outcome.targetBranch,
       ...(outcome.targetWorktreePath === undefined ? {} : { targetWorktreePath: outcome.targetWorktreePath }),
+      // Only a true flag is forwarded; an old/unknown host keeps the exact old shape.
+      ...(outcome.libRebuildRequired === true ? { libRebuildRequired: true } : {}),
       preview: outcome.preview,
     })
   })

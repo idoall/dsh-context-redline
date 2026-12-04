@@ -400,6 +400,11 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     : shownApplied === null
       ? null
       : { branch: shownApplied.targetBranch, sha: shownApplied.mergeSha }
+  // A successful merge only moves SOURCE. When the project ships a tsdown-built
+  // `lib/`, the running production bundle is now stale; say so next to the
+  // receipt (docs/17 §23.4). The card never runs the build or restarts the host.
+  const libRebuildRequired = summary.merged?.libRebuildRequired === true
+    || shownApplied?.libRebuildRequired === true
 
   /**
    * 多目标时的「仅复制」必须点名分支：这条路径只复制**第一个**目标的命令，
@@ -575,6 +580,13 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
       'data-testid': 'merge-applied-badge',
       'data-redline-merge-applied': mergedBadge.sha,
     }, t('merge.applied', { branch: mergedBadge.branch, sha: mergeShortShaOf(mergedBadge.sha) })),
+  libRebuildRequired
+    ? h('div', {
+      className: 'redline-merge-note redline-merge-lib',
+      role: 'status',
+      'data-testid': 'merge-lib-rebuild',
+    }, t('merge.libRebuildHint'))
+    : null,
   targets.length > 0 || mergedBadge !== null
     ? null
     : h('div', { className: 'redline-merge-note', 'data-testid': 'merge-no-targets' }, t('merge.noTargets')),

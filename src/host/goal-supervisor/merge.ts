@@ -33,9 +33,9 @@
  */
 
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { stableFingerprint } from '../../redline/manifest'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
 import {
@@ -114,6 +114,13 @@ export type MergeApplyResult =
     readonly sourceBranch: string
     readonly targetBranch: string
     readonly targetWorktreePath?: string
+    /**
+     * The target project ships a built `lib/` produced by tsdown, so a merge
+     * that only moved source files left the runnable bundle stale. Read-only
+     * detection: the engine NEVER runs the build or restarts the host (docs/17
+     * §23.4 L4) — the UI turns this flag into the human instruction.
+     */
+    readonly libRebuildRequired?: boolean
     readonly preview: MergePreview
   }
   | {
@@ -537,6 +544,27 @@ function failureText(result: GitResult): string {
 }
 
 /**
+ * Read-only: does this project build `lib/` with tsdown?
+ *
+ * Any unreadable/malformed package.json, a missing `lib/`, or a different build
+ * tool answers `false`, because a wrong reminder is worse than none. The caller
+ * decides WHERE this runs; this helper never executes anything.
+ */
+function libRebuildRequiredAt(root: string | undefined): boolean {
+  if (root === undefined || root === '') return false
+  try {
+    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+      readonly scripts?: Record<string, unknown>
+    }
+    const build = pkg.scripts?.build
+    if (typeof build !== 'string' || !build.includes('tsdown')) return false
+    return statSync(join(root, 'lib')).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
  * Perform the merge a human just confirmed.
  *
  * Order matters and is not negotiable: refuse without confirmation (no git call
@@ -706,6 +734,14 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
       }
     }
 
+    // The human builds `lib/` in the repository that owns the run. Also check
+    // the target checkout (when the branch is checked out elsewhere) and the run
+    // checkout as fallbacks; any positive answer is a real stale-bundle risk.
+    // Detection stays read-only.
+    const libRebuildRequired = libRebuildRequiredAt(input.ownerCwd)
+      || libRebuildRequiredAt(targetWorktreePath)
+      || libRebuildRequiredAt(input.runCwd)
+
     // Audit only a merge that really happened: `tasks.json` is the source of
     // truth and `state.jsonl` is append-only, so the record goes to both.
     const merged = {
@@ -716,6 +752,7 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
       mergeSha,
       at,
       ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+      ...(libRebuildRequired ? { libRebuildRequired: true } : {}),
     }
     const event: GuardEvent = {
       type: 'run.merged',
@@ -726,6 +763,7 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
       toSha: merged.toSha,
       mergeSha,
       ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+      ...(libRebuildRequired ? { libRebuildRequired: true } : {}),
     }
     // Read-modify-write under the store's own lock: `merged` is built from the
     // CURRENT ledger, so a concurrent write survives this audit instead of being
@@ -746,6 +784,7 @@ export async function applyRunMerge(input: MergeApplyInput): Promise<MergeApplyR
       sourceBranch: next.sourceBranch,
       targetBranch: next.targetBranch,
       ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+      ...(libRebuildRequired ? { libRebuildRequired: true } : {}),
       preview: next,
     }
   })

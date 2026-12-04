@@ -621,6 +621,57 @@ describe('W11 · 完工合并确认区', () => {
     await m.unmount()
   })
 
+  test('④b lib 重建提醒：合并成功后明确要求先 tsdown 再重启，缺失时不出现', async () => {
+    const withHint = mergeHarness({
+      apply: (sessionId: string) => Promise.resolve({
+        ok: true as const,
+        value: {
+          sessionId,
+          applied: {
+            mergeSha: 'abc1234def5678', sourceBranch: 'guard/run-merge', targetBranch: 'dev',
+            libRebuildRequired: true, preview: previewOf(),
+          },
+        },
+      }),
+    })
+    const shown = await mountMergeArea(summaryOf(), withHint)
+    await click(targetButton(shown.container, 'dev'), 60)
+    const dialog = query<HTMLElement>(shown.container, '[data-testid="merge-confirm-dialog"]')
+    const confirm = confirmButton(dialog)
+    assert.ok(confirm !== null)
+    await click(confirm, 80)
+    const hint = byTestId(shown.container, 'merge-lib-rebuild')
+    assert.ok(hint !== null, 'a lib/ project must tell the human to rebuild')
+    const copy = text(hint)
+    assert.ok(copy.includes(DICT_EN['merge.libRebuildHint']), copy)
+    assert.ok(copy.includes('pnpm exec tsdown'), 'the exact command must be visible')
+    assert.ok(copy.includes('dsh web'), 'the restart step must be visible')
+    await shown.unmount()
+
+    const withoutHint = mergeHarness()
+    const plain = await mountMergeArea(summaryOf(), withoutHint)
+    await click(targetButton(plain.container, 'dev'), 60)
+    const plainConfirm = confirmButton(query<HTMLElement>(plain.container, '[data-testid="merge-confirm-dialog"]'))
+    assert.ok(plainConfirm !== null)
+    await click(plainConfirm, 80)
+    assert.equal(byTestId(plain.container, 'merge-lib-rebuild'), null, 'no lib/ means no reminder')
+    await plain.unmount()
+  })
+
+  test('④c 持久化 lib 提醒：刷新后从 summary.merged 仍能提示重建', async () => {
+    const summary = summaryOf({
+      merged: {
+        from: 'guard/run-merge', fromSha: 'aaaa1111', to: 'dev', toSha: 'bbbb2222',
+        mergeSha: 'abc1234def5678', at: 1, libRebuildRequired: true,
+      },
+    })
+    const m = await mountMergeArea(summary, mergeHarness())
+    const hint = byTestId(m.container, 'merge-lib-rebuild')
+    assert.ok(hint !== null, 'a refreshed card reads the durable flag, not only the in-memory answer')
+    assert.ok(text(hint).includes('pnpm exec tsdown'))
+    await m.unmount()
+  })
+
   test('⑤ 取消零写入，且不会重新预览', async () => {
     const stubs = mergeHarness()
     const m = await mountMergeArea(summaryOf(), stubs)

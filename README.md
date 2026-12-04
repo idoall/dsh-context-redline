@@ -106,6 +106,15 @@ On this branch the supervised-run worktree option grows up into native DeepSeek 
 
 Click-by-click flow, the four pre-flight colours and merge troubleshooting are in the [user guide](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md).
 
+## Stage 1 control-plane noise reduction (unreleased)
+
+Four high-leverage safeguards landed together on this branch. They are local automation only: nothing is published, pushed, tagged or installed, and production `dsh web` has **not** been restarted. The acceptance table (D1–D6 / S1–S4 / M1–M5 / L1–L5) lives in [docs/17 §23](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md).
+
+- **Completion claims are gated before probes.** The latest `## 完成声明` in a task's `notes.md` must be a real claim. A declaration that still contains the plugin's template sentence, or that is followed by a `## 阻塞` section with no newer declaration, stops the audit before any probe or evaluator call: the task stays `IN_PROGRESS`, no commit or tag is created, and the live anchor tells the main session to write the formal claim and end its turn. A newer real declaration after a blocking section wins.
+- **Side-Eval now has hard brakes.** A finished run (`tasks.json.status === 'completed'` or `run.json.phase === 'completed'`) never calls the evaluator and never injects a nudge. A fresh explicit human message is not second-guessed until a real anomaly appears. In `enforce` mode it is a low-noise watchdog: only three consecutive tool errors, `spinning`, or an off-card write may produce a nudge — empty main-session `file_edits` / `verifications` are expected there, because subagents do the work.
+- **Milestones default to a soft review.** When every required probe in the batch passed, a reviewer's `fail` whose defects are all `kind: process` (declaration format, stale doc wording) is recorded as an advisory in `review/round-<n>.md` and the event log, but it does not set `run.blocked` or lock later tasks/merging. Functional defects, an unconcluded probe or a safety red line still block; an empty/unparseable defect list stays conservatively blocking.
+- **The merge card warns about a stale `lib/`.** After a successful local `--no-ff` merge, if the target project's `package.json` build script contains `tsdown` and a `lib/` directory exists, the result carries `libRebuildRequired` and the success card tells the human to run `pnpm exec tsdown` in the main repository and then restart production `dsh web`. Detection is read-only: the merge engine never runs the build or restarts the host.
+
 ## Install
 
 Requires DeepSeek Harness `0.2.3-alpha.2` or a newer supported `0.2.x`, plus Node.js `24.22.3+` (or `26.13.1+` on the 26.x line). Older DSH installations should stay on plugin `0.8.4` until upgrading DSH.

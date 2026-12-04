@@ -1034,19 +1034,10 @@ function claimSteerBody(task: GuardTask, runLabel: string): string[] {
 }
 
 /**
- * The placeholder paragraph `create.ts` seeds into every `notes.md`.
- *
- * The skeleton already carries the `## 完成声明` heading it teaches the model to
- * append, and the ledger seeds `lastEvalDeclarationHash` from it. Matching this
- * marker is what separates that template from a REAL claim, so a fresh task can
- * still receive the "write your completion claim" steer. The marker is the
- * conservative half of the pair: if the wording ever changes, a skeleton-only
- * declaration reads as written and the steer is simply not sent.
- */
-const NOTES_TEMPLATE_MARKER = '本段只能由主会话审查子会话产物后亲自写入'
-
-/**
  * True when the task's notes already carry a REAL `## 完成声明`.
+ *
+ * `notesSnapshot().declarationState` is the same rule the 0 ms pre-gate uses, so
+ * this steer and the audit can never disagree about what counts as written.
  *
  * A pending (un-audited) claim never reaches this check: the caller returns
  * earlier when `pendingCompletionTaskSync` reported one, because that is the
@@ -1057,10 +1048,11 @@ const NOTES_TEMPLATE_MARKER = '本段只能由主会话审查子会话产物后�
 function declarationWritten(store: GuardStore, task: GuardTask): boolean {
   try {
     const snapshot = notesSnapshot(readFileSync(store.notesPath(task.id), 'utf8'))
-    if (snapshot.declarationHash === '') return false
-    const templateOnly = task.lastEvalDeclarationHash === snapshot.declarationHash
-      && (snapshot.declaration ?? '').includes(NOTES_TEMPLATE_MARKER)
-    return !templateOnly
+    // ONE rule, shared with `auditTask`'s gate: only `real` counts as written.
+    // A changed-but-still-template declaration and a declaration buried under a
+    // `## 阻塞` section both keep the steer alive instead of pretending the claim
+    // exists (P1 review: the old hash+marker test could disagree with the gate).
+    return snapshot.declarationState === 'real'
   } catch {
     // An unreadable notes file is not a missing declaration: telling the model
     // to write one it cannot write is noise, and the audit reports the failure.
@@ -1527,6 +1519,29 @@ export function attachedL1For(sessionId: string): AttachedL1 | undefined {
 }
 
 /**
+ * The phase the live closure should carry after one ledger update.
+ *
+ * `run.json.phase` is sticky only while the run is finished. A rollback turns a
+ * completed run back into `active`, and keeping the old `completed` phase would
+ * silence side-eval forever (P2 review). Pure so the transition is testable
+ * without mounting a whole session.
+ */
+export function nextRunPhase(
+  current: RunMeta['phase'] | undefined,
+  status: GuardState['status'],
+  observed?: RunMeta['phase'],
+): RunMeta['phase'] | undefined {
+  // `tasks.json.status === 'completed'` is one half of the OR; a freshly read
+  // `run.json.phase` is the other. When both disagree, either one saying
+  // completed keeps side-eval silent. A rollback writes `phase: 'running'`, and
+  // that observation is what lifts the silence — never infer it from `active`
+  // alone, which would also suppress a genuine split state.
+  if (status === 'completed') return 'completed'
+  if (observed !== undefined) return observed
+  return current
+}
+
+/**
  * Attach anchors, tool guard and the probe audit; throws only when the run is unusable.
  */
 export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSupervisor> {
@@ -1583,6 +1598,10 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   }
 
   const meta = await store.readMeta()
+  // `run.json.phase` and `tasks.json.status` are two independent completion
+  // facts (docs/17 §23.2 S1). The controller reads this pair on every event;
+  // `status` is always live, the phase is refreshed here when it is first read.
+  let runPhase = meta?.phase
   // Probing the remote shells out to gh/glab (`auth status`). It runs inside
   // `setup` and inside the SERIAL `agent/created` dispatch, so a hung CLI would
   // hold up every later session: give the probe its own short budget and fall
@@ -1626,11 +1645,15 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   const taskSwitchHook: { reset?: () => void } = {}
   const activeSubagents = new Set<string>()
   const pendingSendMessages = new Map<string, string>()
+  /** Abort the side-eval call in flight the moment the run finishes. */
+  const sideEvalAbort: { current?: () => void } = {}
   const activeTaskKey = (state: GuardState): string => runningTasks(state).map(task => task.id).join(',')
-  const applyLiveState = (next: GuardState | null): void => {
+  const applyLiveState = (next: GuardState | null, observedPhase?: RunMeta['phase']): void => {
     if (next === null) return
     const switched = activeTaskKey(next) !== activeTaskKey(live)
     live = next
+    if (next.status === 'completed') sideEvalAbort.current?.()
+    runPhase = nextRunPhase(runPhase, next.status, observedPhase)
     if (switched) {
       activeSubagents.clear()
       pendingSendMessages.clear()
@@ -1662,8 +1685,12 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   }
 
   const refresh = async (): Promise<void> => {
+    // Re-read the phase too: a rollback (or an external completion) writes
+    // `run.json`, and a stale local phase would either silence a live run or
+    // resurrect noise on a finished one.
+    const currentMeta = await store.readMeta()
     const next = await store.readState()
-    applyLiveState(next)
+    applyLiveState(next, currentMeta?.phase)
   }
 
   // ── M2 bypass wiring (U13) ────────────────────────────────────────────────
@@ -1715,7 +1742,11 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     onEvent: (event: SideEvalEvent) => {
       void store.appendEvents([event]).catch(() => undefined)
     },
+    // A finished run is an ordinary conversation again: no evaluation and no
+    // process nudge may land on the human's next request (docs/17 §23.2 S1).
+    completed: () => live.status === 'completed' || runPhase === 'completed',
   })
+  sideEvalAbort.current = () => { sideEval.abortInFlight() }
   taskSwitchHook.reset = () => { sideEval.resetTaskWindow() }
   const trackSubagentEvent = (raw: unknown): void => {
     if (raw === null || typeof raw !== 'object') return

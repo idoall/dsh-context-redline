@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { SideEvalController, type SideEvalNudge } from '../../src/host/goal-supervisor/side-eval'
+import { scaledTimeout } from '../shared/test-budget'
 
 type EventData = Record<string, unknown>
 
@@ -499,5 +500,100 @@ describe('side-eval robustness', () => {
     assert.equal(after.truncatedReads.length, 0)
     assert.equal(after.fileEdits.length, 0)
     assert.equal(after.verifications.length, 0)
+  })
+})
+
+// ── 阶段1 · 运行态硬刹车与 enforce 低噪（docs/17 §23.2 S1/S3）─────────────────
+//
+// These belong in the RULES lane because they are the controller's own gates,
+// not the model's wording: a finished run and an enforce-mode empty window must
+// be decided without asking a model.
+
+function verdictBody(overrides: EventData): string {
+  return JSON.stringify({
+    status: 'on_track', confidence: 'high', alignment: 'aligned',
+    finding: '', nudge: '', ...overrides,
+  })
+}
+
+function gatedController(
+  payload: string,
+  options: { readonly enforcement?: 'warn-only' | 'enforce'; readonly completed?: () => boolean } = {},
+) {
+  const calls: string[] = []
+  const delivered: string[] = []
+  const events: { type: string }[] = []
+  const prepareCall = async (config: Record<string, unknown>) => ({
+    config: { ...config, provider: 'p', model: 'm', temperature: 0 },
+    stream: () => (async function* () {
+      calls.push('call')
+      yield { type: 'text-delta', index: 0, text: payload }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+    })(),
+  })
+  const controller = new SideEvalController({
+    llm: { prepareCall: prepareCall as never, routes: [{ provider: 'p', model: 'm' }] },
+    frozenCard: {
+      goal: '只改 src/', acceptance: '测试通过', discipline: 'TDD', goalHash: 'h',
+      ...(options.enforcement === undefined ? {} : { enforcement: options.enforcement }),
+    },
+    deliver: (message: string) => { delivered.push(message) },
+    onEvent: (event: { type: string }) => { events.push(event) },
+    cooldownMs: 0,
+    ...(options.completed === undefined ? {} : { completed: options.completed }),
+  })
+  return { controller, calls, delivered, events }
+}
+
+async function until(predicate: () => boolean, timeoutMs = scaledTimeout(1_500)): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise<void>(resolve => { setTimeout(resolve, 5) })
+  }
+}
+
+function feedTrigger(controller: SideEvalController): void {
+  controller.observe(turnStart())
+  for (let index = 0; index < 6; index += 1) controller.observe(stepStart())
+}
+
+describe('side-eval runtime gates (阶段1 S1/S3)', () => {
+  test('S1: a completed run never calls the model or records a nudge', async () => {
+    const h = gatedController(verdictBody({ status: 'drifting', nudge: '回到目标' }), { completed: () => true })
+    feedTrigger(h.controller)
+    await new Promise<void>(resolve => { setTimeout(resolve, 60) })
+    assert.equal(h.calls.length, 0)
+    assert.equal(h.delivered.length, 0)
+    assert.equal(h.events.length, 0)
+  })
+
+  test('S3: enforce mode ignores an empty main-session window but keeps a spinning verdict', async () => {
+    const quiet = gatedController(verdictBody({
+      status: 'missing_verification', finding: 'file_edits=[]', nudge: '请运行测试',
+    }), { enforcement: 'enforce' })
+    feedTrigger(quiet.controller)
+    await until(() => quiet.calls.length > 0)
+    assert.equal(quiet.calls.length, 1, 'the evaluator may still look')
+    assert.equal(quiet.delivered.length, 0, 'empty main-session edits are expected in enforce mode')
+
+    const spinning = gatedController(verdictBody({
+      status: 'spinning', finding: '同一处改动重复', nudge: '换一种做法',
+    }), { enforcement: 'enforce' })
+    feedTrigger(spinning.controller)
+    await until(() => spinning.delivered.length > 0)
+    assert.equal(spinning.delivered.length, 1, 'spinning is a real watchdog signal')
+  })
+
+  test('P3: a non-user source on user/message is not treated as a human instruction', async () => {
+    const h = gatedController(verdictBody({ status: 'drifting', nudge: '回到目标' }))
+    h.controller.observe(turnStart())
+    h.controller.observe(event('user/message', {
+      content: [{ type: 'text', text: 'system notice, not a human instruction' }],
+      source: { kind: 'system' },
+    }))
+    feedTrigger(h.controller)
+    await until(() => h.delivered.length > 0)
+    assert.equal(h.delivered.length, 1, 'a non-user source must not silence the next legitimate verdict')
   })
 })

@@ -106,6 +106,15 @@
 
 逐次点击怎么办、发车体检「工作树」那一行的四色含义、合并失败怎么处理，见[用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)。
 
+## 阶段 1 控制面止血降噪（未发布）
+
+这个分支同时落地四条高杠杆护栏。仍然只是本地自动化：没有发布、push、打 tag、安装，也**没有**重启生产 `dsh web`。行为格验收表（D1–D6 / S1–S4 / M1–M5 / L1–L5）见 [docs/17 §23](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)。
+
+- **完成声明在探针之前先过门禁。** 任务 `notes.md` 里最新一段「## 完成声明」必须是真实声明。若它仍含插件预生成的模板句，或其后有「## 阻塞」段且没有更新的真实声明，审计会在任何探针/评估之前停下：任务保持 `IN_PROGRESS`，不提交、不打 tag，锚点明确要求主会话补写正式声明后结束回合。阻塞段之后又追加的更新真实声明以最新一段为准。
+- **Side-Eval 有了硬刹车。** 运行已完工（`tasks.json.status === 'completed'` 或 `run.json.phase === 'completed'`）时，不调评估、不发提醒。用户刚发出新的显式消息、尚未出现异常时，不反向干涉。`enforce` 模式下退化为低噪 Watchdog：只有连续 3 次工具报错、明确打转或卡片外写入（红线）才允许提醒——严格模式下主会话的 `file_edits` / `verifications` 为空是正常的，编辑与验证由子会话执行。
+- **里程碑默认软审阅。** 本批所有必选探针都通过时，审阅者判 `fail` 但缺陷全部是 `kind: process`（声明格式、附带文档旧口径等），只落 `review/round-<n>.md` 与事件里的非阻断告警，不写 `run.blocked`、不锁后续任务和完工合并。真实功能缺陷、探针未闭环或安全红线仍然硬阻断；没有可解析缺陷清单时保守判阻断。
+- **合并卡会提醒 `lib/` 滞后。** 本地 `--no-ff` 合并成功后，若目标仓库 `package.json` 的 build 脚本含 `tsdown` 且存在 `lib/`，结果携带 `libRebuildRequired`，成功提示明确要求先在主仓执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`。检测是只读的：合并引擎绝不自动构建或重启宿主。
+
 ## 安装
 
 需要 DeepSeek Harness `0.2.3-alpha.2` 或更新且受支持的 `0.2.x`，以及 Node.js `24.22.3+`（26.x 系列为 `26.13.1+`）。旧版 DSH 请先使用插件 `0.8.4`，升级 DSH 后再更新插件。

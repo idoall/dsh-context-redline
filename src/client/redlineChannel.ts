@@ -488,6 +488,7 @@ function mergedRecordOf(raw: unknown): SupervisorSummary['merged'] {
   return {
     from, fromSha, to, toSha, mergeSha, at,
     ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+    ...(bag.libRebuildRequired === true ? { libRebuildRequired: true } : {}),
   }
 }
 
@@ -936,6 +937,8 @@ export interface MergeApplyValue {
   readonly sourceBranch: string
   readonly targetBranch: string
   readonly targetWorktreePath?: string
+  /** The target project builds `lib/` with tsdown; the UI must ask for a rebuild. */
+  readonly libRebuildRequired?: boolean
   readonly preview: MergePreviewValue
 }
 
@@ -1052,6 +1055,7 @@ export function appliedMergeOf(raw: unknown): MergeApplyValue | null {
     sourceBranch: bag.sourceBranch as string,
     targetBranch: bag.targetBranch as string,
     ...(targetWorktreePath === undefined ? {} : { targetWorktreePath }),
+    ...(bag.libRebuildRequired === true ? { libRebuildRequired: true } : {}),
     preview,
   }
 }

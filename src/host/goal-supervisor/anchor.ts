@@ -226,6 +226,17 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
   const idleLines = tasks
     .filter(task => (task.idleStreak ?? 0) > 0)
     .map(task => `待验收（${task.id}）：探针已通过，但已连续 ${task.idleStreak} 轮无代码改动且未新增「## 完成声明」。请审查产物后在 ${ledgerLabel}/tasks/${task.id}/notes.md 追加「## 完成声明」并立刻结束本回合。`)
+  // A declaration the plugin refuses to judge must say WHY (docs/17 §23.1).
+  // Without this line the main session only sees "still running" and rewrites
+  // the same template, so the 0 ms gate would stop the run without an exit.
+  const declarationLines = tasks
+    .filter(task => task.declarationIssue !== undefined)
+    .map((task) => {
+      const why = task.declarationIssue === 'template'
+        ? '仍是插件预生成的模板占位符'
+        : '之后还有「## 阻塞」段，且没有更新的真实声明'
+      return `声明未就绪（${task.id}）：notes.md 的最新「## 完成声明」${why}；请在 ${ledgerLabel}/tasks/${task.id}/notes.md 补写正式「## 完成声明」后立刻结束本回合。`
+    })
   const goalBlockedLine = state.goalBlocked !== undefined && state.goalBlocked.trim() !== ''
     ? `阻塞原因：${state.goalBlocked.trim()}`
     : ''
@@ -245,6 +256,7 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     ...evalLines.map((text, index) => ({ key: `eval-${index}`, text })),
     ...corrections.map((text, index) => ({ key: `correction-${index}`, text })),
     ...idleLines.map((text, index) => ({ key: `idle-${index}`, text })),
+    ...declarationLines.map((text, index) => ({ key: `declaration-${index}`, text })),
   ]
   const priority = [
     ...taskLines.map((_, index) => `task-${index}`),
@@ -252,6 +264,7 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     ...evalLines.map((_, index) => `eval-${index}`),
     ...corrections.map((_, index) => `correction-${index}`),
     ...idleLines.map((_, index) => `idle-${index}`),
+    ...declarationLines.map((_, index) => `declaration-${index}`),
     'progress',
     'goal',
     'other-scopes',
