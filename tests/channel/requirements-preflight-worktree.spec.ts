@@ -21,7 +21,7 @@ import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -823,5 +823,320 @@ describe('N6.7 · 整项 100% 只读', () => {
     assert.equal(await git(ops.cwd, 'branch', '--format=%(refname)'), branchesBefore, '分支集合被改过')
     assert.equal(await git(ops.cwd, 'worktree', 'list', '--porcelain'), worktreesBefore, '检出集合被改过')
     assert.deepEqual(readdirSync(runsDir).sort(), ledgerRootsBefore, '新增了 run 台账目录')
+  })
+})
+
+// ── T2 · 源仓未提交内容（dirty）→ 第 7 项红灯 ────────────────────────────────
+//
+// 需求：新建工作树会把源仓当前状态复制进检出，所以「源仓干净」必须在发车前被证明。
+//
+//   T2-C1 勾 worktree + 源仓脏（staged/unstaged/untracked）→ red，detail 列文件，fix 给修复
+//   T2-C2 同一宿主、干净 → 既有绿/黄结论逐字不变（红只属于脏树）
+//   T2-C3 未勾 worktree + 脏 → 仍 gray「跳过」，不得新增红
+//   T2-C4 勾 worktree + `git status` 失败 → fail-closed 红灯，detail 说「无法确认」
+//   T2-C5 脏红灯 100% 只读：台账 7 文件逐字节不变、refs/检出数不变、零 create
+
+/** 让源仓变脏：一个已暂存文件 + 一个未暂存修改 + 一个新目录里的 untracked 文件。 */
+async function dirtySource(ops: Ops): Promise<void> {
+  writeFileSync(join(ops.cwd, 'staged.txt'), 'staged\n')
+  await git(ops.cwd, 'add', 'staged.txt')
+  writeFileSync(join(ops.cwd, 'README.md'), 'changed\n')
+  mkdirSync(join(ops.cwd, 'fresh', 'deep'), { recursive: true })
+  writeFileSync(join(ops.cwd, 'fresh', 'deep', 'new.txt'), 'untracked\n')
+}
+
+describe('T2-C1 · 勾 worktree + 源仓脏 → worktree.service 红灯', () => {
+  test('T2-C1a 三种脏都列出来，fix 要求「提交或清理（含 untracked）后重新检查」', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dirty' })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    // 文件名是修复清单的全部内容：少一个，人就会漏清一个。
+    for (const path of ['staged.txt', 'README.md', 'fresh/deep/new.txt']) {
+      assert.ok(check.detail.includes(path), `detail 必须列出 ${path}：${check.detail}`)
+    }
+    const fix = check.fix ?? ''
+    assert.ok(fix.includes('提交'), 'fix 必须给出动作「提交」：' + fix)
+    assert.ok(fix.includes('清理'), 'fix 必须给出「清理」：' + fix)
+    assert.ok(fix.includes('untracked'), 'fix 必须点明含 untracked：' + fix)
+    assert.ok(fix.includes('重新检查'), 'fix 必须说清修好之后的重试动作：' + fix)
+    // 绝对路径不进展示文本（会泄露 home 布局，也让文案不可复制）。
+    assert.equal(check.detail.includes(ops.root), false, 'detail 不得包含绝对路径：' + check.detail)
+    assert.equal(fix.includes(ops.root), false, 'fix 不得包含绝对路径：' + fix)
+  })
+
+  test('T2-C1b 不传 cwd、由活会话回答时同样红灯（header 才是「源项目」）', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+
+    const check = await worktreeCheck(ops, {
+      worktree: true, worktreeFrom: 'dev', runId: '20261203-dirty-session', omitCwd: true,
+    })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('staged.txt'), check.detail)
+  })
+
+  test('T2-C1c 清单过长时截断并留省略标记（不给几十个文件名撑爆卡片）', async () => {
+    const ops = await boot({ worktrees: true })
+    for (let index = 0; index < 14; index += 1) {
+      writeFileSync(join(ops.cwd, `dirty-${String(index).padStart(2, '0')}.txt`), 'x\n')
+    }
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-many' })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('另有'), '截断必须有省略标记：' + check.detail)
+    assert.ok(!check.detail.includes('dirty-13.txt'), '第 11 个之后不该再逐个列：' + check.detail)
+  })
+})
+
+describe('T2-C2 · 干净源仓：既有绿/黄结论逐字不变', () => {
+  test('T2-C2a 服务可用 + 干净 → 仍是那条绿，且没有修复建议', async () => {
+    const ops = await boot({ worktrees: true })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-clean' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.equal(check.detail, '将使用 DSH 原生工作树池（.agents/worktrees，归档自动回收）')
+    assert.equal(check.fix, undefined)
+  })
+
+  test('T2-C2b 服务不可用 + 干净 → 仍是那条黄（兼容回落），不是红', async () => {
+    const ops = await boot({ worktrees: false })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-clean-noservice' })
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.equal(check.detail, '未发现 DSH 工作树服务：将回落到插件内置 .guard/worktrees（无归档自动回收）')
+    assert.equal(check.fix, '在 profile 中启用 @deepseek-ai/dsh-experimental-worktree')
+  })
+})
+
+describe('T2-C3 · 未勾 worktree：脏树也不得新增红灯', () => {
+  test('T2-C3a 老调用方完全不传 worktree + 脏 → gray「跳过」，无 fix', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+    const check = checkOf(reportOf(await ops.call({
+      op: 'guard.preflight',
+      cwd: ops.cwd,
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '所有任务 DONE',
+    })))
+    assert.equal(check.level, 'gray', JSON.stringify(check))
+    assert.equal(check.detail, '未启用独立工作树，跳过')
+    assert.equal(check.fix, undefined)
+  })
+
+  test('T2-C3b 显式 worktree:false + 脏（且 worktreeFrom/runId 是垃圾值）→ 仍 gray', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+    const check = await worktreeCheck(ops, {
+      worktree: false,
+      worktreeFrom: 'definitely-not-a-branch',
+      runId: 'whatever',
+    })
+    assert.equal(check.level, 'gray', JSON.stringify(check))
+    assert.equal(check.fix, undefined)
+  })
+})
+
+describe('T2-C4 · `git status` 失败 → fail-closed 红灯', () => {
+  test('T2-C4a 同一仓：干净时绿，索引损坏后红且说「无法确认」', async () => {
+    const ops = await boot({ worktrees: true })
+    const before = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-broken' })
+    assert.equal(before.level, 'green', JSON.stringify(before), 'positive control: this host really answers green when it can read the tree')
+
+    // A corrupt `.git/index` makes a REAL `git status` exit non-zero — no stub.
+    writeFileSync(join(ops.cwd, '.git', 'index'), 'this is not an index')
+
+    const after = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-broken' })
+    assert.equal(after.level, 'red', JSON.stringify(after))
+    assert.ok(after.detail.includes('无法确认'), 'detail 必须说明无法确认源仓状态：' + after.detail)
+    assert.ok((after.fix ?? '').length > 0, '红灯必须给修复建议')
+  })
+})
+
+describe('T2-C5 · 脏红灯 100% 只读', () => {
+  test('T2-C5a 台账 7 文件逐字节不变、refs/检出数不变、零 create', async () => {
+    const ops = await boot({ worktrees: true })
+    const run = await pluginRun(ops, 't2-readonly')
+    const ledgerBefore = treeHashes(run.runRoot)
+    assert.equal(ledgerBefore.length, 7, 'plugin 台账应有 7 个关键文件：' + JSON.stringify(ledgerBefore))
+    await dirtySource(ops)
+
+    const refsBefore = await refsOf(ops.cwd)
+    const statusBefore = await statusOf(ops.cwd)
+    const worktreesBefore = await git(ops.cwd, 'worktree', 'list', '--porcelain')
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: run.runId })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+
+    assert.deepEqual(treeHashes(run.runRoot), ledgerBefore, '脏检查写了台账')
+    assert.deepEqual(ops.worktreeCreates, [], '脏检查调用了 worktrees.create')
+    assert.equal(await refsOf(ops.cwd), refsBefore, '脏检查动了 ref')
+    assert.equal(await statusOf(ops.cwd), statusBefore, '脏检查在仓库里落了新文件')
+    assert.equal(await git(ops.cwd, 'worktree', 'list', '--porcelain'), worktreesBefore, '脏检查增删了检出')
+  })
+})
+
+describe('T2-C1d · 插件自己的台账不算未提交内容', () => {
+  test('只有 docs/guard/<runId> 与 .guard 时仍是绿灯（不会因自己的台账挡住下一次发车）', async () => {
+    const ops = await boot({ worktrees: true })
+    mkdirSync(join(ops.cwd, 'docs', 'guard', 'old-run', 'tasks'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'docs', 'guard', 'old-run', 'run.json'), '{"runId":"old-run"}\n')
+    writeFileSync(join(ops.cwd, 'docs', 'guard', 'old-run', 'tasks', 'T1.json'), '{}\n')
+    mkdirSync(join(ops.cwd, '.guard', 'worktrees', 'old-run'), { recursive: true })
+    writeFileSync(join(ops.cwd, '.guard', 'worktrees', 'old-run', 'tasks.json'), '{}\n')
+    // 正例控制：这些文件真的在磁盘上、git 也真的看得见（必须用 all，否则新目录
+    // 只会报成 `docs/`，这条控制就成了自证）。
+    const raw = await git(ops.cwd, 'status', '--porcelain', '--untracked-files=all')
+    assert.ok(raw.includes('docs/guard/old-run/run.json'), raw)
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-own-records' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+  })
+
+  test('台账旁边有一个人的真实文件时仍然红灯，且只列人的文件', async () => {
+    const ops = await boot({ worktrees: true })
+    mkdirSync(join(ops.cwd, 'docs', 'guard', 'old-run'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'docs', 'guard', 'old-run', 'run.json'), '{}\n')
+    writeFileSync(join(ops.cwd, 'notes.md'), 'mine\n')
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-mixed' })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('notes.md'), check.detail)
+    assert.equal(check.detail.includes('docs/guard'), false, '插件台账不该出现在修复清单里：' + check.detail)
+  })
+})
+
+describe('T2-C1e · 台账排除只锚定在仓库根', () => {
+  test('嵌套 sub/.guard 与 docs/guardian 里的文件仍算脏 → 红灯，且被列出来', async () => {
+    const ops = await boot({ worktrees: true })
+    mkdirSync(join(ops.cwd, 'sub', '.guard'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'sub', '.guard', 'keep.txt'), 'x\n')
+    mkdirSync(join(ops.cwd, 'docs', 'guardian'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'docs', 'guardian', 'keep.txt'), 'x\n')
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-nested' })
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.ok(check.detail.includes('sub/.guard/keep.txt'), check.detail)
+    assert.ok(check.detail.includes('docs/guardian/keep.txt'), check.detail)
+  })
+})
+
+// ── T5-C · 勾工作树时的依赖安装提示（只读探测，绝不跑包管理器）───────────────
+//
+// 判定表（先冻结）：
+//
+//   C1 worktree:true + 源仓有 package.json **且有** lockfile → detail 追加对应的
+//      冻结安装命令（pnpm-lock.yaml → `pnpm install --frozen-lockfile`；
+//      package-lock.json → `npm ci`；yarn.lock → `yarn install --frozen-lockfile`；
+//      bun.lockb → `bun install --frozen-lockfile`）。灯色仍是提示（这里保持原来的
+//      绿灯，绝不因此变红），也绝不新增 fix（绿灯没有「一键修补」）。
+//   C2 未勾 worktree / 显式 false → 一个提示都不出现（既有 gray 逐字不变）。
+//   C3 有 package.json 无 lockfile → 明确降级文案（依赖没冻结，不能依赖冻结安装）。
+//      无 package.json → 没有任何安装提示，也绝不误报「需要 frozen install」。
+//   C4 只读：探测不写、不改 package.json / lockfile，仓库仍然干净。
+
+/** Commit fixture files so the source tree stays CLEAN (the dirty gate runs first). */
+async function commitFiles(cwd: string, files: Record<string, string>): Promise<void> {
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(cwd, name)), { recursive: true })
+    writeFileSync(join(cwd, name), content)
+  }
+  await git(cwd, 'add', '-A')
+  await git(cwd, 'commit', '-qm', 't5 fixture')
+}
+
+const MANIFEST = JSON.stringify({ name: 't5-fixture', private: true }, null, 2)
+
+describe('T5-C1 · 有 manifest + 有 lockfile → 给出对应的冻结安装命令', () => {
+  test('C1a pnpm-lock.yaml → `pnpm install --frozen-lockfile`，灯色仍是绿', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-pnpm' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(check.detail.includes('pnpm install --frozen-lockfile'), check.detail)
+    assert.ok(check.detail.includes('pnpm-lock.yaml'), check.detail)
+    assert.equal(check.detail.includes('npm ci'), false, '只提示真实存在的那把锁：' + check.detail)
+    assert.equal(check.fix, undefined, '绿灯不提供「一键修补」')
+    // 既有那句绿必须原样在前：提示是追加，不是替换。
+    assert.ok(
+      check.detail.startsWith('将使用 DSH 原生工作树池（.agents/worktrees，归档自动回收）'),
+      check.detail,
+    )
+  })
+
+  test('C1b npm / yarn / bun 三把锁各自给出正确命令', async () => {
+    const cases: { lock: string, install: string }[] = [
+      { lock: 'package-lock.json', install: 'npm ci' },
+      { lock: 'yarn.lock', install: 'yarn install --frozen-lockfile' },
+      { lock: 'bun.lockb', install: 'bun install --frozen-lockfile' },
+    ]
+    for (const item of cases) {
+      const ops = await boot({ worktrees: true })
+      await commitFiles(ops.cwd, { 'package.json': MANIFEST, [item.lock]: 'lock\n' })
+      const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-lock' })
+      assert.equal(check.level, 'green', `${item.lock}: ${JSON.stringify(check)}`)
+      assert.ok(check.detail.includes(item.install), `${item.lock} → ${item.install}: ${check.detail}`)
+      assert.ok(check.detail.includes(item.lock), `${item.lock}: ${check.detail}`)
+    }
+  })
+})
+
+describe('T5-C2 · 未勾工作树 → 不显示依赖提示', () => {
+  test('C2a 老调用方不传 worktree + 真有 lockfile → 仍是那条 gray，且没有一个 install 字样', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" })
+    const check = checkOf(reportOf(await ops.call({
+      op: 'guard.preflight',
+      cwd: ops.cwd,
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '所有任务 DONE',
+    })))
+    assert.equal(check.level, 'gray', JSON.stringify(check))
+    assert.equal(check.detail, '未启用独立工作树，跳过')
+    assert.equal(check.detail.includes('install'), false)
+  })
+
+  test('C2b 显式 worktree:false → 同样不提示', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'package-lock.json': 'lock\n' })
+    const check = await worktreeCheck(ops, { worktree: false })
+    assert.equal(check.level, 'gray', JSON.stringify(check))
+    assert.equal(check.detail, '未启用独立工作树，跳过')
+  })
+})
+
+describe('T5-C3 · 降级文案：不误报「需要 frozen install」', () => {
+  test('C3a 有 package.json 无 lockfile → 说明依赖没冻结，不能依赖冻结安装', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-nolock' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(check.detail.includes('没有锁文件'), check.detail)
+    assert.ok(check.detail.includes('不能依赖冻结安装'), check.detail)
+    assert.equal(check.detail.includes('--frozen-lockfile'), false, '没有锁就不许要求冻结安装：' + check.detail)
+  })
+
+  test('C3b 无 package.json → 没有任何安装提示（逐字等于历史绿灯）', async () => {
+    const ops = await boot({ worktrees: true })
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-none' })
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.equal(check.detail, '将使用 DSH 原生工作树池（.agents/worktrees，归档自动回收）')
+    assert.equal(check.detail.includes('install'), false)
+  })
+})
+
+describe('T5-C4 · 依赖提示只读', () => {
+  test('C4a 探测前后 manifest / lockfile 逐字节不变，仓库仍干净，零 create', async () => {
+    const ops = await boot({ worktrees: true })
+    await commitFiles(ops.cwd, { 'package.json': MANIFEST, 'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" })
+    const manifestBefore = readFileSync(join(ops.cwd, 'package.json'), 'utf8')
+    const lockBefore = readFileSync(join(ops.cwd, 'pnpm-lock.yaml'), 'utf8')
+    const statusBefore = await statusOf(ops.cwd)
+
+    const check = await worktreeCheck(ops, { worktree: true, worktreeFrom: 'dev', runId: '20261203-dep-ro' })
+    assert.ok(check.detail.includes('pnpm install --frozen-lockfile'), check.detail)
+
+    assert.equal(readFileSync(join(ops.cwd, 'package.json'), 'utf8'), manifestBefore)
+    assert.equal(readFileSync(join(ops.cwd, 'pnpm-lock.yaml'), 'utf8'), lockBefore)
+    assert.equal(await statusOf(ops.cwd), statusBefore, '依赖探测在仓库里落了文件')
+    assert.deepEqual(ops.worktreeCreates, [], '依赖探测调用了 worktrees.create')
   })
 })

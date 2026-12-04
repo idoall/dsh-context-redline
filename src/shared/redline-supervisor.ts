@@ -51,6 +51,14 @@ export interface SupervisorSummary {
    */
   readonly worktreePath?: string
   /**
+   * The branch this run was STARTED from, frozen at prepare time (`docs/23`
+   * §4.2): an explicit `worktreeFrom` wins, otherwise the source checkout's HEAD
+   * branch at creation. This is the branch the completion card offers first as
+   * "merge back". Absent = a legacy ledger, a run without a worktree, or a
+   * detached HEAD — and then the card keeps exactly its historical targets.
+   */
+  readonly originBranch?: string
+  /**
    * True when the recorded checkout is gone (removed by hand or reclaimed by the
    * host). The card must say so and must NOT offer merge/rollback: those would
    * act on a directory that no longer exists.

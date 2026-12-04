@@ -264,6 +264,7 @@ function transportReasonOf(t: ViewKit['t'], error: unknown): string {
 export type WorktreeMergeSummary = Pick<
   SupervisorStatusSummary,
   'runId' | 'status' | 'guardTier' | 'worktreeBranch' | 'worktreeMode' | 'worktreeMissing' | 'merged' | 'mergeTargets'
+  | 'originBranch'
 >
 
 export interface WorktreeMergeAreaProps {
@@ -284,6 +285,13 @@ export interface WorktreeMergeAreaProps {
 export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement | null {
   const { t, sessionId, summary } = props
   const targets = summary.mergeTargets ?? []
+  /**
+   * 这次运行是从哪个分支开出来的（宿主在 prepare 时冻结）。缺席 = 旧台账 /
+   * 没有工作树 / detached HEAD ⟹ 合并卡保持历史文案（T4-D2）。
+   */
+  const originBranch = typeof summary.originBranch === 'string' && summary.originBranch !== ''
+    ? summary.originBranch
+    : undefined
   const [openBranch, setOpenBranch] = useState<string | null>(null)
   const [snapshot, setSnapshot] = useState<MergePreviewSnapshot | null>(null)
   const [previewing, setPreviewing] = useState(false)
@@ -534,15 +542,25 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
     h('span', { className: 'redline-merge-title' }, t('merge.title'))),
   mergedBadge === null
     ? h('div', { className: 'redline-merge-actions' },
-      targets.map(target => h('button', {
-        key: target.branch,
-        type: 'button',
-        className: 'redline-confirm-btn redline-confirm-btn-ok redline-merge-target',
-        'data-testid': 'merge-target-' + target.branch,
-        'data-redline-merge-target': target.branch,
-        disabled: previewing || busy,
-        onClick: () => { openTarget(target.branch) },
-      }, t('merge.target', { branch: target.branch }))),
+      targets.map((target, index) => {
+        // 「合并回原分支」（T4-D1）：只有**首位**目标且真的等于台账里冻结的
+        // `originBranch` 时才算"回原分支"。宿主已经把它排在首位（`docs/23`
+        // §4.6-2），但客户端仍逐条再验一次 —— 一个空串、一个不同分支、或者
+        // 被人重排过的列表都不许把普通目标美化成"回原处"。
+        const isOrigin = index === 0 && originBranch !== undefined
+          && originBranch !== '' && target.branch === originBranch
+        return h('button', {
+          key: target.branch,
+          type: 'button',
+          className: 'redline-confirm-btn redline-confirm-btn-ok redline-merge-target'
+            + (isOrigin ? ' redline-merge-target-origin' : ''),
+          'data-testid': 'merge-target-' + target.branch,
+          'data-redline-merge-target': target.branch,
+          ...(isOrigin ? { 'data-redline-merge-origin': '1' } : {}),
+          disabled: previewing || busy,
+          onClick: () => { openTarget(target.branch) },
+        }, t(isOrigin ? 'merge.targetOrigin' : 'merge.target', { branch: target.branch }))
+      }),
       h('button', {
         type: 'button',
         className: 'redline-confirm-btn redline-confirm-btn-cancel',

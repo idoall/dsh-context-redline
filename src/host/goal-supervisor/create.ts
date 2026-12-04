@@ -40,7 +40,7 @@ import {
   WORKSPACE_IGNORED_EXCLUDE,
 } from './run-location'
 import type { StorageMode } from './run-location'
-import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, gitCommonDir, hasGit, headCommit, normalizeScopePath } from './git'
+import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, gitCommonDir, hasGit, headCommit, normalizeScopePath, repoFacts } from './git'
 import { isBroadScopePath, isSafeScopePath } from './scope'
 import { shellishProbeArg } from './probes'
 import { notesSnapshot } from './evidence'
@@ -360,6 +360,35 @@ function prepareLockKey(cwd: string): string {
   }
 }
 
+/** One non-empty string, or `undefined` — the shape frozen ledger fields use. */
+function frozenText(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/**
+ * The branch this checkout is STARTED from, frozen into the ledger.
+ *
+ * An explicit `worktreeFrom` wins; without one the answer is the SOURCE
+ * checkout's HEAD branch, read through the module's only git-fact reader
+ * (`repoFacts`), never a second parser. A detached HEAD, an unborn branch or a
+ * non-repository answer no branch at all, and the key stays absent — `''` and
+ * `'HEAD'` are not branch names and must never be frozen.
+ *
+ * A retry of the same run keeps what an earlier prepare already froze: this is a
+ * fact about where the run came from, not about where the repository points now.
+ */
+async function originBranchOf(
+  cwd: string,
+  requestedFrom: string | undefined,
+  prior: string | undefined,
+  isGit: boolean,
+): Promise<string | undefined> {
+  if (prior !== undefined) return prior
+  if (requestedFrom !== undefined) return requestedFrom
+  if (!isGit) return undefined
+  return frozenText((await repoFacts(cwd).catch(() => null))?.branch)
+}
+
 /** Prepare the run directory. Throws a plain Error with a user-readable message. */
 export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Promise<PreparedRun> {
   return await withPrepareLock(prepareLockKey(cwd), async () => await prepareGuardRunLocked(cwd, input))
@@ -585,6 +614,16 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   // the one `sourceExisting` found, so a retry must keep ITS `createdAt`.
   const existing = wantWorktree && !dshWorktree ? worktreeExisting : sourceExisting
 
+  // The run's own ledger, when this call is a RETRY: a frozen origin branch must
+  // survive it. `existing` is only the run record, so the ledger itself is read.
+  const existingLedgerRoot = wantWorktree && !dshWorktree ? worktreeLocation?.root : sourceLocation?.root
+  const priorOriginBranch = existingLedgerRoot === undefined
+    ? undefined
+    : frozenText((await new GuardStore(existingLedgerRoot).readState().catch(() => null))?.worktree.originBranch)
+  const originBranch = wantWorktree
+    ? await originBranchOf(cwd, frozenText(requestedFrom), priorOriginBranch, gitRepo)
+    : undefined
+
   const now = Date.now()
   // One baseline for the whole run, taken before any task touches the tree: a
   // file that was already dirty when the run started must never be blamed on a
@@ -643,6 +682,7 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
         pending: true,
         branch: `guard/${runId}`,
         ...(input.worktreeFrom === undefined ? {} : { from: input.worktreeFrom }),
+        ...(originBranch === undefined ? {} : { originBranch }),
       }
       : worktreePath === undefined
         ? { enabled: false }
@@ -653,6 +693,9 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
           // Only present when the human actually picked a base branch, so the
           // legacy ledger shape stays byte-for-byte identical otherwise.
           ...(input.worktreeFrom === undefined ? {} : { from: input.worktreeFrom }),
+          // Where this checkout really came from: explicit `from`, else the
+          // source HEAD branch at this instant. Frozen, so a retry keeps it.
+          ...(originBranch === undefined ? {} : { originBranch }),
         },
     ...(input.smokeCommand === undefined ? {} : { smokeCommand: input.smokeCommand }),
     ...(evaluator === undefined ? {} : { evaluator }),
@@ -899,6 +942,9 @@ export async function finalizeDshWorktreeRun(input: FinalizeDshWorktreeInput): P
 
   const at = input.now ?? Date.now()
   const from = state.worktree.from
+  // A MOVE, not a recomputation: the branch this run came from was frozen at
+  // prepare, and finalize is only learning where the host put the checkout.
+  const originBranch = frozenText(state.worktree.originBranch)
   // The clean checkout is the truth: `''` excludes nothing, because there is no
   // ledger inside it.
   const baselineDirty = await dirtyHashes(input.created.path, '')
@@ -918,6 +964,7 @@ export async function finalizeDshWorktreeRun(input: FinalizeDshWorktreeInput): P
       baseCommit: input.created.baseCommit,
       repositoryRoot: input.created.repositoryRoot,
       ...(from === undefined ? {} : { from }),
+      ...(originBranch === undefined ? {} : { originBranch }),
     },
     updatedAt: at,
   }

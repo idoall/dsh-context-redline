@@ -106,6 +106,43 @@ export function dshWorktreeServiceOf(ctx: unknown): DshWorktreeServiceFace | und
 }
 
 /**
+ * Structural face of the host's optional `forgePanel` service (`docs/23` §4.1).
+ *
+ * This face only LIGHTS UP the panel's worktree UI (sidebar branch icon, hover
+ * card, diff base, recovery); the checkout itself is still created by
+ * `worktrees.create`. `requestWorktree` is required for a face to be usable;
+ * `cancelWorktree` is optional because a host may expose the request half only,
+ * and the caller then simply skips the cancel.
+ *
+ * `from` is a FULL ref (`refs/heads/<branch>`) or `null` for HEAD; `name` is a
+ * branch name or `null` to let the host generate one. The host refuses an empty
+ * `from` (`forgePanel/invalid-branch`) and an illegal `name`
+ * (`forgePanel/invalid-name`), so callers normalise blank strings to `null`.
+ */
+export interface DshForgePanelFace {
+  requestWorktree(session: unknown, from: string | null, name: string | null, signal: AbortSignal): Promise<void>
+  cancelWorktree?(session: unknown, signal: AbortSignal): Promise<void>
+}
+
+/**
+ * The optional `forgePanel` face, or `undefined` when the host has no such
+ * service (or exposes no callable `requestWorktree`).
+ *
+ * Same optional-dependency rule as {@link dshWorktreeServiceOf}: a missing
+ * service, a non-object face, a missing/non-function `requestWorktree` and a
+ * throwing service registry all answer `undefined` without throwing. A host
+ * without the panel therefore behaves exactly as it did before this adapter
+ * existed; the caller treats `undefined` as "no UI to light up", never as an
+ * error.
+ */
+export function dshForgePanelOf(ctx: unknown): DshForgePanelFace | undefined {
+  const face = recordOf(serviceOf(ctx, 'forgePanel'))
+  if (face === null) return undefined
+  if (typeof face.requestWorktree !== 'function') return undefined
+  return face as unknown as DshForgePanelFace
+}
+
+/**
  * True when `ref` may be used as the `from` base of a new worktree.
  *
  * This mirrors the rules `git check-ref-format` enforces for a branch name: no

@@ -461,6 +461,8 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'worktreeMissing',
   'merged',
   'mergeTargets',
+  // 「合并回原分支」的唯一来源：非空字符串才接受，缺省/非法都不影响卡片其余部分。
+  'originBranch',
 ]
 
 /**
@@ -578,6 +580,10 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
   const worktreeMissing = typeof bag.worktreeMissing === 'boolean' ? bag.worktreeMissing : undefined
   const merged = mergedRecordOf(bag.merged)
   const mergeTargets = mergeTargetsOf(bag.mergeTargets)
+  // The branch this run was STARTED from. Only a non-empty string is the fact:
+  // an empty branch is not a branch, and a non-string must not ride into the
+  // card's label. Absent (old host / legacy ledger) keeps the historical targets.
+  const originBranch = nonEmptyString(bag.originBranch)
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -591,6 +597,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(worktreeMissing === undefined ? {} : { worktreeMissing }),
     ...(merged === undefined ? {} : { merged }),
     ...(mergeTargets === undefined ? {} : { mergeTargets }),
+    ...(originBranch === undefined ? {} : { originBranch }),
   } as SupervisorStatusSummary
 }
 
@@ -712,6 +719,18 @@ export interface RepoFacts {
    * because the healthy wire shape carries no key at all.
    */
   readonly runCheckoutMissing?: true
+  /**
+   * Whether the source project has uncommitted work (staged, unstaged or
+   * untracked). The creation dialog blocks a dispatch on `true` and lists
+   * `dirtyFiles`; a DSH checkout copies the source's current state, so "the
+   * source is clean" has to be proven first (`docs/23` §4.6-1).
+   *
+   * ABSENT on an old host (or outside a repository) — never fabricated as
+   * `false`, because "not read" and "clean" are different facts.
+   */
+  readonly dirty?: boolean
+  /** The uncommitted paths (host order, deduplicated). Absent when unreadable. */
+  readonly dirtyFiles?: readonly string[]
 }
 
 const REPO_UNREADABLE = 'guard.repo answer is not readable'
@@ -777,6 +796,24 @@ function mergeTargetsOf(raw: unknown): { branch: string; checkedOutAt?: string }
 }
 
 /**
+ * The uncommitted file list: ALL entries must be non-empty strings.
+ *
+ * Deliberately all-or-nothing (same rule as `localBranches`): half a list would
+ * claim "these are the dirty files" while silently dropping one, which is the
+ * one line the human would act on. An empty array is a legal answer (a clean
+ * tree reports it), so it is kept as `[]`.
+ */
+function dirtyFilesOf(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item === '') return undefined
+    out.push(item)
+  }
+  return out
+}
+
+/**
  * Re-prove one `guard.repo` answer before the dialog reads it.
  *
  * ⚠️ `null` means **the answer is not readable**, which is NOT `isGit: false`:
@@ -807,6 +844,11 @@ export function repoFactsOf(raw: unknown): RepoFacts | null {
   // `'true'` string, a `1`, or a `false` is a host that does not speak this
   // field, and "the checkout is fine" is spelled by the key being ABSENT.
   const runCheckoutMissing = bag.runCheckoutMissing === true ? true as const : undefined
+  // `dirty` is one-sided in the OTHER direction: both booleans are facts (clean
+  // and dirty are different answers), only a non-boolean is "not this field".
+  // An absent key stays absent, so an old host keeps its exact behaviour.
+  const dirty = typeof bag.dirty === 'boolean' ? bag.dirty : undefined
+  const dirtyFiles = dirtyFilesOf(bag.dirtyFiles)
   return {
     isGit: bag.isGit,
     ...(branch === undefined ? {} : { branch }),
@@ -817,6 +859,8 @@ export function repoFactsOf(raw: unknown): RepoFacts | null {
     ...(mergeTargets === undefined ? {} : { mergeTargets }),
     ...(worktreeServiceAvailable === undefined ? {} : { worktreeServiceAvailable }),
     ...(runCheckoutMissing === undefined ? {} : { runCheckoutMissing }),
+    ...(dirty === undefined ? {} : { dirty }),
+    ...(dirtyFiles === undefined ? {} : { dirtyFiles }),
   }
 }
 

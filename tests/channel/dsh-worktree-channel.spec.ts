@@ -19,7 +19,9 @@
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -134,9 +136,11 @@ function notFound(): Error & { code: string } {
 }
 
 /** Boot the real entry with recording fakes for the Host services it consumes. */
-async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops> {
+async function boot(options: { readonly worktrees?: boolean, readonly plainWorkspace?: boolean } = {}): Promise<Ops> {
   const home = tempRoot('w05-home-')
-  const cwd = await gitRepo()
+  // A plain (non-repository) workspace exists only to pin the compatibility
+  // answer of the T2 facts: a non-git project must not fabricate `dirty:false`.
+  const cwd = options.plainWorkspace === true ? tempRoot('w05-plain-') : await gitRepo()
   const ctx = new Context()
   const routes: CapturedRoute[] = []
   const creates: Record<string, unknown>[] = []
@@ -1140,5 +1144,212 @@ describe('W05 · guard.prepare 的工作树透传与自动探测（docs/23 §4.4
       op: 'guard.prepare', sessionId: ops.sessionId, ...CARD, tasks: TASKS, worktree: true, worktreeMode: 'nope',
     }))
     assert.equal(refused.code, REDLINE_ERROR.badRequest)
+  })
+})
+
+// ── T2 · 新建工作树前证明源仓干净（fail-closed）─────────────────────────────
+//
+// 需求（L0）：新建带规则对话增加源分支未提交内容（含 untracked）前后端拦截。
+// 工作树会把源仓的**当前状态**复制进检出：脏着的源仓一旦建树，新会话就在一份
+// 没人确认过的内容上开工。所以三个「真的要新建工作树」的入口都必须先证明干净：
+//
+//   T2-B  guard.repo 透传只读事实（干净 false/[]，脏 true/准确清单）
+//   T2-D  guard.prepare：勾 worktree 才拦；dsh 与 plugin 两种模式都拦；零台账副作用
+//   T2-E  anchor.start：L1 勾选 / L2 待创建，都在任何会话之前拦；未勾选保持历史行为
+//
+// 反例同样重要：未勾工作树、干净源仓、历史 plugin 已建树三条路径都不得被这次
+// 拦截改变行为，否则「为了安全把功能关掉」也能让正例全绿。
+
+/** 让源仓变脏：一个 staged 文件 + 一个 untracked 文件（含 untracked 是需求原文）。 */
+async function dirtySource(ops: Ops): Promise<void> {
+  writeFileSync(join(ops.cwd, 'staged.txt'), 'staged\n')
+  await git(ops.cwd, ['add', 'staged.txt'])
+  writeFileSync(join(ops.cwd, 'notes.md'), 'untracked\n')
+}
+
+/** Every file below `dir` with its full text: "unchanged" means byte-identical. */
+function treeOf(dir: string): string[] {
+  const out: string[] = []
+  if (!existsSync(dir)) return out
+  const walk = (current: string, prefix: string): void => {
+    for (const name of readdirSync(current).sort((a, b) => a.localeCompare(b))) {
+      const full = join(current, name)
+      const rel = prefix === '' ? name : `${prefix}/${name}`
+      if (statSync(full).isDirectory()) { walk(full, rel); continue }
+      out.push(`${rel}:${readFileSync(full, 'utf8')}`)
+    }
+  }
+  walk(dir, '')
+  return out
+}
+
+describe('T2 · 源仓未提交内容的只读事实（guard.repo）', () => {
+  test('T2-B1 干净 → dirty:false + 空数组', async () => {
+    const ops = await boot({ worktrees: true })
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(facts.dirty, false, JSON.stringify(facts))
+    assert.deepEqual(facts.dirtyFiles, [])
+  })
+
+  test('T2-B2 脏 → dirty:true + 准确清单（staged 与 untracked 都在）', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(facts.dirty, true, JSON.stringify(facts))
+    assert.deepEqual([...(facts.dirtyFiles as string[])], ['notes.md', 'staged.txt'])
+  })
+
+  test('T2-B3 非 git 工作区不伪造 false/[]：两个键都不出现', async () => {
+    // 插件必须仍能为一个非仓库工作区回答 isGit:false（历史行为），但「干净」这个
+    // 结论在非仓库里根本不成立，所以两个键必须缺席，而不是 false / []。
+    const ops = await boot({ worktrees: true, plainWorkspace: true })
+    const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
+    assert.equal(facts.isGit, false, JSON.stringify(facts))
+    assert.equal('dirty' in facts, false, '非仓库不得伪造 dirty:false')
+    assert.equal('dirtyFiles' in facts, false, '非仓库不得伪造空清单')
+  })
+})
+
+describe('T2 · guard.prepare 在台账写入之前拒绝（D）', () => {
+  test('T2-D1 勾 worktree + 脏 → badRequest，零台账 / 零 .guard / 零工作树', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+    const homeBefore = treeOf(ops.home)
+
+    const refused = failure(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...CARD, tasks: TASKS, worktree: true, runId: '20261203-t2-d1',
+    }))
+
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.ok(refused.message.includes('notes.md'), '清单必须列出 untracked 文件：' + refused.message)
+    assert.ok(refused.message.includes('staged.txt'), '清单必须列出 staged 文件：' + refused.message)
+    assert.ok(refused.message.includes('提交或清理'), '必须给出动作：' + refused.message)
+    assert.ok(refused.message.includes('untracked'), '必须点明含 untracked：' + refused.message)
+    // 零副作用：这是「在写入之前拒绝」的唯一可观测证据。
+    assert.deepEqual(treeOf(ops.home), homeBefore, '拒绝前不得写任何台账')
+    assert.equal(existsSync(join(ops.cwd, '.guard')), false, 'plugin 模式不得留下 .guard/worktrees')
+    assert.equal(await git(ops.cwd, ['branch', '--list', 'guard/*']), '', '不得创建 guard/<runId> 分支')
+    assert.equal(ops.worktreeRequests.length, 0, '不得调用 worktrees.create')
+  })
+
+  test('T2-D2 勾 worktree + 干净 → 既有成功路径不变（dsh 待创建）', async () => {
+    const ops = await boot({ worktrees: true })
+    const prepared = value(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...CARD, tasks: TASKS, worktree: true, runId: '20261203-t2-d2',
+    }))
+    assert.equal(prepared.worktreeMode, 'dsh')
+    assert.equal(prepared.worktreePending, true)
+    assert.equal(prepared.worktreePath, undefined)
+    assert.equal(existsSync(join(ops.cwd, '.guard', 'worktrees')), false)
+  })
+
+  test('T2-D3 未勾 worktree + 脏 → 不拒绝（历史非工作树路径不变）', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+    const prepared = value(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...CARD, tasks: TASKS, runId: '20261203-t2-d3',
+    }))
+    assert.equal(typeof prepared.runId, 'string')
+    assert.equal('worktreeMode' in prepared, false)
+    assert.equal('worktreePath' in prepared, false)
+  })
+
+  test('T2-D4 plugin 模式（无 worktrees 服务）+ 脏 → 同样拒绝', async () => {
+    const ops = await boot()
+    await dirtySource(ops)
+    const refused = failure(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...CARD, tasks: TASKS,
+      worktree: true, worktreeMode: 'plugin', runId: '20261203-t2-d4',
+    }))
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.ok(refused.message.includes('notes.md'), refused.message)
+    assert.equal(existsSync(join(ops.cwd, '.guard', 'worktrees')), false, 'plugin 模式也一样：拒绝发生在建树之前')
+  })
+})
+
+describe('T2 · anchor.start 在任何会话之前拒绝（E）', () => {
+  test('T2-E1 L1 worktree:true + 脏 → badRequest，零会话 / 零 worktrees.create / 零台账', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+    const homeBefore = treeOf(ops.home)
+
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-t2-e1', guardTier: 'side-eval', worktree: true, worktreeFrom: 'dev',
+    }))
+
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.ok(refused.message.includes('notes.md'), refused.message)
+    assert.ok(refused.message.includes('提交或清理'), refused.message)
+    assert.equal(ops.creates.length, 0, '拒绝必须发生在 agents.create 之前')
+    assert.equal(ops.worktreeRequests.length, 0, '拒绝必须发生在 worktrees.create 之前')
+    assert.deepEqual(treeOf(ops.home), homeBefore, '拒绝不得落规则卡或任何台账')
+  })
+
+  test('T2-E2 L1 worktree:false + 脏 → 不拒绝（历史路径不变）', async () => {
+    const ops = await boot({ worktrees: true })
+    await dirtySource(ops)
+    const started = value(await startAnchor(ops, {
+      operationId: 'op-t2-e2', guardTier: 'side-eval', worktree: false,
+    }))
+    assert.equal(typeof started.sessionId, 'string')
+    assert.equal(ops.creates.length, 1)
+    assert.equal(ops.worktreeRequests.length, 0, '未勾工作树绝不建树')
+  })
+
+  test('T2-E3 L2 worktreePending:true + 脏 → 在建会话之前拒绝，且台账不被改写', async () => {
+    const ops = await boot({ worktrees: true })
+    const prepared = await preparedRun(ops, ops.cwd, 'run-t2-e3', {
+      worktree: true, worktreeMode: 'dsh', worktreeFrom: 'dev',
+    })
+    const homeBefore = treeOf(ops.home)
+    const metaBefore = readFileSync(join(prepared.root, 'run.json'), 'utf8')
+    await dirtySource(ops)
+
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-t2-e3', guardTier: 'supervised', guardRunId: 'run-t2-e3',
+    }))
+
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    assert.ok(refused.message.includes('notes.md'), refused.message)
+    assert.equal(ops.creates.length, 0, '拒绝必须发生在 agents.create 之前')
+    assert.equal(ops.worktreeRequests.length, 0, '拒绝必须发生在 worktrees.create 之前')
+    assert.equal(readFileSync(join(prepared.root, 'run.json'), 'utf8'), metaBefore, '拒绝不得改写 run.json')
+    // 唯一允许的变化是 dirtySource 自己写进仓库的两个文件；home 里一字节都不许动。
+    assert.deepEqual(treeOf(ops.home), homeBefore, '拒绝不得写台账')
+  })
+
+  test('T2-E4 L1 worktree:true + 干净 → 成功路径不变，宿主真的收到建树请求', async () => {
+    const ops = await boot({ worktrees: true })
+    const worktreePath = join(tempRoot('w05-pool-'), 't2-clean')
+    mkdirSync(worktreePath, { recursive: true })
+    ops.setCreatedWorktree({
+      path: worktreePath,
+      branch: 't2-clean-branch',
+      baseCommit: await headSha(ops.cwd),
+      repositoryRoot: ops.cwd,
+    })
+    const started = value(await startAnchor(ops, {
+      operationId: 'op-t2-e4', guardTier: 'side-eval', worktree: true, worktreeFrom: 'dev',
+    }))
+    assert.equal(typeof started.sessionId, 'string')
+    assert.deepEqual(ops.worktreeRequests, [{ from: 'dev' }])
+    assert.equal(anchorCardOf(ops, String(started.sessionId)).cwd, worktreePath)
+  })
+
+  test('T2-E5 脏清单只拼展示文本：文件名里的 shell 片段不会被解释，也不泄露绝对路径', async () => {
+    const ops = await boot({ worktrees: true })
+    const hostile = '$(touch pwned-marker).txt'
+    writeFileSync(join(ops.cwd, hostile), 'hostile\n')
+
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-t2-e5', guardTier: 'side-eval', worktree: true,
+    }))
+
+    assert.equal(refused.code, REDLINE_ERROR.badRequest)
+    // 原样展示 = 只做字符串拼接；任何「先执行再展示」都会在这里变形或触发副作用。
+    assert.ok(refused.message.includes(hostile), '文件名必须原样出现在文案里：' + refused.message)
+    assert.equal(existsSync(join(ops.cwd, 'pwned-marker')), false, '清单绝不进 shell')
+    assert.equal(refused.message.includes(ops.cwd), false, '文案不得泄露绝对路径：' + refused.message)
+    assert.equal(ops.creates.length, 0)
   })
 })

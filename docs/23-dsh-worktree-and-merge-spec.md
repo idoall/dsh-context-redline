@@ -114,6 +114,18 @@ flowchart TD
   - `dshWorktreeServiceOf(ctx)`: 通过 `ctx.get?.('worktrees')` 提取并核验 `typeof face?.create === 'function'`，否则返回 `undefined`。
   - `isSafeBaseBranchRef(ref: string)`: 校验 `from` 分支名（非空、≤ 120 字符、禁止前导 `-`、禁止空白/控制字符/`..`/`~`/`^`/`:`/`\`/`@{`/连续 `//`/尾部 `.lock` 或 `/`）。
   - `readSessionCreatedWorktrees(ctx, sessionId)`: 优先读活会话 `worktree` 投影或 `sessionQuery.observeSession`（务必 `dispose`）中 `plugin:worktree/created` 记录，校验四字段均为非空字符串，返回 `readonly DshCreatedWorktree[]`；任何异常降级返回 `[]`，永不抛死。
+- **可选 `forgePanel` 面（T1，仅点亮 UI，不创建检出）**：同样禁止 import；只做运行期结构化探测：
+  ```ts
+  export interface DshForgePanelFace {
+    requestWorktree(session: unknown, from: string | null, name: string | null, signal: AbortSignal): Promise<void>
+    cancelWorktree?(session: unknown, signal: AbortSignal): Promise<void>
+  }
+  export function dshForgePanelOf(ctx: unknown): DshForgePanelFace | undefined
+  ```
+  - `dshForgePanelOf` 只在 `ctx.get('forgePanel')` 是对象且 `requestWorktree` 可调用时返回 face；缺服务、缺方法、服务注册抛错一律 `undefined`，宿主行为与引入前逐字相同。
+  - `control.start` 只在**真的会创建**检出时调用 `requestWorktree`，位置在 `permissionPresets.set` 之后、`worktrees.create` **之前**：`from` 为空/缺省传 `null`，否则传**完整 ref** `refs/heads/<from>`；`name` 为空/缺省传 `null`（由宿主生成），否则传分支名。复用已有检出既不点亮也不取消。
+  - 创建失败或返回非法检出时 best-effort `cancelWorktree(session, signal)`；cancel 缺失或自身抛错被吞掉，用户看到的仍是原 `worktree-create-failed:<cause>`。
+  - 该面只影响侧栏分支图标、悬浮卡、Diff 基准与恢复；检出仍由 `worktrees.create` 创建。**零静态 import，也不进 `inject`。**
 
 #### 4.2 Schema 与存储扩展（`schema.ts`、`create.ts`、`run-location.ts`、`redline-anchor-store.ts`）
 
@@ -131,6 +143,12 @@ flowchart TD
      readonly branch?: string
      /** 用户选择的基线分支/提交（如 dev / main），省略则 HEAD。 */
      readonly from?: string
+     /**
+      * 这一轮启动时所在的分支（T3，`docs/23` §4.2）。
+      * 显式 `from` 优先；否则是 prepare 那一刻源仓 HEAD 的分支名。
+      * detached HEAD / 未出生分支 / 非 git 仓库 → 键缺席；老台账同样缺席。
+      */
+     readonly originBranch?: string
      readonly baseCommit?: string
      readonly repositoryRoot?: string
    }
@@ -161,7 +179,8 @@ flowchart TD
      - **`'dsh'` 模式**：**绝对不创建 `.guard/worktrees/<runId>`、绝对不改 `.git/info/exclude`、绝对不调 `createRunWorktree`**！在 `plugin-data` 写入台账：`state.worktree = { enabled: true, mode: 'dsh', pending: true, branch: 'guard/' + runId, ...(from ? { from } : {}) }`，`meta.workspace = cwd`，`meta.sourceWorkspace = cwd`，`meta.worktreeMode = 'dsh'`，`meta.worktreePending = true`。`PreparedRun` 返回 `{ runId, root, storageMode, label, files, worktreeMode: 'dsh', worktreePending: true, worktreeBranch: 'guard/' + runId, ...(from ? { worktreeFrom: from } : {}) }`（不返回虚假 `worktreePath`）。
      - **`'plugin'` 模式**：100% 保持既有行为。
    - **新增 `finalizeDshWorktreeRun(input)`（`create.ts` 导出）**：
-     - 在 store 锁内原子完成：① 校验 `runId` 匹配；② 用 `dirtyHashes(created.path, '')` 重新计算新工作树的 `baselineDirty`（彻底清除源仓库脏文件污染）；③ 更新 `tasks.json` 的 `worktree`（`pending: false`、写入 `path`/`branch`/`baseCommit`/`repositoryRoot`）与 `baselineDirty`（及每任务 `perTaskBaseline`）；④ 更新 `run.json`（`workspace: created.path`、`sourceWorkspace: created.repositoryRoot`、`worktreePending: false`、`setup.worktree: true`）；⑤ 追加 `worktree.created` 事件。
+      - 在 store 锁内原子完成：① 校验 `runId` 匹配；② 用 `dirtyHashes(created.path, '')` 重新计算新工作树的 `baselineDirty`（彻底清除源仓库脏文件污染）；③ 更新 `tasks.json` 的 `worktree`（`pending: false`、写入 `path`/`branch`/`baseCommit`/`repositoryRoot`）与 `baselineDirty`（及每任务 `perTaskBaseline`）；④ 更新 `run.json`（`workspace: created.path`、`sourceWorkspace: created.repositoryRoot`、`worktreePending: false`、`setup.worktree: true`）；⑤ 追加 `worktree.created` 事件。
+      - **`originBranch` 是"移动"而不是"重算"**：prepare 时由 `originBranchOf` 冻结（显式 `worktreeFrom` 优先，否则用 `repoFacts().branch` 读源仓 HEAD 分支；detached/unborn/非 git 返回 `undefined`），prepare 重试读取既有台账并保留旧值；finalize 只把它原样写入新检出台账，不按 `created.path` 的当前分支重算。
 5. **L1 规则卡扩展（`src/host/redline-anchor-store.ts`）**：
    - `L1AnchorCard` 新增可选字段：`readonly worktreeBranch?: string`、`readonly repositoryRoot?: string`（老卡片缺省仍合法可读）。
 
@@ -184,6 +203,8 @@ readonly dshWorktree?: {
 ```ts
 readonly createdWorktree?: DshCreatedWorktree
 ```
+
+**前置脏源闸门（T2）**：`anchor.start`（`wantsL1Worktree` 或 L2 `pendingDshWorktree`）与 `guard.prepare`（`input.worktree === true`）必须在下面 7 步与任何台账/分支写入**之前**调用 `dirtyRefusalOf(sourceCwd)`。`git status` 无法完成，或存在 staged / unstaged / untracked 的**人的**内容 → 直接 `badRequest`（文案含最多 10 个路径 + 一条修复建议），零会话、零 `worktrees.create`、零 `guard/<runId>` 分支、零台账写入，**绝不回落到源项目**。仓库根的 `.guard/` 与 `docs/guard/` 是插件自己的记录，不计入脏内容；`guard.preflight` 用同一个 probe 先亮红灯。
 
 当 `request.dshWorktree !== undefined` 时，`control.start` 严格按以下 **7 步原子顺序**执行（`anchor.start` 与 `carrier.start` 共用同一链路）：
 
@@ -209,6 +230,7 @@ readonly createdWorktree?: DshCreatedWorktree
    - 读取 `run.json`：若 `meta.worktreeMode === 'dsh' && meta.worktreePending === true`，不再要求 `guardWorktreePath` 已存在于磁盘；向 `control.start` 传递 `dshWorktree: { name: state.worktree.branch ?? 'guard/' + guardRunId, ...(state.worktree.from ? { from: state.worktree.from } : {}) }`。
    - 若为历史 `'plugin'` 模式 worktree run，完全沿用既有 `guardWorktreePath` 校验与 `projectCwd` + `workingDirectory.set` 路径。
 3. **迁移弹窗打通工作树（`carrierGuardOf` + `CarrierExecutionInput` + `redline-carrier-recovery.ts`）**：
+   - **L0 可选 DSH 工作树（T4）**：`carrierGuardOf` 在 `guardRunId` 缺省（L0 / none）且 `worktree === true` 时接受工作树意图，但只在 `dshWorktreeServiceOf(ctx) !== undefined` 时成立；缺服务返回明确 `badRequest`，**没有** `.guard/worktrees` 回落。`worktreeFrom` 在写任何台账/会话之前用 `isSafeBaseBranchRef` 校验。`anchor.start` 的 L0 路径仍拒绝 `worktree:true`（L0 迁移走 `carrier.plan/start`，不走锚定会话）。
    - `carrierGuardOf` 查找 `guardRunId` 时允许 3 种合法归属（其余跨仓/他会话 run 一律硬拒）：
      1. 常规 run 或待创建 DSH worktree run：`locateRunRoot({ cwd: sourceCwd, runId, home, workspace: sourceCwd })` 命中（且若为待创建 DSH run，`meta.sourceWorkspace === sourceCwd`）；
      2. 源会话当前工作目录本身在工作树内：`effectiveCwd = effectiveCwdOf(ctx, sourceAgent.session, sourceCwd)` 且 `locateRunRoot({ cwd: effectiveCwd, runId, home, workspace: effectiveCwd })` 命中；
@@ -230,14 +252,23 @@ readonly createdWorktree?: DshCreatedWorktree
      - `worktreeServiceAvailable: boolean`（`dshWorktreeServiceOf(ctx) !== undefined`）
      - `localBranches: readonly string[]`（最多 50 个本地分支，`current`、`dev`、`main`/`master` 置顶排序）
      - `mergeTargets: readonly { readonly branch: string; readonly checkedOutAt?: string }[]`（仅包含当前仓库实际存在的受支持合并目标：`dev`、`main`、`master`、`defaultBranch`）
+     - `mergeTargets` 的顺序（T3）：合法的 `originBranch` 置顶（本地存在、形状安全、不是运行分支、不是 `guard/*`），其余目标去重后保留。
+     - `dirty?: boolean` / `dirtyFiles?: readonly string[]`（T2）：`git status --porcelain=v1 -z --untracked-files=all` 的只读结果；staged / unstaged / untracked 全算，rename 同时列目标与源文件，去重排序。**仓库根 `.guard/` 与 `docs/guard/` 不计入**（插件自己的台账/兼容检出）；非 git 仓库两个键都缺席（不伪造 `false`/`[]`）；`git status` 失败 → `dirty: true` 且 `dirtyFiles: []`（fail-closed「无法确认」）。
 2. **`guard.preflight` 新增第 7 项只读检查 `worktree.service`**：
    - 当请求未勾选 `worktree` → `level: 'gray'`（未启用独立工作树，跳过）；
    - 当勾选 `worktree`：
+     - **先判脏源（T2）**：`dirtyRefusalOf(ownerCwd)` 非空（有人的未提交内容，或 `git status` 失败）→ **`level: 'red'`**，详情列出文件与修复；这一步优先于下面的基础分支/分支占用/池提示，红灯不得被绿灯或黄灯覆盖。
      - 若指定了 `worktreeFrom` 且该本地分支/提交不存在（或格式非法）→ **`level: 'red'`**（阻止发车，给出可选本地分支列表）；
      - 若 `guard/<runId>` 本地分支已存在 → **`level: 'red'`**（提示刷新 runId 避免冲突）；
      - 若 `dshWorktreeServiceOf(ctx)` 可用且存在 `dshHome` → **`level: 'green'`**（将使用 DSH 原生工作树池，支持归档回收）；
      - 若 `worktrees` 服务不可用 → **`level: 'yellow'`**（将回落插件内置 `.guard/worktrees` 目录，无归档自动回收）。
    - 仍然保持 100% 只读、0 磁盘写入、0 进程副作用。
+   - **依赖安装提示（T5）**：勾选工作树时，在该行 `detail` 末尾追加一条提示，但**不改变灯色**：源仓有 `package.json` 且命中锁文件 → 给出对应命令（`pnpm-lock.yaml` → `pnpm install --frozen-lockfile`；`package-lock.json` → `npm ci`；`yarn.lock` → `yarn install --frozen-lockfile`；`bun.lockb`/`bun.lock` → `bun install --frozen-lockfile`）；有 manifest 无锁文件 → 说明依赖未冻结、需要一次联网安装；无 `package.json` → 不提示。未勾选工作树时该行与历史逐字相同（gray，无安装提示）。
+3. **`guard.preflight` 只读静态体检（T5）**：
+   - `probes.commands`：先过 `shellishProbeArg`（与 `create.ts` 冻结探针时同一个判据）。参数含 shell 操作符（`$(...)`、反引号、换行、`&&`、`||`、`>>`、`&>`、`>`、`<`、`;`、`|` 等）→ **red**；仅边缘引号问题 → **yellow**；再静态解析 `node <script>`（脚本文件必须存在）与 `pnpm <script>` / `pnpm run <name>`（必须出现在运行目录 `package.json` 的 `scripts` 中）→ 缺失为 **red**；`package.json` 缺失/非法 JSON 无法核对时 **yellow**；`pnpm exec` / `pnpm test` / `pnpm install` 等子命令不当成脚本名。
+   - `tasks.scope`：`isBroadScopePath` 判定为整仓（`**`、`*` 等）→ **yellow**；scope 首段为 `.git` → **yellow**（`.github/**` 不受影响）；合法但尚未创建的新目录仍 **green**（详情点名将新建）。
+   - 新增 `rules.acceptance`：全局验收为空，或某个任务**显式**传了空 `acceptance` → **yellow**；不传该字段的任务不告警。该行只在有话可说时追加，旧调用方仍是历史七行。
+   - 以上全部只读：不执行探针、不跑包管理器、不写文件、不建会话；红灯仍是 `ok: true` 下的诊断结果，不是 RPC 失败。
 
 ---
 
@@ -251,7 +282,8 @@ readonly createdWorktree?: DshCreatedWorktree
    - 运行属于该 `sessionId`（`ownershipGate` 通过）且当前无开启轮次（`anchorGate` 通过）；
    - `state.status === 'completed'` 且 `meta.phase === 'completed'` 且 `state.tasks.length > 0` 且所有任务 `status === 'DONE'`；
    - `state.worktree.enabled === true` 且 `typeof state.worktree.branch === 'string'` 且 `state.worktree.branch !== ''`；
-   - `targetBranch` 必须满足：① 通过 `isSafeBaseBranchRef`；② 不等于 `sourceBranch`；③ 不以 `guard/` 开头；④ 属于仓库合法本地合并目标集合（`['dev', 'main', 'master']` 加上 `repoFacts.defaultBranch`，且本地 `refs/heads/<targetBranch>` 确实存在）；
+   - `targetBranch` 必须满足：① 通过 `isSafeBaseBranchRef`；② 不等于 `sourceBranch`；③ 不以 `guard/` 开头；④ 属于仓库合法本地合并目标集合（`['dev', 'main', 'master']`、`repoFacts.defaultBranch`，以及台账里冻结的 `originBranch`，且本地 `refs/heads/<targetBranch>` 确实存在）；
+   - **`originBranch` 不得成为旁路（T3）**：合并引擎对 `originBranch` 重新应用同样的三条硬拒绝（安全 ref、非运行分支、非 `guard/*`）后，才把它加入允许集合；手改台账不能凭这个字段扩大目标。`originBranch` 缺席（老台账 / detached HEAD）时集合与历史逐字相同，只认 `dev` / `main` / `master` / `defaultBranch`。
    - 源工作树（`runCwd`）排除台账目录后**无未提交改动**（否则 `reasonCode: 'source-dirty'`，防止漏合并未提交文件）。
 2. **只读预览（`guard.merge.preview`）**：
    - 确定仓库根（`git rev-parse --git-common-dir` / `repositoryRoot`）；
@@ -288,16 +320,20 @@ readonly createdWorktree?: DshCreatedWorktree
 
 #### 4.6 客户端交互契约
 
-1. **创建弹窗（`childCard.tsx`：新建带规则对话 L1/L2 & 迁移弹窗 L2）**：
-   - **工作树选项提升为 L1 & L2 共用**（L0 纯净新会话不显示）：
-     - 勾选框文案按 `guard.repo.worktreeServiceAvailable` 动态区分：可用时显示「在 DSH 工作树中运行（共享 `.agents/worktrees` 池，归档自动回收）」；不可用时显示「在独立 worktree 中运行（兼容模式 `.guard/worktrees`）」。
-     - 勾选后展示**基础分支选择器（`worktreeFrom`）**：下拉项来自 `guard.repo.localBranches`（默认当前分支，例如 `dev` 或 `main`），避免误从错分支开工作树。
-   - **迁移弹窗 L2**：支持勾选工作树并选择基础分支，走 `guard.prepare(worktree:true, worktreeFrom)` → `carrier.plan(guardTier:'supervised', guardRunId)` → `guard.preflight` → `carrier.start`。
-   - **Preflight 面板**：新增 `worktree.service` 绿/黄/红/灰展示行。
+1. **创建弹窗（`childCard.tsx`：新建带规则对话 L2 & 迁移弹窗 L0/L2）**：
+    - **工作树选项：L2 共用两布局，L0 迁移仅 DSH 原生池（T4）**：
+      - L2（新建带规则对话恒为 L2；迁移到 L2）按 `guard.repo.worktreeServiceAvailable` 动态区分文案：可用时「在 DSH 工作树中运行（共享池，归档自动回收）」；不可用时「在独立 worktree 中运行（兼容模式 `.guard/worktrees`）」。
+      - L0 迁移在宿主提供 `worktrees` 服务时也显示同一个开关（措辞固定为 DSH 原生池，不按服务读数切换）；服务不可用时开关**禁用**并说明「不能回落 `.guard/worktrees`」，绝不发出工作树意图。历史 L1 迁移不提供该开关。
+      - 勾选后展示**基础分支选择器（`worktreeFrom`）**：下拉项来自 `guard.repo.localBranches`（默认当前分支，例如 `dev` 或 `main`），避免误从错分支开工作树。
+      - **脏源拦截（T4）**：新建规则弹窗读到 `repo.dirty === true` 时，列出前 6 个 `dirtyFiles` 与总数，给「重新检查」按钮（每次点击只发一次 `guard.repo`，失败保留旧清单并显示宿主原文），并**禁用创建**；体检面板的「仍要发车」也不能绕过这条事实。`dirty` 缺省（旧宿主）时不显示、不改变历史行为。
+      - **工作树文案精简（T4）**：标题只保留「是什么 + 回收方式」，hint 只留共享池 / 归档回收 / 不会自动合入；zh/en 同步。
+    - **迁移弹窗 L2**：支持勾选工作树并选择基础分支，走 `guard.prepare(worktree:true, worktreeFrom)` → `carrier.plan(guardTier:'supervised', guardRunId)` → `guard.preflight` → `carrier.start`。
+    - **迁移弹窗 L0（T4）**：宿主有 `worktrees` 服务时可勾选工作树并选基础分支，`carrier.plan/start` 直接带 `worktree:true` / `worktreeFrom`（没有台账可准备，也**没有** `.guard/worktrees` 回落）；无服务时开关禁用并说明原因。该路径的 `guard.preflight` 仍会把脏源判红，但硬拒绝只发生在带台账的 `guard.prepare` / `anchor.start`。
+    - **Preflight 面板**：新增 `worktree.service` 绿/黄/红/灰展示行。
 2. **督导状态卡（`contextView.tsx`）**：
-   - `SupervisorSummary` 新增可选字段：`worktreeMode?: 'dsh' | 'plugin'`、`worktreeMissing?: boolean`、`merged?: { from, to, mergeSha, at }`、`mergeTargets?: readonly { branch: string; checkedOutAt?: string }[]`。
-   - 当 `status === 'completed' && worktreeBranch !== undefined` 时，渲染**「任务已完成 · 合并确认」区**：
-     - 若尚未合并：展示仓库实际存在的目标分支按钮（如「合并到 dev」、「合并到 main」）与「仅复制合并命令」按钮；
+    - `SupervisorSummary` 新增可选字段：`worktreeMode?: 'dsh' | 'plugin'`、`worktreeMissing?: boolean`、`merged?: { from, to, mergeSha, at }`、`mergeTargets?: readonly { branch: string; checkedOutAt?: string }[]`、`originBranch?: string`（T3）。客户端只接受非空字符串；缺省 / 非法值不进入标签，卡片保持历史目标列表。
+    - 当 `status === 'completed' && worktreeBranch !== undefined` 时，渲染**「任务已完成 · 合并确认」区**：
+      - 若尚未合并：展示仓库实际存在的目标分支按钮；若目标列表首位等于 `originBranch`，按钮文案为**「合并回原分支 `<branch>`」**并加一条强调样式/数据属性，其余目标仍是「合并到 `<branch>`」。另提供「仅复制合并命令」；
      - 点击任一目标分支 → 调只读 `guard.merge.preview` → 弹出**显式合并确认对话框**，展示：
        - 源分支名 + 短 SHA + 领先提交数；
        - 目标分支名 + 目标工作树路径（或“本地未检出分支”）+ 短 SHA；

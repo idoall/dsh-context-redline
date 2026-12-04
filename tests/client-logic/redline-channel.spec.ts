@@ -241,3 +241,51 @@ describe('锚定会话（0.4.0）的线路层', () => {
     })
   })
 })
+
+// ── T4 · L0（纯净迁移）可选 DSH 工作树：同一条 carrier 通道 ──────────────────
+//
+// 需求（T4-A1/A3）要求 L0 也能把工作树意图发给宿主，而 L0 的特征是**没有**
+// guardTier / guardRunId。这条断言锁住"意图能过去、档位不会凭空长出来"，
+// 否则界面勾了工作树、宿主收到的却是一份老形状请求。
+describe('T4 · L0 工作树意图的线路层', () => {
+  test('L0 的 plan/start 带 worktree(+worktreeFrom)，且绝不凭空发 guardTier/guardRunId', async () => {
+    calls.length = 0
+    stubFetch(() => envelope({
+      items: [], carriedSeqs: [], excludedSeqs: [], draftRevision: 'd1', prompt: 'p', metrics: null, refusal: null,
+    }))
+    await planChild('sv-1', '继续', '', 'message', undefined, undefined, { worktree: true, worktreeFrom: 'dev' })
+    const plan = bodyOf(calls[0]!)
+    assert.equal(plan.op, 'carrier.plan')
+    assert.equal(plan.worktree, true)
+    assert.equal(plan.worktreeFrom, 'dev')
+    assert.equal('guardTier' in plan, false, 'L0 不许被线路层升成 L1/L2')
+    assert.equal('guardRunId' in plan, false, 'L0 没有台账')
+
+    calls.length = 0
+    stubFetch(() => envelope({ label: 'x', prompt: 'p', carriedSeqs: [], started: null }))
+    await startChild('sv-1', '继续', 'd1', 'p', undefined, '', 'message', undefined, undefined, { worktree: true })
+    const start = bodyOf(calls[0]!)
+    assert.equal(start.op, 'carrier.start')
+    assert.equal(start.worktree, true)
+    assert.equal('worktreeFrom' in start, false, '空白基础分支被丢掉，绝不作为空 ref 发出去')
+    assert.equal('guardTier' in start, false)
+    assert.equal('guardRunId' in start, false)
+  })
+
+  test('不传意图时请求体逐字节保持老形状（一个 worktree 键都不出现）', async () => {
+    calls.length = 0
+    stubFetch(() => envelope({
+      items: [], carriedSeqs: [], excludedSeqs: [], draftRevision: 'd1', prompt: 'p', metrics: null, refusal: null,
+    }))
+    await planChild('sv-1', '继续')
+    assert.deepEqual(Object.keys(bodyOf(calls[0]!)).sort(), ['humanTask', 'op', 'sessionId'])
+
+    calls.length = 0
+    stubFetch(() => envelope({ label: 'x', prompt: 'p', carriedSeqs: [], started: null }))
+    await startChild('sv-1', '继续', 'd1')
+    const start = bodyOf(calls[0]!)
+    for (const key of ['worktree', 'worktreeFrom', 'guardTier', 'guardRunId']) {
+      assert.equal(key in start, false, `${key} must stay absent on the legacy shape`)
+    }
+  })
+})

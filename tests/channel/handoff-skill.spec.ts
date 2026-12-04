@@ -551,3 +551,98 @@ describe('context handoff skill (v4.1)', () => {
     )
   })
 })
+
+/**
+ * T6 (docs/23 §2.2-4, docs/24 T6): the card must make an autonomous sub-session
+ * safe to launch. Five promises are asserted below, each written from the
+ * requirement rather than from the prose: read-only evidence BEFORE any task is
+ * cut, ambiguity asked BEFORE the card is written, one observable vertical
+ * slice per task with a bad-vs-good contrast, and a checklist run BEFORE the
+ * card ships. Every positive clause is paired with the lazy wording it must
+ * keep out, and the two budget numbers stay in the assertions (SSOT), never in
+ * the body.
+ */
+describe('T6 handoff-card quality gates', () => {
+  test('Step 1 forces read-only evidence before any task is cut', () => {
+    const marker = '## Step 1 只读实证（强制）'
+    const start = content.indexOf(marker)
+    assert.ok(start > 0, 'Step 1 must exist as a named, mandatory step')
+    const section = content.slice(start + marker.length).split('\n## ')[0]
+    for (const clause of ['只读', '路径', '行号', '退出码', '禁止凭经验']) {
+      assert.ok(section.includes(clause), `Step 1 must carry ${clause}`)
+    }
+    assert.match(section, /读仓库真实文件[\s\S]{0,40}再拆卡/, 'the step says read the real files, then cut the card')
+    assert.ok(start < content.indexOf('## 情况 A'), 'Step 1 is a precondition of the card fields, not a footnote')
+  })
+
+  test('Step 2 asks the user before an ambiguous card is written', () => {
+    const marker = '## Step 2 歧义先问（强制）'
+    const start = content.indexOf(marker)
+    assert.ok(start > 0, 'Step 2 must exist as a named, mandatory gate')
+    const section = content.slice(start + marker.length).split('\n## ')[0]
+    for (const clause of ['目标', '验收', 'scope', '先向用户提问', '不得自行编造']) {
+      assert.ok(section.includes(clause), `Step 2 must carry ${clause}`)
+    }
+    assert.ok(start < content.indexOf('## 情况 A'), 'the question comes before the card is filled in')
+  })
+
+  test('each task is one observable vertical slice, with a bad-vs-good contrast', () => {
+    assert.ok(content.includes('## 垂直切片铁律'), 'the slicing rule must be a named section')
+    for (const clause of ['端到端', '可观察', '坏拆法', '好拆法', '按层横切']) {
+      assert.ok(content.includes(clause), `missing vertical-slice clause ${clause}`)
+    }
+    const bad = content.split('坏拆法')[1]?.split('\n')[0] ?? ''
+    const good = content.split('好拆法')[1]?.split('\n')[0] ?? ''
+    // A layer slice names the layers and cannot be observed on its own; a good
+    // slice runs entry -> behaviour -> visible result inside one task.
+    assert.match(bad, /数据层[\s\S]{0,30}服务层[\s\S]{0,30}界面/, 'the bad example must be a layer slice')
+    assert.ok(!bad.includes('可见结果'), 'the bad example must not describe an observable end')
+    assert.match(good, /(→[\s\S]{0,30}){2,}/, 'the good example must be an end-to-end chain')
+    assert.notEqual(bad, good, 'the contrast must actually contrast')
+  })
+
+  test('the pre-card self-check runs before the card is emitted', () => {
+    const marker = '## 出卡前自检'
+    const start = content.indexOf(marker)
+    assert.ok(start > 0, 'the self-check must be a named section')
+    assert.ok(start < content.indexOf('## 最后一行'), 'the self-check runs before the final paste instruction')
+    const section = content.slice(start + marker.length).split('\n## ')[0]
+    for (const clause of ['实证', '歧义', '可单独观察', 'scope', '探针', '预算']) {
+      assert.ok(section.includes(clause), `the self-check must check ${clause}`)
+    }
+    assert.ok(
+      section.includes('判不了就改成命令 / 文件 / 可观察结果'),
+      'an acceptance line nobody can judge is rewritten, not shipped',
+    )
+  })
+
+  test('the new gates keep the lazy wordings out', () => {
+    for (const allowed of ['禁止凭经验', '不得自行编造', '按层横切']) {
+      assert.ok(content.includes(allowed), `missing gate wording ${allowed}`)
+    }
+    const retired: { rule: RegExp; sample: string }[] = [
+      { rule: /不看(代码|仓库)[^。\n]{0,12}直接拆/, sample: '不看代码直接拆任务' },
+      { rule: /先写代码[^。\n]{0,10}后补证据/, sample: '先写代码后补证据' },
+      { rule: /歧义[^。\n]{0,10}按最可能/, sample: '歧义就按最可能理解开写' },
+      { rule: /凭经验[^。\n]{0,8}(直接)?(判断|拆)/, sample: '凭经验直接拆出任务表' },
+      { rule: /可自行发挥/, sample: '细节可自行发挥' },
+    ]
+    for (const { rule, sample } of retired) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `a lazy wording is back: ${String(rule)}`)
+    }
+  })
+
+  test('the body never repeats the budget numbers and the registration shape holds', () => {
+    // SSOT (AGENTS.md rule 3): the numbers live in the assertions below and in
+    // docs/23 §2.2-4 / docs/24, never in the card body.
+    assert.ok(!content.includes('7600'), 'the body must not carry the review-target number')
+    assert.ok(!content.includes('8400'), 'the body must not carry the governance number')
+    const skill = handoffSkillRegistration()
+    assert.deepEqual(Object.keys(skill), ['name', 'description', 'whenToUse', 'source', 'content'])
+    assert.equal(skill.content, HANDOFF_SKILL_CONTENT, 'the registered body is the live constant')
+    assert.equal(skill.source, 'runtime')
+    assert.ok(content.length <= 8400, 'the governance budget is 8400 characters')
+    assert.ok(content.length <= 7600, 'the review target is 7600 characters')
+  })
+})

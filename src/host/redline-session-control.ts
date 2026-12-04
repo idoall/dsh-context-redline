@@ -10,6 +10,7 @@ import { harnessHomeOf, locateRunRoot } from './goal-supervisor/run-location'
 import { GuardStore } from './goal-supervisor/store'
 import type { RunMeta } from './goal-supervisor/schema'
 import {
+  dshForgePanelOf,
   dshWorktreeServiceOf,
   isDshCreatedWorktree,
   readSessionCreatedWorktrees,
@@ -496,6 +497,86 @@ async function reusableDshWorktree(input: ReusableWorktreeInput): Promise<Reusab
   return undefined
 }
 
+/**
+ * The `from` argument the optional forge panel expects: a FULL ref, or `null`.
+ *
+ * A blank base means HEAD to this plugin (the create request omits the key), and
+ * the host answers `forgePanel/invalid-branch` for an EMPTY string — so blank is
+ * normalised to `null` here rather than forwarded verbatim.
+ */
+function forgeBaseRefOf(from: string | undefined): string | null {
+  return from === undefined || from === '' ? null : `refs/heads/${from}`
+}
+
+/**
+ * The `name` argument the optional forge panel expects: a branch name or `null`.
+ *
+ * `null` is the host's "generate one per attempt"; a blank name would instead be
+ * refused as `forgePanel/invalid-name`, and the create request already treats
+ * blank as omitted, so the two paths agree on the same meaning.
+ */
+function forgeBranchNameOf(name: string | undefined): string | null {
+  return name === undefined || name === '' ? null : name
+}
+
+/**
+ * Light up the host's optional forge panel BEFORE the checkout exists.
+ *
+ * Purely a UI enhancement (`docs/23` §4.1): the sidebar branch icon, hover card,
+ * diff base and recovery all read the panel's own request, while the checkout
+ * below is created by `worktrees.create`. Three rules keep it optional:
+ *
+ *   1. No service, or a face without `requestWorktree`, answers `undefined` and
+ *      nothing is called — a host without the panel keeps its exact behavior.
+ *   2. A refused request (`forgePanel/session-started`, `session-busy`,
+ *      `invalid-name`, …) is swallowed: the announcement must never block the
+ *      run that the human actually asked for.
+ *   3. Only a path that is about to REALLY create a checkout calls this; a
+ *      reused checkout is neither announced nor cancelled.
+ */
+async function requestForgeWorktree(
+  ctx: unknown,
+  agent: { readonly session: unknown },
+  request: { readonly name?: string; readonly from?: string },
+): Promise<void> {
+  const forge = dshForgePanelOf(ctx)
+  if (forge === undefined) return
+  try {
+    await forge.requestWorktree(
+      agent.session,
+      forgeBaseRefOf(request.from),
+      forgeBranchNameOf(request.name),
+      new AbortController().signal,
+    )
+  } catch {
+    // UI-only: a host that refuses the announcement is not a failed checkout.
+  }
+}
+
+/**
+ * Withdraw the panel request after the checkout could not be created.
+ *
+ * Best effort in both senses: a face without `cancelWorktree` is skipped, and a
+ * cancel that throws is swallowed so the caller's original
+ * `worktree-create-failed:<cause>` stays the reason the human sees. The host
+ * turns a cancel with no open request into a no-op, so calling it after a
+ * request the host already forgot is safe.
+ */
+async function cancelForgeWorktree(
+  ctx: unknown,
+  agent: { readonly session: unknown },
+): Promise<void> {
+  const forge = dshForgePanelOf(ctx)
+  if (forge === undefined) return
+  if (typeof forge.cancelWorktree !== 'function') return
+  try {
+    // A METHOD call (not a detached reference), so the face keeps its receiver.
+    await forge.cancelWorktree(agent.session, new AbortController().signal)
+  } catch {
+    // The create failure is the one the human must see; never mask it.
+  }
+}
+
 /** Narrow an optional service face without asserting on an already-typed union. */
 function systemPromptFace(value: unknown): CarrierSessionControlContext['systemPrompt'] {
   return value !== null && typeof value === 'object' ? value : undefined
@@ -785,6 +866,13 @@ export function createRedlineSessionControl(
       // others (see `reusableDshWorktree`).
       let created = reusable?.created
       if (created === undefined) {
+        // ── Step 4 · optional forge panel announcement (`docs/23` §4.1) ─────
+        // Only the path that is about to REALLY create a checkout announces it;
+        // a reused one is neither announced nor cancelled. The call is placed
+        // after the permission preset (step 3) so an already-refused run never
+        // leaves a dangling request, and before `create` because the panel needs
+        // the request to exist when the checkout appears.
+        await requestForgeWorktree(ctx, agent, dshWorktree)
         try {
           created = await worktrees.create(agent, {
             ...(dshWorktree.name === undefined || dshWorktree.name === '' ? {} : { name: dshWorktree.name }),
@@ -793,6 +881,9 @@ export function createRedlineSessionControl(
         } catch (error) {
           // Failure isolation: nothing is mounted, no first message, no goal.
           const message = failureCause(error)
+          // The checkout will never appear, so the announcement must not stay
+          // pending. A cancel that throws is swallowed inside the helper.
+          await cancelForgeWorktree(ctx, agent)
           if (guardRunId !== undefined) {
             await markSetupFailedOf(headerCwd, guardRunId, 'worktree', message, home).catch(() => undefined)
           }
@@ -800,6 +891,7 @@ export function createRedlineSessionControl(
         }
         if (!isDshCreatedWorktree(created)) {
           const message = 'the host returned an invalid worktree'
+          await cancelForgeWorktree(ctx, agent)
           if (guardRunId !== undefined) {
             await markSetupFailedOf(headerCwd, guardRunId, 'worktree', message, home).catch(() => undefined)
           }

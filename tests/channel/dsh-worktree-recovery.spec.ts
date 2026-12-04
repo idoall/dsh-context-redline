@@ -668,7 +668,9 @@ describe('the completion card\'s merge targets (docs/23 §4.6-2)', () => {
     assert.ok(summary !== null)
     // `master` does not exist in this repository, so it is not offered: a button
     // whose merge is guaranteed to fail is worse than no button.
-    assert.deepEqual(summary.mergeTargets?.map(target => target.branch), ['dev', 'main'])
+    // T3: the branch this run was started from (`main`, the fixture HEAD) leads.
+    const origin = (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rig.sourceCwd })).stdout.trim()
+    assert.deepEqual(summary.mergeTargets?.map(target => target.branch), [origin, ...['dev', 'main'].filter(branch => branch !== origin)])
     const dev = summary.mergeTargets.find(target => target.branch === 'dev')
     const main = summary.mergeTargets.find(target => target.branch === 'main')
     assert.ok(dev !== undefined)
@@ -700,7 +702,9 @@ describe('the completion card\'s merge targets (docs/23 §4.6-2)', () => {
     await completeRun(rig.ledgerRoot)
     const done = await findSupervisorRun(rig.created.path, sessionId, rig.home)
     assert.equal(gitProbes.repoFacts, 1, 'a completed run probes exactly once')
-    assert.deepEqual(done?.mergeTargets?.map(target => target.branch), ['dev', 'main'])
+    // T3: `main` (this fixture's HEAD) leads, then the historical targets.
+    const origin = (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rig.sourceCwd })).stdout.trim()
+    assert.deepEqual(done?.mergeTargets?.map(target => target.branch), [origin, ...['dev', 'main'].filter(branch => branch !== origin)])
   })
 
   test('a finished ledger outside any repository keeps its card and offers no merge target', async () => {
@@ -821,7 +825,9 @@ describe('the completion card\'s merge targets (docs/23 §4.6-2)', () => {
 
     const summary = await findSupervisorRun(rig.created.path, sessionId, rig.home)
     assert.ok(summary !== null)
-    assert.deepEqual(summary.mergeTargets?.map(target => target.branch), ['dev', 'main'])
+    // T3: the run started on `main`, so it leads; `dev` still follows, unchecked-out.
+    const origin = (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rig.mainWorktree })).stdout.trim()
+    assert.deepEqual(summary.mergeTargets?.map(target => target.branch), [origin, ...['dev', 'main'].filter(branch => branch !== origin)])
     const dev = summary.mergeTargets.find(target => target.branch === 'dev')
     assert.ok(dev !== undefined)
     // `dev` exists but no worktree has it checked out: the card must know that
@@ -898,7 +904,9 @@ describe('the status card never lets a runtime checkout speak for the project (R
     // is what let a retargeted symlink write a foreign repository's branches onto
     // this card; the recorded directory is where that difference shows up.
     assert.equal(realDir(gitProbes.cwds[0]!), realDir(rig.sourceCwd), 'the facts were read from the source project')
-    assert.deepEqual(summary.mergeTargets?.map(target => target.branch), ['dev', 'main'])
+    // T3: origin first (`main` is this fixture's HEAD), historical targets after it.
+    const origin = (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rig.sourceCwd })).stdout.trim()
+    assert.deepEqual(summary.mergeTargets?.map(target => target.branch), [origin, ...['dev', 'main'].filter(branch => branch !== origin)])
     const dev = summary.mergeTargets.find(target => target.branch === 'dev')
     const main = summary.mergeTargets.find(target => target.branch === 'main')
     assert.equal(realDir(dev!.checkedOutAt!), realDir(rig.devWorktree))
@@ -1070,9 +1078,11 @@ describe('a plugin worktree run is owned by its SOURCE project, not by its check
     assert.equal('worktreeMissing' in summary, false, 'an intact checkout must not be flagged missing')
     assert.equal(gitProbes.repoFacts, 1, 'a completed run probes the facts exactly once')
     assert.equal(realDir(gitProbes.cwds[0]!), realDir(rig.sourceCwd), 'the facts were read from the SOURCE project')
+    // T3: `main` (this fixture's HEAD) leads; the historical targets follow.
+    const origin = (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rig.sourceCwd })).stdout.trim()
     assert.deepEqual(
       summary.mergeTargets ? (summary.mergeTargets as { branch: string }[]).map(target => target.branch) : undefined,
-      ['dev', 'main'],
+      [origin, ...['dev', 'main'].filter(branch => branch !== origin)],
     )
     const targets = summary.mergeTargets as { readonly branch: string, readonly checkedOutAt?: string }[]
     const dev = targets.find(target => target.branch === 'dev')

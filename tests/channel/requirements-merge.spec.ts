@@ -1851,3 +1851,489 @@ describe('N4 · 全量向后兼容（docs/23 §1.3-4、§2.2）', () => {
     assert.equal(await branchExists(ops.cwd, sourceBranch), true, 'the historical branch is untouched')
   })
 })
+
+// ── T3 · 合并回启动原分支（docs/23 §4.2 / §4.5 / §4.6-2） ────────────────────
+//
+// 需求判定表（期望值来自需求，不来自实现）：
+//
+//   A1 显式 `worktreeFrom` → 台账 `worktree.originBranch` 等于所选分支（dsh / plugin 两模式）。
+//   A2 未显式 from → `originBranch` = 创建时源仓 HEAD 的真实分支名；`from` 仍缺席。
+//   A3 detached HEAD 且未显式 from → `originBranch` 键缺席，准备仍成功（不得写 `''`/`HEAD`）。
+//   A4 老台账无 `originBranch` → 读取 / 状态 / 合并全部兼容（无 origin 目标、不报错）。
+//   A5 `finalizeDshWorktreeRun` 之后 `originBranch` 仍在（重试也不得改冻结值）。
+//   A6 非 worktree run → 台账 `worktree` 里没有 `originBranch` 键。
+//   B1 合法本地 originBranch → `mergeTargets[0].branch` 是它；dev/main/master/default 保留且去重；
+//      `checkedOutAt` 只在该分支真的被检出时出现。
+//   B2 originBranch 不存在于本地 / 是 `guard/*` / 等于源分支 → 不置顶，顺序回落 dev/main。
+//   B3 共享卡 `SupervisorSummary` 暴露 `originBranch`（有则字符串，无则键缺席）。
+//   C1 preview target=自定义 originBranch → `canMerge:true`，token 绑定该目标。
+//   C2 apply target=自定义 originBranch → 本地 `--no-ff` 合并提交双亲，目标前进、源不动。
+//   C3 target=源分支自身 → 拒（invalid-target）。
+//   C4 target=`guard/...` → 拒（invalid-target，guard 分支永不是合并目标）。
+//   C5 target=originBranch 但本地 ref 不存在 → 拒（invalid-target），零写。
+//   C6 老台账（无 originBranch）target=真实存在的自定义分支 → 仍拒（白名单不扩大）。
+
+/** 一个真实通道 run 的公共事实：从某个分支开出、已完工、`originBranch` 已冻结。 */
+interface OriginRun {
+  readonly ops: ChannelOps
+  readonly runId: string
+  readonly runRoot: string
+  readonly runCwd: string
+  readonly sourceBranch: string
+  readonly sessionId: string
+}
+
+/**
+ * 台账里抹掉 `originBranch`：模拟这一版之前的 run（老台账从没有这个键）。
+ *
+ * 用真台账再删键，而不是手写一份 JSON：`prepare`/`finalize` 写下的其余字段
+ * （`repositoryRoot`、`path`、`baseCommit`）必须与真实形状完全一致，否则「兼容」
+ * 断言的输入本身就不是老台账。
+ */
+function withoutOriginBranch(state: GuardState): GuardState {
+  const worktree: Record<string, unknown> = { ...state.worktree }
+  delete worktree.originBranch
+  return { ...state, worktree: worktree as GuardState['worktree'] }
+}
+
+/**
+ * 一轮真实 run：真 `git worktree add` 的检出、真 `finalizeDshWorktreeRun`、真完工台账。
+ *
+ * `headBranch` 是「未显式选择 from」这一格的输入：源仓当前 HEAD 是哪个分支，
+ * 由夹具自己切过去，期望值就是这个真实分支名（不是 `HEAD` 字面量）。
+ */
+async function originRun(
+  label: string,
+  options: {
+    readonly from?: string
+    readonly headBranch?: string
+    readonly branches?: readonly string[]
+  } = {},
+): Promise<OriginRun> {
+  const ops = await boot()
+  for (const branch of options.branches ?? []) await git(ops.cwd, 'branch', branch, 'main')
+  if (options.headBranch !== undefined) await git(ops.cwd, 'checkout', '-q', options.headBranch)
+  const runId = `req-t3-${label}`
+  const prepared = await prepareGuardRun(ops.cwd, {
+    goal: '把完工结果合回启动原分支',
+    acceptance: '只有一个本地 --no-ff 合并提交，没有 push/tag',
+    discipline: '不 push、不 tag、不切别人的分支',
+    tasks: 'T1 | 落盘 | 文件存在 | src/**',
+    worktree: true,
+    worktreeMode: 'dsh',
+    ...(options.from === undefined ? {} : { worktreeFrom: options.from }),
+    dshHome: ops.home,
+    storageMode: 'plugin-data',
+    runId,
+  })
+  const sourceBranch = `guard/${runId}`
+  const runCwd = join(ops.root, 'wt-guard')
+  // 未显式 from 时宿主从 HEAD 建树，所以夹具也必须从 HEAD 建树（同一事实）。
+  const base = options.from ?? (await git(ops.cwd, 'rev-parse', '--abbrev-ref', 'HEAD')).trim()
+  await git(ops.cwd, 'worktree', 'add', '-q', '-b', sourceBranch, runCwd, base)
+  await finalizeDshWorktreeRun({
+    home: ops.home,
+    runId,
+    created: {
+      path: runCwd,
+      branch: sourceBranch,
+      baseCommit: (await git(ops.cwd, 'rev-parse', base)).trim(),
+      repositoryRoot: ops.cwd,
+    },
+  })
+  await commitFile(runCwd, 'feature.txt', 'feature\n', 'feature commit')
+  await patchState(prepared.root, state => ({
+    ...state,
+    tasks: state.tasks.map(task => ({ ...task, status: 'DONE' as const })),
+    status: 'completed',
+  }))
+  await patchMeta(prepared.root, meta => ({ ...meta, phase: 'completed', sessionId: ops.sessionId }))
+  return { ops, runId, runRoot: prepared.root, runCwd, sourceBranch, sessionId: ops.sessionId }
+}
+
+/** 状态卡读到的摘要（与真实 `guard.supervisor` 同一个入口函数）。 */
+async function originSummary(run: OriginRun): Promise<Record<string, unknown>> {
+  const summary = await findSupervisorRun(run.runCwd, run.sessionId, run.ops.home, run.ops.cwd)
+  assert.ok(summary !== null, 'a completed worktree run must produce a status card')
+  return summary as unknown as Record<string, unknown>
+}
+
+function mergeTargetBranches(summary: Record<string, unknown>): string[] {
+  const targets = (summary.mergeTargets as { readonly branch: string }[] | undefined) ?? []
+  return targets.map(target => target.branch)
+}
+
+describe('T3 · 合并回启动原分支（docs/23 §4.2 / §4.5 / §4.6-2）', () => {
+  /** T3-A1 — 显式 `worktreeFrom` 优先，两种工作树模式都写进台账。 */
+  it('T3-A1 显式 from → originBranch 等于所选分支（dsh 与 plugin）', async () => {
+    const dsh = await originRun('a1-dsh', { from: 'release/x', branches: ['release/x'] })
+    const dshState = await readStateFile(dsh.runRoot)
+    assert.equal(dshState.worktree.mode, 'dsh')
+    assert.equal(dshState.worktree.originBranch, 'release/x')
+    assert.equal(dshState.worktree.from, 'release/x', 'the explicit base keeps its historical key too')
+
+    const ops = await boot()
+    await git(ops.cwd, 'branch', 'release/x', 'main')
+    const prepared = await prepareGuardRun(ops.cwd, {
+      goal: '把完工结果合回启动原分支',
+      acceptance: '只有一个本地 --no-ff 合并提交',
+      discipline: '不 push、不 tag',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'plugin',
+      worktreeFrom: 'release/x',
+      dshHome: ops.home,
+      storageMode: 'plugin-data',
+      runId: 'req-t3-a1-plugin',
+    })
+    const pluginState = await readStateFile(prepared.root)
+    // A plugin checkout keeps the historical ledger shape: `mode` is ABSENT and
+    // means 'plugin', so this cell must not start writing it.
+    assert.equal(pluginState.worktree.mode, undefined)
+    assert.equal(pluginState.worktree.path, join(ops.cwd, '.guard', 'worktrees', 'req-t3-a1-plugin'))
+    assert.equal(pluginState.worktree.originBranch, 'release/x')
+    assert.equal(pluginState.worktree.from, 'release/x')
+  })
+
+  /** T3-A2 — 未显式 from：冻结创建时源仓 HEAD 的真实分支名，而不是 `HEAD` 字面量。 */
+  it('T3-A2 未显式 from → originBranch 是源仓创建时的 HEAD 分支名', async () => {
+    const onBase = await originRun('a2-main')
+    const baseState = await readStateFile(onBase.runRoot)
+    assert.equal(baseState.worktree.originBranch, 'main')
+    assert.equal(baseState.worktree.from, undefined, 'no explicit from means no from key')
+
+    // 源仓停在一条非默认分支上时，同一个问题必须回答那条分支。
+    const onFeature = await originRun('a2-feature', { headBranch: 'feature/base', branches: ['feature/base'] })
+    assert.equal((await readStateFile(onFeature.runRoot)).worktree.originBranch, 'feature/base')
+  })
+
+  /** T3-A3 — detached HEAD 没有「分支」可记：键缺席，但准备本身仍成功。 */
+  it('T3-A3 detached HEAD 且未显式 from → originBranch 缺席，准备成功', async () => {
+    const ops = await boot()
+    await git(ops.cwd, 'checkout', '-q', '--detach')
+    const prepared = await prepareGuardRun(ops.cwd, {
+      goal: '把完工结果合回启动原分支',
+      acceptance: '只有一个本地 --no-ff 合并提交',
+      discipline: '不 push、不 tag',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: ops.home,
+      storageMode: 'plugin-data',
+      runId: 'req-t3-a3',
+    })
+    const state = await readStateFile(prepared.root)
+    assert.equal(state.runId, 'req-t3-a3', 'the preparation itself still succeeded')
+    assert.equal(Object.hasOwn(state.worktree, 'originBranch'), false, 'a detached HEAD names no branch')
+    assert.equal(Object.values(state.worktree).includes('HEAD' as never), false, 'neither `HEAD` nor an empty string may be frozen')
+    assert.equal(Object.values(state.worktree).includes('' as never), false)
+  })
+
+  /** T3-A4 — 老台账（无 originBranch）读取、状态卡、合并全部照旧。 */
+  it('T3-A4 老台账无 originBranch → 读取/状态/合并兼容，且卡片不凭空造键', async () => {
+    const run = await originRun('a4', { from: 'dev' })
+    await patchState(run.runRoot, withoutOriginBranch)
+    assert.equal(Object.hasOwn((await readStateFile(run.runRoot)).worktree, 'originBranch'), false)
+
+    const summary = await originSummary(run)
+    assert.deepEqual(mergeTargetBranches(summary), ['dev', 'main'], 'a legacy ledger offers exactly the old targets')
+    assert.equal(Object.hasOwn(summary, 'originBranch'), false, 'no origin key is invented for a legacy ledger')
+
+    const preview = valueOf(await run.ops.call({
+      op: 'guard.merge.preview',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'dev',
+    }))
+    assert.equal(preview.reasonCode, 'ready', JSON.stringify(preview))
+    assert.equal(preview.canMerge, true, 'a legacy ledger keeps merging into dev')
+  })
+
+  /** T3-A5 — 冻结值在「重试 prepare」与「finalize 搬家」两步里都必须透传。 */
+  it('T3-A5 prepare 重试与 finalize（含幂等重试）之后 originBranch 仍在', async () => {
+    const ops = await boot()
+    await git(ops.cwd, 'branch', 'release/x', 'main')
+    const card = {
+      goal: '把完工结果合回启动原分支',
+      acceptance: '只有一个本地 --no-ff 合并提交',
+      discipline: '不 push、不 tag',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+      worktreeMode: 'dsh' as const,
+      dshHome: ops.home,
+      storageMode: 'plugin-data' as const,
+      runId: 'req-t3-a5',
+    }
+    const prepared = await prepareGuardRun(ops.cwd, { ...card, worktreeFrom: 'release/x' })
+    assert.equal((await readStateFile(prepared.root)).worktree.originBranch, 'release/x')
+
+    // 重试 prepare 也不能用「现在」的 HEAD 覆盖冻结值：换一条分支、且不再传 from，
+    // 同一个 run id 的 originBranch 必须还是第一次冻结的那条。
+    await git(ops.cwd, 'checkout', '-q', 'main')
+    const retry = await prepareGuardRun(ops.cwd, card)
+    assert.equal(retry.root, prepared.root)
+    assert.equal((await readStateFile(prepared.root)).worktree.originBranch, 'release/x',
+      'a retry keeps the branch the run was FIRST started from')
+    assert.equal((await readStateFile(prepared.root)).worktree.from, undefined,
+      'the latest card wins for `from`, but the frozen origin does not move')
+
+    const runId = prepared.runId
+    const runCwd = join(ops.root, 'wt-guard')
+    await git(ops.cwd, 'worktree', 'add', '-q', '-b', `guard/${runId}`, runCwd, 'release/x')
+    const created = {
+      path: runCwd,
+      branch: `guard/${runId}`,
+      baseCommit: (await git(ops.cwd, 'rev-parse', 'release/x')).trim(),
+      repositoryRoot: ops.cwd,
+    }
+    await finalizeDshWorktreeRun({ home: ops.home, runId, created })
+    assert.equal((await readStateFile(prepared.root)).worktree.originBranch, 'release/x')
+
+    // 幂等重试：finalize 再跑一次，不得用当时的 HEAD / 空值覆盖冻结值。
+    await finalizeDshWorktreeRun({ home: ops.home, runId, created })
+    assert.equal((await readStateFile(prepared.root)).worktree.originBranch, 'release/x')
+  })
+
+  /** T3-A6 — 非 worktree run 没有「启动分支」这回事。 */
+  it('T3-A6 非 worktree run → 台账没有 originBranch 键', async () => {
+    const ops = await boot()
+    const prepared = await prepareGuardRun(ops.cwd, {
+      goal: '不建工作树的一次运行',
+      acceptance: '任务完成',
+      discipline: '不 push',
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: false,
+      dshHome: ops.home,
+      storageMode: 'plugin-data',
+      runId: 'req-t3-a6',
+    })
+    const state = await readStateFile(prepared.root)
+    assert.equal(state.worktree.enabled, false)
+    assert.deepEqual(Object.keys(state.worktree).sort(), ['enabled'])
+    assert.equal(Object.hasOwn(state.worktree, 'originBranch'), false)
+  })
+
+  /** T3-B1 — 合法 originBranch 置顶，既有目标保留且去重，checkedOutAt 只在检出时出现。 */
+  it('T3-B1 合法 originBranch 置顶 mergeTargets，其余目标保留去重', async () => {
+    const run = await originRun('b1', { from: 'release/x', branches: ['release/x'] })
+    const summary = await originSummary(run)
+    assert.equal(summary.originBranch, 'release/x', 'the card exposes the frozen origin branch')
+    assert.deepEqual(mergeTargetBranches(summary), ['release/x', 'dev', 'main'], 'the origin target leads, the old targets stay')
+    const first = (summary.mergeTargets as { readonly branch: string; readonly checkedOutAt?: string }[])[0]
+    assert.equal(Object.hasOwn(first ?? {}, 'checkedOutAt'), false, 'an unchecked-out origin has no checkedOutAt key')
+
+    // originBranch 本身就是 dev：仍是第一位，且绝不出现两次。
+    const onDev = await originRun('b1-dev', { from: 'dev' })
+    assert.deepEqual(mergeTargetBranches(await originSummary(onDev)), ['dev', 'main'])
+
+    // 真的被检出时，checkedOutAt 就是那个 worktree 的真实路径。
+    const checkout = join(run.ops.root, 'wt-origin')
+    await git(run.ops.cwd, 'worktree', 'add', '-q', checkout, 'release/x')
+    const checked = await originSummary(run)
+    const checkedFirst = (checked.mergeTargets as { readonly branch: string; readonly checkedOutAt?: string }[])[0]
+    assert.equal(checkedFirst?.branch, 'release/x')
+    assert.equal(checkedFirst?.checkedOutAt, await realpath(checkout))
+  })
+
+  /** T3-B2 — 非法 / 无本地 ref / 等于源分支：不置顶，顺序回落。 */
+  it('T3-B2 origin 非法/不存在/等于源分支 → 不进 mergeTargets，顺序回落', async () => {
+    const run = await originRun('b2', { from: 'release/x', branches: ['release/x'] })
+    const cases = ['release/missing', 'guard/other', run.sourceBranch]
+    for (const illegal of cases) {
+      await patchState(run.runRoot, state => ({ ...state, worktree: { ...state.worktree, originBranch: illegal } }))
+      const summary = await originSummary(run)
+      assert.deepEqual(mergeTargetBranches(summary), ['dev', 'main'], `illegal origin ${JSON.stringify(illegal)} must not lead`)
+    }
+  })
+
+  /** T3-C1 — 自定义 originBranch 能预览，且 token 绑定的正是这个目标。 */
+  it('T3-C1 preview target=自定义 originBranch → canMerge:true，token 绑定目标', async () => {
+    const run = await originRun('c1', { from: 'feature/base', branches: ['feature/base'] })
+    const preview = valueOf(await run.ops.call({
+      op: 'guard.merge.preview',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'feature/base',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+    assert.equal(preview.reasonCode, 'ready')
+    assert.equal(preview.targetBranch, 'feature/base')
+    assert.notEqual(String(preview.mergeToken), '', 'a ready preview must hand out a token')
+
+    const devBefore = await branchSha(run.ops.cwd, 'dev')
+    // 同一个令牌 + 另一个（同样合法的）目标 → 必须判为「你审的不是这一对」。
+    const wrong = failureOf(await run.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'dev',
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    }))
+    assert.equal(wrong.code, REDLINE_ERROR.conflict, wrong.message)
+    assert.match(wrong.message, /preview again/i, 'the repair is to preview again')
+    assert.equal(await branchSha(run.ops.cwd, 'dev'), devBefore, 'a token-mismatch writes nothing')
+  })
+
+  /** T3-C2 — 真正的本地 `--no-ff` 合并：双亲、目标前进、源不动。 */
+  it('T3-C2 apply target=自定义 originBranch → --no-ff 合并提交，目标前进、源不动', async () => {
+    const run = await originRun('c2', { from: 'feature/base', branches: ['feature/base'] })
+    const sourceBefore = (await git(run.ops.cwd, 'rev-parse', `refs/heads/${run.sourceBranch}`)).trim()
+    const targetBefore = await branchSha(run.ops.cwd, 'feature/base')
+    const runTreeBefore = await snapshot(run.runCwd)
+
+    const preview = valueOf(await run.ops.call({
+      op: 'guard.merge.preview',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'feature/base',
+    }))
+    const applied = valueOf(await run.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'feature/base',
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    }))
+    const mergeSha = String(applied.mergeSha)
+    assert.match(mergeSha, /^[0-9a-f]{40,64}$/)
+
+    // 合并提交有两个父：目标的旧 HEAD 与源分支 HEAD（顺序即 git 的 parent 顺序）。
+    const parents = (await git(run.ops.cwd, 'rev-list', '--parents', '-n', '1', mergeSha)).trim().split(' ')
+    assert.deepEqual(parents.slice(1), [targetBefore, sourceBefore])
+
+    assert.equal(await branchSha(run.ops.cwd, 'feature/base'), mergeSha, 'the origin branch advanced to the merge commit')
+    assert.equal((await git(run.ops.cwd, 'rev-parse', `refs/heads/${run.sourceBranch}`)).trim(), sourceBefore, 'the run branch did not move')
+    assert.equal((await git(run.ops.cwd, 'show', 'feature/base:feature.txt')).trim(), 'feature', 'the merged tree carries the task bytes')
+    assert.deepEqual(await snapshot(run.runCwd), runTreeBefore, 'the run checkout keeps every byte (no checkout was performed)')
+
+    const state = await readStateFile(run.runRoot)
+    assert.equal(state.merged?.to, 'feature/base')
+    assert.equal(state.merged?.mergeSha, mergeSha)
+  })
+
+  /** T3-C3 — 合并回自己的源分支没有意义，永远是非法目标。 */
+  it('T3-C3 target=源分支自身 → 拒（invalid-target），零写', async () => {
+    const run = await originRun('c3', { from: 'feature/base', branches: ['feature/base'] })
+    const before = await branchSha(run.ops.cwd, run.sourceBranch)
+    const preview = valueOf(await run.ops.call({
+      op: 'guard.merge.preview',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: run.sourceBranch,
+    }))
+    assert.equal(preview.canMerge, false, JSON.stringify(preview))
+    assert.equal(preview.reasonCode, 'invalid-target')
+    assert.match(String(preview.reason), /run branch itself/)
+    // 跨入口一致：apply 复验同一份预览，结论仍是 invalid-target（不是「缺令牌」）。
+    const applied = failureOf(await run.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: run.sourceBranch,
+      mergeToken: 'a-token-nobody-previewed',
+      confirm: 'merge',
+    }))
+    assert.equal(applied.code, REDLINE_ERROR.badRequest, applied.message)
+    assert.match(applied.message, /invalid-target/)
+    assert.equal(await branchSha(run.ops.cwd, run.sourceBranch), before)
+  })
+
+  /** T3-C4 — `guard/` 前缀永远不是合并目标，哪怕它被写进了 originBranch。 */
+  it('T3-C4 target=guard/* → 拒（invalid-target，guard 分支永不是目标）', async () => {
+    const run = await originRun('c4', { from: 'feature/base', branches: ['feature/base'] })
+    await patchState(run.runRoot, state => ({ ...state, worktree: { ...state.worktree, originBranch: 'guard/other' } }))
+    const preview = valueOf(await run.ops.call({
+      op: 'guard.merge.preview',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'guard/other',
+    }))
+    assert.equal(preview.canMerge, false, JSON.stringify(preview))
+    assert.equal(preview.reasonCode, 'invalid-target')
+    assert.match(String(preview.reason), /guard branch is never a merge target/i)
+    const applied = failureOf(await run.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'guard/other',
+      mergeToken: 'a-token-nobody-previewed',
+      confirm: 'merge',
+    }))
+    assert.equal(applied.code, REDLINE_ERROR.badRequest, applied.message)
+    assert.match(applied.message, /invalid-target/)
+    assert.match(applied.message, /guard branch is never a merge target/i)
+  })
+
+  /** T3-C5 — 台账说 originBranch，但本地 ref 已不存在：invalid-target，且零写。 */
+  it('T3-C5 target=originBranch 但本地 ref 不存在 → invalid-target，零 git 写', async () => {
+    const run = await originRun('c5', { from: 'feature/base', branches: ['feature/base'] })
+    await patchState(run.runRoot, state => ({ ...state, worktree: { ...state.worktree, originBranch: 'release/missing' } }))
+    await withGitRecorder(run.ops.root, async calls => {
+      const preview = valueOf(await run.ops.call({
+        op: 'guard.merge.preview',
+        sessionId: run.sessionId,
+        runId: run.runId,
+        targetBranch: 'release/missing',
+      }))
+      assert.equal(preview.canMerge, false, JSON.stringify(preview))
+      assert.equal(preview.reasonCode, 'invalid-target')
+      assert.match(String(preview.reason), /does not exist/i, 'the refusal must say the local ref is missing')
+
+      const applied = failureOf(await run.ops.call({
+        op: 'guard.merge.apply',
+        sessionId: run.sessionId,
+        runId: run.runId,
+        targetBranch: 'release/missing',
+        mergeToken: 'a-token-nobody-previewed',
+        confirm: 'merge',
+      }))
+      assert.equal(applied.code, REDLINE_ERROR.badRequest, applied.message)
+
+      const log = await calls()
+      assert.ok(log.length > 0, 'the recorder must really have seen the channel\'s git processes')
+      const writes = log.filter(line => {
+        const sub = recordedSubcommandOf(line)
+        return sub !== undefined && WRITE_SUBCOMMANDS.has(sub)
+      })
+      assert.deepEqual(writes, [], 'a missing target ref must not reach any git write')
+      assert.equal(await branchExists(run.ops.cwd, 'release/missing'), false)
+    })
+  })
+
+  /** T3-C6 — 老台账的白名单不扩大：真实存在的自定义分支也不自动成为目标。 */
+  it('T3-C6 老台账 target=真实存在的自定义分支 → 仍拒；dev 仍放行', async () => {
+    const run = await originRun('c6', { from: 'feature/base', branches: ['feature/base'] })
+    await patchState(run.runRoot, withoutOriginBranch)
+    assert.equal(await branchExists(run.ops.cwd, 'feature/base'), true, 'the branch really exists — this is about the allowlist')
+
+    const preview = valueOf(await run.ops.call({
+      op: 'guard.merge.preview',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'feature/base',
+    }))
+    assert.equal(preview.canMerge, false, JSON.stringify(preview))
+    assert.equal(preview.reasonCode, 'invalid-target')
+    assert.match(String(preview.reason), /dev, main/, 'the refusal must name the real allowlist')
+    const applied = failureOf(await run.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'feature/base',
+      mergeToken: 'a-token-nobody-previewed',
+      confirm: 'merge',
+    }))
+    assert.equal(applied.code, REDLINE_ERROR.badRequest, applied.message)
+    assert.match(applied.message, /invalid-target/)
+
+    const ready = valueOf(await run.ops.call({
+      op: 'guard.merge.preview',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      targetBranch: 'dev',
+    }))
+    assert.equal(ready.canMerge, true, JSON.stringify(ready))
+  })
+})

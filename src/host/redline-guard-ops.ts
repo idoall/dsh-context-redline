@@ -40,7 +40,7 @@ import type { AnchorDraft } from '../shared/redline-anchor'
 import { prepareGuardRun, type PrepareRunInput } from './goal-supervisor/create'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf } from './dsh-worktree'
-import { checkoutUsability, gitCommonDir, repoFacts } from './goal-supervisor/git'
+import { checkoutUsability, dirtyRefusalOf, gitCommonDir, repoFacts } from './goal-supervisor/git'
 import { applyRunMerge, previewRunMerge } from './goal-supervisor/merge'
 import { routeLabel } from './goal-supervisor/evaluator'
 import { findSupervisorRun, recallSupervisorRun, type SupervisorStatusSummary } from './goal-supervisor/status'
@@ -335,6 +335,19 @@ export const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
   }
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
+  // ── A new worktree copies the source checkout's CURRENT state ─────────────
+  // The dialog's「在独立工作树中运行」must not be honoured on a dirty source: the
+  // checkout would freeze content the human never confirmed. Only a request that
+  // REALLY creates one is gated (`worktree === true`); a plain workspace run and
+  // every historical plugin path keep their behaviour byte for byte.
+  //
+  // This runs BEFORE `prepareGuardRun`, which is the first write: a refusal must
+  // leave no ledger, no `.guard/worktrees/<runId>` and no `guard/<runId>` branch
+  // behind. `null` means clean (or not a repository at all — no such question).
+  if (input.worktree === true) {
+    const refusal = await dirtyRefusalOf(resolved.source.cwd)
+    if (refusal !== null) return fail(REDLINE_ERROR.badRequest, `${refusal.detail}；${refusal.fix}`)
+  }
   // The source session's own model is the witness's last fallback, so it must
   // be resolved BEFORE validation: the modality check has to see it.
   const sourceConfig = resolved.source.config
@@ -469,6 +482,8 @@ export const readGuardRepo: RedlineOpHandler = async ({ ctx, call }) => {
     // dialog the fact so it can explain itself.
     const runCheckoutMissing = headerCwd === '' ? false : await runCheckoutMissingOf(headerCwd, cwd)
     return redlineOk({
+      // `dirty` / `dirtyFiles` ride along here exactly as `repoFacts` answered
+      // them: present only inside a repository, never fabricated as `false`/`[]`.
       ...facts,
       // The dialog words its worktree checkbox from THIS field (`docs/23` §M3-1):
       // a host without the optional service gets the compatible `.guard/worktrees`

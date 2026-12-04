@@ -6,7 +6,9 @@ import type { GuardState, RunMeta, ScopeChangeRequest, WorktreeMode } from './sc
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
 import { isGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
 import { scanRuns } from './run-location'
-import { checkoutUsability, repoFacts } from './git'
+import { isSafeBaseBranchRef } from '../dsh-worktree'
+import { GUARD_BRANCH_PREFIX } from './merge'
+import { checkoutUsability, hasRef, repoFacts, targetBranchCheckout } from './git'
 import { runningTasks } from './loop'
 
 async function readJson<T>(path: string): Promise<T | null> {
@@ -332,6 +334,14 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   /** 工作树目录的绝对路径；没有工作时缺省。 */
   readonly worktreePath?: string
   /**
+   * 这一轮**启动时所在的分支**（`docs/23` §4.2/§4.6-2）。
+   *
+   * 这是完工卡「合并回启动分支」那一行的依据：显式 `worktreeFrom` 优先，否则是
+   * 准备那一刻源仓 HEAD 的真实分支名。老台账、无工作树的运行、detached HEAD 都
+   * 没有这个键——与共享类型 `SupervisorSummary` 的同名字段是同一事实。
+   */
+  readonly originBranch?: string
+  /**
    * 这一轮声明的工作树已不再**属于本轮自己的可用检出**（被外部删除、归档回收，
    * 或者被换成另一个仓库的检出）。
    *
@@ -398,6 +408,7 @@ function summaryOf(
     ?? (meta.worktreeMode === 'dsh' ? 'dsh' : state.worktree.enabled ? 'plugin' : undefined)
   const worktreeBranch = textOf(state.worktree.branch)
   const worktreePath = textOf(state.worktree.path)
+  const originBranch = textOf(state.worktree.originBranch)
   const merged = state.merged
   return {
     runId,
@@ -431,6 +442,7 @@ function summaryOf(
     ...(worktreeMode === undefined ? {} : { worktreeMode }),
     ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
+    ...(originBranch === undefined ? {} : { originBranch }),
     // Copied field by field: the card is a wire shape, so an unknown future key
     // must not ride along, and `targetWorktreePath` only appears when it exists.
     ...(merged === undefined
@@ -595,14 +607,44 @@ async function mergeTargetsOfRun(
   if (!state.worktree.enabled) return undefined
   if (textOf(state.worktree.branch) === undefined) return undefined
   const facts = await repoFacts(owner).catch(() => null)
-  const targets = facts?.mergeTargets
-  if (targets === undefined || targets.length === 0) return undefined
+  const sourceBranch = textOf(state.worktree.branch)
+  const originBranch = textOf(state.worktree.originBranch)
+  // The branch this run was STARTED from leads the row, because "merge back where
+  // I came from" is the common answer and a custom base (`release/x`) is a legal
+  // local branch the historical candidate list can never name. The probe is the
+  // SAME one `repoFacts` uses, and every doubt answers "not this one": unsafe
+  // shape, the run branch itself, a `guard/` branch, or no local ref at all.
+  //
+  // `worktreeMissing` has already been decided by the caller; a damaged checkout
+  // never reaches here, so this reads the OWNER project and not the checkout.
+  let originTarget: { branch: string; checkedOutAt?: string } | undefined
+  if (facts?.isGit === true && sourceBranch !== undefined && originBranch !== undefined
+    && isSafeBaseBranchRef(originBranch)
+    && originBranch !== sourceBranch
+    && !originBranch.startsWith(GUARD_BRANCH_PREFIX)
+    && await hasRef(owner, `refs/heads/${originBranch}`)) {
+    // Reuse the fact list's answer when it already knows this branch (it is also
+    // a historical target): that list came from the same `worktree list` this
+    // instant, so "no checkout" there is final. Only an origin the list never
+    // names costs one more probe. Never a second parser.
+    const known = facts.mergeTargets?.find(target => target.branch === originBranch)
+    const checkedOutAt = known === undefined
+      ? (await targetBranchCheckout(owner, originBranch))?.path
+      : known.checkedOutAt
+    originTarget = { branch: originBranch, ...(checkedOutAt === undefined ? {} : { checkedOutAt }) }
+  }
   // Field by field: the card is a wire shape, so a future key in the facts must
   // not ride along, and an absent checkout must stay absent (never `undefined`).
-  return targets.map(target => ({
-    branch: target.branch,
-    ...(target.checkedOutAt === undefined ? {} : { checkedOutAt: target.checkedOutAt }),
-  }))
+  const rest = (facts?.mergeTargets ?? [])
+    .filter(target => target.branch !== originBranch)
+    .map(target => ({
+      branch: target.branch,
+      ...(target.checkedOutAt === undefined ? {} : { checkedOutAt: target.checkedOutAt }),
+    }))
+  if (originTarget !== undefined) return [originTarget, ...rest]
+  // No legal origin branch: the historical answer, byte for byte. An empty list
+  // stays `undefined` (no targets) instead of becoming an empty row.
+  return rest.length === 0 ? undefined : rest
 }
 
 /**

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,8 +10,10 @@ import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { createRedlineCarrierStore } from '../../src/host/redline-carrier-store'
+import { recoverCarrierOperation } from '../../src/host/redline-carrier-recovery'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
+import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
 
 interface CapturedRoute {
   readonly path: string
@@ -38,6 +40,8 @@ interface CarrierOps {
   readonly ctx: Context
   readonly channel: CapturedRoute
   readonly sessionId: string
+  /** The isolated harness home (`dshHomePath` points inside it). */
+  readonly home: string
   readonly creates: Record<string, unknown>[]
   readonly resumes: Record<string, unknown>[]
   readonly mounts: { receiver: unknown; agentCtx: unknown; preset: string }[]
@@ -45,6 +49,8 @@ interface CarrierOps {
   readonly workspaceCreates: { readonly path: string; readonly name?: string }[]
   /** Every Host directory move a worktree run performed, in call order. */
   readonly workingDirectorySets: { readonly agent: unknown; readonly path: string }[]
+  /** Every `worktrees.create` request the host service received, in call order. */
+  readonly worktreeRequests: Record<string, unknown>[]
   readonly followups: unknown[]
   readonly flushes: unknown[]
   readonly sourceAgent: {
@@ -52,6 +58,20 @@ interface CarrierOps {
     readonly session: { readonly id: string; readonly header: { readonly cwd: string; readonly agentPreset: string } }
   }
   setSurface(events: readonly SurfaceEvent[], capturedThroughSeq: number | null): void
+  /** Arm the result the fake `worktrees.create` answers with. */
+  setCreatedWorktree(created: {
+    readonly path: string
+    readonly branch: string
+    readonly baseCommit: string
+    readonly repositoryRoot: string
+  }): void
+  /** The `plugin:worktree/created` records this session log already carries. */
+  setSessionCreatedWorktrees(records: readonly {
+    readonly path: string
+    readonly branch: string
+    readonly baseCommit: string
+    readonly repositoryRoot: string
+  }[]): void
   readonly runtimeContexts: Record<string, unknown>[]
 }
 
@@ -103,6 +123,7 @@ async function boot(
   workspacePath = WORKSPACE_PATH,
   sourceCwd = workspacePath,
   withWorkingDirectory = true,
+  options: { readonly worktrees?: boolean } = {},
 ): Promise<CarrierOps> {
   const home = mkdtempSync(join(tmpdir(), 'redline-carrier-route-'))
   homes.push(home)
@@ -114,6 +135,19 @@ async function boot(
   const attachments: string[] = []
   const workspaceCreates: { readonly path: string; readonly name?: string }[] = []
   const workingDirectorySets: { readonly agent: unknown; readonly path: string }[] = []
+  const worktreeRequests: Record<string, unknown>[] = []
+  let createdWorktree: {
+    readonly path: string
+    readonly branch: string
+    readonly baseCommit: string
+    readonly repositoryRoot: string
+  } | undefined
+  let sessionCreatedWorktrees: readonly {
+    readonly path: string
+    readonly branch: string
+    readonly baseCommit: string
+    readonly repositoryRoot: string
+  }[] = []
   let workingDirectoryCurrent: string | undefined
   const followups: unknown[] = []
   const flushes: unknown[] = []
@@ -159,7 +193,28 @@ async function boot(
       const target = request.sessionId === sourceSession.id ? surface.find(event => event.seq === request.seq) : undefined
       return { session: { id: request.sessionId }, inheritedEventCount: 0, target, events: [], startSeq: request.seq, endSeq: request.seq }
     },
+    // A DSH checkout is recorded in the session's own log (`plugin:worktree/created`),
+    // which is how a retry/replay finds it without a guard ledger.
+    async observeSession() {
+      return {
+        events: sessionCreatedWorktrees.map(created => ({
+          ignorable: true,
+          type: 'plugin:worktree/created',
+          data: { worktree: created },
+        })),
+      }
+    },
   })
+
+  if (options.worktrees === true) {
+    ctx.provide('worktrees', {
+      async create(_agent: unknown, request?: Record<string, unknown>) {
+        worktreeRequests.push({ ...(request ?? {}) })
+        if (createdWorktree === undefined) throw new Error('the spec did not arm a worktree result')
+        return createdWorktree
+      },
+    })
+  }
 
   ctx.provide('llm', {
     listProviders() { return [{ id: 'provider-exact', name: 'Exact Provider' }, { id: 'provider-alt', name: 'Alternate Provider' }] },
@@ -260,16 +315,20 @@ async function boot(
     ctx,
     channel,
     sessionId: sourceSession.id,
+    home,
     creates,
     resumes,
     mounts,
     attachments,
     workspaceCreates,
     workingDirectorySets,
+    worktreeRequests,
     followups,
     flushes,
     sourceAgent,
     runtimeContexts,
+    setCreatedWorktree(created) { createdWorktree = created },
+    setSessionCreatedWorktrees(records) { sessionCreatedWorktrees = records },
     setSurface(events, nextCapturedThroughSeq) {
       surface = structuredClone(events)
       capturedThroughSeq = nextCapturedThroughSeq
@@ -613,6 +672,192 @@ describe('carrier.start through the real host plugin route', () => {
     assert.ok((requestIdOf(ops.followups[0])?.length ?? 0) > 0, 'the single followup carries its stable request id')
     assert.equal((first.started as { messageId: string }).messageId, (second.started as { messageId: string }).messageId)
     assert.ok(messageIdOf(ops.followups[0]) !== undefined)
+  })
+})
+
+// ── T4 · L0（纯净迁移）可选 DSH 工作树（`docs/23` §4.4.3）─────────────────────
+//
+// 判定表（期望值来自需求，不来自实现）：
+//   A1 L0(none/未指定) + worktree:true + 宿主有 worktrees 服务 → plan 放行，
+//      不要求 guardRunId；worktreeFrom 进确认指纹（改了就作废旧令牌）。
+//   A2 L0 + worktree:true + 无服务 → 明确 badRequest（点名服务、说明不能回落
+//      `.guard/worktrees`），零台账写入。
+//   A3 L0 + worktree:true + 服务 → start 把 dshWorktree 交给 control.start，
+//      不带 guardRunId；会话头仍是源项目（宿主建树并搬家），零督导挂载。
+//   A4 旧形状：L0 不传 worktree（或 false）→ 台账/请求里**没有** worktree 键。
+//   A5 非法 worktreeFrom / 非布尔 worktree → badRequest，零副作用。
+//   A6 L1(side-eval) 历史行为不变：带 worktree 被拒，不带则照旧。
+//   A7 已冻结的 L0 台账重放（冷恢复同一条路径）：不二次建树、不丢 dshWorktree。
+describe('T4 · carrier L0 可选 DSH 工作树', () => {
+  const TASK = '把工作树链路接通'
+  const CREATED = Object.freeze({
+    path: '/host/pool/l0-checkout',
+    branch: 'dsh-l0-checkout',
+    baseCommit: 'abc1234',
+    repositoryRoot: WORKSPACE_PATH,
+  })
+
+  async function poolOps(): Promise<CarrierOps> {
+    const ops = await boot(WORKSPACE_PATH, WORKSPACE_PATH, true, { worktrees: true })
+    ops.setCreatedWorktree(CREATED)
+    return ops
+  }
+
+  async function planCall(ops: CarrierOps, extra: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return await call(ops, { op: 'carrier.plan', sessionId: ops.sessionId, humanTask: TASK, ...extra })
+  }
+
+  async function startCall(ops: CarrierOps, extra: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return await call(ops, { op: 'carrier.start', sessionId: ops.sessionId, humanTask: TASK, ...extra })
+  }
+
+  function messageOf(reply: Record<string, unknown>): string {
+    return String((reply.error as { message?: unknown }).message ?? '')
+  }
+
+  test('A1 L0 + worktree:true + 服务可用 → plan 放行（不要求 guardRunId），基础分支进确认指纹', async () => {
+    const ops = await poolOps()
+    // guardTier 显式 none 与"未指定"都是 L0：两者都必须放行。
+    const explicit = await planCall(ops, { guardTier: 'none', worktree: true, worktreeFrom: 'dev' })
+    assert.equal(explicit.ok, true, JSON.stringify(explicit))
+    const implicit = await planCall(ops, { worktree: true })
+    assert.equal(implicit.ok, true, '未指定 guardTier 仍是 L0，不要求 guardRunId')
+
+    const token = String(value(explicit).draftRevision)
+    // 基础分支是确认内容的一部分：plan 说 dev、start 说 main ⟹ 旧令牌作废。
+    const wrongFrom = await startCall(ops, {
+      confirmationToken: token, guardTier: 'none', worktree: true, worktreeFrom: 'main',
+    })
+    assert.equal(code(wrongFrom), REDLINE_ERROR.draftsChanged, '换基础分支必须重新确认')
+    // 意图整个消失同样作废：确认过的检出不能静默退回源项目。
+    const dropped = await startCall(ops, { confirmationToken: token, guardTier: 'none' })
+    assert.equal(code(dropped), REDLINE_ERROR.draftsChanged, '丢掉工作树意图必须重新确认')
+    assert.equal(ops.creates.length, 0, '预览与拒绝都不建会话')
+    assert.equal(ops.worktreeRequests.length, 0, '预览绝不建树')
+  })
+
+  test('A2 L0 + worktree:true + 无服务 → 明确 badRequest，零台账写入', async () => {
+    const ops = await boot()
+    const reply = await planCall(ops, { guardTier: 'none', worktree: true })
+    assert.equal(code(reply), REDLINE_ERROR.badRequest)
+    const message = messageOf(reply)
+    assert.match(message, /worktree service is unavailable/i, '要点名缺的就是宿主工作树服务')
+    assert.match(message, /\.guard\/worktrees/, '要明说不能回落兼容布局')
+    assert.equal(ops.creates.length, 0)
+    assert.equal(ops.worktreeRequests.length, 0)
+    const store = createRedlineCarrierStore(ops.ctx)
+    assert.deepEqual(await store.listOperationIds(), [], '被拒的 plan 不写任何台账')
+  })
+
+  test('A3 L0 + worktree:true + 服务 → start 透传 dshWorktree 且不带 guardRunId，零督导挂载', async () => {
+    const ops = await poolOps()
+    const preview = value(await planCall(ops, { worktree: true, worktreeFrom: 'dev' }))
+    const started = value(await startCall(ops, {
+      confirmationToken: preview.draftRevision, worktree: true, worktreeFrom: 'dev',
+    }))
+    assert.equal(typeof started.carrierId, 'string')
+    assert.equal((started.started as { sessionId?: unknown }).sessionId, started.carrierId)
+    assert.deepEqual(ops.worktreeRequests, [{ from: 'dev' }], '宿主服务收到基础分支，名字由宿主生成')
+    assert.equal(ops.creates.length, 1)
+    // 会话头（侧栏分组）仍是源项目：检出由宿主建并搬进去，插件不许把 header 指到池里。
+    assert.deepEqual(ops.creates[0]?.meta, { cwd: WORKSPACE_PATH, agentPreset: 'preset-exact' })
+    assert.deepEqual(
+      ops.workingDirectorySets, [],
+      '新建检出由宿主搬家；插件自己再搬一次就会把会话从检出拖回源项目',
+    )
+    assert.equal(
+      existsSync(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor')),
+      false,
+      'L0 绝不挂督导',
+    )
+    assert.equal(ops.followups.length, 1)
+  })
+
+  test('A4 旧形状：L0 不传 worktree（或 false）→ 台账没有 worktree 键，一个字节都不多发', async () => {
+    for (const extra of [{}, { worktree: false }] as const) {
+      const ops = await poolOps()
+      const preview = value(await planCall(ops, { guardTier: 'none', ...extra }))
+      const started = value(await startCall(ops, { confirmationToken: preview.draftRevision, guardTier: 'none', ...extra }))
+      const stored = await createRedlineCarrierStore(ops.ctx).read(String(started.operationId))
+      assert.equal(stored.ok, true)
+      const input = (stored as { ok: true; operation: { executionInput?: Record<string, unknown> } }).operation.executionInput
+      assert.ok(input !== undefined)
+      assert.equal(Object.hasOwn(input!, 'dshWorktree'), false, '没有工作树意图就不许出现这个键')
+      assert.equal(Object.hasOwn(input!, 'projectCwd'), false, '也不许出现 projectCwd')
+      assert.deepEqual(ops.worktreeRequests, [], '绝不调用宿主建树')
+      assert.deepEqual(ops.workingDirectorySets, [])
+    }
+  })
+
+  test('A5 非法 worktreeFrom 与非布尔 worktree 都在任何副作用之前被拒', async () => {
+    const ops = await poolOps()
+    const forced = await planCall(ops, { guardTier: 'none', worktree: true, worktreeFrom: '--force' })
+    assert.equal(code(forced), REDLINE_ERROR.badRequest)
+    assert.match(messageOf(forced), /--force/, '把非法文本原样返回，界面才能指着它说')
+    const notBoolean = await planCall(ops, { guardTier: 'none', worktree: 'yes' })
+    assert.equal(code(notBoolean), REDLINE_ERROR.badRequest)
+    assert.equal(ops.creates.length, 0)
+    assert.equal(ops.worktreeRequests.length, 0)
+    const store = createRedlineCarrierStore(ops.ctx)
+    assert.deepEqual(await store.listOperationIds(), [], '拒绝不写台账')
+  })
+
+  test('A6 L1（side-eval）历史行为不变：带 worktree 被拒，不带照旧', async () => {
+    const ops = await poolOps()
+    const refused = await planCall(ops, { guardTier: 'side-eval', worktree: true, worktreeFrom: 'dev' })
+    assert.equal(code(refused), REDLINE_ERROR.badRequest, 'L1 不许因 T4 放开 L0 而变成可建工作树')
+    assert.equal(ops.worktreeRequests.length, 0)
+    const legacy = await planCall(ops, { guardTier: 'side-eval' })
+    assert.equal(legacy.ok, true, '不带工作树的 L1 预览与今天一致')
+  })
+
+  test('A7 已冻结的 L0 台账重放：不二次建树、不丢 dshWorktree，并搬进记录的检出', async () => {
+    // A REAL repository + a REAL linked worktree: the reuse branch proves the
+    // checkout is usable (`checkoutUsability`) before it adopts it, so a fake
+    // path would make this cell pass for the wrong reason (nothing to reuse).
+    const repo = mkdtempSync(join(tmpdir(), 'redline-t4-l0-repo-'))
+    homes.push(repo)
+    await exec('git', ['init', '-q'], { cwd: repo })
+    await exec('git', ['config', 'user.email', 'g@test'], { cwd: repo })
+    await exec('git', ['config', 'user.name', 'g'], { cwd: repo })
+    writeFileSync(join(repo, 'README.md'), 'base')
+    await exec('git', ['add', '.'], { cwd: repo })
+    await exec('git', ['commit', '-qm', 'base'], { cwd: repo })
+    const pool = mkdtempSync(join(tmpdir(), 'redline-t4-l0-pool-'))
+    homes.push(pool)
+    const checkout = join(pool, 'l0-checkout')
+    await exec('git', ['worktree', 'add', '-q', '-b', 'dsh-l0-checkout', checkout, 'HEAD'], { cwd: repo })
+    const baseCommit = (await exec('git', ['rev-parse', 'HEAD'], { cwd: repo })).stdout.trim()
+    const created = {
+      path: checkout, branch: 'dsh-l0-checkout', baseCommit, repositoryRoot: repo,
+    }
+
+    const ops = await boot(repo, repo, true, { worktrees: true })
+    ops.setCreatedWorktree(created)
+    const preview = value(await planCall(ops, { worktree: true, worktreeFrom: 'dev' }))
+    const started = value(await startCall(ops, {
+      confirmationToken: preview.draftRevision, worktree: true, worktreeFrom: 'dev',
+    }))
+    const store = createRedlineCarrierStore(ops.ctx)
+    const operationId = String(started.operationId)
+    const stored = await store.read(operationId)
+    assert.equal(stored.ok, true)
+    const input = (stored as { ok: true; operation: { executionInput?: Record<string, unknown> } }).operation.executionInput
+    assert.deepEqual(input?.dshWorktree, { from: 'dev' }, '工作树意图必须冻结进台账')
+    assert.equal(Object.hasOwn(input!, 'guardRunId'), false, 'L0 台账里没有督导 run id')
+    assert.equal(input?.projectCwd, repo)
+    assert.equal(ops.workingDirectorySets.length, 0, '首次建树由宿主搬家')
+
+    // 冷恢复读的就是这一份台账：宿主已经把检出记进会话日志，重放必须复用。
+    ops.setSessionCreatedWorktrees([created])
+    await recoverCarrierOperation(ops.ctx, store, operationId)
+    assert.equal(ops.creates.length, 1, '重放不建第二个会话')
+    assert.deepEqual(ops.worktreeRequests, [{ from: 'dev' }], '重放绝不二次建树')
+    assert.deepEqual(
+      ops.workingDirectorySets.map(entry => entry.path), [created.path],
+      '复用时必须把会话搬进台账记录的检出（这就是"进入 created.path"的入口逻辑）',
+    )
+    assert.equal(ops.followups.length, 1, '首条消息按 requestId 去重，不重复投递')
   })
 })
 

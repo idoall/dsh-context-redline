@@ -460,6 +460,9 @@ MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能�
 | `src/host/goal-supervisor/git.ts` | ~1899 行 | 先统一单一 git runner → 按只读探测 / diff-scope / 临时索引提交 / 回退与 worktree 拆分 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
 | `src/host/fold.ts` | ~1647 行 | 先抽 per-event reducer 辅助与视图组装器 → 保留薄状态机 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
 | `src/host/goal-supervisor/side-eval.ts` | ~1578 行 | 先拆 `LiveActivityWindow` 与规则层 → 再拆异步 `SideEvalController` 与提示词解析 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
+| `src/host/redline-preflight-ops.ts` | **1522 行**（T5 后；v4.4 拆分时为 1118，见下「v4.4 完成登记」） | 先抽探针/scope/验收静态体检的纯函数层 → 再按 `guard.preflight` 路由拆薄 | 待单独排期（零行为变化批） | 拆分批内 `tests/` 零改动且全量门禁绿 |
+
+> 2026-12-04 复核：`redline-preflight-ops.ts` 在 T5（preflight 静态防呆）后为 1522 行，重新超过 1500 行阈值，故重新登记为拆分候选。本批只登记、不拆分、不改行为；v4.4 的 1118 行是拆分当时的历史规模，不代表当前状态。
 
 - **目标**：`src/host/redline-channel.ts`（拆分前 4667 行；v4.4 拆分后 178 行，见下「v4.4 完成登记」）。它已经超过 `AGENTS.md` 开发者防偏移规程里的「业务编排文件 >1500 行登记拆分阈值」，且是当前最大的单文件编排面。
 - **顺序不可交换**：① 先抽 SSOT 领域真相层——把领域事实与真相源收进独立一层，编排文件只依赖它；② 再按入口拆薄路由——`redline-channel.ts` 收缩为注册与转发；③ 拆分批零行为变化——不接受顺手行为修正、顺手重命名、顺手补功能。

@@ -378,11 +378,15 @@ const CARD = {
 }
 
 
-// `docs/23` §M3-2 / `docs/24` W09 追加了第 7 项只读预检 `worktree.service`。这份清单
-// 是**精确集合**断言（deepEqual + 逐项 level/detail 判据），所以新增检查必须在这里
-// 按**真实输出顺序**登记 —— 这不是放宽断言，而是把新的合同写进同一份冻结清单。
-// 顺序与 `guardPreflight` 的产出顺序一致：Promise.all 的四项，然后 worktree.service，
-// 最后是两项纯规则检查。
+// `docs/23` §M3-2 / `docs/24` W09 追加了第 7 项只读预检 `worktree.service`；T5 又追加了
+// 第 8 项 `rules.acceptance`。这份清单是**精确集合**断言（deepEqual + 逐项 level/detail
+// 判据），所以新增检查必须在这里按**真实输出顺序**登记 —— 这不是放宽断言，而是把新的
+// 合同写进同一份冻结清单。
+// 顺序与 `guardPreflight` 的产出顺序一致：Promise.all 的五项，然后 worktree.service，
+// 最后是两项纯规则检查，再后面是**只在有告警时才出现**的 `rules.acceptance`。
+// 那一行是 warning-only 的：一张写好了验收的卡不该多出一行「验收非空」的噪音，历史
+// 载荷也因此保持同样的七行（`tests/channel/guard-merge-channel.spec.ts:459` 就钉着这个
+// 七行事实，它不在本任务的写域里，所以这条合同必须由实现本身满足）。
 const PREFLIGHT_IDS = [
   'models.evaluator',
   'models.evaluator-fallback',
@@ -391,6 +395,7 @@ const PREFLIGHT_IDS = [
   'worktree.service',
   'rules.visual',
   'rules.evaluator-fallback',
+  'rules.acceptance',
 ]
 
 describe('guard.preflight · 只读发车前检查（M5）', () => {
@@ -406,9 +411,10 @@ describe('guard.preflight · 只读发车前检查（M5）', () => {
     assert.equal(typeof report.elapsedMs, 'number')
     assert.ok(report.elapsedMs >= 0)
     // The count is pinned too: `docs/23` §M3-2 makes the worktree probe the
-    // seventh check, so a build that silently drops one is caught here even if
-    // the surviving ids happen to sort back into a subset.
-    assert.equal(report.checks.length, 7)
+    // seventh check and T5 adds the eighth (`rules.acceptance`), so a build that
+    // silently drops one is caught here even if the surviving ids happen to sort
+    // back into a subset.
+    assert.equal(report.checks.length, 8)
     assert.deepEqual([...report.checks.map(check => check.id)].sort(), [...PREFLIGHT_IDS].sort())
     // An older caller that never sends `worktree` must keep its behaviour: the
     // new row is a gray "skipped", never a green light or a red block.
@@ -1034,5 +1040,442 @@ describe('guard channel · plugin-data 与老台账', () => {
     const rolled = await ops.call({ op: 'guard.rollback', sessionId: ops.sessionId, runId: prepared.runId, confirm: 'rollback' })
     assert.equal(rolled.ok, false)
     assert.match((rolled.error as { message: string }).message, /nothing to roll back/)
+  })
+})
+
+// ── T2 · 脏源仓拦截的兼容面（非 git 工作区）────────────────────────────────
+//
+// 需求原文的兼容清单：**非 git 仓**、无 worktree 勾选、旧客户端不传字段，都必须
+// 保持原行为。`guard.prepare` 的脏检查只属于「真的要在仓库里新建工作树」的请求：
+// 一个非仓库目录没有「未提交内容」这个概念，历史行为是静默降级成普通 run
+// （`create.ts` 的 `wantWorktree` 要求 `gitRepo && headCommit !== null`），
+// 这条历史路径不得被新闸门改成硬拒。
+//
+// 本文件的工作区默认就是**非 git 目录**，所以这一格放在这里最真实。
+
+describe('T2 · 非 git 工作区的脏检查不参与（兼容）', () => {
+  test('非 git 目录 + worktree:true → 仍按历史行为准备成功，且不带工作树字段', async () => {
+    const ops = await boot()
+    const prepared = value(await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      ...CARD,
+      tasks: 'T1 | 落盘 | 文件存在 | src/**',
+      worktree: true,
+    }))
+    assert.equal(typeof prepared.runId, 'string', JSON.stringify(prepared))
+    assert.equal('worktreeMode' in prepared, false, '非仓库没有工作树模式：' + JSON.stringify(prepared))
+    assert.equal('worktreePending' in prepared, false)
+    assert.equal('worktreePath' in prepared, false)
+  })
+})
+
+// ── T5-A ───────────────────────────────────────────────────────────────────
+//
+// 需求（逐字）：`redline-preflight-ops.ts` 保持 100% 只读零写入，新增三类静态体检。
+//
+// 判定表（先冻结，期望值不由实现反推）：
+//
+//   A1 探针 args 含 shell 操作符（`&&` / `||` / `|` / `;` / `>` / `<` / `$(` / 反引号）
+//      → red；detail 必须点名探针 id 与那个操作符；fix 必须可操作；命令绝不执行
+//   A1- 反例：拆开写成合法 argv（`sh -c true`）→ 仍 green（不许把「任何含 && 的字符串」都红掉）
+//   A2 探针 args 的引号只在「外壳该剥掉」的形状出现（边缘引号 / 奇数个）
+//      → yellow，且 detail 说明引号不会被剥离
+//   A2- 反例：引号出现在参数内部（`console.error("x")`，偶数个且不在边缘）→ 仍 green
+//   A3 `node <脚本>` 指向不存在的脚本（`./x.mjs` / `scripts/x.mjs` / 绝对路径）
+//      → red，detail 点名脚本；脚本真实存在 → green
+//   A4 `pnpm run <缺失>` / `pnpm <缺失>`（package.json scripts 里没有）→ red；
+//      存在的 script → green；`pnpm exec` / `pnpm test` / `pnpm install` 不误伤；
+//      package.json 解析失败 → yellow（无法核对，不是「通过」）
+//   A5 无探针 → 既有 gray「未配置探针命令，已跳过」逐字不变
+//   D1 这些检查只读：不写文件、不建会话、不执行命令（用一条「执行就会留下目录」的探针反证）
+//   D2 既有 7 项的 id/level/文案对历史输入逐字不变（只在既有行内追加，或新增一行）
+
+/** One preflight call whose only interest is the probe row. */
+async function probeCheckOf(ops: Ops, probes: readonly Record<string, unknown>[]): Promise<PreflightCheck> {
+  const report = value(await ops.call({
+    op: 'guard.preflight',
+    sessionId: ops.sessionId,
+    probes,
+  })) as unknown as PreflightReport
+  return checkOf(report, 'probes.commands')
+}
+
+describe('T5-A1 · 探针里的 shell 操作符 → red（绝不执行）', () => {
+  test('A1a 八种操作符逐个点名：detail 含探针 id 与操作符，fix 可操作', async () => {
+    const ops = await boot()
+    const operators = ['&&', '||', '|', ';', '>', '<', '$(date)', '`date`']
+    for (const operator of operators) {
+      const check = await probeCheckOf(ops, [{ id: 'P1', cmd: 'sh', args: ['-c', 'true', operator] }])
+      assert.equal(check.level, 'red', `${operator}: ${JSON.stringify(check)}`)
+      assert.ok(check.detail.includes('P1'), `${operator} 必须点名探针：${check.detail}`)
+      assert.ok(check.detail.includes(operator), `${operator} 必须点名操作符：${check.detail}`)
+      assert.ok((check.fix ?? '').trim() !== '', `${operator}: 红灯必须给修复建议`)
+    }
+  })
+
+  test('A1b 反例：合法 argv（不带 shell 语法）仍 green，不被「含 &&」一棍子打死', async () => {
+    const ops = await boot()
+    const check = await probeCheckOf(ops, [
+      { id: 'P1', cmd: 'sh', args: ['-c', 'true'] },
+      // 一个参数内部的 `&&` 是合法输入：它作为**一整个** argv 传给 sh -c，正是
+      // 「想看 shell 语义就把整行包进一个参数/脚本」的正确写法。
+      { id: 'P2', cmd: 'sh', args: ['-c', 'true && true'] },
+    ])
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.equal(check.detail, '2 个探针命令都能在 probeEnv() 下解析')
+  })
+
+  test('A1c 只告警不执行：一条「跑起来就会建目录」的探针不会留下任何痕迹', async () => {
+    const ops = await boot()
+    const canary = join(ops.cwd, 't5-probe-was-executed')
+    const check = await probeCheckOf(ops, [
+      { id: 'P1', cmd: 'mkdir', args: ['-p', canary] },
+      { id: 'P2', cmd: 'sh', args: ['-c', 'true', '&&', 'true'] },
+    ])
+    assert.equal(check.level, 'red', JSON.stringify(check))
+    assert.equal(existsSync(canary), false, '预检只解析，绝不执行探针')
+  })
+})
+
+describe('T5-A2 · 探针参数里的引号 → yellow（引号不会被剥离）', () => {
+  test('A2a 边缘引号（shell 该剥掉却没剥）→ yellow 且说明原因', async () => {
+    const ops = await boot()
+    const check = await probeCheckOf(ops, [{ id: 'P1', cmd: 'grep', args: ['-q', '"TODO"', 'src/a.ts'] }])
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok(check.detail.includes('P1'), check.detail)
+    assert.ok(check.detail.includes('"TODO"'), check.detail)
+    assert.match(check.detail, /引号|shell/, check.detail)
+    assert.ok((check.fix ?? '').trim() !== '', '黄灯也要给可操作建议')
+  })
+
+  test('A2b 反例：参数内部的成对引号是普通程序输入 → 仍 green', async () => {
+    const ops = await boot()
+    const check = await probeCheckOf(ops, [
+      { id: 'P1', cmd: 'node', args: ['-e', 'console.error("x")'] },
+      { id: 'P2', cmd: 'grep', args: ['-q', 'TODO', 'src/a.ts'] },
+    ])
+    assert.equal(check.level, 'green', JSON.stringify(check))
+  })
+})
+
+describe('T5-A3 · `node <脚本>` 指向不存在的脚本 → red', () => {
+  test('A3a 三种写法（./x、scripts/x、绝对路径）逐个点名缺失脚本', async () => {
+    const ops = await boot()
+    const shapes = [
+      './definitely-missing-t5.mjs',
+      'scripts/definitely-missing-t5.mjs',
+      join(ops.cwd, 'definitely-missing-t5.mjs'),
+    ]
+    for (const script of shapes) {
+      const check = await probeCheckOf(ops, [{ id: 'P1', cmd: 'node', args: [script] }])
+      assert.equal(check.level, 'red', `${script}: ${JSON.stringify(check)}`)
+      assert.ok(check.detail.includes('definitely-missing-t5.mjs'), `${script}: ${check.detail}`)
+      assert.ok((check.fix ?? '').trim() !== '', `${script}: 红灯必须给修复建议`)
+    }
+  })
+
+  test('A3b 正例：脚本真的存在 → green（两种写法都不误报）', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'scripts'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'scripts', 'ok.mjs'), 'export const ok = true\n')
+    writeFileSync(join(ops.cwd, 'root.mjs'), 'export const root = true\n')
+    for (const script of ['./root.mjs', 'scripts/ok.mjs', join(ops.cwd, 'scripts', 'ok.mjs')]) {
+      const check = await probeCheckOf(ops, [{ id: 'P1', cmd: 'node', args: [script] }])
+      assert.equal(check.level, 'green', `${script}: ${JSON.stringify(check)}`)
+    }
+  })
+})
+
+describe('T5-A4 · `pnpm run <缺失>` / `pnpm <缺失>` → red', () => {
+  test('A4a scripts 里没有的脚本名 → red 并点名；存在的 → green', async () => {
+    const ops = await boot()
+    writeFileSync(
+      join(ops.cwd, 'package.json'),
+      JSON.stringify({ name: 't5-fixture', scripts: { build: 'tsc', test: 'vitest run' } }, null, 2),
+    )
+    const missingRun = await probeCheckOf(ops, [{ id: 'P1', cmd: 'pnpm', args: ['run', 'definitely-missing'] }])
+    assert.equal(missingRun.level, 'red', JSON.stringify(missingRun))
+    assert.ok(missingRun.detail.includes('definitely-missing'), missingRun.detail)
+    assert.ok((missingRun.fix ?? '').trim() !== '', '红灯必须给修复建议')
+
+    const missingShort = await probeCheckOf(ops, [{ id: 'P1', cmd: 'pnpm', args: ['definitely-missing'] }])
+    assert.equal(missingShort.level, 'red', JSON.stringify(missingShort))
+    assert.ok(missingShort.detail.includes('definitely-missing'), missingShort.detail)
+
+    for (const args of [['run', 'build'], ['build'], ['run', 'test']]) {
+      const check = await probeCheckOf(ops, [{ id: 'P1', cmd: 'pnpm', args }])
+      assert.equal(check.level, 'green', `${args.join(' ')}: ${JSON.stringify(check)}`)
+    }
+  })
+
+  test('A4b 反例：`pnpm exec` / `pnpm test` / `pnpm install` 不被当成缺失脚本', async () => {
+    const ops = await boot()
+    // 一个**故意不含** exec/test/install 的 scripts 表：只要检查把它们当脚本名，
+    // 就会立刻红掉，这正是否例要证明的。
+    writeFileSync(
+      join(ops.cwd, 'package.json'),
+      JSON.stringify({ name: 't5-fixture', scripts: { build: 'tsc' } }, null, 2),
+    )
+    const exec = await probeCheckOf(ops, [{ id: 'P1', cmd: 'pnpm', args: ['exec', 'vitest', 'run'] }])
+    assert.equal(exec.level, 'green', JSON.stringify(exec))
+    // 本任务自己的两张必选探针就是这两个 argv（`pnpm exec tsc --noEmit` /
+    // `pnpm exec vitest run --project channel …`）：驱动这次改动的卡片必须过得了
+    // 它自己新增的检查，否则第一天就会把真实交接卡拦在门口。
+    for (const args of [
+      ['exec', 'tsc', '--noEmit'],
+      ['exec', 'vitest', 'run', '--project', 'channel', 'tests/channel/guard-preflight.spec.ts'],
+    ]) {
+      const check = await probeCheckOf(ops, [{ id: 'C13', cmd: 'pnpm', args }])
+      assert.equal(check.level, 'green', `${args.join(' ')}: ${JSON.stringify(check)}`)
+    }
+    for (const builtin of ['test', 'install', 'i', 'add', 'dlx', 'why']) {
+      const check = await probeCheckOf(ops, [{ id: 'P1', cmd: 'pnpm', args: [builtin] }])
+      assert.equal(check.level, 'green', `${builtin}: ${JSON.stringify(check)}`)
+    }
+  })
+
+  test('A4c package.json 解析失败 → yellow 并说明无法核对（不是通过）', async () => {
+    const ops = await boot()
+    writeFileSync(join(ops.cwd, 'package.json'), '{ this is not json')
+    const check = await probeCheckOf(ops, [{ id: 'P1', cmd: 'pnpm', args: ['run', 'build'] }])
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.match(check.detail, /package\.json/, check.detail)
+    assert.ok((check.fix ?? '').trim() !== '', '黄灯必须给修复建议')
+  })
+})
+
+describe('T5-A5 · 无探针 → 既有 gray 逐字不变', () => {
+  test('A5a 空探针表仍是那条「已跳过」', async () => {
+    const ops = await boot()
+    const check = await probeCheckOf(ops, [])
+    assert.equal(check.level, 'gray', JSON.stringify(check))
+    assert.equal(check.detail, '未配置探针命令，已跳过')
+    assert.equal(check.fix, undefined)
+  })
+})
+
+// ── T5-B ───────────────────────────────────────────────────────────────────
+//
+//   B1 整仓通配（`**` / `*`）、`.git/**` → yellow 结构化告警；合法新建子目录仍 green
+//   B2 绝对路径 / `..` 仍在解析层 badRequest（不因新检查变成半通过）
+//   B3 全局 acceptance 为空 → yellow「评估器无判据」；非空 → 不新增告警
+//   B4 caller 提供 per-task acceptance（additive 可选字段）且为空 → yellow 点名 task id；
+//      未提供 → 不告警（旧客户端零变化）；类型非法 → 与其它字段同一条纪律，badRequest
+
+async function scopeCheckOf(ops: Ops, tasks: readonly Record<string, unknown>[]): Promise<PreflightCheck> {
+  const report = value(await ops.call({
+    op: 'guard.preflight',
+    sessionId: ops.sessionId,
+    tasks,
+  })) as unknown as PreflightReport
+  return checkOf(report, 'tasks.scope')
+}
+
+async function acceptanceCheckOf(ops: Ops, body: Record<string, unknown>): Promise<PreflightCheck> {
+  const report = value(await ops.call({
+    op: 'guard.preflight',
+    sessionId: ops.sessionId,
+    ...body,
+  })) as unknown as PreflightReport
+  return checkOf(report, 'rules.acceptance')
+}
+
+describe('T5-B1 · 整仓通配 / .git → 结构化告警，合法新目录仍 green', () => {
+  test('B1a 整仓通配逐条点名 → yellow；同一调用里的 `src/**` 不在告警清单', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const check = await scopeCheckOf(ops, [
+      { id: 'T1', scope: ['**'] },
+      { id: 'T2', scope: ['*'] },
+      { id: 'T3', scope: ['src/**'] },
+    ])
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok(check.detail.includes('**'), check.detail)
+    assert.equal(check.detail.includes('src/**'), false, '带目录锚点的通配是合法授权：' + check.detail)
+    assert.ok((check.fix ?? '').trim() !== '', '黄灯必须给修复建议')
+  })
+
+  test('B1b `.git/**` / `.git/config` → yellow，但 `.github/**` 不能被 `.git` 前缀误伤', async () => {
+    const ops = await boot()
+    const gitOrg = await scopeCheckOf(ops, [
+      { id: 'T1', scope: ['.git/**'] },
+      { id: 'T2', scope: ['.git/config'] },
+    ])
+    assert.equal(gitOrg.level, 'yellow', JSON.stringify(gitOrg))
+    assert.ok(gitOrg.detail.includes('.git/**'), gitOrg.detail)
+
+    const github = await scopeCheckOf(ops, [{ id: 'T1', scope: ['.github/workflows/ci.yml'] }])
+    assert.equal(github.level, 'green', JSON.stringify(github))
+  })
+
+  test('B1c 反例（红线）：发车后新建的合法子目录必须仍 green，只提示「将新建」', async () => {
+    const ops = await boot()
+    const check = await scopeCheckOf(ops, [
+      { id: 'T1', scope: ['evidence/t5-new/T1/'] },
+      { id: 'T2', scope: ['evidence/t5-new/T2/'] },
+    ])
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.match(check.detail, /新建/, check.detail)
+    assert.equal(check.fix, undefined, '合法新目录没有可修的东西')
+  })
+})
+
+describe('T5-B2 · 绝对路径 / `..` 仍在解析层 badRequest', () => {
+  test('B2a 四种越界形状都是结构化拒绝，不是「新检查放行」', async () => {
+    const ops = await boot()
+    const cases: Record<string, unknown>[] = [
+      { tasks: [{ id: 'T1', scope: ['/etc/passwd'] }] },
+      { tasks: [{ id: 'T1', scope: ['..'] }] },
+      { tasks: [{ id: 'T1', scope: ['src/../escape.ts'] }] },
+      { tasks: [{ id: 'T1', scope: [''] }] },
+    ]
+    for (const extra of cases) {
+      const reply = await ops.call({ op: 'guard.preflight', sessionId: ops.sessionId, ...extra })
+      assert.equal(codeOf(reply), REDLINE_ERROR.badRequest, JSON.stringify(extra))
+    }
+  })
+})
+
+describe('T5-B3 · 全局 acceptance 为空 → yellow（评估器无判据）', () => {
+  test('B3a 空验收 → yellow 点名「没有判据」；非空 → 一行都不多（历史七行）', async () => {
+    const ops = await boot()
+    const empty = await acceptanceCheckOf(ops, { acceptance: '' })
+    assert.equal(empty.level, 'yellow', JSON.stringify(empty))
+    assert.match(empty.detail, /判据|验收/, empty.detail)
+    assert.ok((empty.fix ?? '').trim() !== '', '黄灯必须给修复建议')
+
+    const filled = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      acceptance: '所有任务 DONE，probes 全绿',
+    })) as unknown as PreflightReport
+    assert.equal(filled.checks.some(check => check.id === 'rules.acceptance'), false,
+      '验收非空时不该多出一行：' + JSON.stringify(filled.checks.map(check => check.id)))
+    assert.equal(filled.checks.length, 7, '历史载荷仍是七行')
+  })
+})
+
+describe('T5-B4 · per-task acceptance（additive 可选字段）', () => {
+  test('B4a 显式给空 → yellow 只点名那个任务；未提供该字段的任务不告警', async () => {
+    const ops = await boot()
+    const check = await acceptanceCheckOf(ops, {
+      acceptance: '所有任务 DONE',
+      tasks: [
+        { id: 'T1', scope: ['src'], acceptance: '' },
+        { id: 'T2', scope: ['src'], acceptance: '文件存在' },
+        { id: 'T3', scope: ['src'] },
+      ],
+    })
+    assert.equal(check.level, 'yellow', JSON.stringify(check))
+    assert.ok(check.detail.includes('T1'), check.detail)
+    assert.equal(check.detail.includes('T2'), false, '有验收的任务不该被点名：' + check.detail)
+    assert.equal(check.detail.includes('T3'), false, '没提供该字段的任务不该被点名：' + check.detail)
+  })
+
+  test('B4b 旧客户端（完全不传 tasks[].acceptance）→ 不新增告警，仍是七行', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      acceptance: '所有任务 DONE',
+      tasks: [{ id: 'T1', scope: ['src'] }, { id: 'T2', scope: ['src'] }],
+    })) as unknown as PreflightReport
+    assert.equal(report.checks.some(check => check.id === 'rules.acceptance'), false,
+      '没提供该字段就不许告警：' + JSON.stringify(report.checks.map(check => check.id)))
+    assert.equal(report.checks.length, 7)
+  })
+
+  test('B4c 类型非法 → 与其它字段同一条纪律：结构化拒绝，不静默忽略', async () => {
+    const ops = await boot()
+    const reply = await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', scope: ['src'], acceptance: 5 }],
+    })
+    assert.equal(codeOf(reply), REDLINE_ERROR.badRequest, JSON.stringify(reply))
+  })
+})
+
+// ── T5-D ───────────────────────────────────────────────────────────────────
+//
+//   D1 新检查跑完：工作区 / home 逐字节不变，零 create / followup / goal；并发一致
+//   D2 既有 7 项的 id/level/文案对历史输入逐字不变
+
+describe('T5-D1 · 新增检查仍然 100% 只读、零执行', () => {
+  test('D1a 把三类新触发同时拉满，仍然一个字节都不写', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'src', 'a.ts'), 'export const a = 1\n')
+    writeFileSync(join(ops.cwd, 'package.json'), JSON.stringify({ name: 'x', scripts: { build: 'tsc' } }))
+    const canary = join(ops.cwd, 't5-d1-canary')
+    const before = `${snapshot(ops.cwd)}\n--\n${snapshot(ops.home)}`
+    const call = async (): Promise<PreflightReport> => value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [
+        { id: 'T1', scope: ['**'], acceptance: '' },
+        { id: 'T2', scope: ['evidence/t5-d1/T2/'] },
+      ],
+      probes: [
+        { id: 'P1', cmd: 'node', args: ['scripts/definitely-missing-t5.mjs'] },
+        { id: 'P2', cmd: 'pnpm', args: ['run', 'definitely-missing'] },
+        { id: 'P3', cmd: 'mkdir', args: ['-p', canary] },
+        { id: 'P4', cmd: 'sh', args: ['-c', 'true', '&&', 'true'] },
+      ],
+      acceptance: '',
+    })) as unknown as PreflightReport
+    const report = await call()
+    assert.ok(report.checks.length > 0)
+    assert.equal(existsSync(canary), false, '任何探针都不得被真的执行')
+    assert.equal(`${snapshot(ops.cwd)}\n--\n${snapshot(ops.home)}`, before, '预检写了文件')
+    assert.equal(ops.creates.length, 0, '预检建了会话')
+    assert.equal(ops.followups.length, 0, '预检发了消息')
+    assert.equal(ops.flushes.length, 0)
+    assert.deepEqual(ops.goals, { create: 0, resume: 0, edit: 0, block: 0, complete: 0 })
+
+    // 并发：同一输入三路并发，判定逐项一致（只有 stopwatch 允许不同）。
+    const verdicts = (report: PreflightReport): string => JSON.stringify(
+      report.checks.map(check => ({ id: check.id, level: check.level, detail: check.detail })),
+    )
+    const three = await Promise.all([call(), call(), call()])
+    for (const one of three) assert.equal(verdicts(one), verdicts(report))
+  })
+})
+
+describe('T5-D2 · 既有检查对历史输入逐字不变', () => {
+  test('D2a 历史输入（无探针 / 已存在 scope / 未勾工作树）的旧行原样保留', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(report, 'probes.commands').level, 'gray')
+    assert.equal(checkOf(report, 'probes.commands').detail, '未配置探针命令，已跳过')
+    assert.equal(checkOf(report, 'tasks.scope').level, 'green')
+    assert.equal(checkOf(report, 'tasks.scope').detail, '1 条 scope 路径都存在')
+    assert.equal(checkOf(report, 'worktree.service').level, 'gray')
+    assert.equal(checkOf(report, 'worktree.service').detail, '未启用独立工作树，跳过')
+    assert.equal(checkOf(report, 'models.evaluator').level, 'gray')
+    assert.equal(checkOf(report, 'models.evaluator').detail, '评估模型未配置，已跳过（沿用会话模型）')
+    // 历史载荷的行数与 id 集合都不变：新增的验收行只在有告警时出现。
+    assert.equal(report.checks.length, 7)
+    assert.deepEqual(
+      [...report.checks.map(check => check.id)].sort(),
+      [...PREFLIGHT_IDS.filter(id => id !== 'rules.acceptance')].sort(),
+    )
+  })
+
+  test('D2b 红灯仍然是诊断结果：ok:true，不是 badRequest', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      probes: [{ id: 'P1', cmd: 'definitely-not-a-command-t5' }],
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(report, 'probes.commands').level, 'red')
   })
 })

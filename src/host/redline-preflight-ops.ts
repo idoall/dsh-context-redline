@@ -1,6 +1,6 @@
 /**
- * The pre-flight redline op: `guard.preflight`, the six checks it composes and
- * the worktree/ownership probes those checks need.
+ * The pre-flight redline op: `guard.preflight`, the checks it composes and the
+ * worktree/ownership probes those checks need.
  *
  * PURE MOVE out of `src/host/redline-channel.ts` (v4.4 split, T5): every
  * declaration below is byte-identical with the one it replaced, so behaviour is
@@ -13,9 +13,9 @@
  * `checks`, never as an RPC failure (`ok` stays true), and the whole list is
  * read-only by construction — which is what makes concurrent calls safe.
  */
-import { access, realpath, stat } from 'node:fs/promises'
+import { access, readFile, realpath, stat } from 'node:fs/promises'
 import { constants, type Stats } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   dshHomeOf,
@@ -31,12 +31,12 @@ import { REDLINE_ERROR } from '../shared/redline-errors'
 import { redlineOk, type RedlineCall } from '../shared/redline-route'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
-import { checkoutUsability, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
+import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
 import { locateRunRoot, pluginDataRunRoot } from './goal-supervisor/run-location'
-import { probeEnv } from './goal-supervisor/probes'
+import { probeEnv, shellishProbeArg } from './goal-supervisor/probes'
 import { parseGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { GuardStore } from './goal-supervisor/store'
-import { isSafeScopePath, normalizeScopePath } from './goal-supervisor/scope'
+import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-supervisor/scope'
 import type { GuardState } from './goal-supervisor/schema'
 
 // ── M5 · guard.preflight ────────────────────────────────────────────────────
@@ -81,7 +81,17 @@ interface PreflightRoute {
 
 interface PreflightProbe { readonly id: string; readonly cmd: string; readonly args: readonly string[] }
 
-interface PreflightTask { readonly id?: string; readonly scope: readonly string[] }
+interface PreflightTask {
+  readonly id?: string
+  readonly scope: readonly string[]
+  /**
+   * Optional per-task criterion (additive, T5 B4).
+   *
+   * No current client sends it, and "absent" is NOT "empty": only an explicitly
+   * empty string is reported, so an older caller keeps its historical answer.
+   */
+  readonly acceptance?: string
+}
 
 interface PreflightRequest {
   readonly cwd?: string
@@ -157,6 +167,14 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
     const bag = entry as Record<string, unknown>
     if (bag.id !== undefined && typeof bag.id !== 'string') return { ok: false, message: 'task id must be a string' }
     if (bag.title !== undefined && typeof bag.title !== 'string') return { ok: false, message: 'task title must be a string' }
+    // The optional per-task criterion follows the same discipline as every other
+    // field: explicitly given must be legal, never silently dropped.
+    if (bag.acceptance !== undefined && typeof bag.acceptance !== 'string') {
+      return {
+        ok: false,
+        message: 'task ' + (typeof bag.id === 'string' ? bag.id : '?') + ' acceptance must be a string',
+      }
+    }
     const scope: string[] = []
     if (bag.scope !== undefined) {
       if (!Array.isArray(bag.scope)) {
@@ -174,7 +192,11 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
         scope.push(/[\\/]$/.test(raw.trim()) ? `${normalized}/` : normalized)
       }
     }
-    tasks.push({ ...(typeof bag.id === 'string' ? { id: bag.id } : {}), scope })
+    tasks.push({
+      ...(typeof bag.id === 'string' ? { id: bag.id } : {}),
+      scope,
+      ...(typeof bag.acceptance === 'string' ? { acceptance: bag.acceptance } : {}),
+    })
   }
 
   const rawProbes = call.probes
@@ -417,10 +439,136 @@ async function preflightModelCheck(
   return { id, level: 'green', title, detail: label2 + ' 最小 JSON 探活成功（' + String(elapsedMs) + ' ms）', elapsedMs }
 }
 
+/**
+ * One probe argument that only a shell would understand.
+ *
+ * The DECISION is not made here: `shellishProbeArg` is the one rule the plugin
+ * already applies when it freezes a probe into the ledger (`create.ts`), so the
+ * pre-flight asks that function instead of keeping a second copy of the operator
+ * list. What this file adds is the NAME of what was found — a row that says
+ * "shell 语法" without saying `&&` sends the human hunting.
+ */
+interface ProbeShellIssue {
+  readonly probeId: string
+  readonly argument: string
+  /** The operator inside `argument`, or `null` when the problem is quoting. */
+  readonly operator: string | null
+}
+
+/** Name the operator inside an argument `shellishProbeArg` already rejected. */
+function shellOperatorOf(argument: string): string | null {
+  if (argument.includes('$(')) return '$(...)'
+  if (argument.includes('`')) return '`'
+  if (argument.includes('\n')) return '换行'
+  if (argument.includes('&&')) return '&&'
+  if (argument.includes('||')) return '||'
+  if (argument.includes('>>')) return '>>'
+  if (/^&>/.test(argument) || /^\d?>&\d$/.test(argument)) return argument
+  if (argument === '>' || argument === '<' || argument === ';' || argument === '|') return argument
+  return null
+}
+
+/** A script file the pre-flight can resolve by stat, in one place. */
+const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?)$/
+/** node flags whose VALUE is not a script path (`-e code`, `--loader tsx`, …). */
+const NODE_VALUE_FLAGS = new Set([
+  '-e', '--eval', '-p', '--print', '-r', '--require', '--loader', '--experimental-loader', '--import',
+])
+/**
+ * pnpm subcommands that are not script names.
+ *
+ * `pnpm test` is pnpm's own alias, not a lookup that can be "missing", and
+ * `exec`/`install`/`add` never read `scripts` at all — flagging them would block
+ * a correct card.
+ */
+const PNPM_SUBCOMMANDS = new Set([
+  'add', 'audit', 'bin', 'config', 'create', 'dedupe', 'deploy', 'dlx', 'doctor', 'env', 'exec', 'fetch',
+  'help', 'i', 'import', 'init', 'install', 'licenses', 'link', 'list', 'ls', 'outdated', 'pack', 'patch',
+  'patch-commit', 'prune', 'publish', 'rb', 'rebuild', 'remove', 'rm', 'root', 'run', 'run-script',
+  'server', 'setup', 'store', 't', 'test', 'un', 'uninstall', 'unlink', 'up', 'update', 'upgrade',
+  'view', 'why',
+])
+
+/** `node <script>`: the script token, or `null` when the command has no script. */
+function nodeScriptOf(args: readonly string[]): string | null {
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index] ?? ''
+    if (argument.startsWith('-')) {
+      if (NODE_VALUE_FLAGS.has(argument)) index += 1
+      continue
+    }
+    return SCRIPT_FILE.test(argument) ? argument : null
+  }
+  return null
+}
+
+/** `pnpm run <name>` / `pnpm <name>`: the script name, or `null` for a subcommand. */
+function pnpmScriptOf(args: readonly string[]): string | null {
+  const first = args[0] ?? ''
+  if (first === 'run' || first === 'run-script') {
+    const name = args[1] ?? ''
+    return name === '' || name.startsWith('-') ? null : name
+  }
+  if (first === '' || first.startsWith('-') || PNPM_SUBCOMMANDS.has(first)) return null
+  return first
+}
+
+type PackageScripts =
+  | { readonly ok: true; readonly names: readonly string[] }
+  | { readonly ok: false; readonly why: 'missing' | 'invalid' }
+
+/** The `scripts` keys of the run directory's manifest. Read-only; never executes. */
+async function packageScriptsOf(cwd: string): Promise<PackageScripts> {
+  let text: string
+  try {
+    text = await readFile(join(cwd, 'package.json'), 'utf8')
+  } catch {
+    return { ok: false, why: 'missing' }
+  }
+  try {
+    const bag = JSON.parse(text) as { scripts?: unknown }
+    const scripts = bag.scripts
+    if (scripts === null || typeof scripts !== 'object' || Array.isArray(scripts)) {
+      return { ok: true, names: [] }
+    }
+    return { ok: true, names: Object.keys(scripts) }
+  } catch {
+    return { ok: false, why: 'invalid' }
+  }
+}
+
 async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[]): Promise<PreflightCheck> {
   const id = 'probes.commands'
   const title = '探针命令'
   if (probes.length === 0) return { id, level: 'gray', title, detail: '未配置探针命令，已跳过' }
+
+  // ── shell shapes first (T5 A1/A2) ──────────────────────────────────────────
+  // A probe is execFile-shaped: the arguments reach the binary verbatim, with no
+  // quoting, no pipes and no redirection. An operator or an edge quote therefore
+  // means the human wrote a SHELL line and the probe can never mean what it says.
+  // An operator is a hard impossibility (red); a quote is a silent mismatch
+  // (yellow). Neither ever runs anything here — this is a read-only diagnosis.
+  const shellIssues: ProbeShellIssue[] = []
+  for (const probe of probes) {
+    const flagged = shellishProbeArg(probe.args)
+    if (flagged === null) continue
+    shellIssues.push({ probeId: probe.id, argument: flagged, operator: shellOperatorOf(flagged) })
+  }
+  if (shellIssues.length > 0) {
+    const names = shellIssues.map(issue => '探针 ' + issue.probeId + ' 的参数「'
+      + issue.argument.replace(/\n/g, '\\n') + '」'
+      + (issue.operator === null ? '（引号）' : '（操作符 ' + issue.operator + '）'))
+    const quoteOnly = shellIssues.every(issue => issue.operator === null)
+    return {
+      id,
+      level: quoteOnly ? 'yellow' : 'red',
+      title,
+      detail: '探针里有只有 shell 才认识的内容（插件探针不经 shell，参数原样传给进程）：'
+        + names.join('、') + '；该任务永远无法通过自己的探针',
+      fix: '一个探针只写一条命令：去掉引号、管道与重定向，参数直接写裸值；确实需要 shell 语义时，把那一行写进脚本文件，再用 node 或脚本调用它',
+    }
+  }
+
   const env = probeEnv()
   const dirs = (env.PATH ?? '').split(':').filter(part => part !== '')
   const missing: string[] = []
@@ -439,6 +587,59 @@ async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[
       fix: '把命令改成 PATH 里真实存在的可执行文件，或删掉这个探针',
     }
   }
+
+  // ── the script a probe names must exist (T5 A3/A4) ────────────────────────
+  // `node scripts/x.mjs` and `pnpm run <name>` are the two shapes whose failure
+  // is fully decidable before the run: the script file, or the `scripts` key, is
+  // either there or it is not. Only paths are resolved here — nothing is run.
+  const broken: string[] = []
+  const unreadable: string[] = []
+  let manifest: PackageScripts | undefined
+  for (const probe of probes) {
+    const name = basename(probe.cmd)
+    if (name === 'node' || name === 'nodejs') {
+      const script = nodeScriptOf(probe.args)
+      if (script === null) continue
+      const found = await statsOrNull(isAbsolute(script) ? script : resolve(cwd, script))
+      if (found === null || !found.isFile()) {
+        broken.push('探针 ' + probe.id + ' 指向的脚本「' + script + '」不存在（按运行目录解析后找不到）')
+      }
+      continue
+    }
+    if (name !== 'pnpm') continue
+    const script = pnpmScriptOf(probe.args)
+    if (script === null) continue
+    manifest ??= await packageScriptsOf(cwd)
+    if (!manifest.ok) {
+      unreadable.push('探针 ' + probe.id + ' 要跑 pnpm 脚本「' + script + '」，但'
+        + (manifest.why === 'missing' ? '源仓没有 package.json' : '源仓的 package.json 不是合法 JSON')
+        + '，无法核对这个脚本名')
+      continue
+    }
+    if (!manifest.names.includes(script)) {
+      broken.push('探针 ' + probe.id + ' 要跑的 pnpm 脚本「' + script + '」不在 package.json 的 scripts 里'
+        + (manifest.names.length === 0 ? '' : '（现有：' + manifest.names.slice(0, 8).join('、') + '）'))
+    }
+  }
+  if (broken.length > 0) {
+    return {
+      id,
+      level: 'red',
+      title,
+      detail: broken.join('；') + '；该任务永远无法通过自己的探针',
+      fix: '把脚本路径/脚本名改成真实存在的那个（node 探针写相对运行目录的路径，pnpm 探针写 package.json 的 scripts 键名），或删掉这个探针',
+    }
+  }
+  if (unreadable.length > 0) {
+    return {
+      id,
+      level: 'yellow',
+      title,
+      detail: unreadable.join('；') + '；预检不执行任何命令，这一项无法确认',
+      fix: '修好 package.json（必须是合法 JSON）后重新体检，或改用 node / 绝对路径调用脚本',
+    }
+  }
+
   if (notExecutable.length > 0) {
     return {
       id,
@@ -499,11 +700,46 @@ async function scopePathStateOf(cwd: string, entry: string): Promise<ScopePathSt
   return { kind: 'present' }
 }
 
+/**
+ * A scope that names git's own directory.
+ *
+ * Compared segment by segment on purpose: a string prefix test would also hit
+ * `.github/workflows/ci.yml`, which is a perfectly ordinary deliverable.
+ */
+function isGitInternalScope(entry: string): boolean {
+  const segments = normalizeScopePath(entry).split('/').filter(segment => segment !== '' && segment !== '.')
+  return segments[0] === '.git'
+}
+
 async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[]): Promise<PreflightCheck> {
   const id = 'tasks.scope'
   const title = '任务 scope 路径'
   const entries = [...new Set(tasks.flatMap(task => task.scope))]
   if (entries.length === 0) return { id, level: 'gray', title, detail: '任务表没有声明 scope 路径，已跳过' }
+  // ── grants that are not a grant (T5 B1) ────────────────────────────────────
+  // `isBroadScopePath` is the same predicate `guard.prepare` refuses a card with
+  // (`create.ts`), so the pre-flight names the same entries instead of inventing
+  // a second definition of "whole workspace". `.git` is separate: it is not
+  // broad, it is simply never a deliverable.
+  const broad = entries.filter(entry => isBroadScopePath(entry))
+  const gitInternal = entries.filter(entry => isGitInternalScope(entry))
+  if (broad.length > 0 || gitInternal.length > 0) {
+    const parts: string[] = []
+    if (broad.length > 0) {
+      parts.push('这些 scope 等于整仓写权限（发车时会被直接拒绝）：' + broad.join('、')
+        + '；把每一条收到具体目录（例如 src/client/**），不要用 ** / * 这类整仓通配')
+    }
+    if (gitInternal.length > 0) {
+      parts.push('这些 scope 指向 git 内部目录（不是交付物，永远不该授权写）：' + gitInternal.join('、'))
+    }
+    return {
+      id,
+      level: 'yellow',
+      title,
+      detail: parts.join('；'),
+      fix: '把 scope 改成具体的工作区相对路径（例如 src/client/**、evidence/<主题>/<任务>/）',
+    }
+  }
   const present: string[] = []
   const fresh: string[] = []
   const blocked: string[] = []
@@ -572,6 +808,43 @@ function preflightEvaluatorFallbackRule(request: PreflightRequest): PreflightChe
     title,
     detail: '评估模型 effort=max 但没有配置回退模型：主判官一旦 MAX_TOKENS 或超时就没有第二条路',
     fix: '给评估模型配一个回退模型（推荐另一个 provider 的推理模型）',
+  }
+}
+
+/**
+ * Whether the evaluator has anything to judge by (T5 B3/B4), or `null`.
+ *
+ * An empty acceptance is not "no opinion": the evaluator still has to answer
+ * `pass`/`fail`, so an empty criterion leaves it inventing one — exactly the
+ * drift this row exists to surface before the car leaves. The per-task field is
+ * additive and absent by default: only an EXPLICITLY empty string is reported.
+ *
+ * The row is WARNING-ONLY: a well-formed card has nothing to say here, and a row
+ * that says "yes, the acceptance is non-empty" would be noise in every launch.
+ * Returning `null` also keeps the historical answer exactly as it was — seven
+ * rows, byte for byte — which is what the pre-flight's own contract pins.
+ */
+function preflightAcceptanceRule(request: PreflightRequest): PreflightCheck | null {
+  const id = 'rules.acceptance'
+  const title = '验收判据'
+  const globalEmpty = request.acceptance.trim() === ''
+  const emptyTasks = request.tasks
+    .map((task, index) => ({
+      label: task.id ?? '第 ' + String(index + 1) + ' 个任务',
+      empty: task.acceptance !== undefined && task.acceptance.trim() === '',
+    }))
+    .filter(entry => entry.empty)
+    .map(entry => entry.label)
+  if (!globalEmpty && emptyTasks.length === 0) return null
+  const parts: string[] = []
+  if (globalEmpty) parts.push('全局验收为空：评估器没有判据（它只能自己编一条）')
+  if (emptyTasks.length > 0) parts.push('这些任务的验收声明为空：' + emptyTasks.join('、'))
+  return {
+    id,
+    level: 'yellow',
+    title,
+    detail: parts.join('；'),
+    fix: '把验收写成可判定的判据（数字阈值、命令、文件路径）再发车；不需要单独验收的任务不填该字段即可',
   }
 }
 
@@ -928,7 +1201,7 @@ async function ownPendingBranchOf(
  * ledger-LOCATION question keeps asking `cwd` (the record lives where the run
  * works), which is why `ownPendingBranchOf` still receives both.
  */
-async function preflightWorktreeCheck(
+async function worktreeCheckOf(
   ctx: Context,
   cwd: string,
   request: PreflightRequest,
@@ -940,6 +1213,22 @@ async function preflightWorktreeCheck(
     // Gray means "not configured, skipped" — not "passed", and it has no repair
     // to suggest because the human simply did not ask for a worktree.
     return { id, level: 'gray', title, detail: '未启用独立工作树，跳过' }
+  }
+  // ── A dirty SOURCE project is RED, before any other worktree question ──────
+  // The new checkout copies the source's CURRENT state, so "is the tree clean"
+  // is the first fact that decides whether this dispatch may happen at all: a
+  // base branch that does not exist (or a branch collision) is moot while the
+  // content to be checked out was never confirmed. Red also has to win over the
+  // green/yellow "which pool will be used" answer below — a friendly pool hint
+  // on top of a dirty tree would promise a start that `guard.prepare` and
+  // `anchor.start` would refuse anyway.
+  //
+  // A failed `git status` is RED too (fail-CLOSED, DEV-34): "could not read"
+  // must never be displayed as permission to start. Read-only either way — one
+  // `git status`, no write, no `worktrees.create`.
+  const dirty = await dirtyRefusalOf(ownerCwd)
+  if (dirty !== null) {
+    return { id, level: 'red', title, detail: dirty.detail, fix: dirty.fix }
   }
   if (request.worktreeFrom !== undefined) {
     const from = request.worktreeFrom
@@ -1103,6 +1392,69 @@ async function preflightWorktreeCheck(
 }
 
 /**
+ * The lockfiles a fresh checkout can honour, with the command each implies.
+ *
+ * ONE table: the "which file → which command" fact is never written twice, and
+ * the row appends exactly one line for exactly one lockfile.
+ */
+const WORKTREE_LOCKFILES: readonly { readonly locks: readonly string[]; readonly install: string }[] = [
+  { locks: ['pnpm-lock.yaml'], install: 'pnpm install --frozen-lockfile' },
+  { locks: ['package-lock.json'], install: 'npm ci' },
+  { locks: ['yarn.lock'], install: 'yarn install --frozen-lockfile' },
+  { locks: ['bun.lockb', 'bun.lock'], install: 'bun install --frozen-lockfile' },
+]
+
+/**
+ * The dependency line a fresh worktree checkout needs, or `null`.
+ *
+ * A checkout copies the SOURCE project, so whatever makes `node_modules`
+ * reproducible has to be installed inside it before the task's probes can pass;
+ * saying it in the pre-flight is the difference between "the first probe dies
+ * with command not found" and a human knowing the one command to run.
+ *
+ * Read-only: `stat`/`readFile` only, and a package manager is never executed.
+ * `null` when the source has no `package.json` — a repository that is not a Node
+ * project has no install step, and inventing one would be the false positive the
+ * requirement forbids.
+ */
+async function worktreeDependencyHint(ownerCwd: string): Promise<string | null> {
+  const manifest = await statsOrNull(join(ownerCwd, 'package.json'))
+  if (manifest === null || !manifest.isFile()) return null
+  for (const entry of WORKTREE_LOCKFILES) {
+    for (const lock of entry.locks) {
+      const found = await statsOrNull(join(ownerCwd, lock))
+      if (found === null || !found.isFile()) continue
+      return '新检出还没有 node_modules：先在建好的检出里跑 ' + entry.install
+        + '（源仓的 ' + lock + ' 会随检出一起复制）'
+    }
+  }
+  return '源仓有 package.json 但没有锁文件（pnpm-lock.yaml / package-lock.json / yarn.lock / bun.lockb）：'
+    + '依赖版本没有冻结，新检出里需要一次联网安装（如 pnpm install），不能依赖冻结安装'
+}
+
+/**
+ * The `worktree.service` row, with the dependency hint appended when a checkout
+ * is really going to be created.
+ *
+ * The hint is a PROMPT, never a light of its own: it rides on whatever the row
+ * already answers (green pool, yellow fallback, red dirty tree) and cannot turn
+ * any of them red. An un-ticked worktree keeps its byte-identical gray answer,
+ * which is also why the hint is only computed when the checkbox is on.
+ */
+async function preflightWorktreeCheck(
+  ctx: Context,
+  cwd: string,
+  request: PreflightRequest,
+  ownerCwd: string,
+): Promise<PreflightCheck> {
+  const check = await worktreeCheckOf(ctx, cwd, request, ownerCwd)
+  if (request.worktree !== true) return check
+  const hint = await worktreeDependencyHint(ownerCwd)
+  if (hint === null) return check
+  return { ...check, detail: check.detail + '\n' + hint }
+}
+
+/**
  * guard.preflight — the whole pre-flight list in ONE read-only call.
  *
  * The op is a DIAGNOSTIC: red lights are reported inside checks, never as an
@@ -1157,6 +1509,10 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
     preflightWorktreeCheck(ctx, cwd, request, ownerCwd),
   ])
   checks.push(preflightVisualRule(request), preflightEvaluatorFallbackRule(request))
+  // The acceptance row is warning-only: it is appended exactly when it has
+  // something to report, so every historical card keeps the same seven rows.
+  const acceptance = preflightAcceptanceRule(request)
+  if (acceptance !== null) checks.push(acceptance)
   const report: PreflightReport = {
     ok: true,
     checks,
