@@ -77,6 +77,7 @@ export interface SupervisorSummary {
     readonly mergeSha: string
     readonly at: number
     readonly targetWorktreePath?: string
+    readonly libRebuildRequired?: boolean
   }
   /**
    * Local branches a finished run may be merged into, with the checkout each one

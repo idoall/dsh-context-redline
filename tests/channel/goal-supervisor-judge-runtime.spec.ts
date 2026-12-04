@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'vitest'
@@ -748,5 +748,154 @@ describe('judge runtime · visual prompt segmentation', () => {
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+})
+
+describe('goal-supervisor milestone severity (阶段1 M1–M5)', () => {
+  /**
+   * One milestone review whose three reviewers answer the same payload, and
+   * whose adjudicator (when a split happens) answers `adjudicatorPayload`.
+   */
+  async function reviewWith(
+    reviewerPayload: string,
+    ledger: GuardState,
+    batch: readonly GuardTask[],
+    adjudicatorPayload?: string,
+  ): Promise<{ review: NonNullable<Awaited<ReturnType<typeof reviewMilestone>>>; report: string }> {
+    const root = await mkdtemp(join(tmpdir(), 'milestone-severity-'))
+    try {
+      const store = new GuardStore(root)
+      const ctx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async (config: Record<string, unknown>) => ({
+              config: { ...config, provider: 'p', model: 'm', temperature: 0 },
+              stream: (options: { system?: string }) => {
+                const system = options?.system ?? ''
+                const payload = system.includes('里程碑裁决者')
+                  ? (adjudicatorPayload ?? reviewerPayload)
+                  : reviewerPayload
+                return (async function* () {
+                  yield { type: 'text-delta', index: 0, text: payload }
+                  yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+                })()
+              },
+            }),
+          }
+        },
+      }
+      const review = await reviewMilestone(ctx as never, agent, ledger, batch, 1, store, { timeoutMs: 500 })
+      assert.ok(review !== null)
+      const report = await readFile(join(root, 'review/round-1.md'), 'utf8')
+      return { review, report }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+
+  const processPayload = JSON.stringify({
+    verdict: 'fail',
+    reasons: ['完成声明格式不规范'],
+    defects: [{ kind: 'process', detail: '完成声明缺少小节标题' }],
+  })
+  const functionalPayload = JSON.stringify({
+    verdict: 'fail',
+    reasons: ['a.ts 的行为回归'],
+    defects: [{ kind: 'functional', detail: 'a.ts 的行为与验收不符' }],
+  })
+
+  test('M1: probes green + process-only defects = advisory, report written, no block', async () => {
+    const { review, report } = await reviewWith(processPayload, state(), [task()])
+    assert.equal(review.verdict, 'fail')
+    assert.equal(review.blocking, false, 'a process defect cannot block when every required probe passed')
+    assert.equal(review.severity, 'advisory')
+    assert.match(report, /严重级别：advisory/)
+    assert.match(report, /非阻断告警/)
+  })
+
+  test('M2: probes green but a functional defect still blocks', async () => {
+    const { review } = await reviewWith(functionalPayload, state(), [task()])
+    assert.equal(review.verdict, 'fail')
+    assert.equal(review.blocking, true)
+    assert.equal(review.severity, 'blocking')
+  })
+
+  test('M3: a process-only defect cannot whitewash an unconcluded probe', async () => {
+    const failed = task({ probeResults: { P1: { result: 'fail', at: 1 } } })
+    const { review } = await reviewWith(processPayload, state({ tasks: [failed] }), [failed])
+    assert.equal(review.blocking, true, 'probe closure dominates the defect label')
+  })
+
+  test('M4: an unparseable/empty defect list stays conservatively blocking', async () => {
+    const legacy = JSON.stringify({ verdict: 'fail', reasons: ['审阅理由'], defects: [] })
+    const { review } = await reviewWith(legacy, state(), [task()])
+    assert.equal(review.blocking, true, 'no structured defect is not a licence to downgrade')
+  })
+
+  test('M5: an adjudicator process-only reason is also advisory when probes are green', async () => {
+    const reviewerPass = JSON.stringify({ verdict: 'pass', reasons: [], defects: [] })
+    const reviewerFail = processPayload
+    const root = await mkdtemp(join(tmpdir(), 'milestone-severity-split-'))
+    try {
+      const store = new GuardStore(root)
+      let reviewerSeat = 0
+      const ctx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async (config: Record<string, unknown>) => ({
+              config: { ...config, provider: 'p', model: 'm', temperature: 0 },
+              stream: (options: { system?: string }) => {
+                const system = options?.system ?? ''
+                let payload: string
+                if (system.includes('里程碑裁决者')) {
+                  payload = JSON.stringify({
+                    verdict: 'fail',
+                    why: '完成声明的格式需要整理',
+                    defects: [{ kind: 'process', detail: '完成声明格式需要整理' }],
+                  })
+                } else {
+                  reviewerSeat += 1
+                  payload = reviewerSeat === 1 ? reviewerFail : reviewerPass
+                }
+                return (async function* () {
+                  yield { type: 'text-delta', index: 0, text: payload }
+                  yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+                })()
+              },
+            }),
+          }
+        },
+      }
+      const review = await reviewMilestone(ctx as never, agent, state(), [task()], 1, store, { timeoutMs: 500 })
+      assert.ok(review !== null)
+      assert.equal(review.verdict, 'fail')
+      assert.equal(review.blocking, false, 'the adjudicator can only endorse a process verdict, not turn it into a block')
+      assert.equal(review.severity, 'advisory')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('M6 (P2): insufficient gets its own severity and never claims probes were green', async () => {
+    const payload = JSON.stringify({ verdict: 'insufficient', reasons: ['审阅输出不可解析'], defects: [] })
+    const { review, report } = await reviewWith(payload, state(), [task()])
+    assert.equal(review.verdict, 'insufficient')
+    assert.equal(review.severity, 'insufficient')
+    assert.equal(review.blocking, false)
+    assert.match(report, /严重级别：insufficient/)
+    assert.ok(!report.includes('非阻断告警'), 'an unproven batch must not be described as a process-only warning')
+  })
+
+  test('M7 (P3): an English red-line word cannot hide behind a process label', async () => {
+    const payload = JSON.stringify({
+      verdict: 'fail',
+      reasons: ['credential leak in the probe log'],
+      defects: [{ kind: 'process', detail: 'credential leak in the probe log' }],
+    })
+    const { review } = await reviewWith(payload, state(), [task()])
+    assert.equal(review.blocking, true, 'security words are never downgraded by the reviewer label')
+    assert.equal(review.severity, 'blocking')
   })
 })

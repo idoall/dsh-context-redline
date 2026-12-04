@@ -47,16 +47,39 @@ export interface MilestoneReviewOptions {
   readonly cwd?: string
 }
 
+/**
+ * One defect the reviewer classified itself.
+ *
+ * `process` means "the work is proven, the paperwork/format is not": a milestone
+ * may record it as an advisory warning but must not stop a run whose required
+ * probes all passed (docs/17 §23.3). Everything else — a legacy string, an
+ * unknown label, a missing label — is deliberately treated as `functional`.
+ */
+export interface MilestoneDefect {
+  readonly kind: 'functional' | 'process'
+  readonly detail: string
+}
+
+export type MilestoneSeverity = 'pass' | 'advisory' | 'blocking' | 'insufficient'
+
 export interface MilestoneVerdict {
   readonly verdict: Verdict
   readonly reasons: readonly string[]
+  readonly defects?: readonly MilestoneDefect[]
 }
 
 export interface MilestoneReview {
   readonly round: number
   readonly verdict: Verdict
   readonly reviewers: readonly MilestoneVerdict[]
-  readonly adjudicator?: { readonly verdict: Verdict; readonly why: string }
+  readonly adjudicator?: {
+    readonly verdict: Verdict
+    readonly why: string
+    readonly defects?: readonly MilestoneDefect[]
+  }
+  /** `blocking` alone may stop the run; `advisory` is written for a human. */
+  readonly severity: MilestoneSeverity
+  readonly blocking: boolean
   /** Run-directory-relative path of the written report. */
   readonly path: string
   readonly model: string
@@ -80,14 +103,17 @@ const REVIEWER_SYSTEM = '你是里程碑独立审阅者。你看不到会话历�
   + '每格通过后的 git commit 与检查点 tag（guard/<runId>/<taskId>）由插件督导自动完成，不要把插件自动提交误判为模型违规“手动 commit”。'
   + 'notes 节选中的省略号/截断由系统按预算产生，不代表磁盘上的 notes.md 残缺；'
   + '不得因「完成声明字节数」或节选被截断判 fail/insufficient，判据是探针结果与证据。'
-  + '只输出 JSON：{verdict: pass|fail|insufficient, reasons:[], defects:[]}'
+  + '如果本批所有必选探针都 pass，只有格式/文档口径等非功能瑕疵，把它们标成 kind="process" 并不要据此判 fail；'
+  + '只有真实功能缺陷、探针未闭环或安全红线才标 kind="functional"。'
+  + '只输出 JSON：{verdict: pass|fail|insufficient, reasons:[], defects:[{kind: "functional"|"process", detail: "≤300 字"}]}'
 
 const ADJUDICATOR_SYSTEM = '你是里程碑裁决者。三个独立审阅者给出了结论，可能互相矛盾。'
   + '按目标卡与确定性探针结果裁决：探针优先于文字；证据不足判 insufficient。'
   + '每格通过后的 git commit 与检查点 tag 由插件督导自动完成，不属模型违规手动提交。'
   + 'notes 节选中的省略号/截断由系统按预算产生，不代表磁盘上的 notes.md 残缺；'
   + '不得因「完成声明字节数」或节选被截断判 fail/insufficient，判据是探针结果与证据。'
-  + '只输出 JSON：{verdict: pass|fail|insufficient, why}'
+  + '缺陷同样分级：探针全绿时的格式/文档口径问题标 kind="process"，真实功能缺陷、探针未闭环或安全红线标 kind="functional"。'
+  + '只输出 JSON：{verdict: pass|fail|insufficient, why, defects:[{kind: "functional"|"process", detail: "≤300 字"}]}'
 
 /** Head + latest `## 完成声明` of each task's notes; the same extractor the task judge uses. */
 const NOTES_EXCERPT = { head: 800, declaration: 8_000, tail: 2_000 } as const
@@ -243,6 +269,36 @@ export async function materialOf(
   return { facts: facts.join('\n\n---\n\n'), notes: notes.join('\n\n---\n\n') }
 }
 
+/** A safety defect is never downgraded by a `process` label. */
+const REDLINE_DEFECT = /安全.{0,4}(红线|违规)|红线|凭据|密钥|越界|未授权|篡改|数据丢失|security|credential|secret|unauthori[sz]ed|red[- ]?line|data loss/i
+
+/**
+ * Read the structured defect list. A plain string is a legacy/unclassified
+ * defect and therefore `functional` — the conservative direction: an old
+ * reviewer output can keep blocking, but can never become an advisory.
+ */
+function parseDefects(field: unknown): MilestoneDefect[] {
+  if (!Array.isArray(field)) return []
+  const defects: MilestoneDefect[] = []
+  for (const item of field) {
+    if (typeof item === 'string') {
+      if (item.trim() !== '') defects.push({ kind: 'functional', detail: item.trim().slice(0, 300) })
+      continue
+    }
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const row = item as Record<string, unknown>
+    const detail = typeof row.detail === 'string'
+      ? row.detail
+      : typeof row.message === 'string' ? row.message : ''
+    if (detail.trim() === '') continue
+    defects.push({
+      kind: row.kind === 'process' ? 'process' : 'functional',
+      detail: detail.trim().slice(0, 300),
+    })
+  }
+  return defects
+}
+
 function parseVerdict(raw: string, keys: readonly string[]): MilestoneVerdict | null {
   const value = findJsonObject(
     raw,
@@ -252,8 +308,13 @@ function parseVerdict(raw: string, keys: readonly string[]): MilestoneVerdict | 
   const verdict = value.verdict
   if (verdict !== 'pass' && verdict !== 'fail' && verdict !== 'insufficient') return null
   const reasons: string[] = []
+  let defects: MilestoneDefect[] = []
   for (const key of keys) {
     const field = value[key]
+    if (key === 'defects') {
+      defects = parseDefects(field)
+      continue
+    }
     if (typeof field === 'string') {
       if (field.trim() !== '') reasons.push(field.trim().slice(0, 300))
       continue
@@ -261,7 +322,37 @@ function parseVerdict(raw: string, keys: readonly string[]): MilestoneVerdict | 
     if (!Array.isArray(field)) continue
     for (const item of field) if (typeof item === 'string' && item.trim() !== '') reasons.push(item.trim().slice(0, 300))
   }
-  return { verdict, reasons }
+  return { verdict, reasons, ...(defects.length === 0 ? {} : { defects }) }
+}
+
+/**
+ * True only when every task in the batch declared its required probes AND every
+ * one of them passed. A task with no required probe is NOT closed: silence is
+ * not proof, and an unproven batch must keep its hard-fail power.
+ */
+function probesClosed(tasks: readonly GuardTask[]): boolean {
+  return tasks.length > 0 && tasks.every(task =>
+    task.requiredProbes.length > 0
+    && task.requiredProbes.every(id => task.probeResults[id]?.result === 'pass'))
+}
+
+/**
+ * Decide whether a non-pass milestone may stop the run (docs/17 §23.3).
+ *
+ * `pass` and `insufficient` never block (they already behave that way). A `fail`
+ * is advisory only when the deterministic probe gate is fully green AND every
+ * defect it cited is the reviewer's own `process` label, with no red-line word
+ * that a process label must not be able to whitewash. Everything else blocks.
+ */
+function blockingOf(
+  verdict: Verdict,
+  tasks: readonly GuardTask[],
+  defects: readonly MilestoneDefect[],
+): boolean {
+  if (verdict !== 'fail') return false
+  if (!probesClosed(tasks)) return true
+  if (defects.length === 0) return true
+  return defects.some(defect => defect.kind !== 'process' || REDLINE_DEFECT.test(defect.detail))
 }
 
 /** One request message for one prompt segment (never a flattened string). */
@@ -348,6 +439,7 @@ function renderReport(review: MilestoneReview, tasks: readonly GuardTask[], goal
     `- 目标：${goal.split(/\r?\n/)[0] ?? ''}`,
     `- 本批任务：${tasks.map(task => task.id).join('、')}`,
     `- 结论：${review.verdict}`,
+    `- 严重级别：${review.severity}${review.severity === 'advisory' && review.verdict === 'fail' ? '（非阻断告警：本批必选探针全部通过，仅流程/文档瑕疵）' : ''}`,
     `- 模型：${review.model}`,
     '',
     '## 审阅者',
@@ -356,10 +448,13 @@ function renderReport(review: MilestoneReview, tasks: readonly GuardTask[], goal
     lines.push(`### 审阅者 ${index + 1} · ${item.verdict}`)
     if (item.reasons.length === 0) lines.push('（无说明）')
     for (const reason of item.reasons) lines.push(`- ${reason}`)
+    for (const defect of item.defects ?? []) lines.push(`- [${defect.kind}] ${defect.detail}`)
     lines.push('')
   })
   if (review.adjudicator !== undefined) {
-    lines.push('## 裁决', `- 结论：${review.adjudicator.verdict}`, `- 理由：${review.adjudicator.why}`, '')
+    lines.push('## 裁决', `- 结论：${review.adjudicator.verdict}`, `- 理由：${review.adjudicator.why}`)
+    for (const defect of review.adjudicator.defects ?? []) lines.push(`- [${defect.kind}] ${defect.detail}`)
+    lines.push('')
   }
   return lines.join('\n')
 }
@@ -488,7 +583,7 @@ export async function reviewMilestone(
       const adj = await callModel(
         llm, route, ADJUDICATOR_SYSTEM,
         adjudicatorMessages,
-        ['why', 'reasons'],
+        ['why', 'reasons', 'defects'],
         options,
         hasAlternate,
       )
@@ -503,7 +598,7 @@ export async function reviewMilestone(
           const retry = await callModel(
             llm, nextRoute, ADJUDICATOR_SYSTEM,
             adjudicatorMessages,
-            ['why', 'reasons'],
+            ['why', 'reasons', 'defects'],
             options,
             false,
           )
@@ -511,7 +606,11 @@ export async function reviewMilestone(
           fallbacks.push({ from: routeLabel(route), to: routeLabel(nextRoute), code: adj.code ?? 'UNKNOWN' })
           if (retry.ok) {
             verdict = retry.verdict.verdict
-            adjudicator = { verdict: retry.verdict.verdict, why: retry.verdict.reasons[0] ?? '' }
+            adjudicator = {
+              verdict: retry.verdict.verdict,
+              why: retry.verdict.reasons[0] ?? '',
+              ...(retry.verdict.defects === undefined ? {} : { defects: retry.verdict.defects }),
+            }
           } else {
             verdict = 'insufficient'
             adjudicator = { verdict: 'insufficient', why: adjudicatorFailure(retry.error, retry.code) }
@@ -522,14 +621,32 @@ export async function reviewMilestone(
         }
       } else {
         verdict = adj.verdict.verdict
-        adjudicator = { verdict: adj.verdict.verdict, why: adj.verdict.reasons[0] ?? '' }
+        adjudicator = {
+          verdict: adj.verdict.verdict,
+          why: adj.verdict.reasons[0] ?? '',
+          ...(adj.verdict.defects === undefined ? {} : { defects: adj.verdict.defects }),
+        }
       }
     }
     const relative = `review/round-${round}.md`
     const reason = reviewSummaryReason(verdict, resolved, adjudicator)
+    // Severity is decided by the deterministic probe gate plus the reviewers'
+    // OWN defect label, never by prose alone (docs/17 §23.3 M1–M5).
+    const defects = [
+      ...resolved.filter(item => item.verdict !== 'pass').flatMap(item => item.defects ?? []),
+      ...(adjudicator?.defects ?? []),
+    ]
+    const blocking = blockingOf(verdict, tasks, defects)
+    // `insufficient` is neither a pass nor a verdict that should claim "probes
+    // all green, only process issues": it means the batch stayed UNPROVEN, so
+    // it gets its own severity instead of masquerading as an advisory (P2).
+    const severity: MilestoneSeverity = verdict === 'pass'
+      ? 'pass'
+      : verdict === 'insufficient' ? 'insufficient' : blocking ? 'blocking' : 'advisory'
     review = {
       round, verdict, reviewers: resolved,
       ...(adjudicator === undefined ? {} : { adjudicator }),
+      severity, blocking,
       path: relative, model: routeLabel(route),
       ...(reason === undefined ? {} : { reason }),
       ...(fallbacks.length === 0 ? {} : { fallbacks }),

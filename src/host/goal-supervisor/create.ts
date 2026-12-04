@@ -43,7 +43,7 @@ import type { StorageMode } from './run-location'
 import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, gitCommonDir, hasGit, headCommit, normalizeScopePath, repoFacts } from './git'
 import { isBroadScopePath, isSafeScopePath } from './scope'
 import { shellishProbeArg } from './probes'
-import { notesSnapshot } from './evidence'
+import { notesSnapshot, NOTES_TEMPLATE_MARKER } from './evidence'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { GuardStore } from './store'
 
@@ -302,7 +302,7 @@ function notesSkeleton(task: GuardTask): string {
     '',
     '## 完成声明',
     '',
-    '（本段只能由主会话审查子会话产物后亲自写入，禁止让子会话代写。',
+    `（${NOTES_TEMPLATE_MARKER}，禁止让子会话代写。`,
     '  写清做了什么、主会话如何复核的；新增一段“## 完成声明”后请立刻结束当前回合，',
     '  督导才会运行探针、独立评估并把锚点切到下一个任务。）',
     '',

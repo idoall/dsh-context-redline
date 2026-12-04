@@ -9,7 +9,7 @@ import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   armSupervisorGoal, attachSupervisor, attachedSupervisorFor, forgetSupervisor, forgetSessionAttachments,
-  resumeSupervisorGoal,
+  nextRunPhase, resumeSupervisorGoal,
   SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
@@ -1123,5 +1123,24 @@ describe('goal-supervisor turn-stopping skips premature audit while background s
       (after?.tasks[0]?.attempts.length ?? 0) > 0 || Object.keys(after?.tasks[0]?.probeResults ?? {}).length > 0,
       '已写完成声明时必须立即审计',
     )
+  })
+})
+
+
+describe('goal-supervisor run phase transition (P2 rollback)', () => {
+  test('completion is sticky only until a rollback makes the run active again', () => {
+    assert.equal(nextRunPhase('running', 'completed'), 'completed')
+    assert.equal(nextRunPhase('completed', 'completed'), 'completed')
+    // A rollback writes `run.json.phase = running`; that observation lifts the
+    // silence even though the caller only sees an `active` task ledger.
+    assert.equal(nextRunPhase('completed', 'active', 'running'), 'running')
+    // The OR contract: a fresh `run.json.phase = completed` must stay silent
+    // even when `tasks.json.status` is still `active` (a genuine split state).
+    assert.equal(nextRunPhase('running', 'active', 'completed'), 'completed')
+    assert.equal(nextRunPhase('completed', 'active'), 'completed', 'no observation means no inferred rollback')
+    // An aborted/setup-failed phase is not silently rewritten by an active state.
+    assert.equal(nextRunPhase('aborted', 'active'), 'aborted')
+    assert.equal(nextRunPhase(undefined, 'active', 'aborted'), 'aborted')
+    assert.equal(nextRunPhase(undefined, 'active'), undefined)
   })
 })

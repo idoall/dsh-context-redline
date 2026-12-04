@@ -718,3 +718,65 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
 - `SupervisorSummary` 只读扩展：`worktreeMode`、`worktreeMissing`、`merged`、`mergeTargets`。`worktreeMissing` 只由有 IO 的 `findSupervisorRun` 判定，`summaryOf` 仍是纯同步零 IO。
 - **`worktreeMissing` 是只读语义**：检出被外部删除或归档回收后，卡片标「工作树缺失」并禁用合并/回滚，**绝不静默回落到源仓库执行**；冷启恢复同理，三条 warn 原文形如 `guard restore skipped for <id>: worktree <path> is missing`。
 - 合并区只在 L2 卡片渲染；L1 卡片只显示规则状态与工作树分支徽标，不渲染任何合并入口。
+
+## 23. 阶段 1 止血降噪行为格判定表（2026-12-04）
+
+> 本节是本批 4 项收口的**验收 oracle**：期望值只从需求文字与既有合同推导，不从实现反推。每格至少一正一反，另有变异证据（故意改坏实现后对应断言必须变红）。第 23 节的实现落点、测试文件与红灯/绿灯原文见交付摘要，不在本节重复。
+
+### 23.1 完成声明有效性前置门禁
+
+`notesSnapshot()` 是完成声明有效性的唯一判定点：它返回最新一段 `## 完成声明` 的状态，`auditTask` 在进入探针/评估前读取它，`anchor.ts` 负责把不可接受的声明原因告诉主会话。
+
+| 格 | 输入 / 状态 | 期望结果 |
+|---|---|---|
+| D1（正） | 最新 `## 完成声明` 是真实声明（非模板占位、其后无 `## 阻塞`） | 状态 `real`；门禁放行；探针与评估照常运行，任务可 DONE 并提交 |
+| D2（反） | 最新 `## 完成声明` 仍含 `本段只能由主会话审查子会话产物后亲自写入` | 状态 `template`；不得进入 heavy probe / 评估 / commit；任务保持 `IN_PROGRESS`；落 `declaration.invalid` 事件；锚点明确要求补写正式声明后结束回合 |
+| D2b（反，复审补） | `notes.md` 完全未改（模板原样），但代码已移动、探针将过 | 仍按 D2 处理：`declared` 可能为 false，但审计在评估前按 `declarationState === 'template'` 拦截，不跑评估、不 DONE、不 commit，并写 `declarationIssue` / `declaration.invalid` |
+| D3（反） | 真实声明之后有 `## 阻塞`，且其后没有更新的真实声明 | 状态 `blocked`；与 D2 同样停止推进，理由指出阻塞段仍压住声明 |
+| D4（正） | 声明 → `## 阻塞` → 又追加一段更新的真实 `## 完成声明` | 取**最后一段**声明；状态 `real`；门禁放行（旧的阻塞段不追溯否决新声明） |
+| D5（反） | 完全没有 `## 完成声明` | 状态 `none`；走既有 idle/无声明路径，不因本门禁触发评估或提交 |
+| D6（SSOT） | 模板标记字符串 | 只在 `evidence.ts` 定义一次；`attach.ts` 的 `declarationWritten` 直接判断 `declarationState === 'real'`，不得另写一套 hash+marker 规则 |
+
+> D2/D2b 是同一条规则的两个入口：前者是“新写了一段仍是模板的声明”，后者是“从没写过声明、模板原样留存”。`declarationState` 而不是 hash 变化，才是判定依据。
+
+### 23.2 side_eval 硬刹车与 Watchdog 降级
+
+| 格 | 输入 / 状态 | 期望结果 |
+|---|---|---|
+| S1（反） | `tasks.json.status === 'completed'` 或 `run.json.phase === 'completed'` | side_eval 彻底静默：不调用模型、不调用 `inject`、不写 `side_eval.nudge`；手动 `evaluate()` 也返回未评估 |
+| S1'（正） | 同一控制器在 run 仍 active 时喂满触发步数 | 模型被调用一次并按既有规则投递 nudge（证明 S1 的静默来自完工门禁，不是控制器整体失效） |
+| S2（反） | 新的**显式用户消息**（非督导注入）之后、尚未出现异常 | LLM 判词即使 drifting/high 也不得注入，避免与用户新指示或扩范围申请反向 |
+| S2'（正） | 同一回合出现连续 ≥3 次工具报错（或明确打转） | 判词允许投递；异常出现即解除新回合抑制 |
+| S3（反） | `enforcement === 'enforce'`，主会话 `file_edits/verifications` 为空、只有正常规划步数 | 判 `missing_verification` / 普通 drifting 不得 nudge；enforce 下编辑与验证本就由子会话完成 |
+| S3'（正） | enforce 下连续 ≥3 次工具报错、`spinning` 判词或卡片外写入（红线） | 允许投递，作为低噪 Watchdog 的真实信号 |
+| S4（反） | 事件是督导自己注入的 `<supervisor_nudge>` / `<supervisor_round_override>` | 不得被当成"新的显式用户消息"，否则会永久静音后续合法 nudge |
+| S5（反，复审补） | 判词调用在途时 run 完工（含被 abort） | 返回后再次检查 `isCompleted()`；不得 `markEvaluated`、不得投递、不得写 `side_eval.done/nudge`，完成触发的 abort 也不得写 `side_eval.skipped` |
+| S6（反，复审补） | 完工 run 被回滚为 `active` | `run.json.phase` 明确写回 `running` 后才解除静音（`runPhase` 复位），side-eval 恢复；不得仅凭 `tasks.json.status` 从 `active` 推断回滚，也不得因此让“`run.json` 仍 completed、`tasks.json` 已 active”的分裂态重新发声 |
+| S7（反，复审补） | `user/message` 的 `source.kind` 不是 `user` | 不是人类指令，不触发“新用户回合”抑制 |
+
+### 23.3 里程碑默认软审阅
+
+| 格 | 输入 / 状态 | 期望结果 |
+|---|---|---|
+| M1（正） | 本批所有必选探针 pass；审阅 `fail` 的缺陷全部是 `kind: process`（声明格式、附带文档旧口径提醒等） | `blocking=false`、`severity='advisory'`；`review/round-<n>.md` 落盘并记录 `review.milestone` 事件；不写 `run.blocked`、不停 goal、不锁后续任务或完工合并 |
+| M2（反） | 同样的 `fail`，但缺陷是 `kind: functional`（行为回归、探针未闭环、安全红线） | `blocking=true`；维持既有硬阻断：`run.blocked`、goal blocked、状态 `blocked` |
+| M3（反） | 缺陷只有格式问题，但本批存在未通过/未运行的必选探针 | `blocking=true`：探针闭环优先于文字瑕疵，格式理由不能洗白未证明的功能 |
+| M4（反） | 审阅 `fail` 但没有任何可解析的 `defects`（老输出/含混输出） | 保守判 `blocking=true`，不得把"没说清"当"非功能瑕疵" |
+| M5（反） | 裁决者给出的 `fail` 理由只有 process 类缺陷，且探针全绿 | 与 M1 同判：advisory，不阻断整轮 |
+| M6（复审补） | 里程碑结论为 `insufficient` | `severity='insufficient'`，既不是 pass 也不是 advisory；报告不得写“探针全绿、仅流程瑕疵” |
+| M7（复审补） | 缺陷被标成 `process`，但 detail 含英文红线词（`credential`/`security`/…） | 红线优先：仍判 `blocking=true` |
+
+### 23.4 完工合并后 lib/ 防滞后提醒
+
+| 格 | 输入 / 状态 | 期望结果 |
+|---|---|---|
+| L1（正） | `--no-ff` 合并成功；目标仓库 `package.json` 的 build 脚本含 `tsdown` 且存在 `lib/` 目录 | 结果携带 `libRebuildRequired=true`；UI 成功提示明确要求在主仓执行 `pnpm exec tsdown` 重建 `lib/` 后再重启生产 dsh web |
+| L2（反） | 合并成功，但 `lib/` 不存在或 build 脚本不含 `tsdown` | 不出现该提醒；合并结果不变 |
+| L3（反） | 合并失败（冲突/令牌失配/脏树） | 不得出现"重建 lib"提醒，避免把失败说成已合入 |
+| L4（红线） | 合并模块的进程白名单 | 仍然只做只读探查与 `merge --no-ff` / `merge --abort` / `merge-tree` / `commit-tree` / `update-ref`；**禁止自动执行 tsdown、禁止重启 dsh web** |
+| L5（i18n） | 提醒文案 | 中英文键同时存在且被 UI 引用，`i18n-orphans` 通过 |
+| L6（复审补） | 页面刷新 / 重新挂载；或目标分支检出自身含 build+lib | 提醒不丢：`merged.libRebuildRequired` 落台账并进 `run.merged` / 摘要；目标检出自身命中同样提醒 |
+
+### 23.5 变异证据口径
+
+每个行为格至少提供一条"改坏实现即变红"的记录：删除门禁条件、删除 completed 判断、删除 enforce 判据、删除 process 分级、删除 lib 检测，分别重跑对应 spec，断言必须变红；恢复实现后再全绿。只跑正例不算验收。

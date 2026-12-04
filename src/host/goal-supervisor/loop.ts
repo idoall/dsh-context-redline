@@ -29,7 +29,7 @@ import {
   ignoredScopeExcerpt, ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
   scopeDiffPieces, scopeDiffStat, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint, untrackedPaths,
 } from './git'
-import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, probeOutputExcerpt } from './evidence'
+import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, probeOutputExcerpt, type DeclarationState } from './evidence'
 import { isNetworkUse, PROBE_CONCURRENCY, runCommand as runProbeCommand, runProbe, runWithConcurrency, type ProbeOutcome } from './probes'
 import { processScopeRequests } from './scope'
 import { acceptanceNeedsVisualEvidence, buildClaimPayload } from './run-location'
@@ -837,6 +837,8 @@ async function completionOffset(
   readonly declarationHash: string
   /** The latest `## 完成声明` section itself, for the bounded claim. */
   readonly declaration: string | null
+  /** Whether that latest section is a real claim (docs/17 §23.1). */
+  readonly declarationState: DeclarationState
   /** The whole file: the claim stores its byte size, never its content. */
   readonly notesText: string
 }> {
@@ -856,12 +858,12 @@ async function completionOffset(
     return {
       declared, notesExtended, offset: text.length,
       notesHash: snapshot.notesHash, declarationHash: snapshot.declarationHash,
-      declaration: snapshot.declaration, notesText: text,
+      declaration: snapshot.declaration, declarationState: snapshot.declarationState, notesText: text,
     }
   } catch {
     return {
       declared: false, notesExtended: false, offset: task.lastEvalOffset ?? 0,
-      notesHash: '', declarationHash: '', declaration: null, notesText: '',
+      notesHash: '', declarationHash: '', declaration: null, declarationState: 'none', notesText: '',
     }
   }
 }
@@ -1360,10 +1362,20 @@ async function maybeMilestoneReview(deps: LoopDeps, state: GuardState): Promise<
     round,
     verdict: review.verdict,
     path: review.path,
+    severity: review.severity,
+    blocking: review.blocking,
     ...(review.reason === undefined ? {} : { reason: review.reason }),
   }])
-  await syncMirror(deps, state, `里程碑 ${round}：${review.verdict}（${review.path}）`)
-  if (review.verdict !== 'fail') return state
+  await syncMirror(
+    deps,
+    state,
+    `里程碑 ${round}：${review.verdict}${review.severity === 'advisory' ? '（非阻断告警）' : ''}（${review.path}）`,
+  )
+  // Only a BLOCKING outcome may stop the run. When every required probe in the
+  // batch passed and the reviewers only cited process/format issues, the report
+  // is kept for a human but the tasks and the completion merge stay unlocked
+  // (docs/17 §23.3 M1).
+  if (!review.blocking) return state
   const reason = `里程碑审阅未通过（第 ${round} 轮）：见 ${review.path}`
   const blocked: GuardState = {
     ...state,
@@ -1833,8 +1845,8 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // would restore that stale code.
   const head = starting && task.baseCommit === undefined ? await headCommit(deps.cwd) : null
   const base: GuardTask = starting
-    ? { ...task, status: 'IN_PROGRESS', idleStreak: undefined, ...(head === null ? {} : { baseCommit: head }) }
-    : { ...task, status: 'IN_PROGRESS' }
+    ? { ...task, status: 'IN_PROGRESS', idleStreak: undefined, declarationIssue: undefined, ...(head === null ? {} : { baseCommit: head }) }
+    : { ...task, status: 'IN_PROGRESS', declarationIssue: undefined }
   const events: GuardEvent[] = []
   let state: GuardState = {
     ...initial,
@@ -1847,6 +1859,21 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   }
   const cache: AuditCache = {}
   const mergeOptions = { base: initial, auditedTaskId: task.id }
+  const completion = await completionOffset(deps.store, task)
+  // 0 ms pre-gate (docs/17 §23.1): the latest `## 完成声明` must be a REAL claim
+  // before a single probe runs. A template placeholder or a declaration buried
+  // under a later `## 阻塞` used to pass the hash check, reach DONE, commit, and
+  // only explode in the milestone review — after the task was already "done".
+  if (completion.declared && completion.declarationState !== 'real') {
+    const issue = completion.declarationState === 'template' ? 'template' : 'blocked'
+    events.push({ type: 'declaration.invalid', at: Date.now(), taskId: task.id, reason: issue })
+    const gated: GuardState = {
+      ...state,
+      tasks: updateTask(state, task.id, { status: 'IN_PROGRESS', declarationIssue: issue }),
+      updatedAt: Date.now(),
+    }
+    return await persist(deps, gated, events, mergeOptions)
+  }
   const probeFile = await deps.store.readProbeFile(task.id)
   const probes = probeFile?.probes ?? []
   const light = probes.filter(probe => probe.enabled && probe.weight === 'light')
@@ -1884,7 +1911,6 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     })
   }
 
-  const completion = await completionOffset(deps.store, task)
   cache.notesText = completion.notesText
   // Derived state, written before the (possibly model-backed) evaluation so a
   // judge outage can never make the claim disappear. A failure here must not
@@ -2025,6 +2051,25 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   if (allRequiredPass) {
     const scopeHash = earlyFingerprint ?? await scopeFingerprint(deps, state, guardDir, liveTask, cache)
     const shouldEvaluate = scopeHash !== task.lastEvalScopeHash || completion.declared || notesRetried
+    // Closure of the 0 ms gate for the OTHER real path (P1 review): the main
+    // session changed only code and never touched `notes.md`, so the skeleton's
+    // template hash still matches `lastEvalDeclarationHash` and `declared` is
+    // false. The task must still not reach DONE/commit on a template placeholder
+    // — the evaluator run itself is what used to turn that into "done".
+    if (shouldEvaluate && completion.declarationState !== 'real' && completion.declarationState !== 'none') {
+      const issue = completion.declarationState
+      events.push({ type: 'declaration.invalid', at: Date.now(), taskId: task.id, reason: issue })
+      const gated: GuardState = {
+        ...state,
+        tasks: updateTask(state, task.id, {
+          status: 'IN_PROGRESS',
+          declarationIssue: issue,
+          lastEvalAt: Date.now(),
+        }),
+        updatedAt: Date.now(),
+      }
+      return await persist(deps, gated, events, mergeOptions)
+    }
     // The project smoke command is a deterministic gate: skip it on idle turns
     // only when smoke ALREADY passed for this exact unchanged scope.
     const priorSmokePass = Object.hasOwn(task.probeResults, 'smoke') && task.probeResults.smoke.result === 'pass'
@@ -2209,6 +2254,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
             rollbackResidue: undefined,
             evalUnavailableStreak: undefined,
             idleStreak: undefined,
+            declarationIssue: undefined,
             lastEval: undefined,
             lastEvalScopeHash: scopeHash, lastEvalAt: Date.now(),
             lastEvalOffset: completion.offset,

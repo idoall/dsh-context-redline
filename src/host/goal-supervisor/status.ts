@@ -456,6 +456,7 @@ function summaryOf(
           mergeSha: merged.mergeSha,
           at: merged.at,
           ...(merged.targetWorktreePath === undefined ? {} : { targetWorktreePath: merged.targetWorktreePath }),
+          ...(merged.libRebuildRequired === true ? { libRebuildRequired: true } : {}),
         },
       }),
     ...(state.evaluator === undefined ? {} : { evaluatorModel: routeLabel(state.evaluator) }),

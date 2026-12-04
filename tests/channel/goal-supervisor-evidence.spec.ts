@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'vitest'
-import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, type EvidencePiece } from '../../src/host/goal-supervisor/evidence'
+import { NOTES_TEMPLATE_MARKER, mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, type EvidencePiece } from '../../src/host/goal-supervisor/evidence'
 import { materialOf } from '../../src/host/goal-supervisor/milestone'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 
@@ -435,3 +435,46 @@ function runStdout(cmd: string, args: readonly string[], options: { cwd: string 
     execFile(cmd, [...args], options, (error, stdout) => (error === null ? resolve(stdout.trim()) : reject(error)))
   })
 }
+
+describe('goal-supervisor declaration validity gate (阶段1 D1–D6)', () => {
+  // The requirement oracle lives in docs/17 §23.1. These expectations are read
+  // off that table, not off `notesSnapshot`'s implementation.
+  const template = [
+    '# T1 · 落盘',
+    '',
+    '## 完成声明',
+    '',
+    '（本段只能由主会话审查子会话产物后亲自写入，禁止让子会话代写。',
+    '  写清做了什么、主会话如何复核的；新增一段“## 完成声明”后请立刻结束当前回合，',
+    '  督导才会运行探针、独立评估并把锚点切到下一个任务。）',
+  ].join('\n')
+  const real = '# T1 · 落盘\n\n## 完成声明\n\n已实现 a.ts，并由主会话逐行复核。\n'
+  const blocked = `${real}\n## 阻塞\n\n上游接口未就绪，等待用户确认。\n`
+  const recovered = `${blocked}\n## 完成声明\n\n上游已放行，a.ts 与 b.ts 均已完成并通过自测。\n`
+
+  test('D1: a real declaration is accepted', () => {
+    assert.equal(notesSnapshot(real).declarationState, 'real')
+  })
+
+  test('D2: the plugin template placeholder is not a real declaration', () => {
+    assert.equal(notesSnapshot(template).declarationState, 'template')
+  })
+
+  test('D3: a 阻塞 section after the latest declaration invalidates it', () => {
+    assert.equal(notesSnapshot(blocked).declarationState, 'blocked')
+  })
+
+  test('D4: a newer real declaration supersedes an older blocking section', () => {
+    assert.equal(notesSnapshot(recovered).declarationState, 'real')
+    assert.ok(notesSnapshot(recovered).declaration?.includes('b.ts'))
+  })
+
+  test('D5: no declaration at all is reported as none (the existing idle path)', () => {
+    assert.equal(notesSnapshot('# T1\n\n只有证据，还没有声明。\n').declarationState, 'none')
+  })
+
+  test('D6: the template marker has one authoritative definition', () => {
+    assert.equal(NOTES_TEMPLATE_MARKER, '本段只能由主会话审查子会话产物后亲自写入')
+    assert.ok(notesSnapshot(template).declaration?.includes(NOTES_TEMPLATE_MARKER))
+  })
+})

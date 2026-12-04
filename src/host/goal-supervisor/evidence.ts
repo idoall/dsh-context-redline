@@ -596,6 +596,20 @@ export function mergeCandidatePaths(
 }
 
 const DECLARATION_HEADER = /^#{2,}\s*完成声明\s*$/gm
+const BLOCKING_HEADER = /^#{2,}\s*阻塞\s*$/m
+
+/**
+ * The placeholder paragraph `create.ts` seeds into every `notes.md`.
+ *
+ * A declaration that still contains this sentence is the plugin's own skeleton,
+ * not a claim: accepting it lets a half-written notes file reach DONE and only
+ * fails later in a milestone review. `notesSnapshot` and `attach.ts`'s steer
+ * share THIS literal, so the template and its detector can never drift apart.
+ */
+export const NOTES_TEMPLATE_MARKER = '本段只能由主会话审查子会话产物后亲自写入'
+
+/** What the latest declaration really is, for the 0 ms pre-gate. */
+export type DeclarationState = 'none' | 'template' | 'blocked' | 'real'
 
 export interface NotesSnapshot {
   /** The last `## 完成声明` section (to the end of the file), or null. */
@@ -604,6 +618,13 @@ export interface NotesSnapshot {
   readonly declarationHash: string
   /** Hash of the whole notes file. */
   readonly notesHash: string
+  /**
+   * `real` only when the latest declaration is an actual claim: not the plugin
+   * skeleton (D2) and not overridden by a later `## 阻塞` section (D3). A newer
+   * declaration after a blocking section wins (D4), because the snapshot already
+   * slices from the LAST header to EOF.
+   */
+  readonly declarationState: DeclarationState
 }
 
 function sha256(text: string): string {
@@ -630,9 +651,15 @@ export function notesSnapshot(text: string): NotesSnapshot {
     if (typeof match.index === 'number') start = match.index
   }
   const declaration = start < 0 ? null : text.slice(start).trimEnd()
+  const declarationState: DeclarationState = declaration === null
+    ? 'none'
+    : declaration.includes(NOTES_TEMPLATE_MARKER)
+      ? 'template'
+      : BLOCKING_HEADER.test(declaration) ? 'blocked' : 'real'
   return {
     declaration,
     declarationHash: declaration === null || declaration.trim() === '' ? '' : sha256(declaration),
+    declarationState,
     // Trailing whitespace is not evidence: the ledger's retry rule already
     // ignored a blank append, and hashing `trimEnd()` keeps that behaviour now
     // that the comparison is content-addressed.

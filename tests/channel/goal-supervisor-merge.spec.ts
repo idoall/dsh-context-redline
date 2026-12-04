@@ -1175,3 +1175,88 @@ describe('goal-supervisor merge facts come from the owner project (R7 P1)', () =
     assert.notEqual(await realpath(fixture.repo), await realpath(fixture.runCwd))
   })
 })
+
+// ── 阶段1 · lib/ 防滞后提醒（docs/17 §23.4 L1–L3）────────────────────────────
+//
+// The merge itself must stay a pure local `--no-ff`: detection is read-only and
+// the caller (UI) is the one that tells the human to rebuild. No build runs here.
+
+describe('merge · lib rebuild reminder', () => {
+  async function projectWith(files: { readonly build?: string; readonly lib?: boolean }): Promise<MergeFixture> {
+    const fixture = await checkedOutTargetFixture('lib-hint')
+    if (files.build !== undefined) {
+      await writeFile(join(fixture.repo, 'package.json'), JSON.stringify({ scripts: { build: files.build } }), 'utf8')
+    }
+    if (files.lib === true) {
+      await mkdir(join(fixture.repo, 'lib'), { recursive: true })
+      await writeFile(join(fixture.repo, 'lib', 'index.js'), 'old build\n', 'utf8')
+    }
+    await git(fixture.repo, 'add', '.')
+    await git(fixture.repo, 'commit', '-qm', 'project files')
+    return fixture
+  }
+
+  async function applyWith(fixture: MergeFixture): Promise<MergeApplyResult> {
+    const preview = await previewRunMerge({ ...previewInputOf(fixture), ownerCwd: fixture.repo })
+    assert.equal(preview.canMerge, true, `fixture must be mergeable: ${preview.reason ?? ''}`)
+    return await applyRunMerge({
+      ...previewInputOf(fixture),
+      ownerCwd: fixture.repo,
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    })
+  }
+
+  test('L1: a tsdown build plus lib/ makes the success result carry the reminder', async () => {
+    const fixture = await projectWith({ build: 'tsdown --config tsdown.config.ts', lib: true })
+    const applied = await applyWith(fixture)
+    assert.equal(applied.ok, true)
+    assert.equal(applied.ok ? applied.libRebuildRequired : undefined, true)
+    // The flag is durable: a page refresh reads it from the ledger, not from the
+    // in-memory apply answer.
+    const persisted = await readState(fixture.runRoot)
+    assert.equal(persisted.merged?.libRebuildRequired, true)
+    const mergedEvent = (await readEvents(fixture.runRoot)).find(event => event.type === 'run.merged')
+    assert.equal(mergedEvent?.type === 'run.merged' ? mergedEvent.libRebuildRequired : undefined, true)
+    // The merge is still exactly the local --no-ff the whitelist allows.
+    const mergeCall = fixture.recording.calls.find(argv => argv[0] === 'merge')
+    assert.deepEqual(mergeCall?.slice(0, 3), ['merge', '--no-ff', '--no-edit'])
+  })
+
+  test('L1b (P3): a target checkout that owns tsdown+lib/ also triggers the reminder', async () => {
+    const fixture = await checkedOutTargetFixture('lib-hint-target')
+    // The build lives in the branch checkout (dev), not in the owner checkout.
+    await writeFile(join(fixture.worktree, 'package.json'), JSON.stringify({ scripts: { build: 'tsdown' } }), 'utf8')
+    await mkdir(join(fixture.worktree, 'lib'), { recursive: true })
+    await writeFile(join(fixture.worktree, 'lib', 'index.js'), 'old build\n', 'utf8')
+    await git(fixture.worktree, 'add', '.')
+    await git(fixture.worktree, 'commit', '-qm', 'target build files')
+    const applied = await applyWith(fixture)
+    assert.equal(applied.ok, true)
+    assert.equal(applied.ok ? applied.libRebuildRequired : undefined, true)
+  })
+
+  test('L2: no lib/ or no tsdown build keeps the result unchanged', async () => {
+    const noLib = await projectWith({ build: 'tsdown', lib: false })
+    const withoutLib = await applyWith(noLib)
+    assert.equal(withoutLib.ok, true)
+    assert.equal(withoutLib.ok ? withoutLib.libRebuildRequired : undefined, undefined)
+
+    const noTsdown = await projectWith({ build: 'vite build', lib: true })
+    const withoutFlag = await applyWith(noTsdown)
+    assert.equal(withoutFlag.ok, true)
+    assert.equal(withoutFlag.ok ? withoutFlag.libRebuildRequired : undefined, undefined)
+  })
+
+  test('L3: a failed merge never claims a rebuild is needed', async () => {
+    const fixture = await projectWith({ build: 'tsdown', lib: true })
+    const failed = await applyRunMerge({
+      ...previewInputOf(fixture),
+      ownerCwd: fixture.repo,
+      mergeToken: 'stale-token',
+      confirm: 'merge',
+    })
+    assert.equal(failed.ok, false)
+    assert.equal('libRebuildRequired' in failed, false)
+  })
+})

@@ -33,12 +33,54 @@ async function repo(): Promise<string> {
   return root
 }
 
-async function prepared(cwd: string, probePath = 'a.ts'): Promise<string> {
+/**
+ * The 0 ms declaration gate (docs/17 §23.1) requires a REAL claim before a task
+ * can be judged. These fixtures used to reach DONE on code movement alone; a
+ * real run always writes the declaration first, so the shared helpers below do
+ * it for every task. Tests that specifically exercise the template/blocker
+ * states call `prepareGuardRun` directly and never pass through here.
+ */
+async function declareTasks(
+  cwd: string,
+  runId: string,
+  text = '本轮已复核产物。',
+  taskIds?: readonly string[],
+): Promise<void> {
+  const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+  // Default: the active task(s) plus the first unfinished one. A real run
+  // declares each task when its own work is done; writing every task up front
+  // lets a later task with no required probes accumulate a vacuous pass.
+  const firstUnfinished = state.tasks.find(task => task.status !== 'DONE')?.id
+  const targets = state.tasks.filter(task => taskIds === undefined
+    ? task.status === 'IN_PROGRESS' || task.id === firstUnfinished
+    : taskIds.includes(task.id))
+  for (const task of targets) {
+    const path = join(cwd, 'docs/guard', runId, `tasks/${task.id}/notes.md`)
+    const notes = await readFile(path, 'utf8')
+    if (notes.includes('## 完成声明\n\n本轮已复核产物。')) continue
+    await writeFile(path, `${notes}\n## 完成声明\n\n${text}\n`, 'utf8')
+  }
+}
+
+/**
+ * Attach a supervisor after writing the completion claim the 0 ms gate needs.
+ * The four `attachRaw` call sites are the tests that deliberately exercise the
+ * template/blocker/idle states and must NOT get a synthetic claim.
+ */
+async function attachWithClaim(fake: unknown, cwd: string, runId: string): Promise<ReturnType<typeof attachSupervisor>> {
+  await declareTasks(cwd, runId)
+  return await attachSupervisor({ ...(fake as Record<string, unknown>), cwd, runId } as never)
+}
+
+const attachRaw = attachSupervisor
+
+async function prepared(cwd: string, probePath = 'a.ts', claim = true): Promise<string> {
   const result = await prepareGuardRun(cwd, {
     goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
     tasks: 'T1 | 落盘 | 文件存在',
     probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: probePath }, enabled: true }],
   })
+  if (claim) await declareTasks(cwd, result.runId)
   return result.runId
 }
 
@@ -48,6 +90,7 @@ async function preparedHeavy(cwd: string): Promise<string> {
     tasks: 'T1 | 落盘 | 文件存在',
     probes: [{ id: 'H1', taskId: 'T1', weight: 'heavy', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
   })
+  await declareTasks(cwd, result.runId)
   return result.runId
 }
 
@@ -60,6 +103,7 @@ async function preparedTwo(cwd: string): Promise<string> {
       { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
     ],
   })
+  await declareTasks(cwd, result.runId, "本轮已复核产物。", ["T1", "T2"])
   return result.runId
 }
 
@@ -183,7 +227,7 @@ describe('goal-supervisor loop', () => {
     const runId = await prepared(cwd)
     await writeFile(join(cwd, 'a.ts'), 'ok')
     let completed = 0
-    const attached = await attachSupervisor({ ...deps(cwd, runId, () => { completed += 1 }), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, () => { completed += 1 }), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -212,7 +256,8 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     await writeFile(join(cwd, 'b.ts'), 'b')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, () => {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, () => {}), cwd, runId)
+    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -233,7 +278,7 @@ describe('goal-supervisor loop', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, () => {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, () => {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.notEqual(state.tasks[0]?.status, 'DONE')
@@ -244,7 +289,7 @@ describe('goal-supervisor loop', () => {
   test('three identical failing audits block the task', async () => {
     const cwd = await repo()
     const runId = await prepared(cwd, 'missing.ts')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, () => {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, () => {}), cwd, runId)
     await attached.handler()
     await attached.handler()
     await attached.handler()
@@ -260,7 +305,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'ok')
     // A pre-commit hook that always fails is the cheapest honest commit failure.
     await writeFile(join(cwd, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -280,7 +325,7 @@ describe('goal-supervisor loop', () => {
     const runId = await prepared(cwd)
     await writeFile(join(cwd, 'a.ts'), 'ok')
     await run('git', ['tag', `guard/${runId}/T1`], { cwd })
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -296,7 +341,7 @@ describe('goal-supervisor loop', () => {
     const before = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     const skeletonOffset = before.tasks[0]?.lastEvalOffset
     assert.equal(typeof skeletonOffset, 'number', 'the notes skeleton is excluded from the offset')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.lastEvalOffset, skeletonOffset, 'the offset must not advance without an evaluation')
@@ -307,7 +352,7 @@ describe('goal-supervisor loop', () => {
     const cwd = await repo()
     const runId = await prepared(cwd, 'missing.ts')
     const fake = deps(cwd, runId, { progress: 'advancing' })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     for (let index = 0; index < 5; index += 1) await attached.handler()
     // Three identical failures trigger one evaluation; the exemption restarts the
     // count, so the next two turns must not burn another evaluation.
@@ -324,7 +369,7 @@ describe('goal-supervisor loop', () => {
     const cwd = await repo()
     const runId = await prepared(cwd, 'missing.ts')
     const fake = deps(cwd, runId, { progress: 'advancing' })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     for (let index = 0; index < 9; index += 1) await attached.handler()
     assert.equal(fake.views.progressCalls, 2, 'exactly two exemptions, no third call')
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -347,7 +392,7 @@ describe('goal-supervisor loop', () => {
       })),
     }
     await writeFile(tasksPath, JSON.stringify(filled, null, 2), 'utf8')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'BLOCKED')
@@ -364,7 +409,7 @@ describe('goal-supervisor loop', () => {
       tasks: before.tasks.map(task => ({ ...task, status: 'BLOCKED', blocked: { reason: '需要人工', next: '看看', remainingCandidates: [], at: Date.now() } })),
     }, null, 2), 'utf8')
     const reasons: { code: string; message: string }[] = []
-    const attached = await attachSupervisor({ ...deps(cwd, runId, { block: reason => reasons.push(reason) }), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, { block: reason => reasons.push(reason) }), cwd, runId)
     await attached.handler()
     await attached.handler()
     assert.equal(reasons.length, 1, 'the block is idempotent')
@@ -392,7 +437,8 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     await writeFile(join(cwd, 'b.ts'), 'b')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE')
@@ -415,7 +461,7 @@ describe('goal-supervisor loop', () => {
     })).runId
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'ok')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE', 'the pre-existing dirty file is not an out-of-scope change')
@@ -435,7 +481,7 @@ describe('goal-supervisor loop', () => {
         spec: { kind: 'command', cmd: process.execPath, args: ['-e', 'console.error("boom"); process.exit(3)'] },
       }],
     })).runId
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     const evidence = state.tasks[0]?.evidence ?? []
@@ -489,7 +535,7 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     const fake = deps(cwd, runId, { reviewers: ['pass'] })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     await attached.handler()
 
     // T1 is DONE but T2 is still pending, so the milestone fired for round 1.
@@ -517,7 +563,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     const blocks: { code: string; message: string }[] = []
     const fake = deps(cwd, runId, { reviewers: ['pass', 'fail', 'pass'], adjudicate: 'fail', block: reason => blocks.push(reason) })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -533,6 +579,70 @@ describe('goal-supervisor loop', () => {
     assert.equal(fake.views.reviewerCalls, before)
   })
 
+  test('M1: a process-only milestone fail with all probes green is advisory and does not block', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过', milestoneEvery: 1,
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    let completed = 0
+    const blocks: { code: string; message: string }[] = []
+    const fake = deps(cwd, runId, {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail',
+        reasons: ['完成声明格式不规范'],
+        defects: [{ kind: 'process', detail: '完成声明缺少小节标题' }],
+      }),
+      complete: () => { completed += 1 },
+      block: reason => blocks.push(reason),
+    })
+    const attached = await attachWithClaim(fake, cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'DONE')
+    assert.equal(state.status, 'completed', 'an advisory fail must not stop the run')
+    assert.equal(completed, 1, 'the goal completes because the probes proved the work')
+    assert.equal(blocks.length, 0, 'no host goal block for a process-only defect')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; severity?: string; blocking?: boolean })
+    const review = events.find(event => event.type === 'review.milestone')
+    assert.equal(review?.severity, 'advisory')
+    assert.equal(review?.blocking, false)
+    assert.ok(!events.some(event => event.type === 'run.blocked'))
+    const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
+    assert.match(report, /严重级别：advisory/)
+  })
+
+  test('M2: a functional milestone fail with all probes green still blocks the run', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过', milestoneEvery: 1,
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    let completed = 0
+    const blocks: { code: string; message: string }[] = []
+    const fake = deps(cwd, runId, {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail',
+        reasons: ['a.ts 的行为与验收不符'],
+        defects: [{ kind: 'functional', detail: 'a.ts 的行为回归' }],
+      }),
+      complete: () => { completed += 1 },
+      block: reason => blocks.push(reason),
+    })
+    const attached = await attachWithClaim(fake, cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.status, 'blocked')
+    assert.match(state.goalBlocked ?? '', /里程碑审阅未通过/)
+    assert.equal(completed, 0)
+    assert.equal(blocks.length, 1)
+  })
+
   test('an unparseable milestone review records insufficient instead of passing', async () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
@@ -545,7 +655,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     // Reviewers answer prose instead of JSON: the review cannot be produced.
     const fake = deps(cwd, runId, { reviewerPayload: '我觉得还行，但没有结论。' })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     await attached.handler()
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; verdict?: string; path?: string; reason?: string })
@@ -574,7 +684,7 @@ describe('goal-supervisor loop', () => {
       version: 1, id: 'r1', taskId: 'T1', requestedBy: 'main', reason: 'need b',
       addedPaths: ['other/b.ts'], evidenceIds: [], requiresHuman: false, status: 'pending', createdAt: 1,
     }), 'utf8')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE', 'the approved scope must survive into the commit')
@@ -595,13 +705,114 @@ describe('goal-supervisor loop', () => {
       ],
     })).runId
     const fake = deps(cwd, runId, {})
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachRaw({ ...fake, cwd, runId } as never)
     // Nothing written yet: the light probe fails, so no heavy probe may run.
     await attached.handler()
     assert.equal(fake.views.reviewerCalls, 0)
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; probeId?: string; weight?: string })
     assert.ok(!events.some(event => event.type === 'probe.run' && event.weight === 'heavy'), 'no heavy probe on turn one')
+  })
+
+  // ── 阶段1 · 完成声明有效性 0ms 前置门禁（docs/17 §23.1）────────────────────
+  // The helper prepares one task whose only probe is `a.ts` exists; the test
+  // writes a real file and edits notes.md into the state under test.
+  async function declarationGateRun(): Promise<{ cwd: string; runId: string; notesPath: string }> {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 落盘 | 文件存在 | a.ts',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'ok')
+    return { cwd, runId, notesPath: join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md') }
+  }
+
+  async function stateOf(cwd: string, runId: string): Promise<GuardState> {
+    return JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+  }
+
+  async function eventsOf(cwd: string, runId: string): Promise<{ type: string; reason?: string }[]> {
+    return (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; reason?: string })
+  }
+
+  test('D2: a template-only declaration is stopped before probe/eval and never commits', async () => {
+    const { cwd, runId, notesPath } = await declarationGateRun()
+    const skeleton = await readFile(notesPath, 'utf8')
+    // Still the plugin's own sentence, but the file changed, so the hash says
+    // "a new declaration" while the content is not a claim.
+    await writeFile(notesPath, skeleton.replace('禁止让子会话代写。', '禁止让子会话代写。\n（仍待补充。'), 'utf8')
+    const attached = await attachRaw({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    await attached.handler()
+    const state = await stateOf(cwd, runId)
+    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', 'template placeholder must not advance DONE')
+    assert.equal(state.tasks[0]?.declarationIssue, 'template')
+    const events = await eventsOf(cwd, runId)
+    assert.ok(events.some(event => event.type === 'declaration.invalid' && event.reason === 'template'))
+    assert.ok(!events.some(event => event.type === 'probe.run'), 'the 0 ms gate runs before any probe')
+    assert.ok(!events.some(event => event.type === 'eval.done'), 'no evaluator call on an invalid claim')
+    assert.ok(!events.some(event => event.type === 'task.done'), 'no DONE')
+    assert.ok(!events.some(event => event.type === 'commit.done'), 'no commit')
+    const anchor = renderAnchor(state)
+    assert.match(anchor, /声明未就绪/)
+    assert.match(anchor, /补写正式「## 完成声明」/)
+  })
+
+  test('D2b (P1): an untouched template is not judged or committed even when code moved', async () => {
+    const { cwd, runId } = await declarationGateRun()
+    // No notes edit at all: the seeded skeleton hash still matches
+    // `lastEvalDeclarationHash`, so `declared` is false. The code DID move, so
+    // the old loop would evaluate and reach DONE on the template.
+    const attached = await attachRaw({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    await attached.handler()
+    const state = await stateOf(cwd, runId)
+    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', 'template must never advance DONE')
+    assert.equal(state.tasks[0]?.declarationIssue, 'template')
+    const events = await eventsOf(cwd, runId)
+    assert.ok(events.some(event => event.type === 'declaration.invalid' && event.reason === 'template'))
+    assert.ok(!events.some(event => event.type === 'eval.done'), 'the evaluator is not asked to bless a template')
+    assert.ok(!events.some(event => event.type === 'task.done'))
+    assert.ok(!events.some(event => event.type === 'commit.done'))
+  })
+
+  test('D3: a blocking section after the latest declaration is stopped, not judged', async () => {
+    const { cwd, runId, notesPath } = await declarationGateRun()
+    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}
+## 完成声明
+已实现 a.ts。
+## 阻塞
+上游接口未就绪。
+`, 'utf8')
+    const attached = await attachRaw({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    await attached.handler()
+    const state = await stateOf(cwd, runId)
+    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS')
+    assert.equal(state.tasks[0]?.declarationIssue, 'blocked')
+    const events = await eventsOf(cwd, runId)
+    assert.ok(events.some(event => event.type === 'declaration.invalid' && event.reason === 'blocked'))
+    assert.ok(!events.some(event => event.type === 'eval.done'))
+    const anchor = renderAnchor(state)
+    assert.match(anchor, /「## 阻塞」/)
+  })
+
+  test('D4: a newer real declaration after a blocking section is accepted', async () => {
+    const { cwd, runId, notesPath } = await declarationGateRun()
+    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}
+## 完成声明
+已实现 a.ts。
+## 阻塞
+上游接口未就绪。
+## 完成声明
+上游已放行，a.ts 完成并复核。
+`, 'utf8')
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = await stateOf(cwd, runId)
+    assert.equal(state.tasks[0]?.status, 'DONE', 'the latest real claim wins over the older blocking section')
+    const events = await eventsOf(cwd, runId)
+    assert.ok(events.some(event => event.type === 'eval.done'))
+    assert.ok(events.some(event => event.type === 'commit.done'))
   })
 
   test('a failing smoke command is retried on the next turn instead of being latched', async () => {
@@ -612,7 +823,7 @@ describe('goal-supervisor loop', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     await attached.handler()
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
@@ -631,7 +842,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     let completed = 0
     const fake = deps(cwd, runId, { reviewers: ['pass'], complete: () => { completed += 1 } })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
     assert.match(report, /结论：pass/)
@@ -650,7 +861,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     let completed = 0
     const fake = deps(cwd, runId, { reviewers: ['pass', 'fail', 'pass'], adjudicate: 'fail', complete: () => { completed += 1 } })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     await attached.handler()
     assert.equal(completed, 0, 'a failed final review must not complete the goal')
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -667,7 +878,7 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     const split = deps(cwd, runId, { reviewers: ['pass', 'fail', 'pass'], adjudicate: 'fail' })
-    const attached = await attachSupervisor({ ...split, cwd, runId } as never)
+    const attached = await attachWithClaim(split, cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
     assert.match(report, /- 理由：裁决理由/, 'the adjudicator reason is rendered, not dropped')
@@ -682,6 +893,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd2, 'a.ts'), 'a')
     const mixed = deps(cwd2, runId2, { reviewers: ['pass', 'pass', 'insufficient'], adjudicate: 'pass' })
     const attached2 = await attachSupervisor({ ...mixed, cwd: cwd2, runId: runId2 } as never)
+    await declareTasks(cwd2, runId2)
     await attached2.handler()
     const events = (await readFile(join(cwd2, 'docs/guard', runId2, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; verdict?: string })
@@ -697,7 +909,7 @@ describe('goal-supervisor loop', () => {
       scopes: { T1: ['src/**'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
     })).runId
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     // First turn: start the task (records baseCommit) and keep it open on a failing probe.
     await attached.handler()
     const started = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -728,7 +940,8 @@ describe('goal-supervisor loop', () => {
         { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
       ],
     })).runId
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
 
     // Turn 1: nothing exists yet, so BOTH tasks start and share one base commit.
     await attached.handler()
@@ -777,7 +990,7 @@ describe('goal-supervisor loop', () => {
     }, null, 2), 'utf8')
     assert.notEqual(baseCommit, (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim())
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const restarted = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(restarted.tasks[0]?.baseCommit, baseCommit, 'the original base commit survives the restart')
@@ -793,7 +1006,7 @@ describe('goal-supervisor loop', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     const baseCommit = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     // A subagent commits an out-of-scope file; the audit blocks in enforce mode.
     await writeFile(join(cwd, 'straggler.ts'), 'bad')
@@ -846,7 +1059,7 @@ describe('goal-supervisor loop', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...broken, cwd, runId } as never)
+    const attached = await attachWithClaim(broken, cwd, runId)
     // Three identical probe failures trigger one progress evaluation; it cannot
     // answer, so the task must stop instead of repeating fifty times.
     for (let round = 0; round < 3; round += 1) await attached.handler()
@@ -864,7 +1077,7 @@ describe('goal-supervisor loop', () => {
       scopes: { T1: ['src/**'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
     })).runId
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'ok')
@@ -912,7 +1125,7 @@ describe('goal-supervisor finish and meta races', () => {
     await run('git', ['rm', '-q', 'a.ts'], { cwd })
     await run('git', ['commit', '-qm', 'subagent removes a.ts'], { cwd })
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(after.tasks[0]?.status, 'DONE', JSON.stringify(after.tasks[0]?.blocked))
@@ -1058,7 +1271,7 @@ describe('goal-supervisor cross-task rollback residue', () => {
     const { cwd, runId, tasksPath } = await twoDoneTasksRolledBack()
     // T1's retry: HEAD still contains b.ts, so the worktree diff over C0 names it.
     // It is T2's rollback residue, not T1's change.
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(
@@ -1126,7 +1339,7 @@ describe('goal-supervisor cross-task rollback residue', () => {
     // The out-of-scope deletion leaves the worktree matching the old residue hash.
     await rm(join(cwd, 'b.ts'), { force: true })
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(after.tasks[3]?.status, 'BLOCKED', 'the deletion is blamed on T4, not excused by T2')
@@ -1160,7 +1373,7 @@ describe('goal-supervisor cross-task rollback residue', () => {
     }, null, 2), 'utf8')
     await writeFile(join(cwd, 'b.ts'), 'T3 ships it')
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(after.tasks[2]?.status, 'DONE')
@@ -1175,7 +1388,7 @@ describe('goal-supervisor cross-task rollback residue', () => {
     await writeFile(join(cwd, 'b.ts'), 'sneaky new work')
     await run('git', ['add', 'b.ts'], { cwd })
     await run('git', ['commit', '-qm', 'subagent recreates b.ts'], { cwd })
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(after.tasks[0]?.status, 'BLOCKED')
@@ -1230,7 +1443,7 @@ describe('goal-supervisor self-committed residue', () => {
     // why `staged` is empty here while the path is still the task's own.
     await writeFile(join(cwd, 'b.ts'), 'same blob')
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const afterT3 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT3.tasks[2]?.status, 'DONE', JSON.stringify(afterT3.tasks[2]?.blocked))
@@ -1247,7 +1460,7 @@ describe('goal-supervisor self-committed residue', () => {
       activeTaskIds: ['T4'],
     }, null, 2), 'utf8')
     await rm(join(cwd, 'b.ts'), { force: true })
-    const next = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const next = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await next.handler()
     const afterT4 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT4.tasks[3]?.status, 'BLOCKED', 'the stale residue must not excuse the deletion')
@@ -1291,7 +1504,7 @@ describe('goal-supervisor milestone batch order', () => {
       doneOrder: ['T3', 'T2', 'T1'],
     }, null, 2), 'utf8')
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, { reviewers: ['pass'] }), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, { reviewers: ['pass'] }), cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-2.md'), 'utf8')
     assert.match(report, /- 本批任务：T1、T4/, report)
@@ -1345,7 +1558,7 @@ describe('goal-supervisor stale residue on a clean retry', () => {
     // T3 restores the exact blob HEAD holds: no worktree change, nothing to commit.
     await writeFile(join(cwd, 'b.ts'), 'same blob')
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const afterT3 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT3.tasks[2]?.status, 'DONE', JSON.stringify(afterT3.tasks[2]?.blocked))
@@ -1363,7 +1576,7 @@ describe('goal-supervisor stale residue on a clean retry', () => {
       activeTaskIds: ['T4'],
     }, null, 2), 'utf8')
     await rm(join(cwd, 'b.ts'), { force: true })
-    const next = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const next = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await next.handler()
     const afterT4 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT4.tasks[3]?.status, 'BLOCKED', 'the out-of-scope deletion is caught')
@@ -1405,7 +1618,7 @@ describe('goal-supervisor milestone duplicate doneOrder', () => {
       doneOrder: ['T1', 'T2', 'T2'],
     }, null, 2), 'utf8')
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-1.md'), 'utf8')
     assert.match(report, /- 本批任务：T1、T2、T3/, report)
@@ -1460,7 +1673,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
       doneOrder: [],
     }, null, 2), 'utf8')
 
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const afterT3 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT3.tasks[2]?.status, 'DONE', JSON.stringify(afterT3.tasks[2]?.blocked))
@@ -1481,7 +1694,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
       activeTaskIds: ['T4'],
     }, null, 2), 'utf8')
     await rm(join(cwd, 'b.ts'), { force: true })
-    const next = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const next = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await next.handler()
     const afterT4 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT4.tasks[3]?.status, 'BLOCKED', 'the stale residue must not excuse the deletion')
@@ -1504,7 +1717,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     await writeFile(join(cwd, 'src/a.ts'), 'a')
     // The agent also prepares T2's file in the same turn.
     await writeFile(join(cwd, 'src/b.ts'), 'b')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -1529,7 +1742,8 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     })).runId
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'a')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
     // T2 now runs and stomps on T1's finished file.
     await writeFile(join(cwd, 'src/b.ts'), 'b')
@@ -1565,7 +1779,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     }, null, 2), 'utf8')
     await writeFile(join(cwd, 'a.ts'), 'a')
     await writeFile(join(cwd, 'b.ts'), 'stomped by the retry')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
@@ -1583,7 +1797,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
       scopes: { T1: ['src/a.ts'], T2: ['src/b.ts'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
     })).runId
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     // Turn 1: start T1 and record its baseCommit while probe fails.
     await attached.handler()
     await mkdir(join(cwd, 'src'), { recursive: true })
@@ -1648,7 +1862,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...flaky, cwd, runId } as never)
+    const attached = await attachWithClaim(flaky, cwd, runId)
     // Outage #1 and #2: no attempt consumed, cursors untouched, streak increments.
     await attached.handler()
     let after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -1697,6 +1911,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
       },
     }
     const attached2 = await attachSupervisor({ ...alwaysDown, cwd: cwd2, runId: runId2 } as never)
+    await declareTasks(cwd2, runId2)
     await attached2.handler()
     await attached2.handler()
     await attached2.handler()
@@ -1735,7 +1950,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...truncated, cwd, runId } as never)
+    const attached = await attachWithClaim(truncated, cwd, runId)
     await attached.handler()
     await attached.handler()
     await attached.handler()
@@ -1775,7 +1990,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...wrongHash, cwd, runId } as never)
+    const attached = await attachWithClaim(wrongHash, cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'BLOCKED', 'integrity mismatch must block on the first hit')
@@ -1832,7 +2047,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...oscillating, cwd, runId } as never)
+    const attached = await attachWithClaim(oscillating, cwd, runId)
     for (let turn = 0; turn < 3; turn += 1) {
       await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 完成声明\n轮次 ${turn + 1}\n`, 'utf8')
       await attached.handler()
@@ -1890,7 +2105,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...capturing, cwd, runId } as never)
+    const attached = await attachWithClaim(capturing, cwd, runId)
     await attached.handler()
     assert.equal(segments.length, 3, '评估请求默认拆成 3 段')
     const capturedPrompt = segments.join('\n')
@@ -1917,7 +2132,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
 
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'export const a = 1\n')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(after.tasks[0]?.status, 'DONE', `pre-existing cache must not block T1: ${JSON.stringify(after.tasks[0]?.blocked)}`)
@@ -1932,6 +2147,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     // one. The blocked row and its reason remain the observable record.
     await writeFile(join(cwd, 'src/b.ts'), 'export const b = 2\n')
     await writeFile(join(cwd, 'rogue.ts'), 'outside scope\n')
+    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
     const afterT2 = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(afterT2.tasks[1]?.status, 'BLOCKED')
@@ -1991,7 +2207,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...capturing, cwd, runId } as never)
+    const attached = await attachWithClaim(capturing, cwd, runId)
     // Turn 1: without even writing notes, changing the ignored scope file triggers evaluation.
     await attached.handler()
     assert.equal(evalCount, 1)
@@ -2030,7 +2246,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     const notesT2 = join(cwd, 'docs/guard', runId, 'tasks/T2/notes.md')
     await writeFile(notesT1, `${await readFile(notesT1, 'utf8')}\n## 完成声明\nT1 done\n`)
     await writeFile(notesT2, `${await readFile(notesT2, 'utf8')}\n## 完成声明\nT2 done\n`)
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE')
@@ -2090,7 +2306,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     )
   })
 
-  test('appending substantive notes after an insufficient verdict triggers re-evaluation without repeating the heading', async () => {
+  test('appending substantive notes after an insufficient verdict re-evaluates once and finishes', async () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
       goal: 'g', acceptance: 'a', discipline: 'd',
@@ -2133,7 +2349,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
       },
     }
 
-    const attached = await attachSupervisor({ ...sequenced, cwd, runId } as never)
+    const attached = await attachWithClaim(sequenced, cwd, runId)
     // Turn 1: initial evaluation returns insufficient.
     await attached.handler()
     assert.equal(evalCount, 1)
@@ -2145,12 +2361,14 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     await attached.handler()
     assert.equal(evalCount, 1, 'whitespace-only notes append must not trigger re-evaluation')
 
-    // Positive: appending real evidence without repeating "## 完成声明" and without
-    // modifying a.ts immediately triggers re-evaluation and finishes the task.
+    // Positive: substantive evidence appended under the already-real declaration
+    // re-evaluates exactly once and finishes the task. (The template-only hold is
+    // covered by D2/D3, which attach without a synthetic claim.)
     await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}cargo test -- --list: 57 tests passed\n`, 'utf8')
     await attached.handler()
     assert.equal(evalCount, 2, 'substantive notes evidence after insufficient must trigger re-evaluation')
     assert.equal(attached.state.tasks[0]?.status, 'DONE')
+    assert.equal(attached.state.tasks[0]?.declarationIssue, undefined)
     assert.equal(attached.state.status, 'completed')
 
     // Completed run also synchronizes run.json phase to 'completed' and refuses overwrite.
@@ -2200,7 +2418,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
         },
       },
     }
-    const attached = await attachSupervisor({ ...counting, cwd, runId } as never)
+    const attached = await attachWithClaim(counting, cwd, runId)
     // Turn 1: probe fails (a.ts missing), so no evaluation runs.
     await attached.handler()
     assert.equal(evalCount, 0)
@@ -2226,7 +2444,7 @@ describe('goal-supervisor settle and resume', () => {
       activeTaskIds: [],
       tasks: before.tasks.map(task => ({ ...task, status: 'DONE' })),
     }, null, 2), 'utf8')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const meta = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'run.json'), 'utf8')) as { phase: string }
     assert.equal(meta.phase, 'completed', 'a finished ledger must not leave run.json phase stuck at running')
@@ -2323,7 +2541,7 @@ describe('goal-supervisor witness image order', () => {
       visual: { enabled: true },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'shots/shot-5.png' }, enabled: true }],
     })).runId
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; images?: { path: string }[] })
@@ -2356,7 +2574,7 @@ describe('goal-supervisor witness image order', () => {
       const stamp = new Date(now - (files.length - index) * 60_000)
       await utimes(path, stamp, stamp)
     }
-    const attached = await attachSupervisor({ ...deps(cwd, runId, {}), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; images?: { path: string }[] })
@@ -2393,7 +2611,7 @@ describe('goal-supervisor milestone gate', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
-    const attached = await attachSupervisor({ ...deps(cwd, runId, { reviewers }), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId, { reviewers }), cwd, runId)
     await attached.handler()
     return { cwd, runId, store: new GuardStore(join(cwd, 'docs/guard', runId)) }
   }
@@ -2757,6 +2975,7 @@ describe('goal-supervisor audit turn and null ledgers', () => {
     }) as unknown as GuardStore
 
     let blocked = 0
+    await declareTasks(cwd, runId)
     const outcome = await auditTurn({
       ...deps(cwd, runId, { reviewers: ['fail'], block: () => { blocked += 1 } }),
       cwd,
@@ -2857,7 +3076,7 @@ describe('visual evidence requirement', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'ok')
-    const attached = await attachSupervisor({ ...deps(cwd, runId), cwd, runId } as never)
+    const attached = await attachWithClaim(deps(cwd, runId), cwd, runId)
     await attached.handler()
     const ledger = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     // Visual evidence is opt-in per run. When it is off, `runVisualWitness`
@@ -2975,6 +3194,7 @@ describe('goal-supervisor evidence visibility', () => {
     })
     await writeFile(join(cwd, 'sim/README.md'), `${'R'.repeat(10_488)}\n`)
     await writeFile(join(cwd, 'sim/src/config.rs'), 'pub enum SizingProfile { V86, V89, V90 }\n// V90_SIZING_PROFILE\n')
+    await declareTasks(cwd, runId)
 
     let prompt = ''
     const attached = await attachSupervisor({
@@ -3016,7 +3236,7 @@ describe('goal-supervisor progress judge semantics', () => {
     const cwd = await repo()
     const runId = await prepared(cwd, 'missing.ts')
     const fake = deps(cwd, runId, { evaluate: 'insufficient', progressSequence: ['unverifiable', 'spinning'] })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
 
     for (let index = 0; index < 3; index += 1) await attached.handler()
     assert.equal(fake.views.progressCalls, 1)
@@ -3038,7 +3258,7 @@ describe('goal-supervisor progress judge semantics', () => {
     const cwd = await repo()
     const runId = await prepared(cwd, 'missing.ts')
     const fake = deps(cwd, runId, { evaluate: 'insufficient', progressSequence: ['unverifiable'] })
-    const attached = await attachSupervisor({ ...fake, cwd, runId } as never)
+    const attached = await attachWithClaim(fake, cwd, runId)
     for (let index = 0; index < 6; index += 1) await attached.handler()
     assert.equal(fake.views.progressCalls, 2)
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -3144,7 +3364,7 @@ describe('goal-supervisor loop passes deps.cwd as evaluator workspaceRoot', () =
 describe('goal-supervisor loop: scope-approval skip (F4) & empty-stdout probe evidence (F5)', () => {
   test('F4: auto-approving a scope request on an unchanged workspace persists the widened scope without burning an evaluator attempt', async () => {
     const cwd = await repo()
-    const runId = await prepared(cwd, 'a.ts')
+    const runId = await prepared(cwd, 'a.ts', false)
     const store = new GuardStore(join(cwd, 'docs/guard', runId))
     // Mirror the real T2 scenario: heavy passing probe on clean workspace + explicit scope ['a.ts'].
     await writeFile(join(store.root, 'probes', 'T1.json'), JSON.stringify({

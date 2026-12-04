@@ -215,6 +215,36 @@ function asRecord(value: unknown): UnknownRecord | undefined {
   return value as UnknownRecord
 }
 
+/**
+ * Text prefixes the supervisor itself injects as `user/message`.
+ *
+ * They are real user-role events, but not a human instruction: treating them as
+ * one would silence side-eval forever, because the nudge's own delivery would
+ * count as a new turn (docs/17 §23.2 S4).
+ */
+const SUPERVISOR_INJECT_PREFIXES = ['<supervisor_nudge>', '<supervisor_round_override>', 'Background subagent ']
+
+/** True only for a human-authored `user/message`, never for a supervisor injection. */
+function isExplicitUserMessage(data: UnknownRecord | undefined): boolean {
+  if (data === undefined) return false
+  // A non-`user` source is never a human instruction (system notices and other
+  // producers can share the `user/message` event type).
+  const source = asRecord(data.source)
+  const sourceKind = source === undefined ? undefined : stringOf(source.kind)
+  if (sourceKind !== undefined && sourceKind !== 'user') return false
+  const content = data.content
+  if (!Array.isArray(content)) return false
+  const texts: string[] = []
+  for (const block of content) {
+    const row = asRecord(block)
+    const text = row === undefined ? undefined : stringOf(row.text)
+    if (text !== undefined && text !== '') texts.push(text)
+  }
+  const text = texts.join('\n').trim()
+  if (text === '') return false
+  return !SUPERVISOR_INJECT_PREFIXES.some(prefix => text.startsWith(prefix))
+}
+
 function stringOf(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
@@ -907,6 +937,15 @@ export interface SideEvalAsyncOptions {
   readonly maxIncrementalBytes?: number
   /** Caller-supplied message-2 body (window summary, git stat, probe state). */
   readonly incremental?: () => string | Promise<string>
+  /**
+   * True once the run is finished (`tasks.json.status` or `run.json.phase`).
+   *
+   * A finished run is an ordinary conversation again: side-eval must not spend a
+   * model call or inject a process nudge into whatever the human says next
+   * (docs/17 §23.2 S1). The predicate is read on every event, so completion
+   * reaches the controller without rebuilding it.
+   */
+  readonly completed?: () => boolean
   /** Clock injection so a cooldown test never waits 45 s. */
   readonly now?: () => number
 }
@@ -922,6 +961,7 @@ interface ResolvedSideEvalAsyncOptions {
   readonly triggerSteps: number
   readonly maxIncrementalBytes: number
   readonly incremental?: () => string | Promise<string>
+  readonly completed?: () => boolean
   readonly now: () => number
 }
 
@@ -942,6 +982,7 @@ function resolveAsyncOptions(options: SideEvalAsyncOptions): ResolvedSideEvalAsy
     triggerSteps: positiveInt(options.triggerSteps, SIDE_EVAL_TRIGGER_STEPS),
     maxIncrementalBytes: positiveInt(options.maxIncrementalBytes, SIDE_EVAL_MAX_INCREMENTAL_BYTES),
     incremental: options.incremental,
+    completed: options.completed,
     now: options.now ?? Date.now,
   }
 }
@@ -1095,6 +1136,8 @@ export class SideEvalController {
   private disposed = false
   private lastEvalAt = Number.NEGATIVE_INFINITY
   private subagentSeen = 0
+  /** A human message opened this turn and no anomaly has appeared yet. */
+  private explicitUserTurn = false
 
   constructor(options: SideEvalOptions & SideEvalAsyncOptions = {}) {
     this.window = new LiveActivityWindow(options)
@@ -1137,6 +1180,15 @@ export class SideEvalController {
 
   /** Feed one event; returns the nudges that were actually delivered. */
   observe(event: unknown): readonly SideEvalNudge[] {
+    if (this.isCompleted()) return []
+    // The host emits `turn/start` before the turn's `user/message`, so the
+    // boundary clears the flag and the human message sets it.
+    const envelope = asRecord(event)
+    const type = envelope === undefined ? '' : stringOf(envelope.type) ?? ''
+    if (type === 'turn/start') this.explicitUserTurn = false
+    else if (type === 'user/message' && isExplicitUserMessage(asRecord(envelope?.data))) {
+      this.explicitUserTurn = true
+    }
     let signals: readonly ActivitySignal[] = []
     try {
       signals = this.window.observe(event)
@@ -1144,6 +1196,11 @@ export class SideEvalController {
       return []
     }
     const snapshot = this.window.snapshot()
+    // Any hard anomaly ends the honeymoon: a real error, an off-card write or
+    // "talking instead of working" is exactly when a nudge is welcome again.
+    if (signals.some(signal => signal.kind === 'tool-error') || this.driftDetected(snapshot)) {
+      this.explicitUserTurn = false
+    }
     if (snapshot.turn !== this.turnSeen) {
       this.turnSeen = snapshot.turn
       this.nudgesThisTurn = 0
@@ -1190,6 +1247,7 @@ export class SideEvalController {
   evaluate(trigger: SideEvalTrigger = 'manual'): Promise<SideEvalOutcome> {
     const snapshot = this.window.snapshot()
     if (this.disposed) return Promise.resolve(this.skip(trigger, snapshot, 'disposed'))
+    if (this.isCompleted()) return Promise.resolve({ ok: false, reason: 'run-completed', latencyMs: 0 })
     if (this.inFlight !== undefined) return Promise.resolve(this.skip(trigger, snapshot, 'in-flight'))
     if (!this.cooldownElapsed()) return Promise.resolve(this.skip(trigger, snapshot, 'cooldown'))
     return this.start(trigger)
@@ -1215,7 +1273,7 @@ export class SideEvalController {
 
   /** Open one attempt when a trigger fires and the cooldown has elapsed. */
   private maybeEvaluate(): void {
-    if (this.disposed || this.inFlight !== undefined) return
+    if (this.disposed || this.isCompleted() || this.inFlight !== undefined) return
     if (this.asyncOptions.llm === undefined) return
     if (!this.cooldownElapsed()) return
     const trigger = this.triggerOf()
@@ -1333,6 +1391,11 @@ export class SideEvalController {
           aborted,
         ])
       } catch {
+        // Completion aborts the in-flight call; that abort is not a process
+        // event on a finished run, so it must not write `side_eval.skipped`.
+        if (this.isCompleted()) {
+          return { ok: false, reason: 'run-completed', latencyMs: this.asyncOptions.now() - startedAt }
+        }
         return this.skip(
           trigger,
           snapshot,
@@ -1342,6 +1405,10 @@ export class SideEvalController {
       }
       const latencyMs = this.asyncOptions.now() - startedAt
       if (this.disposed) return this.skip(trigger, snapshot, 'disposed', { latencyMs })
+      // The run can finish WHILE the model call is in flight. One check here
+      // covers both the unavailable and the parsed reply: nothing below awaits,
+      // so the answer cannot change between this line and the verdict path.
+      if (this.isCompleted()) return { ok: false, reason: 'run-completed', latencyMs }
       if (!outcome.ok) {
         return this.skip(trigger, snapshot, 'unavailable', {
           latencyMs,
@@ -1402,6 +1469,35 @@ export class SideEvalController {
     }
   }
 
+  /** True when either ledger says the run is over; side-eval stays silent then. */
+  private isCompleted(): boolean {
+    try {
+      return this.asyncOptions.completed?.() === true
+    } catch {
+      // A broken predicate must not resurrect process noise on a finished run.
+      return true
+    }
+  }
+
+  /**
+   * Whether an async verdict may become a nudge at all (docs/17 §23.2).
+   *
+   * Two independent brakes:
+   *   1. a fresh human message, before any anomaly, is not second-guessed;
+   *   2. in `enforce` mode the main session's empty `file_edits`/`verifications`
+   *      are expected (subagents do the work), so only hard signals survive:
+   *      `spinning`, the consecutive-error threshold, or an off-card write.
+   */
+  private nudgeAllowed(verdict: SideEvalVerdict): boolean {
+    if (this.explicitUserTurn) return false
+    const card = this.asyncOptions.frozenCard
+    if (card?.enforcement !== 'enforce') return true
+    if (verdict.status === 'spinning') return true
+    const snapshot = this.window.snapshot()
+    if (snapshot.consecutiveToolErrors >= this.options.errorThreshold) return true
+    return this.offCardWrites(snapshot)
+  }
+
   /**
    * Turn an injectable verdict into a draft and run it through the SAME throttle
    * U11 uses (per-turn cap + five-step fingerprint dedupe). `undefined` means
@@ -1412,6 +1508,7 @@ export class SideEvalController {
     if (verdict.status === 'on_track') return undefined
     if (verdict.confidence === 'low') return undefined
     if (verdict.nudge.trim() === '') return undefined
+    if (!this.nudgeAllowed(verdict)) return undefined
     const draft: NudgeDraft = {
       rule: 'llm-verdict',
       fingerprint: `llm-verdict|${verdict.status}|${verdict.finding}`,
