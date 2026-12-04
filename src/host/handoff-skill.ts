@@ -86,8 +86,22 @@ T4 | node scripts/check-docs.mjs
 - 工作树提交不会自动合回，须人工确认；擅自合并视为越界。
 - 交接卡只是运行时规则（\`systemPrompt.context\`）：不修改宿主系统提示词，也不修改工具定义。
 
-## 出卡前自检（逐项打勾，缺一项不出卡）
+## 产品场景矩阵（至少四类，缺类不验收）
 
+\`\`\`text
+类别 | 场景 | 对应探针 / 测试命令 | 必选
+正常 | 导出成功生成 CSV | pnpm exec vitest run tests/export.spec.ts | 是
+异常 | 空数据导出报可读错误 | node scripts/check-error.mjs | 是
+兼容 | 旧版模板仍能打开 | node scripts/check-legacy.mjs | 是
+交互组合 | 导出中再次点击被禁用 | node scripts/check-double-click.mjs | 是
+\`\`\`
+
+矩阵随卡交付；缺类、或某行没有可执行探针，视为未验收。
+
+## 出卡前自检（先跑脚本，再逐项打勾）
+
+- 机器自检：\`node scripts/guard-card-lint.mjs --card <卡文件>\`（或 \`--tasks\` / \`--probes\` / stdin）退出码必须为 0；红灯按 \`--json\` 报告逐条改，不靠肉眼。
+- 场景矩阵：正常 / 异常 / 兼容 / 交互组合四类齐全，每类至少一条可执行探针；缺类不出卡。
 - 实证：每条现状都有路径 + 行号 + 退出码。
 - 歧义：目标 / 验收 / scope 已问清，未确认项标「待确认」。
 - 切片：每片可单独观察，没有按层横切。

@@ -4,8 +4,9 @@
  * slim enough to keep working, and complete enough that a supervised sub-session
  * cannot drift — never from the prose it measures:
  *
- * - the budget is one number, 4200, asserted here and in the docs, never copied
- *   into the body (a number in two places is one fact plus a rotting copy);
+ * - the governance budget is 4200 (docs/23 §2.2-4, unchanged); this file holds
+ *   the DELIVERED body to the stricter 3200-character target, and neither number
+ *   may be copied into the prose;
  * - the nine mandatory clauses each carry markers, so a shorter body is not a
  *   pass by itself;
  * - every retired section is negative-asserted with a matcher that first proves
@@ -110,18 +111,37 @@ const REQUIRED_CLAUSES: { id: string; markers: string[] }[] = [
     markers: ['## 完成声明', '只能由主会话', '禁止子会话代写', '立刻结束本回合', 'tasks/<ID>/notes.md'],
   },
   {
+    id: '产品场景矩阵',
+    markers: [
+      '## 产品场景矩阵',
+      '正常',
+      '异常',
+      '兼容',
+      '交互组合',
+      '对应探针 / 测试命令',
+      '缺类不验收',
+    ],
+  },
+  {
     id: '出卡前自检',
-    markers: ['## 出卡前自检', '可单独观察', '判不了就改成命令 / 文件 / 可观察结果'],
+    markers: [
+      '## 出卡前自检',
+      'guard-card-lint.mjs',
+      '退出码必须为 0',
+      '可单独观察',
+      '判不了就改成命令 / 文件 / 可观察结果',
+    ],
   },
 ]
 
 describe('context handoff skill (slim card)', () => {
-  test('the body fits the 4200-character budget and never restates it', () => {
-    // The budget is the requirement: 4200 characters. It lives in this
-    // assertion and in the docs; the prose may not carry a copy.
+  test('the body fits the 3200-character target inside the 4200 governance budget', () => {
+    // Two numbers, two jobs: 4200 is the governance budget in docs/23 §2.2-4 and
+    // stays unchanged; 3200 is this phase's stricter delivery target. The prose
+    // may carry neither copy.
     assert.ok(
-      content.length <= 4200,
-      `the body must stay within 4200 characters, got ${content.length}`,
+      content.length <= 3200,
+      `the body must stay within the 3200-character target, got ${content.length}`,
     )
     for (const number of ['4200', '8400', '7600']) {
       assert.ok(!content.includes(number), `the body must not carry the budget number ${number}`)
@@ -358,6 +378,12 @@ describe('context handoff skill (slim card)', () => {
     for (const clause of ['实证', '歧义', '可单独观察', 'scope', '探针', '验收']) {
       assert.ok(section.includes(clause), `the self-check must check ${clause}`)
     }
+    // The self-check is machine-run before the eye pass: the lint is the
+    // contract, and a red report is fixed one finding at a time.
+    assert.match(section, /node scripts\/guard-card-lint\.mjs/, 'the self-check runs the card lint')
+    assert.match(section, /退出码必须为 0/, 'a non-zero lint blocks the card')
+    assert.match(section, /--json/, 'the red path is fixed from the JSON report')
+    assert.ok(!section.includes('逐项打勾，缺一项不出卡'), 'the prose-only self-check is retired')
     assert.ok(
       section.includes('判不了就改成命令 / 文件 / 可观察结果'),
       'an acceptance line nobody can judge is rewritten, not shipped',

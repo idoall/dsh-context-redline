@@ -195,6 +195,20 @@ L2 就是督导运行，也是唯一产品路径：新建带规则的对话恒�
 - 体检本身没跑成（RPC 失败）会显示失败原因，**不当作通过**；可以重试，或明确选择发车。
 - 静态体检只读：不会执行探针、不会 `install`、不会改任何文件；它只是把「这条探针/这个 scope 发车后必然失败」提前指出来。工作树那一行的安装提示（如 `pnpm install --frozen-lockfile`）只是提示，灯色仍由该行原来的判断决定。
 
+## 机器快检与门禁矩阵（阶段 2）
+
+出卡、宣布完成、改文档这三个最容易「靠肉眼」的环节，现在各有一条只读、毫秒级、可直接跑的脚本。它们都支持 `--json`，退出码统一为 `0` 通过 / `1` 发现问题 / `2` 用法错误，且不写任何文件。
+
+| 时机 | 命令 | 查什么 |
+|---|---|---|
+| 出卡前 | `node scripts/guard-card-lint.mjs --card <卡文件>`（或 `--tasks` / `--probes` / stdin） | 任务表 4 列、scope 必填且写域互斥、无顶层通配；探针不含 shell 语法且 `node` / `pnpm` 目标真实存在；四个字段各自不超过 `docs/13` 的每段字符上限；无禁用词；产品场景矩阵四类齐全 |
+| 宣布完成前 | `node scripts/guard-claim-check.mjs --run-dir <runDir> --task <ID>` | `notes.md` 有真实「## 完成声明」（模板占位或被 `## 阻塞` 压住都不算）；`review/<ID>-review-r*.md` 存在且非空；目标工作区 `git status` 只改该任务 scope（任务启动前就脏的文件按 `baselineDirty` 豁免，重命名两端都算改动）；改动文件超过 1500 行须已在 [问题登记](18-problem-register.md) 登记拆分；该任务关联的必选 `gates` 未全部通过会报 `gate.unmet` |
+| 改文档后 | `node scripts/doc-drift-scan.mjs` | 失效相对链接、未闭环 `TODO` / `TBD` 占位、`docs/23` 与 `docs/24` 的 handoff 字符预算是否一致 |
+
+- 红灯先看 `--json` 输出的 `problems[].code`，逐条改；不要用「我检查过了」代替退出码。
+- 快检是只读的：`guard-claim-check` 固定用 `git --no-optional-locks status`，连 `.git/index` 都不会刷新。
+- **门禁矩阵（可选）**：在 `guard.prepare` 的 `gates` / `taskGates` 里声明 `{ id, scenario, probe 或 command, required }`，每条绑定一条已确认探针。`TASKS.md` 与状态摘要会输出「门禁矩阵：x/y 通过，距目标差距 n」并点名未通过 ID。没有声明该字段的老台账完全不变；已声明但还没有结果的探针记为 `unknown`，绝不算通过。
+
 ## 在 DSH 工作树中运行，完工后如何合并
 
 ### 勾选工作树、选基础分支

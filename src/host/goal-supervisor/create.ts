@@ -22,6 +22,7 @@ import { GUARD_SCHEMA_VERSION } from './schema'
 import type {
   EnforcementMode,
   EvaluatorRoute,
+  GateSpec,
   GuardEvent,
   GuardState,
   GuardTask,
@@ -43,6 +44,7 @@ import type { StorageMode } from './run-location'
 import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBranches, gitCommonDir, hasGit, headCommit, normalizeScopePath, repoFacts } from './git'
 import { isBroadScopePath, isSafeScopePath } from './scope'
 import { shellishProbeArg } from './probes'
+import { resolveGateDeclarations } from './gates'
 import { notesSnapshot, NOTES_TEMPLATE_MARKER } from './evidence'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { GuardStore } from './store'
@@ -60,6 +62,16 @@ export interface PrepareRunInput {
   readonly scopes?: Readonly<Record<string, readonly string[]>>
   /** Probe definitions, typically built from the confirmed command list. */
   readonly probes?: readonly ProbeDef[]
+  /**
+   * Optional run-level product-scenario acceptance gates.
+   *
+   * Validated and canonicalized before the first write: an unknown probe, a
+   * duplicate id or an ambiguous command refuses the run instead of producing a
+   * ledger whose matrix can never be satisfied.
+   */
+  readonly gates?: readonly GateSpec[]
+  /** Optional per-task gates; keys must name tasks in {@link tasks}. */
+  readonly taskGates?: Readonly<Record<string, readonly GateSpec[]>>
   /** Project-level compile/smoke command used before a task is marked DONE. */
   readonly smokeCommand?: { readonly cmd: string; readonly args: readonly string[]; readonly timeoutMs?: number }
   /** Optional explicit run id (used when the dialog retries step two). */
@@ -520,6 +532,16 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     probeMap.set(probe.taskId, list)
   }
 
+  // The optional product-scenario matrix is validated and canonicalized here,
+  // BEFORE the first directory or ledger write. A declaration that names an
+  // unknown probe, repeats an id or matches two probes is refused outright:
+  // a ledger whose gates can never be satisfied would look like a failing run
+  // forever instead of a card that needs one fix.
+  const gateDeclarations = resolveGateDeclarations(tasks, input.probes ?? [], {
+    ...(input.gates === undefined ? {} : { gates: input.gates }),
+    ...(input.taskGates === undefined ? {} : { taskGates: input.taskGates }),
+  })
+
   const wantWorktree = input.worktree === true && gitRepo && (await headCommit(cwd)) !== null
   // Effective provider (`docs/23` §4.2 item 4). An explicit `'dsh'` is only
   // satisfiable with a plugin-data ledger: the checkout does not exist yet, so
@@ -647,6 +669,7 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
       ...task,
       probes: probes.map(probe => probe.id),
       requiredProbes: probes.map(probe => probe.id),
+      ...(gateDeclarations.taskGates[task.id] === undefined ? {} : { gates: gateDeclarations.taskGates[task.id] }),
       baselineDirty: perTaskBaseline,
     }
     const skeleton = notesSkeleton(shaped)
@@ -672,6 +695,7 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     discipline,
     goalHash: guardHashOf({ goal, acceptance, discipline, tasks: input.tasks }),
     tasks: stateTasks,
+    ...(gateDeclarations.gates.length === 0 ? {} : { gates: gateDeclarations.gates }),
     activeTaskIds: [],
     parallel,
     enforcement: input.enforcement ?? 'warn-only',

@@ -35,10 +35,13 @@ describe('context redline execution skill (anti-drift)', () => {
     assert.ok(!/[\u4e00-\u9fff]/.test(skill.description), 'the description stays English')
     assert.ok(!/[\u4e00-\u9fff]/.test(skill.whenToUse), 'the whenToUse stays English')
     assert.match(skill.description, /execution/i)
+    // The metadata is part of the contract: the body now carries M1–M10, so a
+    // description that still advertises M1–M9 has drifted from what it mounts.
+    assert.match(skill.description, /M1–M10/, 'the description must name the ten-clause grid')
     assert.match(skill.whenToUse, /long|multi-step|drift/i)
   })
 
-  test('the body carries all nine M-grid clauses in order', () => {
+  test('the body carries all ten M-grid clauses in order', () => {
     const headings = [
       'M1 大文件索引与闭合切片',
       'M2 有界写域',
@@ -49,18 +52,19 @@ describe('context redline execution skill (anti-drift)', () => {
       'M7 大文件治理',
       'M8 双视角审查',
       'M9 矩阵验收',
+      'M10 机器快检与轮次仪表盘',
     ]
     headings.forEach((heading) => {
       assert.ok(EXECUTION_SKILL_CONTENT.includes(heading), `missing ${heading}`)
     })
-    for (let index = 1; index <= 9; index += 1) {
+    for (let index = 1; index <= 10; index += 1) {
       assert.ok(EXECUTION_SKILL_CONTENT.includes(`M${index}`), `missing M${index}`)
     }
     const positions = headings.map((heading) => EXECUTION_SKILL_CONTENT.indexOf(heading))
     assert.deepEqual(
       positions,
       [...positions].sort((left, right) => left - right),
-      'M1–M9 must keep their grid order',
+      'M1–M10 must keep their grid order',
     )
   })
 
@@ -139,6 +143,29 @@ describe('context redline execution skill (anti-drift)', () => {
     assert.match(m9, /变异证据/, 'mutation evidence is mandatory')
     assert.match(m9, /无需矩阵/, 'the gate must allow a reasoned opt-out')
     assert.match(m9, /行为变更[^。\n]{0,40}必须/, 'a behaviour change can never opt out')
+  })
+
+  test('M10 runs the machine checks before a claim and fixes the four-line dashboard', () => {
+    const m10 = EXECUTION_SKILL_CONTENT.split('## M10 机器快检与轮次仪表盘')[1]?.split('\n## ')[0] ?? ''
+    assert.ok(m10.length > 0, 'M10 must exist as its own clause')
+    for (const marker of ['guard-claim-check.mjs', 'doc-drift-scan.mjs', '--run-dir', '--task', '退出码 0', '--json', '零写入', '必选门禁']) {
+      assert.ok(m10.includes(marker), `M10 must carry ${marker}`)
+    }
+    // The dashboard is exactly four named lines, in this order; a prose summary
+    // is not a dashboard.
+    const lines = ['本轮完成', '距目标差距', '当前卡点', '关键证据路径']
+    const positions = lines.map((label) => {
+      assert.ok(m10.includes(label), `the dashboard must carry ${label}`)
+      return m10.indexOf(label)
+    })
+    assert.deepEqual(positions, [...positions].sort((left, right) => left - right), 'the four lines keep their order')
+    assert.match(m10, /门禁矩阵/, 'the gap line is quantified by the gate matrix')
+    assert.match(m10, /无矩阵/, 'a run without gates says so instead of inventing a number')
+    assert.match(m10, /4 行/, 'the output is fixed at four lines')
+    // Negative: the old "prose summary" shortcut cannot come back.
+    const retired = /(?:四行|4 行)[^。\n]{0,20}(?:可省|可以省略|可选)/
+    assert.ok(retired.test('4 行可以省略'), 'the matcher must recognize the retired shortcut')
+    assert.ok(!retired.test(m10), 'the dashboard is mandatory, not optional')
   })
 
   test('a weakened matrix contract cannot come back', () => {
