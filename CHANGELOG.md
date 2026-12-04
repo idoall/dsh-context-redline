@@ -15,6 +15,17 @@
 - **里程碑默认软审阅**：审阅者/裁决者输出新增 `defects: [{kind: 'functional' | 'process', detail}]`。`blockingOf()` 只在「判 fail + 必选探针未全部通过 + 缺陷为空或含 functional/红线」时阻断；探针全绿且缺陷全为 process 时落 `review/round-<n>.md`、事件记 `severity: 'advisory'`，不写 `run.blocked`、不锁后续任务与完工合并。旧的字符串缺陷按 functional 保守处理。
 - **完工合并后 `lib/` 防滞后提醒**：`applyRunMerge` 成功返回时只读检查目标仓库 `package.json` 的 build 脚本是否含 `tsdown` 且存在 `lib/`，命中则结果带 `libRebuildRequired: true`；RPC 与客户端透传，合并成功徽标下方中英文提示「合并仅更新源码，请先在主仓执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`」。合并模块仍然只做本地 `--no-ff` / `merge-tree` / `commit-tree` / `update-ref`，绝不自动构建或重启。
 
+### 阶段 2 · 机器牙齿化与脚本化 Skill（本批）
+
+> 需求判定表、正反例与变异证据见 [docs/17 §24](<docs/17-goal-supervisor-design.md>)。本批仍**未提交、未 push、未打 tag、未发布**，也**没有**重启生产 `dsh web`；生产人工视觉/真机验收尚未执行，不得写成已通过。
+
+- **新增三个只读快检脚本（`--json`，退出码 0 通过 / 1 发现问题 / 2 用法错误，零写入）**：`scripts/guard-card-lint.mjs` 机械校验任务表 4 列、scope 必填/互斥/无顶层通配、探针无 shell 且 `node`/`pnpm` 目标存在、字段字符预算与禁用词、产品场景矩阵四类齐全；`scripts/guard-claim-check.mjs --run-dir <dir> --task <ID>` 校验真实「## 完成声明」、按轮评审非空、`git status` 只改 scope、>1500 行文件已在 `docs/18` 登记拆分；`scripts/doc-drift-scan.mjs` 扫描失效相对链接、未闭环 `TODO` / `TBD` 占位与 `docs/23` 对 `docs/24` 的 handoff 预算漂移。三者各有独立 vitest 单测，含正例、反例、非法入参与零写入验证。
+- **新增可选「产品场景验收矩阵」（gates）**：`GuardTask.gates?` / `GuardState.gates?` 每条含 `id / scenario / probe（或声明用 command） / required`，写台账前统一归一化为已确认探针 id 并拒绝重复 id、未知探针、歧义绑定与空场景。`TASKS.md` 与督导状态摘要输出「门禁矩阵：x/y 通过，距目标差距 n」并点名未通过 ID；`unknown` / `unresolved` 绝不算通过，可选门禁失败不增加差距；未声明该字段的老台账不新增行、不新增摘要键，100% 向后兼容。
+- **交接技能脚本化瘦身**：`context-redline-handoff` 正文重排为 3035 字符（本阶段目标 ≤3200；治理预算仍是单一 4200 字符，未放宽）。「出卡前自检」改为先跑 `guard-card-lint`（退出码非 0 不出卡、按 `--json` 逐条修），并新增正常 / 异常 / 兼容 / 交互组合四类产品场景矩阵模板。
+- **执行期技能升级到 M1–M10**：新增 M10，要求每轮结束、宣布完成前先跑 `guard-claim-check` 与 `doc-drift-scan`（退出码 0 才谈完成），主会话每轮固定输出 4 行仪表盘：本轮完成 / 距目标差距（用门禁矩阵量化，未声明写「无矩阵」）/ 当前卡点 / 关键证据路径。
+- **文档 SSOT 收敛**：`scripts/check-docs.mjs` 导出 `REQUIRED_DOCS` 并只在直接执行时跑 CLI，`doc-drift-scan.mjs` 直接复用该清单；卡片字段预算从 `docs/13`、handoff 预算从 `docs/23` 读取，不新增数字副本。
+- **复审修复（P1–P3，2026-12-04）**：`guard-card-lint` 对缺任务表/探针/四字段、重复任务 ID、悬空探针、场景矩阵中不可执行或含 shell 的命令一律红灯，并识别 `pnpm --dir … exec`；`guard-claim-check` 按 `baselineDirty` 豁免任务启动前已脏的文件、把重命名的新旧两端都计入 scope、并对该任务未通过的必选 `gates` 报 `gate.unmet`；`doc-drift-scan` 用保留换行的遮罩修正占位行号；`redline-guard-ops` 删除第二套 gates 形状校验，把带门禁名的具体错误原样返回；`execution-skill` 元数据同步为 M1–M10。
+
 ### 新增 / Added
 
 - **三档护栏（L0 / L1 / L2）**：迁移批改与新建带规则对话共用一组档位选择器。L0 保持旧路径；L1 把目标/验收/纪律冻结成每轮运行时规则并由 Side-Eval 护航；L2 仍是独立可选的督导运行。宿主、客户端与磁盘共用 `'none' | 'side-eval' | 'supervised'`，非法档位直接拒绝，不再静默降级成 L0。

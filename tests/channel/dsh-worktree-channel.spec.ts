@@ -1145,6 +1145,22 @@ describe('W05 · guard.prepare 的工作树透传与自动探测（docs/23 §4.4
     }))
     assert.equal(refused.code, REDLINE_ERROR.badRequest)
   })
+
+  test('非法 gates 返回带明细的 badRequest，而不是泛化的「prepare fields are invalid」', async () => {
+    const ops = await boot()
+    const cases = [
+      { gates: [{ id: 'G1', scenario: '', probe: 'P1', required: true }], pattern: /gate G1 has no scenario/ },
+      { gates: [{ id: 'G1', scenario: '正常', probe: 'NOPE', required: true }], pattern: /gate G1 does not match a confirmed probe/ },
+    ]
+    for (const item of cases) {
+      const refused = failure(await ops.call({
+        op: 'guard.prepare', sessionId: ops.sessionId, ...CARD, tasks: TASKS, gates: item.gates,
+      }))
+      assert.equal(refused.code, REDLINE_ERROR.badRequest)
+      assert.match(refused.message, item.pattern)
+      assert.doesNotMatch(refused.message, /prepare fields are invalid/)
+    }
+  })
 })
 
 // ── T2 · 新建工作树前证明源仓干净（fail-closed）─────────────────────────────

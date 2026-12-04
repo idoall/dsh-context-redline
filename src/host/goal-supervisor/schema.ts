@@ -82,6 +82,46 @@ export interface RollbackResidueEntry {
   readonly worktreeHash: string | 'deleted'
 }
 
+/**
+ * One product-scenario acceptance gate (a "tooth").
+ *
+ * The hit-rate of "only the happy path was tested" is a ledger problem, not a
+ * prompt problem: a model can write any prose it likes, but it cannot make a
+ * declared probe pass. A gate therefore binds one product scenario to one
+ * confirmed probe, and the supervisor counts the declared set instead of
+ * trusting a completion sentence.
+ *
+ * `command` is only a DECLARATION convenience: `resolveGateDeclarations`
+ * normalizes it to the confirmed probe id before the gate is frozen, because a
+ * command string in the ledger would be a second copy of the probe definition
+ * and the status summary would have to re-read `probes/*.json` to judge it.
+ * A ledger written before this field existed simply has no `gates` at all.
+ */
+export interface GateSpec {
+  readonly id: string
+  /** The product scenario this gate covers (normal / error / compatibility / interaction). */
+  readonly scenario: string
+  /**
+   * Probe id whose latest confirmed result decides this gate.
+   *
+   * Optional in the TYPE only: `resolveGateDeclarations` fills it before the
+   * gate is frozen, and a gate without it is permanently `unresolved` (never a
+   * pass) if a hand-edited ledger omits it.
+   */
+  readonly probe?: string
+  /**
+   * Declaration-only convenience: the exact confirmed command.
+   *
+   * Normalized to `probe` before the ledger write, so a frozen gate never keeps
+   * a second copy of the probe definition.
+   */
+  readonly command?: string
+  /** The task that owns the probe; normalized at prepare time. */
+  readonly taskId?: string
+  /** Required gates count toward the gap; optional ones are reported separately. */
+  readonly required: boolean
+}
+
 export interface GuardTask {
   readonly id: string
   readonly title: string
@@ -93,6 +133,8 @@ export interface GuardTask {
   readonly probes: readonly string[]
   readonly requiredProbes: readonly string[]
   readonly probeResults: Readonly<Record<string, { readonly result: ProbeResult; readonly at: number; readonly evidenceId?: string }>>
+  /** Optional task-level product-scenario acceptance gates. */
+  readonly gates?: readonly GateSpec[]
   readonly evidence: readonly EvidenceRef[]
   readonly attempts: readonly Attempt[]
   /** Number of approved scope expansions; >3 forces human approval. */
@@ -222,6 +264,14 @@ export interface GuardState {
   readonly discipline: string
   readonly goalHash: string
   readonly tasks: readonly GuardTask[]
+  /**
+   * Optional run-level product-scenario acceptance gates.
+   *
+   * Absent on every ledger written before this field existed; the renderer and
+   * the status summary must then behave byte-for-byte as they did, which is why
+   * the field is optional rather than an empty array.
+   */
+  readonly gates?: readonly GateSpec[]
   /** Tasks currently IN_PROGRESS; several entries only in parallel mode. */
   readonly activeTaskIds: readonly string[]
   /** 1–10; 1 means strictly sequential. */

@@ -115,6 +115,14 @@
 - **里程碑默认软审阅。** 本批所有必选探针都通过时，审阅者判 `fail` 但缺陷全部是 `kind: process`（声明格式、附带文档旧口径等），只落 `review/round-<n>.md` 与事件里的非阻断告警，不写 `run.blocked`、不锁后续任务和完工合并。真实功能缺陷、探针未闭环或安全红线仍然硬阻断；没有可解析缺陷清单时保守判阻断。
 - **合并卡会提醒 `lib/` 滞后。** 本地 `--no-ff` 合并成功后，若目标仓库 `package.json` 的 build 脚本含 `tsdown` 且存在 `lib/`，结果携带 `libRebuildRequired`，成功提示明确要求先在主仓执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`。检测是只读的：合并引擎绝不自动构建或重启宿主。
 
+## 阶段 2 机器牙齿与脚本化 Skill（未发布）
+
+阶段 2 把防漂移规则从「靠肉眼」变成「可执行命令」。仍然只是本地自动化：没有发布、push、打 tag、安装，也**没有**重启生产 `dsh web`。行为格验收表见 [docs/17 §24](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)。
+
+- **三个只读快检脚本。** `node scripts/guard-card-lint.mjs` 检查交接卡：任务表 4 列、scope 必填且写域互斥、无顶层通配、探针不含 shell 语法且 `node`/`pnpm` 目标真实存在、字段字符预算与禁用词；`node scripts/guard-claim-check.mjs --run-dir <目录> --task <ID>` 证明真实「## 完成声明」、按轮评审非空、`git status` 只改 scope、>1500 行文件已在 docs/18 登记拆分；`node scripts/doc-drift-scan.mjs` 报告失效相对链接、未闭环 `TODO` / `TBD` 占位与 docs/23 对 docs/24 的预算漂移。三者都支持 `--json`、零写入，退出码 `0` 通过 / `1` 发现问题 / `2` 用法错误。
+- **可选产品场景验收矩阵。** 任务或 run 可声明 `gates`：每条绑定一个产品场景与一条已确认探针，并标明是否必选。`TASKS.md` 与状态摘要会输出「门禁矩阵：18/20 通过，距目标差距 2（未通过：G7、G12）」；已声明但没跑出结果的探针是 `unknown`，绝不算通过。没声明该字段的老台账逐字节保持原样。
+- **脚本化 Skill 与固定四行仪表盘。** 交接技能在出卡前先跑 `guard-card-lint`，并携带正常 / 异常 / 兼容 / 交互组合四类矩阵；执行期技能新增 M10（宣布完成前先跑两条快检）与固定四行轮次汇报：本轮完成、距目标差距、当前卡点、关键证据路径。
+
 ## 安装
 
 需要 DeepSeek Harness `0.2.3-alpha.2` 或更新且受支持的 `0.2.x`，以及 Node.js `24.22.3+`（26.x 系列为 `26.13.1+`）。旧版 DSH 请先使用插件 `0.8.4`，升级 DSH 后再更新插件。

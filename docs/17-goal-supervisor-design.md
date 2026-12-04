@@ -780,3 +780,37 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
 ### 23.5 变异证据口径
 
 每个行为格至少提供一条"改坏实现即变红"的记录：删除门禁条件、删除 completed 判断、删除 enforce 判据、删除 process 分级、删除 lib 检测，分别重跑对应 spec，断言必须变红；恢复实现后再全绿。只跑正例不算验收。
+
+## 24. 阶段 2：机器快检脚本与产品场景门禁矩阵（2026-12-04）
+
+> 本节是阶段 2 的可观察合同：期望值只从需求文字与既有合同推导，不从实现反推。逐格正反例、变异证据与红灯/绿灯原文见交付摘要，不在本节重复。
+
+### 24.1 三个只读快检脚本
+
+| 脚本 | 输入 | 机械判据 |
+|---|---|---|
+| `scripts/guard-card-lint.mjs` | 交接卡文件 / `--tasks` + `--probes` / stdin | 任务表 4 列（可带第 5 列依赖）；scope 必填、写域互斥、无顶层通配；探针不含 shell 操作符/引号，`node` 脚本与 `pnpm exec` 目标真实存在；四个字段各不超过 `docs/13` 的每段上限；禁用词；产品场景矩阵四类齐全 |
+| `scripts/guard-claim-check.mjs` | `--run-dir <path> --task <id>`（可选 `--workspace`） | 最新「## 完成声明」既非模板也未被 `## 阻塞` 压住；`review/<id>-review-r*.md` 存在且非空；目标检出 `git status` 只改该任务 scope（任务启动前的脏文件按 `baselineDirty` 哈希豁免，重命名的新旧两端都算改动）；改动文件 >1500 行且未在 `docs/18` 登记即报；该任务关联的必选 `gates` 未 pass 报 `gate.unmet` |
+| `scripts/doc-drift-scan.mjs` | `--root <dir>`（可选） | 当前文档失效相对链接；未闭环 `TBD` / `TODO:` / `FIXME` / `待定` / `待补充` 占位；`docs/23` 与 `docs/24` 的 handoff 字符预算一致 |
+
+共同合同：
+
+- 退出码 `0` 通过 / `1` 发现问题 / `2` 用法错误；`--json` 输出 `{ ok, checks, problems }`，`problems[].code` 是稳定契约。
+- 零写入：只读文件；唯一的外部进程是 `git --no-optional-locks -c core.fsmonitor=false status`，因此 `.git/index` 不会被刷新。
+- 文档清单不复制：`doc-drift-scan` 直接从 `scripts/check-docs.mjs` 导入 `REQUIRED_DOCS`，`check-docs` 改为仅在被直接执行时才跑 CLI。
+- 预算数字不复制：卡片每段上限从 `docs/13` 读取，handoff 预算从 `docs/23` 读取；脚本不复述数字，读不到就失败关闭。
+
+### 24.2 `gates` 数据契约
+
+- `GuardTask.gates?` 与 `GuardState.gates?` 是**可选**字段，每条为 `{ id, scenario, probe, taskId?, required }`；声明时也接受 `command`，由 `resolveGateDeclarations` 在写台账前归一化成已确认探针 id。
+- 校验在第一次写盘之前完成：id 全局唯一、`scenario` 非空、`required` 为布尔、`probe`/`command` 恰好一个、探针/任务存在且不歧义；任一不满足直接拒绝建台，不留半截台账。
+- 计数只看 `required` 门禁：`total = 必选数`，`passed = 结果确为 pass 的必选数`，`gap = total - passed`，`failingIds` 按声明顺序点名。可选门禁单独计数，失败不增加差距。
+- 结果判定：`probeResults[probe].result === 'pass'` 才是通过；`fail` 是未通过；没有结果或探针不在台账里是 `unknown` / `unresolved`，两者都**不是**通过。
+- 渲染：`TASKS.md` 与状态摘要各输出一行「门禁矩阵：x/y 通过，距目标差距 n（未通过：…）」。老台账没有 `gates` 时 `gateMatrixOf` 返回 `null`，不新增行、不新增摘要键，逐字节保持原样。
+
+### 24.3 边界
+
+- 门禁矩阵是只读纯函数：状态卡每几秒轮询一次，它不 stat、不读 `probes/*.json`、不调 git。
+- 它不新增探针、不改变探针确认流程，也不放宽“探针命令必须来自人工确认卡”的红线；`command` 只是声明写法，落盘仍是探针 id。
+- 声明入口是 `guard.prepare` 的 payload（`gates` / `taskGates`）；本阶段不新增客户端控件，也不改变人工合并确认边界。
+- **不新增独立 `gates.json`**：门禁随 `tasks.json` 落盘（`state.gates` / `task.gates`），与「`tasks.json` 是唯一真相源」一致；独立文件会成为第二个真相源，并让状态卡轮询多一次 IO。`guard.prepare` 的 payload 只是声明入口，落盘形态始终是 `tasks.json`。

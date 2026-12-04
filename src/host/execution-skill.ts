@@ -1,5 +1,5 @@
 /**
- * Runtime skill: the execution-stage anti-drift protocol (M1–M9). The handoff
+ * Runtime skill: the execution-stage anti-drift protocol (M1–M10). The handoff
  * skill turns a conversation into a frozen card; this skill is what the
  * execution session and its children load while doing the work. It is
  * optional — a harness without the `skills` registry simply never mounts it.
@@ -10,7 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 export const EXECUTION_SKILL_NAME = 'context-redline-execution'
 
 export const EXECUTION_SKILL_DESCRIPTION =
-  'Apply the execution-stage anti-drift protocol (M1–M9) whenever a long-running task, milestone fan-out, or subagent delegation must keep its goal and evidence intact across turns; load the full rules before dispatching or reviewing work.'
+  'Apply the execution-stage anti-drift protocol (M1–M10) whenever a long-running task, milestone fan-out, or subagent delegation must keep its goal and evidence intact across turns; load the full rules before dispatching or reviewing work.'
 
 export const EXECUTION_SKILL_WHEN_TO_USE =
   'Use when a task runs long or spans multiple milestones, when the main session fans out subagents, or when the user asks how to keep execution from drifting away from the frozen goal.'
@@ -81,6 +81,20 @@ export const EXECUTION_SKILL_CONTENT = `# 执行期防偏移规程（context-red
 ## M9 矩阵验收（行为变更类任务必做）
 
 先写**需求判定表**：一行一个需求，写清输入 / 状态与期望结果；**期望值不得从实现反推**。每个行为格**至少一正一反**：正例证明功能成立，反例证明**错误实现会变红**；**只写单条**「跑一下能过」的**例子测试不算验收**。**变异证据**：**故意改坏实现**或删掉校验，对应断言必须变红；**不变红的断言是装饰**，必须重写。**门控**：纯文档、一次性脚本、纯搬运可声明「**无需矩阵**」并给理由；**行为变更**、**缺陷修复**、接口或契约变更**必须**给矩阵。
+
+## M10 机器快检与轮次仪表盘
+
+每轮结束、宣布完成前先跑两条只读快检；退出码 0 才谈完成：
+- \`node scripts/guard-claim-check.mjs --run-dir \${runDir} --task <ID>\`：真「完成声明」、按轮评审、git 只改 scope（预存脏文件按基线豁免、重命名两端都算）、>1500 行拆分阈值、必选门禁未通过即拦截。
+- \`node scripts/doc-drift-scan.mjs\`：失效链接、未闭环 TODO/TBD、预算漂移。
+红灯按 \`--json\` 报告逐条修，不靠肉眼；脚本零写入，可反复跑。
+
+主会话每轮固定输出 4 行（人类 5 秒看全局）：
+1. 本轮完成：改了哪些路径、证据指针。
+2. 距目标差距：门禁矩阵「x/y 通过，距目标差距 n」并点名未通过 ID；未声明矩阵写「无矩阵」及理由。
+3. 当前卡点：阻塞原因，或「无」。
+4. 关键证据路径：\`\${runDir}/...\` 与 \`evidence/...\` 的指针。
+这 4 行只引用磁盘证据与真实退出码，不写「大概完成」。
 
 ## provider 与边界
 

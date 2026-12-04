@@ -16,6 +16,7 @@ import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/prom
 import { dirname, join, resolve } from 'node:path'
 import type { RunClaim } from './run-location'
 import type { GuardEvent, GuardState, RunMeta, TaskProbeFile } from './schema'
+import { gateMatrixLine, gateMatrixOf } from './gates'
 
 const TASKS_FILE = 'tasks.json'
 const EVENTS_FILE = 'state.jsonl'
@@ -73,6 +74,7 @@ function routeText(route: { readonly provider: string; readonly model: string; r
 
 export function renderTasksMarkdown(state: GuardState): string {
   const done = state.tasks.filter(task => task.status === 'DONE').length
+  const gates = gateMatrixOf(state)
   const lines: string[] = [
     `# 任务表 · ${state.runId}`,
     '',
@@ -80,6 +82,9 @@ export function renderTasksMarkdown(state: GuardState): string {
     `- 状态：${state.status}`,
     `- 并行：${state.parallel}`,
     `- 进度：${done}/${state.tasks.length} 已完成`,
+    // Optional: a ledger without declared gates adds no line at all, so the
+    // rendered page of an old run stays byte-for-byte identical.
+    ...(gates === null ? [] : [`- ${gateMatrixLine(gates)}`]),
     ...(state.evaluator === undefined ? [] : [
       `- 评估模型：\`${state.evaluator.provider}/${state.evaluator.model}\`${state.evaluator.reasoningEffort === undefined ? '' : `（推理：\`${state.evaluator.reasoningEffort}\`）`}`,
     ]),

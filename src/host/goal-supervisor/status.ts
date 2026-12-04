@@ -10,6 +10,7 @@ import { isSafeBaseBranchRef } from '../dsh-worktree'
 import { GUARD_BRANCH_PREFIX } from './merge'
 import { checkoutUsability, hasRef, repoFacts, targetBranchCheckout } from './git'
 import { runningTasks } from './loop'
+import { gateMatrixLine, gateMatrixOf, type GateMatrix } from './gates'
 
 async function readJson<T>(path: string): Promise<T | null> {
   try {
@@ -376,6 +377,15 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
    * 的 `SupervisorSummary` 由另一张卡扩展，宿主侧先按结构兼容落地。
    */
   readonly mergeTargets?: readonly { readonly branch: string; readonly checkedOutAt?: string }[]
+  /**
+   * 产品场景验收矩阵的量化进度（可选）。
+   *
+   * 老台账没有声明 `gates` 时这个键**不存在**，摘要保持原样；一旦声明就给出
+   * `passed/total`、`gap` 与未通过 ID，模型只测快乐路径时差距会直接写在卡上。
+   */
+  readonly gateMatrix?: GateMatrix
+  /** 同一矩阵的一行中文摘要，状态卡可直接展示（不是第二份数据）。 */
+  readonly gateMatrixText?: string
 }
 
 /** One non-empty string, or `undefined` — the shape the optional summary keys use. */
@@ -410,6 +420,7 @@ function summaryOf(
   const worktreePath = textOf(state.worktree.path)
   const originBranch = textOf(state.worktree.originBranch)
   const merged = state.merged
+  const gateMatrix = gateMatrixOf(state)
   return {
     runId,
     phase: meta.phase,
@@ -443,6 +454,9 @@ function summaryOf(
     ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
     ...(originBranch === undefined ? {} : { originBranch }),
+    ...(gateMatrix === null
+      ? {}
+      : { gateMatrix, gateMatrixText: gateMatrixLine(gateMatrix) }),
     // Copied field by field: the card is a wire shape, so an unknown future key
     // must not ride along, and `targetWorktreePath` only appears when it exists.
     ...(merged === undefined

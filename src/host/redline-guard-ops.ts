@@ -38,6 +38,7 @@ import type { SupervisorSummary } from '../shared/redline-supervisor'
 import { redlineOk, type RedlineCall, type RedlineEnvelope } from '../shared/redline-route'
 import type { AnchorDraft } from '../shared/redline-anchor'
 import { prepareGuardRun, type PrepareRunInput } from './goal-supervisor/create'
+import type { GateSpec } from './goal-supervisor/schema'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf } from './dsh-worktree'
 import { checkoutUsability, dirtyRefusalOf, gitCommonDir, repoFacts } from './goal-supervisor/git'
@@ -90,6 +91,10 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
   if (call.scopes !== undefined && scopes === undefined) return null
   const probes = probesOf(call.probes)
   if (call.probes !== undefined && probes === undefined) return null
+  const gates = gatesOf(call.gates)
+  if (gates === null) return null
+  const taskGates = taskGatesOf(call.taskGates)
+  if (taskGates === null) return null
   const evaluator = evaluatorOf(call.evaluator)
   if (evaluator === null) return null
   const evaluatorFallback = evaluatorOf(call.evaluatorFallback)
@@ -118,6 +123,8 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
     ...(runId === undefined ? {} : { runId }),
     ...(scopes === undefined ? {} : { scopes }),
     ...(probes === undefined ? {} : { probes }),
+    ...(gates === undefined ? {} : { gates }),
+    ...(taskGates === undefined ? {} : { taskGates }),
     ...(evaluator === undefined ? {} : { evaluator }),
     ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
     ...(executor === undefined ? {} : { executor }),
@@ -258,6 +265,27 @@ function probesOf(raw: unknown): ProbeDef[] | undefined {
     })
   }
   return probes
+}
+
+/**
+ * The optional product-scenario matrix is passed through as-is.
+ *
+ * Shape and semantics are validated ONCE, by `resolveGateDeclarations` inside
+ * `prepareGuardRun`, which throws a message naming the gate. A second parser
+ * here would duplicate those rules (SSOT) and collapse every precise error into
+ * the dialog's generic "prepare fields are invalid" — the exact failure mode
+ * `AGENTS.md` forbids for actionable host errors.
+ */
+function gatesOf(raw: unknown): GateSpec[] | undefined | null {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) return null
+  return raw as GateSpec[]
+}
+
+function taskGatesOf(raw: unknown): Record<string, readonly GateSpec[]> | undefined | null {
+  if (raw === undefined) return undefined
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  return raw as Record<string, readonly GateSpec[]>
 }
 
 /** Validate every model route the prepare payload names; `null` means OK. */
