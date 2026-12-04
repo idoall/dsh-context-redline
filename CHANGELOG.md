@@ -176,11 +176,12 @@
 #### v4.8 · 修复 / Fixed
 
 - **完成声明 16 KB 与摘录窗放宽（T1）**：`CLAIM_MAX_BYTES` / `CLAIM_DECLARATION_LIMIT` 由 4 KB 提高到 **16_384 B**，超限自动截断并在 `claim.json` 写尾注（完整文本仍在 `notes.md`）；任务判官的 notes 摘录为 **6_000 B**（回放夹具上限 6_400 B），里程碑审阅窗改为 **head 800 / declaration 8_000 / tail 2_000**，`MAX_REVIEW_INPUT = 64_000`、`MIN_NOTES_BYTES = 2_000`；facts 的「完成声明字节数」标注为仅供参考、无硬上限，审阅/裁决提示词明示节选省略号由系统按预算产生、不代表 `notes.md` 残缺，不得按字节数或节选截断判 `fail` / `insufficient`。
-- **视觉取证否定语境豁免（T2）**：`loop.ts` 的任务评估与 `redline-preflight-ops.ts` 的发车预检改为共用 `run-location.ts` 的 `VISUAL_EVIDENCE_TERMS` / `acceptanceNeedsVisualEvidence` 单一真相源；按分句（`，` `,` `。` `；` `;` `、` 换行）识别「无需 / 不需要 / 不涉及 / without / no」等否定前缀，非界面任务写「无需截图」不再触发假黄灯或假拦截；同一句里一句豁免、另一句仍要求视觉时仍判需要。
+- **视觉取证否定语境豁免（T1）**：`loop.ts` 的任务评估与 `redline-preflight-ops.ts` 的发车预检改为共用 `run-location.ts` 的 `VISUAL_EVIDENCE_TERMS` / `acceptanceNeedsVisualEvidence` 单一真相源；按分句（`，` `,` `。` `；` `;` `、` 换行）识别「无需 / 不需要 / 不涉及 / without / no」等否定前缀，非界面任务写「无需截图」不再触发假黄灯或假拦截；同一句里一句豁免、另一句仍要求视觉时仍判需要。
 
 #### v4.8 · 变更 / Changed
 
-- **交接卡瘦身到 4200 字符（T3）**：`context-redline-handoff` 正文由三档护栏说明与合并弹窗流程收缩为单份四字段模板 + 4 列任务表 + 无 shell 探针 + 7 行一句话决策表 + 回合边界 + 出卡前自检，实测 **2490 字符**；`docs/23` §2.2-4 与 `docs/24`（第 47、81、198 行）的预算同步为**单一 4200 字符**，`tests/channel/handoff-skill.spec.ts` 的预算断言同步为 `<= 4200` 并继续禁止正文复述预算数字；README 双语、`docs/12`、`docs/17` 与 `CHANGELOG` 口径同步。
+- **交接卡瘦身到 4200 字符（T2）**：`context-redline-handoff` 正文由三档护栏说明与合并弹窗流程收缩为单份四字段模板 + 4 列任务表 + 无 shell 探针 + 7 行一句话决策表 + 回合边界 + 出卡前自检，实测 **2490 字符**；`docs/23` §2.2-4 与 `docs/24`（第 47、81、198 行）的预算同步为**单一 4200 字符**，`tests/channel/handoff-skill.spec.ts` 的预算断言同步为 `<= 4200` 并继续禁止正文复述预算数字；README 双语、`docs/12`、`docs/17` 与 `CHANGELOG` 口径同步。
+- **合并后主仓重建 `lib/` 并重启**：guard 只在自身 worktree 构建；合并只更新被 git 跟踪的文件，`lib/` 被 `.gitignore` 忽略。合回 `dev` / `main` 后必须在**主仓**执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`。
 
 #### v4.8 · 验证 / Verification
 

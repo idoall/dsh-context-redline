@@ -314,6 +314,8 @@ readonly createdWorktree?: DshCreatedWorktree
    - **落盘审计**：在 `store` 锁内写入 `state.merged` 与 `state.jsonl` 的 `run.merged` 事件；返回更新后的 `SupervisorStatusSummary` 与 `{ mergeSha, sourceBranch, targetBranch, targetWorktreePath }`。
    - **强制白名单审计（单测必须拦截并断言）**：合并模块全生命周期只允许调用只读探查命令与上述受控本地合并命令（`merge --no-ff` / `merge --abort` / `merge-tree` / `commit-tree` / `update-ref`），**`push` / `tag` / `reset` / `clean` / `checkout` / `branch` / `worktree remove` 调用次数恒为 0**。
 
+**合并后的主仓重建（必须人工执行）**：合并只更新目标分支里被 git 跟踪的文件；`lib/` 被 `.gitignore` 忽略，guard 只在自身 worktree 里构建。合回 `dev` / `main` 后，必须在**主仓**执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`——合并本身不会重建主仓的构建产物。
+
 ---
 
 ### M5 · 客户端 UI、状态卡、技能与双语文档
