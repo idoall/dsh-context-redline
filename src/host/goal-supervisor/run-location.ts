@@ -520,7 +520,8 @@ export function buildClaimPayload(source: ClaimSource): RunClaim | null {
  * `浏览器验收` and the supervisor's `HUD`/`preview`/`render`/`mockup` — so the
  * two checks can never recognize a different set of tasks.
  */
-export const VISUAL_EVIDENCE_TERMS = /截图|截屏|视觉|画面|渲染|贴图|穿模|穿帮|浏览器验收|\bHUD\b|\bUAT\b|\bpreview\b|\bscreenshot\b|\brender\b|\bvisual\b|mockup/i
+export const VISUAL_EVIDENCE_TERMS =
+  /截图|截屏|视觉|画面|渲染|贴图|穿模|穿帮|浏览器验收|\bHUD\b|\bUAT\b|\bpreview\b|\bscreenshot\b|\brender\b|\bvisual\b|mockup/i
 
 /**
  * Prefix markers that negate a visual term inside the same clause.
