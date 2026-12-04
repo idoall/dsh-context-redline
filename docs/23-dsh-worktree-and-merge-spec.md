@@ -60,7 +60,7 @@ v4.0 完成了三档护栏（L0/L1/L2）、Side-Eval 旁路引擎与机人分离
 1. 来源会话日志只追加，永不改写/删除；迁移全文预填与确认 token 冻结语义不变。
 2. L1 仍为 0 仓库业务文件写入（仅在用户主动勾选「在 DSH 工作树中运行」时由 DSH `worktrees.create` 在 `.agents/worktrees/` 池内创建工作树，台账/规则卡仍在插件数据目录）。
 3. 历史 `.guard/worktrees/<runId>`、`docs/guard/<runId>`、无 `worktrees` 服务的旧宿主与老 `CarrierOperation` 台账必须 100% 向后兼容。
-4. `handoff-skill.ts` 正文字符预算为**治理预算 8400、正文目标 ≤7600**（测点：`skill.content` 的字符数），不得放宽：日常改动须在预算内等量精简；上调预算须通过**三问准入**（① 新内容是否只能由交接卡承载；② 能否从其它段等量删减；③ 是否有正反例断言 + 变异证据锁住新口径），通过后仍须在 `CHANGELOG.md` 记录理由并经**作者批准**。
+4. `handoff-skill.ts` 正文字符预算为**单一 4200 字符**（测点：`skill.content` 的字符数），不得放宽：日常改动须在预算内等量精简；上调预算须通过**三问准入**（① 新内容是否只能由交接卡承载；② 能否从其它段等量删减；③ 是否有正反例断言 + 变异证据锁住新口径），通过后仍须在 `CHANGELOG.md` 记录理由并经**作者批准**。
 5. 自动化全绿不等于生产人工视觉/真机验收通过，交付报告必须显式分开。
 
 ---
@@ -313,6 +313,8 @@ readonly createdWorktree?: DshCreatedWorktree
        - 执行原子 CAS `git update-ref refs/heads/<targetBranch> <mergeSha> <targetSha>`（若期间 ref 被外部改写，CAS 自动失败且零破坏）。
    - **落盘审计**：在 `store` 锁内写入 `state.merged` 与 `state.jsonl` 的 `run.merged` 事件；返回更新后的 `SupervisorStatusSummary` 与 `{ mergeSha, sourceBranch, targetBranch, targetWorktreePath }`。
    - **强制白名单审计（单测必须拦截并断言）**：合并模块全生命周期只允许调用只读探查命令与上述受控本地合并命令（`merge --no-ff` / `merge --abort` / `merge-tree` / `commit-tree` / `update-ref`），**`push` / `tag` / `reset` / `clean` / `checkout` / `branch` / `worktree remove` 调用次数恒为 0**。
+
+**合并后的主仓重建（必须人工执行）**：合并只更新目标分支里被 git 跟踪的文件；`lib/` 被 `.gitignore` 忽略，guard 只在自身 worktree 里构建。合回 `dev` / `main` 后，必须在**主仓**执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`——合并本身不会重建主仓的构建产物。
 
 ---
 

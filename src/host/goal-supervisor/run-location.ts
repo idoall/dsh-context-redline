@@ -400,10 +400,10 @@ export async function scanRuns(input: {
 export const CLAIM_VERSION = 1 as const
 
 /** Hard ceiling of the WHOLE claim file. */
-export const CLAIM_MAX_BYTES = 4096
+export const CLAIM_MAX_BYTES = 16_384
 
 /** Hard ceiling of the declaration field (the whole file is tighter still). */
-export const CLAIM_DECLARATION_LIMIT = 4096
+export const CLAIM_DECLARATION_LIMIT = 16_384
 
 /** Declarations never paste raw logs; a claim names at most this many paths. */
 export const CLAIM_CHANGED_PATHS_LIMIT = 30
@@ -412,7 +412,7 @@ export const CLAIM_CHANGED_PATHS_LIMIT = 30
 export const CLAIM_EVIDENCE_POINTER_LIMIT = 20
 
 /** Appended when the declaration had to be cut to fit the hard limit. */
-export const CLAIM_TRUNCATION_NOTE = '…（声明超 4KB 已截断，完整文本见 notes.md）'
+export const CLAIM_TRUNCATION_NOTE = '…（声明超 16KB 已截断，完整文本见 notes.md）'
 
 const MIN_DECLARATION_BYTES = 240
 const MAX_PATH_CHARS = 240
@@ -506,4 +506,49 @@ export function buildClaimPayload(source: ClaimSource): RunClaim | null {
     return make()
   }
   return make()
+}
+
+/* ------------------------------------------------------------------------- *
+ * Visual-evidence acceptance (single source of truth)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Words that name a visual acceptance criterion.
+ *
+ * ONE table for both consumers: the supervisor's task audit and the launch
+ * pre-flight. The union keeps what either side knew — the pre-flight's
+ * `浏览器验收` and the supervisor's `HUD`/`preview`/`render`/`mockup` — so the
+ * two checks can never recognize a different set of tasks.
+ */
+export const VISUAL_EVIDENCE_TERMS =
+  /截图|截屏|视觉|画面|渲染|贴图|穿模|穿帮|浏览器验收|\bHUD\b|\bUAT\b|\bpreview\b|\bscreenshot\b|\brender\b|\bvisual\b|mockup/i
+
+/**
+ * Prefix markers that negate a visual term inside the same clause.
+ *
+ * "无需截图" is an explicit exemption, not a missing screenshot. English
+ * markers keep their word boundary so `no` does not fire inside `not`.
+ */
+const VISUAL_NEGATION = /无需|不需要|不需|不用|免|不做|不涉及|无|no\b|without\b|skip\b/i
+
+/** A negation never crosses a clause boundary; `，` and `,` both split. */
+const ACCEPTANCE_CLAUSE_SEPARATOR = /[，,。；;、\n]/
+
+/**
+ * True when some acceptance clause demands visual evidence that is not negated.
+ *
+ * Splitting matters: in "无需截图，但有头 UAT 必须通过" the first clause is an
+ * exemption while the second still requires a human-visible run. Scanning the
+ * whole string would let the first negation swallow the second requirement.
+ */
+export function acceptanceNeedsVisualEvidence(acceptance: readonly string[]): boolean {
+  for (const line of acceptance) {
+    for (const clause of line.split(ACCEPTANCE_CLAUSE_SEPARATOR)) {
+      const scan = new RegExp(VISUAL_EVIDENCE_TERMS.source, 'gi')
+      for (const match of clause.matchAll(scan)) {
+        if (!VISUAL_NEGATION.test(clause.slice(0, match.index))) return true
+      }
+    }
+  }
+  return false
 }

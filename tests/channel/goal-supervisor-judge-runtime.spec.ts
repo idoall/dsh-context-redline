@@ -558,6 +558,47 @@ describe('judge runtime · milestone prompt segmentation', () => {
     }
   })
 
+  test('reviewer and adjudicator prompts separate an excerpt cut from a missing notes.md', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-alone-'))
+    try {
+      const store = new GuardStore(root)
+      const systems: string[] = []
+      const ctx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async () => ({
+              config: { provider: 'p', model: 'm' },
+              stream: (options: { system?: string }) => (async function* () {
+                const system = options.system ?? ''
+                systems.push(system)
+                const seat = Number(/第 (\d+) 位/.exec(system)?.[1] ?? 0)
+                const payload = system.includes('里程碑裁决者')
+                  ? JSON.stringify({ verdict: 'pass', why: '探针通过' })
+                  : JSON.stringify({ verdict: seat === 1 ? 'pass' : 'fail', reasons: ['审阅理由'], defects: [] })
+                yield { type: 'text-delta', index: 0, text: payload }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+              })(),
+            }),
+          }
+        },
+      }
+      const ledger = state({ evaluator: { provider: 'p', model: 'm' } })
+      await reviewMilestone(ctx as never, agent, ledger, [task()], 3, store, { timeoutMs: 200 })
+      const reviewer = systems.find(item => item.includes('第 1 位')) ?? ''
+      const adjudicator = systems.find(item => item.includes('里程碑裁决者')) ?? ''
+      for (const [label, system] of [['reviewer', reviewer], ['adjudicator', adjudicator]] as const) {
+        assert.ok(system !== '', `${label} prompt was captured`)
+        assert.match(system, /notes 节选中的省略号\/截断由系统按预算产生/, `${label}: the excerpt is system-produced`)
+        assert.match(system, /不代表磁盘上的 notes\.md 残缺/, `${label}: an excerpt is not a missing file`)
+        assert.match(system, /不得因「完成声明字节数」或节选被截断判 fail\/insufficient/, `${label}: byte caps and excerpt cuts are not fail reasons`)
+        assert.match(system, /判据是探针结果与证据/, `${label}: probes and evidence are the criteria`)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test('materialOf includes exact notes.md byte size, per-task review files, and empty-stdout probe annotation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-meta-'))
     try {
@@ -603,14 +644,14 @@ describe('judge runtime · milestone prompt segmentation', () => {
       await mkdir(join(root, 'tasks', 'T2'), { recursive: true })
       await mkdir(join(root, 'tasks', 'T3'), { recursive: true })
 
-      // B1-1: plugin header (~700 B) + declaration (~3500 B) => full file > 4096 B, declaration <= 4096 B.
+      // B1-1: plugin header (~700 B) + declaration (~3500 B) => the full file is
+      // much larger than the declaration section alone.
       const header = `# T1 · 任务头\n\n- 状态：TODO\n- 验收：${'验收条目。'.repeat(50)}\n\n`
       const decl = `## 完成声明\n\n${'已核验通过。'.repeat(190)}`
       const full1 = `${header}${decl}\n`
       const full1Bytes = Buffer.byteLength(full1, 'utf8')
       const decl1Bytes = Buffer.byteLength(decl, 'utf8')
-      assert.ok(full1Bytes > 4096, `fixture full file must exceed 4096 B, got ${full1Bytes}`)
-      assert.ok(decl1Bytes <= 4096, `fixture declaration must fit 4096 B, got ${decl1Bytes}`)
+      assert.ok(full1Bytes > decl1Bytes + 500, 'the plugin header is much larger than the declaration')
       await writeFile(store.notesPath('T1'), full1, 'utf8')
 
       // B1-2: two declarations appended -> only the latest one is measured.
@@ -626,10 +667,37 @@ describe('judge runtime · milestone prompt segmentation', () => {
       const t2 = { ...task(), id: 'T2' }
       const t3 = { ...task(), id: 'T3' }
       const mat = await materialOf(store, [t1, t2, t3])
-      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl1Bytes)} B（上限 4096 B）`), 'B1-1: 只计完成声明段字节数')
+      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl1Bytes)} B（仅供参考，无硬上限）`), 'B1-1: 只计完成声明段字节数')
       assert.ok(!mat.facts.includes(`完成声明字节数：${String(full1Bytes)} B`), 'B1-1: 不得把插件头部计入完成声明字节数')
-      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl2Bytes)} B（上限 4096 B）`), 'B1-2: 多段声明只计最新一段')
+      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl2Bytes)} B（仅供参考，无硬上限）`), 'B1-2: 多段声明只计最新一段')
       assert.match(mat.facts, /完成声明字节数：（未找到「## 完成声明」段）/, 'B1-3: 缺失声明段时不得把头部字节冒充为声明')
+      assert.ok(!mat.facts.includes('上限 4096 B'), 'the facts no longer advertise a 4 KB hard ceiling')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('a batch whose facts alone are ~33 KB still gives every task its declaration tail', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-window-'))
+    try {
+      const store = new GuardStore(root)
+      const ids = ['T1', 'T2', 'T3'] as const
+      for (const id of ids) {
+        await mkdir(join(root, 'tasks', id), { recursive: true })
+        // ~8 KB notes: the middle marker is what the old 1,600-character
+        // declaration window dropped; the tail marker is the claim itself.
+        const body = `${'验'.repeat(1300)}中段标记-${id}${'验'.repeat(1300)}\n尾部标记-${id}`
+        await writeFile(store.notesPath(id), `# ${id} · 任务\n\n## 完成声明\n\n${body}\n`, 'utf8')
+      }
+      // ~11 KB of acceptance per task: facts alone exceed the old 24 KB ceiling.
+      const acceptance = '验收条目。'.repeat(750)
+      const tasks = ids.map(id => ({ ...task(), id, acceptance: [acceptance] }))
+      const mat = await materialOf(store, tasks)
+      for (const id of ids) {
+        assert.ok(mat.notes.includes(`## ${id}`), `${id}: every task keeps a notes block`)
+        assert.ok(mat.notes.includes(`中段标记-${id}`), `${id}: the declaration body survives the 8,000-character window`)
+        assert.ok(mat.notes.includes(`尾部标记-${id}`), `${id}: the declaration tail is visible`)
+      }
     } finally {
       await rm(root, { recursive: true, force: true })
     }

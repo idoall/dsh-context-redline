@@ -40,7 +40,7 @@
 | 单次评估 60s 硬墙、每次重试各自计时（§7） | 统一调用内核改为双计时器：`idleTimeoutMs` 30s + `totalTimeoutMs` 120s；旁路评估 20s / 45s。持续吐 token 不再被 60s 一刀切断 | §4.7 |
 | BLOCKED 时保存 `blocked-*.patch` 并单独提交台账（§13） | **已移除**。阻塞不再抓补丁；只有用户显式回退、且即将丢弃未提交改动时，才把防丢备份写到插件数据目录 | §4.2 第 3 条 |
 | 台账固定放在 `<workspace>/docs/guard/<run-id>/`（§4） | 三种布局并存：`plugin-data`（新 run 默认）/ `workspace-ignored` / `legacy-docs`；老台账只读兼容、可恢复可回退 | §4.2 第 2 条 |
-| `notes.md` 无界追加（§4、§5） | 每任务另写结构化 `claim.json` ≤4KB：最新完成声明 + 改动路径 + 证据指针，声明 hash 覆盖完整原文 | §4.2 第 4 条 |
+| `notes.md` 无界追加（§4、§5） | 每任务另写结构化 `claim.json`：最新完成声明（上限 **16 KB / 16_384 B**，超限自动截断并在 `claim.json` 写尾注，完整文本仍在 `notes.md`）+ 改动路径 + 证据指针，声明 hash 覆盖完整原文 | §4.2 第 4 条 |
 | 子会话只受提示词约束，越界靠事后整任务判定（§7、§12） | `tools.guard` 沿 `parentSession`（≤5 跳）继承：物理禁写台账、禁破坏性 git 写命令；`enforce` 下禁越界写 | §4.4 |
 | `executorFallback` 只有配置与人工切换（§12） | `agent/request-error` 自动切回退、记 `executor.switched`、返回 `{ kind: 'retry' }`，每 (turn, step) 最多一次 | §4.5 |
 | 普通带规则会话重启后丢失运行时规则（无对应节） | L1 规则卡落盘 `<dshHome>/dsh-context-redline/anchors/`，`agent/created` 冷启恢复冻结卡 + 旁路 + 收尾拉回 + 执行回退 | §4.2 第 1 条 |
@@ -220,6 +220,14 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
 - 最终验收：3 审 + 裁决 + `final-regression/` 扫描。
 
 裁决规则：全票 pass → DONE；分歧 → 裁决给最终判定并记录；`insufficient` → 保持未完成；返回不可解析 → 重问一次，仍失败按无进展计。
+
+### 11.1 里程碑审阅材料预算与节选口径（v4.3）
+
+- **notes 摘录窗**：`head 800` + 最新一段 `## 完成声明` `8_000` + `tail 2_000` 字符（`NOTES_EXCERPT`）；单次审阅输入上限 `MAX_REVIEW_INPUT = 64_000`，按任务数均分时每个任务至少保留 `MIN_NOTES_BYTES = 2_000`，避免批次尾部的任务被静默挤掉。
+- **任务判官侧**：`NOTES_EXCERPT_BYTES = 6_000`（回放夹具的摘录上限 `6_400`）；完成声明本身的上限是 **16 KB（16_384 B）**，超出自动截断，完整文本仍在 `notes.md`。
+- **facts 的「完成声明字节数」仅供参考，没有硬上限**；审阅者与裁决者都不得按声明字节数判 `fail` / `insufficient`。
+- **节选口径**：节选中的省略号/截断由系统按预算产生，**不代表磁盘上的 `notes.md` 残缺**；审阅与裁决都不得因节选被截断而判 `fail` / `insufficient`，判据是确定性探针结果与证据。
+- **视觉取证判定是单一真相源（SSOT）**：任务评估与发车前预检都只转调 `run-location.ts` 的 `VISUAL_EVIDENCE_TERMS` / `acceptanceNeedsVisualEvidence`，不再各自维护词表。判定按分句进行（`，` `,` `。` `；` `;` `、` 换行），分句内命中「无需 / 不需要 / 不需 / 不用 / 免 / 不做 / 不涉及 / 无 / no / without / skip」等否定前缀即豁免该分句；任一分句出现未被否定的视觉词才判「需要视觉证据」。「无需截图，但有头 UAT 必须通过」这类混合分句仍判需要——否定不会跨分句吞掉另一条要求。
 
 ## 12. 严格模式与白名单
 

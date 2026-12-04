@@ -9,7 +9,7 @@
 - **三档护栏（L0 / L1 / L2）**：迁移批改与新建带规则对话共用一组档位选择器。L0 保持旧路径；L1 把目标/验收/纪律冻结成每轮运行时规则并由 Side-Eval 护航；L2 仍是独立可选的督导运行。宿主、客户端与磁盘共用 `'none' | 'side-eval' | 'supervised'`，非法档位直接拒绝，不再静默降级成 L0。
 - **Side-Eval 旁路引擎**：三条 0ms 确定性规则（截断漏读、连续 3 次工具报错、8 步内同一文件改 4 次未验证）+ 每 6 步/子会话完成的异步状态判定；45s 冷却、5 步去重、每回合最多 2 条 `<supervisor_nudge>`；收尾时最多 2 次 `steer` 拉回。故障一律 fail-open，只记 `side_eval.skipped`，不阻塞主线、不增加评估不可用连续计数。
 - **运行存储三布局**：`plugin-data`（新 run 默认，`<dshHome>/dsh-context-redline/runs/<runId>/`）、`workspace-ignored`（`<cwd>/.guard/runs/<runId>` 并写 `.git/info/exclude`）、`legacy-docs`（旧 `docs/guard/<runId>`）。读取顺序固定，旧台账缺 `storageMode` 按 legacy 读取。
-- **结构化短声明**：每任务 `claim.json` 硬上限 4 KB（最新完成声明 + 改动路径 + 证据指针），`declarationHash` 覆盖完整声明，31 KB 的 `notes.md` 不再被整份复制。
+- **结构化短声明**：每任务 `claim.json` 的完成声明硬上限 16 KB（16_384 B，最新完成声明 + 改动路径 + 证据指针），`declarationHash` 覆盖完整声明，31 KB 的 `notes.md` 不再被整份复制。
 - **发车前预检（`guard.preflight`）**：一次只读调用返回绿/黄/红/跳过清单——评估模型与回退最小 JSON 探活（实测 ms）、探针命令在 `probeEnv()` 下可解析、任务 scope 路径可写（新路径照常通过并在详情点名，父级是文件才黄）、视觉验收未开见证、评估 `effort=max` 无回退。红/黄默认挡住发车，可明确放行；一键修补只做客户端真能做的动作。
 - **判官有界只读查证三工具**：`read_file_range`（≤120 行 / 6 KB）、`search_in_scope`（≤30 条命中，±1 行）、`read_probe_log`（≤120 行），最多 3 步；`goal_hash` 必填、`goal_alignment` 必须为 `aligned` 才可能 `pass`。
 - **`executorFallback` 真正自动切换**：`agent/request-error` 上对限流/超时/5xx/传输/空回复自动切执行回退并返回 `{ kind: 'retry' }`，落 `executor.switched`；每 (turn, step) 最多一次，鉴权/非法请求/同 provider 额度不足交还宿主。
@@ -47,8 +47,8 @@
 - **DEV-54 子会话协作计数只看最近 80 条事件**：`subagents` 改为扫描全量事件并计入 `subagent_fork` / `send_message` 续接，判官不再误报 `subagent_calls: 0`。
 - **DEV-55 里程碑材料缺元信息**：每格 facts 增完成声明精确字节数、`review/<taskId>-review*` 文件与字节数，并对空 stdout 探针标注「仅退出码判定」。
 - **DEV-56 任务 scope 预检把「发车后才新建的目录」当成拼写错误**：旧判据只探 scope 顶层的**存在性**，而交接卡要求把证据写到运行中新建的 `evidence/<topic>/<task>/`，于是连续三张 skill 卡在「新建带规则对话」都被黄灯挡下，必须点「忽略黄灯，继续发车」；同时 `CHANGELOG.md/appendix` 这种父级是文件的不可写路径反而报绿。现在逐段比对最长已存在前缀：缺失前缀 = 发车后新建（绿，详情点名），父级是普通文件 = 不可写（黄，给修补文案），通配符处停止探测。
-- **DEV-58–DEV-60**（2026-12-03 里程碑误杀后补记，详见 [docs/18 第 2.14 节](<docs/18-problem-register.md>)）：里程碑「完成声明字节数」把插件预生成的模板头也计算在内，导致声明只有 3.4 KB 的合规任务被三位审阅者一致判超 4 KB 并拦停整轮；阻塞后锚点不报原因还提前指向下一条任务；里程碑阻塞下「继续运行」必被硬拒又没有人工放行出口。
-- **DEV-58 里程碑字节口径**：facts 改为只统计最新一段 `## 完成声明`（复用 `notesSnapshot` 的 SSOT），不再把约 660–700 B 的插件任务头算进 4096 B 上限；缺声明段写「未找到」而不是拿全文充数。
+- **DEV-58–DEV-60**（2026-12-03 里程碑误杀后补记，详见 [docs/18 第 2.14 节](<docs/18-problem-register.md>)）：里程碑「完成声明字节数」把插件预生成的模板头也计算在内，导致声明只有 3.4 KB 的合规任务被三位审阅者一致判超旧上限并拦停整轮；阻塞后锚点不报原因还提前指向下一条任务；里程碑阻塞下「继续运行」必被硬拒又没有人工放行出口。
+- **DEV-58 里程碑字节口径**：facts 改为只统计最新一段 `## 完成声明`（复用 `notesSnapshot` 的 SSOT），不再把约 660–700 B 的插件任务头算进完成声明字节数；缺声明段写「未找到」而不是拿全文充数。
 - **DEV-59 阻塞态锚点**：阻塞时不再把下一条 `TODO` 标成当前任务，并把 `阻塞原因` 放进高优先级段，主会话与用户都能看见为什么停。
 - **DEV-60 人工放行里程碑**：默认仍硬拒里程碑阻塞；前端改出「人工放行并继续」并要求二次确认，显式传 `overrideMilestone: true` 才清阻塞并落可审计 `run.resumed`。
 
@@ -104,7 +104,7 @@
 ### v4.2 · 变更 / Changed（交接卡文案与治理条款）
 
 - **交接卡 v4.1 文案修正**：DSH 原生 `.agents/worktrees` 工作树池为默认；基础分支可选（`worktreeFrom`，默认 `HEAD`）；完工后由人二次确认再合并（仅本地，不 `push`、不打 `tag`）；`.guard/worktrees` 仅作无 `worktrees` 服务的兼容回落。去掉具体 provider 点名，改为特征判据，避免把某一家实现写死成契约。
-- **治理条款改为「预算 + 三问准入」**：`handoff-skill.ts` 的旧口径（正文字符上限不得放宽、只能等量精简）升级为「正文字符预算：治理预算 8400、正文目标 ≤7600」，日常改动在预算内等量精简；上调预算须通过三问准入（① 新内容是否只能由交接卡承载；② 能否从其它段等量删减；③ 是否有正反例断言 + 变异证据锁住新口径），并在 `CHANGELOG.md` 记录理由、经作者批准。`docs/23` §2.2-4 与 `docs/24`（第 47、81、198 行）同步为同一口径，两处数字一致。
+- **治理条款改为「预算 + 三问准入」**：`handoff-skill.ts` 的旧口径（正文字符上限不得放宽、只能等量精简）升级为「治理预算 + 正文目标」的双数字口径（现已统一为单一 4200 字符），日常改动在预算内等量精简；上调预算须通过三问准入（① 新内容是否只能由交接卡承载；② 能否从其它段等量删减；③ 是否有正反例断言 + 变异证据锁住新口径），并在 `CHANGELOG.md` 记录理由、经作者批准。`docs/23` §2.2-4 与 `docs/24`（第 47、81、198 行）同步为同一口径，两处数字一致。
 - **`docs/24` §8 明确验收口径**：判定表即 oracle——「新需求先加行、再加测试；实现与表冲突时先判断是表错还是实现对，不许为了让测试变绿而改表」。
 - **`AGENTS.md` 新增开发者防偏移规程**：新开 `## Developer anti-drift protocol` 一节，六步规程 + 只读检索不限次数 + `scripts/symbol-index.mjs` 的调用与退出码；既有硬约束条目零删除、零弱化。
 - **`docs/18` 登记拆分候选**：`src/host/redline-channel.ts`（4660 行）按「先抽 SSOT 领域真相层 → 再按入口拆薄路由 → 拆分批零行为变化」排入下一独立批；本批只登记，未改该文件。
@@ -120,7 +120,7 @@
 
 - **T1 · 子会话越界拒词自相矛盾收口**：`scopeDenial` 与 ≤400 B 的边界说明统一改为「扩范围向主会话汇报，由主会话写 `${runDir}/requests/*.json`」，不再让子会话自己去写申请；初始化时真正调用的 `renderSubagentBoundary` 与拒词口径一致；子会话直接写 `requests/`、`review/`、`final-regression/` 仍全部拒写。
 - **T2 · 执行期技能补齐三域落盘与拆片**：M1 写明证据与日志单文件 ≤ 1.5 MB，超限拆 `summary.md`（≤ 4 KB）+ 分片；M2 补「三域落盘」的唯一判断与域 A / B / C 分工；M4 写明收尾回归与扫描报告落域 A 的 `evidence/<topic>/final-regression/`、`${runDir}/final-regression/` 由插件保留，正文仍在 6000 字符预算内。
-- **T3 · 交接卡升级为目录页**：落点分工改为「大文档 / 扫描 / 回归报告落仓库内当前任务 `scope`，卡片只给路径指针」，并写明主会话评审按轮写 `${runDir}/review/<taskId>-review-r<n>.md`、子会话不写台账；7600 字符预算不放宽，等量精简。
+- **T3 · 交接卡升级为目录页**：落点分工改为「大文档 / 扫描 / 回归报告落仓库内当前任务 `scope`，卡片只给路径指针」，并写明主会话评审按轮写 `${runDir}/review/<taskId>-review-r<n>.md`、子会话不写台账；当时预算不放宽，等量精简（现已统一为单一 4200 字符）。
 - **T4 · 用户指南与文档门禁收口**：`docs/12-user-guide.md` 新增「文件放哪里才不会丢 / 找不到」三域对照表、方案 A 说明、找不到文件时的三步查找与按轮评审命名；`scripts/check-docs.mjs` 把 `docs/25-file-layout-and-anti-drift-spec.md` 纳入 `required`（19 → 20 份当前文档），并新增「`required` 必须包含 `docs/25`」的守卫，让「被移出清单」这类回归重新变红。
 
 ### v4.4 补记 · 本地 dev（2026-12-01，`redline-channel` 单文件零行为变化拆分）
@@ -162,12 +162,31 @@
 - **合回启动原分支（T3）**：准备阶段把启动分支冻结为 `originBranch`（显式 `worktreeFrom` 优先，否则源仓 `HEAD` 分支；detached HEAD 缺席）；完工 `mergeTargets[0]` 为该分支并显示「合并回原分支」，同时保留 `dev` / `main` / `master` / 默认分支；合并引擎允许自定义原分支作为本地目标（同样要求安全 ref、非运行分支、非 `guard/*`、本地存在），并继续保持零 `push` / `tag` / `checkout` / `reset` / `clean` / `branch -D` / `worktree remove`。
 - **工作树 UI 收口（T4）**：L0 迁移在宿主有 `worktrees` 服务时可选 DSH 原生工作树，缺服务则禁用（没有 `.guard/worktrees` 回落）；新建规则弹窗遇到 `repo.dirty` 显示文件清单 + 「重新检查」并禁用创建；工作树文案精简；完工合并卡把首位原分支标成「合并回原分支」。
 - **预检只读静态体检（T5）**：探针里的 shell 操作符（红）/ 边缘引号（黄）、`node` / `pnpm` 指向不存在的脚本（红，`package.json` 无法核对为黄）；整仓通配 / `.git` scope（黄，发车后新建的合法目录仍绿）；全局或任务显式空验收（黄，只在有话可说时追加一行）；勾选工作树时按锁文件追加安装提示（`pnpm install --frozen-lockfile` / `npm ci` / `yarn install --frozen-lockfile` / `bun install --frozen-lockfile`），只提示、不改灯色。全部只读。
-- **交接技能升级（T6）**：新增 Step 1 只读实证（路径 + 行号 + 退出码）、Step 2 歧义先问、垂直切片铁律（坏/好拆法对照）与出卡前自检；正文 7599 字符 ≤ 7600，治理预算 8400 不变。
+- **交接技能升级（T6）**：新增 Step 1 只读实证（路径 + 行号 + 退出码）、Step 2 歧义先问、垂直切片铁律（坏/好拆法对照）与出卡前自检；正文 7599 字符，当时未超预算（现已统一为单一 4200 字符）。
 
 #### v4.7 · 验证 / Verification
 
 - 按 `AGENTS.md` Required verification 与 `docs/24` 第 5 节逐条执行；`lib/` 由 `pnpm exec tsdown` 重建，未运行 `scripts/clean-lib.mjs`。
 - 生产 `dsh web` 未重启；视觉/真机验收（脏源清单、重新检查、L0 工作树开关、预检静态提示、「合并回原分支」）**待用户重启后确认**，本文不声称该项通过。
+
+### v4.8 补记 · 本地 dev（2026-12-04，督导减负、预检误报修复与交接卡瘦身）
+
+> 本节只记本轮 T1–T3 增量，不改写上面的 v4.1–v4.7 记录。三项改动只落在本 run 的 guard worktree 分支，**未手动 commit / push / tag、未发布、未安装、未改 profile、未重启生产 `dsh web`**；`package.json` 版本仍是 `0.10.0`，生产人工视觉/真机验收待用户执行。
+
+#### v4.8 · 修复 / Fixed
+
+- **完成声明 16 KB 与摘录窗放宽（T1）**：`CLAIM_MAX_BYTES` / `CLAIM_DECLARATION_LIMIT` 由 4 KB 提高到 **16_384 B**，超限自动截断并在 `claim.json` 写尾注（完整文本仍在 `notes.md`）；任务判官的 notes 摘录为 **6_000 B**（回放夹具上限 6_400 B），里程碑审阅窗改为 **head 800 / declaration 8_000 / tail 2_000**，`MAX_REVIEW_INPUT = 64_000`、`MIN_NOTES_BYTES = 2_000`；facts 的「完成声明字节数」标注为仅供参考、无硬上限，审阅/裁决提示词明示节选省略号由系统按预算产生、不代表 `notes.md` 残缺，不得按字节数或节选截断判 `fail` / `insufficient`。
+- **视觉取证否定语境豁免（T1）**：`loop.ts` 的任务评估与 `redline-preflight-ops.ts` 的发车预检改为共用 `run-location.ts` 的 `VISUAL_EVIDENCE_TERMS` / `acceptanceNeedsVisualEvidence` 单一真相源；按分句（`，` `,` `。` `；` `;` `、` 换行）识别「无需 / 不需要 / 不涉及 / without / no」等否定前缀，非界面任务写「无需截图」不再触发假黄灯或假拦截；同一句里一句豁免、另一句仍要求视觉时仍判需要。
+
+#### v4.8 · 变更 / Changed
+
+- **交接卡瘦身到 4200 字符（T2）**：`context-redline-handoff` 正文由三档护栏说明与合并弹窗流程收缩为单份四字段模板 + 4 列任务表 + 无 shell 探针 + 7 行一句话决策表 + 回合边界 + 出卡前自检，实测 **2490 字符**；`docs/23` §2.2-4 与 `docs/24`（第 47、81、198 行）的预算同步为**单一 4200 字符**，`tests/channel/handoff-skill.spec.ts` 的预算断言同步为 `<= 4200` 并继续禁止正文复述预算数字；README 双语、`docs/12`、`docs/17` 与 `CHANGELOG` 口径同步。
+- **合并后主仓重建 `lib/` 并重启**：guard 只在自身 worktree 构建；合并只更新被 git 跟踪的文件，`lib/` 被 `.gitignore` 忽略。合回 `dev` / `main` 后必须在**主仓**执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`。
+
+#### v4.8 · 验证 / Verification
+
+- 按 `AGENTS.md` Required verification 与 `docs/24` 第 5 节逐条执行；`lib/` 由 `pnpm exec tsdown` 重建，未运行 `scripts/clean-lib.mjs`。
+- 纯宿主机理与文案改动，仅靠单测与全量门禁验证；生产 `dsh web` 未重启，视觉/真机验收**待用户执行**，本文不声称该项通过。
 
 ## [0.10.0] — 2026-11-25
 

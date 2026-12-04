@@ -550,6 +550,39 @@ describe('guard.preflight · 只读发车前检查（M5）', () => {
     assert.equal(checkOf(enabled, 'rules.visual').level, 'green')
   })
 
+  test('an explicitly exempted visual requirement is GREEN, not a false yellow', async () => {
+    const ops = await boot()
+    const exempted = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      acceptance: '无需截图，逻辑单测通过即可',
+      visual: { enabled: false },
+    })) as unknown as PreflightReport
+    const check = checkOf(exempted, 'rules.visual')
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.match(check.detail, /无需视觉证据|已豁免/)
+
+    // A mixed acceptance is decided per clause: the negated clause must not
+    // swallow the positive one.
+    const mixed = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      acceptance: '无需截图，但有头 UAT 必须通过',
+      visual: { enabled: false },
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(mixed, 'rules.visual').level, 'yellow')
+
+    // The shared keyword table includes words only the loop knew before; a
+    // local regex on this side would answer green and turn this red.
+    const union = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      acceptance: '穿模问题已修复',
+      visual: { enabled: false },
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(union, 'rules.visual').level, 'yellow')
+  })
+
   test('evaluator effort=max without an evaluator fallback is YELLOW with a fix', async () => {
     const ops = await boot()
     const report = value(await ops.call({
