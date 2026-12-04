@@ -28,6 +28,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { clipBytes } from './anchor'
 import { pathInScope } from './git'
 import { runningTasks } from './loop'
+import { isExistingSpecPath } from './scope'
 import { locateRunRoot, runDirLabel, scanRuns, type StorageMode } from './run-location'
 import type { EnforcementMode, GuardState } from './schema'
 import { GuardStore } from './store'
@@ -335,6 +336,32 @@ function scopeDenial(path: string, taskId: string, scope: readonly string[], run
     + `需要扩大范围时，向主会话汇报，由主会话写入 ${runLabel}/requests/*.json，主线确认后再改。`
 }
 
+/**
+ * The one narrow out-of-scope write a subagent may make in `enforce` mode.
+ *
+ * The main session is physically read-only there, so the worker is the only
+ * one who can adapt an EXISTING unit test that a task's own probe depends on.
+ * This layer only proves the cheap, local facts (shape, still a regular file,
+ * not another task's scope); the authoritative grant — `baseCommit` existence,
+ * all probes green, automatic-budget — is still `decideAutoTestScope` in the
+ * audit, and a write outside that rule ends in the unchanged hard block.
+ */
+function isExistingSpecWrite(normalized: string, cwd: string, live: GuardState, runningIds: ReadonlySet<string>): boolean {
+  if (!isExistingSpecPath(normalized)) return false
+  // A path another task declared is never this task's adaptation.
+  const owner = live.tasks.find(task =>
+    !runningIds.has(task.id) && task.scope.length > 0 && pathInScope(normalized, task.scope))
+  if (owner !== undefined) return false
+  try {
+    const info = lstatSync(join(cwd, normalized))
+    // A new file (no entry yet) and a symlink swap both stay denied: neither is
+    // "an existing unit test being adapted".
+    return info.isFile() && !info.isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 interface LocatedRun {
   readonly runId: string
   readonly root: string
@@ -597,6 +624,7 @@ export async function installSubagentGuard(
     if (paths.length === 0) return unscopedDenial(name)
     const scopes = [...new Set(tasks.flatMap(item => item.scope))]
     const taskIds = tasks.map(item => item.id).join('、')
+    const runningIds = new Set(tasks.map(item => item.id))
     for (const path of paths) {
       const absolute = isAbsolute(path) ? path : join(info.cwd, path)
       const normalized = realRelativeOf(info.cwd, absolute)
@@ -604,6 +632,7 @@ export async function installSubagentGuard(
         return `guard: 只允许写工作区内、且在当前任务（${taskIds}）scope 内的文件；允许：${scopes.join('、') || '（未声明）'}。`
       }
       if (tasks.some(item => pathInScope(normalized, item.scope))) continue
+      if (isExistingSpecWrite(normalized, info.cwd, live, runningIds)) continue
       return scopeDenial(normalized, taskIds, scopes, info.runLabel)
     }
     return undefined

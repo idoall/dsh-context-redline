@@ -139,6 +139,13 @@ export interface GuardTask {
   readonly attempts: readonly Attempt[]
   /** Number of approved scope expansions; >3 forces human approval. */
   readonly scopeApprovedCount: number
+  /**
+   * Number of `scope-auto-<task>-<n>.json` test-only expansions this task has
+   * received. A separate counter from `scopeApprovedCount` on purpose: the
+   * human-review budget must not be consumed by an automatic, narrowly proven
+   * adaptation, and this counter caps how far the automatic rule may go.
+   */
+  readonly autoScopeApprovedCount?: number
   readonly blocked?: {
     readonly reason: string
     readonly next: string
@@ -519,7 +526,7 @@ export interface ScopeChangeRequest {
   /** True when a sensitive path or `scopeApprovedCount >= 3` forces human approval. */
   readonly requiresHuman: boolean
   readonly status: 'pending' | 'approved' | 'rejected'
-  readonly decidedBy?: 'adjudicator' | 'human'
+  readonly decidedBy?: 'adjudicator' | 'human' | 'auto'
   readonly decisionNote?: string
   readonly createdAt: number
   readonly decidedAt?: number
@@ -538,6 +545,14 @@ export type GuardEvent =
   | { readonly type: 'progress.eval'; readonly at: number; readonly taskId: string; readonly verdict: ProgressEvalVerdict; readonly signature: string; readonly exemptionCount: number }
   | { readonly type: 'scope.violation'; readonly at: number; readonly taskId: string; readonly paths: readonly string[]; readonly enforcement: EnforcementMode }
   | { readonly type: 'scope.request' | 'scope.approved' | 'scope.rejected'; readonly at: number; readonly requestId: string; readonly taskId: string; readonly paths: readonly string[]; readonly by?: 'adjudicator' | 'human' }
+  | {
+    readonly type: 'scope.auto_approved'
+    readonly at: number
+    readonly requestId: string
+    readonly taskId: string
+    readonly paths: readonly string[]
+    readonly rule: 'tests-existing'
+  }
   | { readonly type: 'commit.done'; readonly at: number; readonly taskId: string; readonly sha: string; readonly checkpointRef: string }
   | { readonly type: 'commit.failed'; readonly at: number; readonly taskId: string; readonly message: string }
   | { readonly type: 'task.done'; readonly at: number; readonly taskId: string; readonly checkpointRef: string }

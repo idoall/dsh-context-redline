@@ -1,6 +1,6 @@
 /** Locate and summarize the supervisor run attached to one session. */
 
-import { lstat, mkdir, open, readdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GuardState, RunMeta, ScopeChangeRequest, WorktreeMode } from './schema'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
@@ -538,6 +538,27 @@ export async function recallSupervisorRun(
   return typeof entry.cwd === 'string' && entry.cwd !== '' && typeof entry.runId === 'string'
     ? entry
     : null
+}
+
+/**
+ * Drop one remembered mount.
+ *
+ * A handoff moves the run to a new session: keeping `<oldSessionId>.json`
+ * would leave an index entry for a session that no longer owns anything. The
+ * index is only a convenience, so a missing directory or a raced unlink is a
+ * quiet no-op, never a failed handoff.
+ */
+export async function forgetSupervisorRun(dir: string | null, sessionId: string, runId: string): Promise<void> {
+  if (dir === null || sessionId === '' || runId === '') return
+  // One session can carry several runs; the index holds only the newest mount.
+  // Never delete another run's pointer just because this one was handed off.
+  const entry = await recallSupervisorRun(dir, sessionId)
+  if (entry !== null && entry.runId !== runId) return
+  try {
+    await rm(join(dir, `${sessionId}.json`), { force: true })
+  } catch {
+    /* best effort: the authoritative binding is run.json */
+  }
 }
 
 /**

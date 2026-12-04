@@ -31,7 +31,7 @@ import {
 } from './git'
 import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, probeOutputExcerpt, type DeclarationState } from './evidence'
 import { isNetworkUse, PROBE_CONCURRENCY, runCommand as runProbeCommand, runProbe, runWithConcurrency, type ProbeOutcome } from './probes'
-import { processScopeRequests } from './scope'
+import { applyAutoTestScope, decideAutoTestScope, processScopeRequests, writeAutoTestScopeAudit } from './scope'
 import { acceptanceNeedsVisualEvidence, buildClaimPayload } from './run-location'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
@@ -2219,12 +2219,45 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         const committedInRange = liveTask.baseCommit === undefined
           ? new Set<string>()
           : new Set(await committedPathsSince(deps.cwd, liveTask.baseCommit, guardDir, { runId: deps.runId, taskId: task.id }))
-        const changed = changedAll.filter(path => pathInScope(path, liveTask.scope))
+        let changed = changedAll.filter(path => pathInScope(path, liveTask.scope))
         const outside = changedAll.filter(withSiblingsExcluded(committedInRange))
         if (outside.length > 0) {
           events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: outside, enforcement: state.enforcement })
           if (state.enforcement === 'enforce') {
-            return await blockTask(deps, state, liveTask, 'scope 外改动', '回退或把范围变更交给用户批准', events, undefined, mergeOptions)
+            // G2: one narrow, auditable automatic adaptation for EXISTING unit
+            // tests. Every probe must already pass, and one src/config/doc/new
+            // path still falls back to the historical hard block.
+            const probesAllPass = probes.every(probe => !probe.enabled || results[probe.id] === 'pass')
+              && (state.smokeCommand === undefined
+                || (Object.hasOwn(probeResults, 'smoke') && probeResults.smoke.result === 'pass'))
+            const auto = await decideAutoTestScope({
+              cwd: deps.cwd,
+              task: liveTask,
+              tasks: state.tasks,
+              paths: outside,
+              ...(liveTask.baseCommit === undefined ? {} : { baseCommit: liveTask.baseCommit }),
+              probesAllPass,
+            })
+            if (!auto.ok) {
+              return await blockTask(
+                deps, state, liveTask, 'scope 外改动',
+                '回退或把范围变更交给用户批准', events, undefined, mergeOptions,
+              )
+            }
+            const request = await writeAutoTestScopeAudit(deps.store, task.id, auto)
+            events.push({
+              type: 'scope.auto_approved',
+              at: Date.now(),
+              requestId: request.id,
+              taskId: task.id,
+              paths: [...auto.paths],
+              rule: 'tests-existing',
+            })
+            state = applyAutoTestScope(state, task.id, auto)
+            // The auto-approved files are now part of this task's scope, so the
+            // task's own commit must carry them; otherwise the checkpoint would
+            // claim a pass while leaving the adaptation uncommitted.
+            changed = [...new Set([...changed, ...auto.paths])]
           }
         }
         const allDone = state.tasks.every(item => item.id === task.id || item.status === 'DONE')

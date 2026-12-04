@@ -814,3 +814,57 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
 - 它不新增探针、不改变探针确认流程，也不放宽“探针命令必须来自人工确认卡”的红线；`command` 只是声明写法，落盘仍是探针 id。
 - 声明入口是 `guard.prepare` 的 payload（`gates` / `taskGates`）；本阶段不新增客户端控件，也不改变人工合并确认边界。
 - **不新增独立 `gates.json`**：门禁随 `tasks.json` 落盘（`state.gates` / `task.gates`），与「`tasks.json` 是唯一真相源」一致；独立文件会成为第二个真相源，并让状态卡轮询多一次 IO。`guard.prepare` 的 payload 只是声明入口，落盘形态始终是 `tasks.json`。
+
+## 25. 阶段 3：长跑架构升级（2026-12-04）
+
+> 本节是阶段 3 的可观察合同。期望值只从需求文字与既有合同推导，不从实现反推；逐格正反例、变异证据与真实退出码见交付摘要。
+
+### 25.1 需求判定表（Oracle）
+
+| 格 ID | 行为 | 输入 / 状态 | 期望结果 | 负例与变异证据 |
+|---|---|---|---|---|
+| **G1a** | 冻结前缀逐字节稳定 | 同一 run 从 T1 切到 T2（goal / acceptance / discipline / enforcement / runDir 均不变） | `renderAnchorParts(T1).prefix === renderAnchorParts(T2).prefix`；整块文本 = 前缀 + `ANCHOR_DYNAMIC_MARKER` + 尾部；T1/T2 的差异只出现在尾部 | 变异：把 `activeTaskIds` 拼进硬规则行 → 「T1 -> T2 keeps the frozen prefix」与「a mutated frozen card...」两条变红；改 goal 则前缀必须变化（反向对照） |
+| **G1b** | 动态事实只在尾部 | 任务切换、`idleStreak`、`lastEval`、`goalBlocked`、`progress` | 这些事实出现在 `dynamic`，`prefix` 中零命中；前缀仍含目标 / 验收 / 纪律 / 硬规则 / 停止条件 | 负例：断言前缀不含「待验收」「上次评估」「阻塞原因」「进度：」；实现若把任一拼进前缀即红 |
+| **G1c** | 前缀预算独立 | 12 条未来任务、超长 scope 的拥挤台账 | 前缀与普通台账逐字节相同且 ≤ `ANCHOR_PREFIX_BUDGET_BYTES`（1700 B）；前缀 + 尾部 + 边界 ≤ `ANCHOR_BUDGET_BYTES`（2400 B） | 变异：让前缀按 `ANCHOR_BUDGET_BYTES` 与尾部共享剩余预算 → 拥挤尾部会改变前缀裁剪，G1a/G1c 同时红 |
+| **G1d** | 挂载后钉住前缀字节 | 已挂载 run，外部改写 `tasks.json.goal` 后 `refresh()` | 上下文文本仍以挂载时前缀开头，改写内容不出现；任务切换同样不改前缀 | 负例：无 `frozenPrefix` 时每次从 live 重算 → 篡改后断言红 |
+| **G1e** | 唯一合法的前缀变化 = 运行收口 / 重开 | 全部任务 DONE 后 `refresh()`；回退重开 | 收口时前缀重算且任务规则消失、尾部出现「已收口 / 全部完成 n/n」；回退后规则回来 | 负例：收口后仍含「只改本任务 scope 内的文件」→ 本格红 |
+| **G2a** | tests/ 既有单测自动放行 | `enforce`；越界文件**全部**是 base commit 中已存在、且当前仍在工作区的 `tests/**/*.spec.ts(x)`；全部探针通过；不落在任何其他任务 scope；本任务自动放行 <3 次。子会话工具层对**同一 shape 且当前仍存在、非软链、非他人 scope** 的文件同步放行，否则真实运行里主会话被禁写、子会话又改不了测试，闭环走不通 | 不阻塞：写 `requests/scope-auto-<taskId>-<n>.json`（`status=approved`、`decidedBy=auto`），追加 `scope.auto_approved` 事件，任务 scope 扩充且 `autoScopeApprovedCount+1`，检查点提交同时包含业务文件与该测试文件 | 负例：新测试文件 / 删除既有测试 / 软链 / `tests/../…` / 无 base commit / 任一探针未过 / 他人 scope / 自动次数已满 → 不写审计、不扩 scope；变异：把 `src/` 也纳入 `EXISTING_SPEC` 或删掉子会话放行分支 → 对应格红 |
+| **G2b** | src/、配置、文档 100% 硬阻断 | 越界集合含任一 `src/**`、`package.json`、`docs/**`，或新建测试文件 | 仍 `task.blocked`，原因逐字为 `scope 外改动`，`scope.violation` 事件保留完整 paths；不产生 `scope-auto-*.json` | 变异：删掉 `isExistingSpecPath` 判据 → src 格红；删掉 `blobAt` 既存判据 → 新测试文件格红 |
+| **G2c** | 他人 scope 优先 | tests 文件同时落在另一任务（TODO / BLOCKED / IN_PROGRESS / 已 DONE 的收口 scope）的 scope | 不自动放行，仍硬阻断；不写审计记录 | 正例：其他任务没有 scope 声明时不影响本规则；变异：删掉 owner 检查 → 该格红 |
+| **G3a** | 换气保留 runId / 工作树 / 台账 / 权限 | 进行中的 L2 run（可带 worktree），旧会话发起换气 | 新会话请求 `guardRunId=runId`、`guardTier=supervised`、`cwd=既有工作树`、`projectCwd=源项目`、`dshWorktree` 缺省；`tasks.json` 字节零变化（DONE 行、`checkpointRef`、baseCommit 全保留）；不调用 `prepareGuardRun`；旧会话为 `danger-full-access` 时原样继承，不静默退回默认沙箱 | 负例：请求带 `dshWorktree`、`cwd=源项目` 或丢失 `permissionPreset` → 本格红；变异：换气时写 `tasks.json` → 字节比对红 |
+| **G3b** | 绑定切换 + 老会话解绑 | 换气成功 | `run.json.sessionId` 切到新会话；老会话的 L2 Attachment 从进程内表移除（`attachedSupervisorFor` 返回 `undefined`），`findSupervisorRun(老会话)` 返回 `null`，旧 supervisor 索引行被删除 | 负例：只改 run.json 不释放 Attachment/不删旧索引 → 对应断言红 |
+| **G3c** | 老会话宿主 goal 停止 | 老会话存在 active/armed 的 host goal | 优先 `goals.pause`；宿主没有 `pause` 时才 `goals.block`（原因 `SESSION_BREATHED`）；不得让两个 goal 同时驱动同一台账 | 负例：不调用 pause → 断言 `goalCalls` 为空即红 |
+| **G3d** | 冷启三步指针 | 新会话首条消息 | 文本包含 `【督导换气 · 冷启三步】`、`runId`、`进度：done/total`、`① ${runDir}/tasks.json`、`② docs/<topic>/index.md`、`③ ${runDir}/tasks/<ID>/notes.md` 与 `evidence/<topic>/<ID>/summary.md`；明确「不要新建第二个 worktree」「不要重做 DONE 任务」，不出现「重新开始」 | 负例：指针只写「继续」或复述原任务 → 三步断言红 |
+| **G3e** | 幂等与半失败回滚 | 同一旧会话重复发起换气（双击 / 重试）；`control.start` 已写入新绑定但随后失败 | 成功后的第二次 `reused=true`，`control.start` 调用次数仍为 1；失败时 `run.json.sessionId` 恢复旧会话、目标 Attachment 释放，重试不会再被误判为 `reused` | 变异：去掉 `meta.sessionId === target` 早返回 → 第二次会再次 start，断言红；去掉失败回滚 → 「failed start restores the old binding」红 |
+| **G3f** | 客户端闭环 | 状态卡「换气」按钮 | 两次点击确认；忙 / `agentLive=false` / worktree 缺失时不可点；成功后清空旧卡并 `openSessionVia` 跳新会话；失败显示 `supervisor.breatheFailed` + 宿主原文；zh/en 键齐全，`i18n-orphans` / `css-closure` 通过 | 负例：单次点击就发 RPC → 按钮测试红；只加中文键 → 双语断言红 |
+
+### 25.2 架构与不变量
+
+- **缓存边界只有一个**：`renderAnchorParts()` 返回 `{ prefix, dynamic }`。前缀 = 头 + 冻结目标卡（目标 / 验收 / 纪律）+ 硬规则 + 停止条件；尾部 = 当前任务、scope、进度、阻塞原因、上次评估、空转与声明提示、其他任务 scope。`ANCHOR_DYNAMIC_MARKER` 是唯一分隔符，不得在别处复制字面量。
+- **前缀预算独立**：`ANCHOR_PREFIX_BUDGET_BYTES = 1700` 只花在前缀内部，字段配额固定（40% / 35% / 25%），不因尾部长度或另一字段长短重新分配；尾部用总预算减前缀与边界的剩余量。总预算仍是 `ANCHOR_BUDGET_BYTES = 2400`。
+- **挂载即钉住**：`attachSupervisor` 在挂载时用初始台账渲染一次前缀并逐字节复用到每一步；只有 `status` 在 `completed` 与 `active` 之间切换（收口 / 回退重开）才允许重算。这样即使台账被外部手改，模型已经看到的缓存字节也不会被悄悄改写。
+- **测试窄口径自动放行只有一个最终裁决**：`decideAutoTestScope()` 是纯判据 + 一次 `git rev-parse <base>:<path>` 既存证明；`writeAutoTestScopeAudit()` 是唯一写审计文件的地方；`loop.ts` 只在 `verdict === 'pass'` 且 `enforcement === 'enforce'` 的越界分支调用两者。子会话工具层（`subagent-guard.ts`）只做同 shape、仍存在、非软链、非他人 scope 的**前置放行**，让真实运行里的 worker 能改到文件；最终授权（baseCommit、探针全过、自动次数）仍由审计裁决，任何一条不满足都回到原样硬阻断。
+- **换气只交接绑定，不重建运行**：`breatheSupervisorRun()` 不读写 `tasks.json`、不调用 `prepareGuardRun`、不带 `dshWorktree`。新会话的 `guardRunId` 让 `control.start` 的既有七步流程挂载督导并把 `run.json.sessionId` 指向新会话；随后 `forgetSessionAttachments(旧会话)` 与 `goals.pause(旧会话)` 释放旧座位。目标会话 id 由 `runId + 旧 sessionId` 确定性派生，所以双击 / 重试是幂等的。
+- **客户端不新增传输路径**：换气仍走唯一的 `redline` 路由，新 op 是 `guard.breathe`；按钮复用既有 `redline-confirm-btn` / `redline-guard-actions`，不新增 CSS 类。
+
+### 25.3 边界与已知限制
+
+- 换气不做上下文压缩本身：它只提供“新指挥会话 + 冷启三步指针”。旧会话仍可按普通会话打开，但已不拥有该 run（卡片消失、工具护栏解除），宿主 goal 已 pause。
+- 换气要求 `tasks.json.status === 'active'` 且没有 `goalBlocked`。已完成、已阻塞或 setup 失败的运行不提供换气——它们需要的是合并 / 回退 / 继续，而不是新会话。
+- 自动放行只认 `tests/**/*.spec.ts(x)` 且必须已存在于**本任务** `baseCommit`。新建测试、`tests/` 之外的文件、任何 `src/`、配置、文档一律不在此规则的授权范围内；自动放行不消耗人工 `scopeApprovedCount` 的 3 次额度，而有独立的 3 次上限。
+- 换气只暂停旧会话的宿主 goal（`pause`）；宿主没有 `pause` 时才退回 `block`。两者都不改写 `tasks.json`，所以“已 DONE 的任务与检查点不重置”是结构性的，不是靠后续补偿。
+- 换气会继承旧会话的 `danger-full-access` 预设（宿主 `permissionPresets.current()` 只读推导）；其他预设按宿主默认处理。`control.start` 在写入新绑定后失败时，`run.json.sessionId` 会回滚到旧会话并释放半挂载的 Attachment，避免旧卡消失、重试又被幂等早返回误判为成功。
+- 换气成功后删除旧会话的 supervisor 索引行；权威绑定始终是 `run.json.sessionId`，索引只是冷启查找的便利。
+
+### 25.4 变异证据口径
+
+本批实测的“改坏实现即变红”记录（恢复实现后均复跑所属 lane 并回到全绿）：
+
+- **G1**：把 `activeTaskIds` 拼进硬规则行 → `tests/channel/goal-supervisor-anchor.spec.ts` 的「T1 -> T2 keeps the frozen prefix」与「a mutated frozen card changes the prefix」两条变红（`the frozen prefix must not change on a task switch`）。
+- **G2**：把 `EXISTING_SPEC` 从 `^tests/` 放宽成 `^(tests|src)/` → `tests/channel/goal-supervisor-scope.spec.ts` 的「an existing tests/ spec is the only shape the rule accepts」变红（`src/` 断言失败）。
+- **G3**：删掉 `meta.sessionId === targetId` 的幂等早返回 → `tests/channel/goal-supervisor-breathe.spec.ts` 的「a repeated handoff is idempotent」变红（第二次 start）。
+- **G2 子会话层**：删掉 `subagent-guard.ts` 的 `isExistingSpecWrite` 分支 → 「enforce lets a subagent adapt an EXISTING tests/ spec」变红。
+- **G3 失败回滚**：让 `restoreBinding()` 直接返回 → 「a failed start restores the old binding」变红（半失败后 `run.json.sessionId` 仍是新会话）。
+- **G1 截断统计**：让 `frozenPrefixOf` 在传入 `frozenPrefix` 时同时把 `full` 也设为钉住值 → 「a pinned prefix still reports the true untruncated size」变红。
+
+每个能力至少保留了上述一条变异；其余行只给“该格应有的负例/变异方向”，不声称本批逐条执行过。只跑正例不算验收。

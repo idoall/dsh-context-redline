@@ -23,6 +23,16 @@ import type { GuardTask, GuardState } from './schema'
  */
 export const ANCHOR_BUDGET_BYTES = 2400
 
+/**
+ * The frozen prefix is the part a prompt cache can reuse. Its budget is fixed
+ * and independent of the dynamic tail: if the tail could shrink the prefix,
+ * every task switch would rewrite bytes that never changed.
+ */
+export const ANCHOR_PREFIX_BUDGET_BYTES = 1700
+
+/** The one boundary between the frozen prefix and the per-step tail. */
+export const ANCHOR_DYNAMIC_MARKER = '── 动态状态（每步更新）──'
+
 /** How much of the run directory the block may spend; a clipped tail still names the root. */
 const RUN_DIR_MAX_BYTES = 120
 
@@ -36,6 +46,14 @@ export interface AnchorRenderOptions {
    * absolute plugin-data root. Omitted keeps the historical spelling.
    */
   readonly runDir?: string
+  /**
+   * Bytes already pinned for this run's frozen prefix.
+   *
+   * A live attachment captures the prefix once at mount and passes it back on
+   * every step, so a hand-edited ledger can never rewrite the cached bytes
+   * mid-run. Absent = compute the prefix from `state`.
+   */
+  readonly frozenPrefix?: string
 }
 
 function rulesFor(enforcement: GuardState['enforcement'], runDir: string): string {
@@ -73,6 +91,14 @@ export interface RenderedAnchor {
   readonly truncated: boolean
 }
 
+/** The anchor split at its one stable byte boundary. */
+export interface RenderedAnchorParts {
+  /** Frozen goal card + rules: byte-identical for as long as the run card is. */
+  readonly prefix: string
+  /** Current task, progress, blocks and judge gaps: rewritten every step. */
+  readonly dynamic: string
+}
+
 /** Every task this turn may write, in ledger order (a parallel batch has several). */
 function runningTasks(state: GuardState): GuardTask[] {
   if (state.status === 'blocked' || state.goalBlocked !== undefined) return []
@@ -96,72 +122,118 @@ interface BuiltBody {
   readonly clipped: boolean
 }
 
+/** One render, split at the one cache boundary. */
+interface SplitBody {
+  /** Prefix before any budget applies: what `renderAnchorUnclipped` reports. */
+  readonly prefixFull: string
+  /** Budgeted prefix: byte-identical for every step of one run. */
+  readonly prefix: string
+  /** Tail before any budget applies. */
+  readonly dynamicFull: string
+  /** Budgeted tail: the only part allowed to move between steps. */
+  readonly dynamic: string
+  readonly clipped: boolean
+}
+
 interface Segment {
   readonly key: string
   readonly text: string
 }
 
-/**
- * The block a FINISHED run injects.
- *
- * A supervised run is a run-scoped guard, not a lifetime lockdown: once every
- * task is DONE the table, its scopes, the probes and the per-task commit rules
- * stop applying, and the session is an ordinary conversation again. Rendering
- * the live-task block here would keep telling the model "only change files in
- * this task's scope" with no task left — which is exactly how a finished run
- * started refusing the human's next request.
- */
-function completedBody(state: GuardState, runDir: string, head: string, tailStop: string): BuiltBody {
-  const done = state.tasks.filter(task => task.status === 'DONE').length
-  const progress = state.tasks.length === 0 ? '（全部完成）' : `（全部完成 ${done}/${state.tasks.length}）`
-  const lines = [
-    `当前任务：${progress}`,
-    '本次督导运行已收口：任务表、scope、探针与逐任务提交规则不再生效。',
-    '用户的新需求按普通会话处理：可以直接改文件、执行命令，也可以新建 goal 或新的督导运行。',
-    '台账只作历史记录；除非用户要求回退，不要再往 notes.md 写完成声明。',
-    tailStop,
-  ]
-  const fixed = Buffer.byteLength(head, 'utf8') + 2
-  let room = ANCHOR_BUDGET_BYTES - fixed - Buffer.byteLength(lines.at(-1) ?? '', 'utf8')
-  const placed: string[] = []
-  let clipped = false
-  for (const line of lines.slice(0, -1)) {
-    if (room <= 8) { clipped = true; continue }
-    const kept = clipBytes(line, room)
-    if (kept !== line) clipped = true
-    placed.push(kept)
-    room -= Buffer.byteLength(kept, 'utf8') + 1
-  }
-  const middle = placed.join('\n')
-  const body = middle === '' ? `${head}\n${lines.at(-1) ?? ''}` : `${head}\n${middle}\n${lines.at(-1) ?? ''}`
-  const full = [head, ...lines].join('\n')
-  return { body, full, clipped: clipped || body !== full }
-}
-
-function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody {
-  const tasks = runningTasks(state)
-  const passed = state.tasks.filter(item => item.status === 'DONE').length
-  const goalLine = state.goal.split(/\r?\n/).map(line => line.trim()).find(line => line !== '') ?? state.goal
-
+/** The one header every anchor (active or finished) starts with. */
+function headOf(state: GuardState, options?: AnchorRenderOptions): string {
   // The run directory is the only place the probes and the scopes resolve. A
   // session that has to reverse-engineer it burns the turn on read-only calls
   // and may try to "fix" the mismatch by creating a worktree in another repo.
   const runDir = options?.cwd === undefined ? '' : clipBytes(options.cwd.trim(), RUN_DIR_MAX_BYTES)
-  // Where the model is told to write its record files. The real layout, never a
-  // hard-coded `docs/guard`: a plugin-data run has no such directory at all.
-  const ledgerLabel = options?.runDir === undefined || options.runDir.trim() === ''
-    ? `docs/guard/${state.runId}`
-    : options.runDir.trim()
-  const head = [
+  return [
     '【目标守卫 · 锚点】',
     `目标 hash：${state.goalHash.slice(0, 16)}`,
     ...(runDir === '' ? [] : [`运行目录：${runDir}`]),
   ].join('\n')
-  const tail = [rulesFor(state.enforcement, ledgerLabel), STOP].join('\n')
-  // A finished run stops being a supervisor: the session must be able to work
-  // again (the tool guard stands down in `checkTool` for the same reason).
-  if (state.status === 'completed') return completedBody(state, runDir, head, STOP)
+}
 
+/** Where the model is told to write its record files (never a hard-coded layout). */
+function ledgerLabelOf(state: GuardState, options?: AnchorRenderOptions): string {
+  return options?.runDir === undefined || options.runDir.trim() === ''
+    ? `docs/guard/${state.runId}`
+    : options.runDir.trim()
+}
+
+/** Clip one frozen-card value; a zero-sized quota renders the label alone. */
+function clipField(text: string, maxBytes: number): string {
+  return maxBytes <= 3 ? '' : clipBytes(text, maxBytes)
+}
+
+/**
+ * The frozen prefix: header, the confirmed goal card, the run-scoped rules and
+ * the stop conditions.
+ *
+ * `full` is unbudgeted (accounting). `bounded` spends a FIXED budget whose
+ * allocation depends only on these immutable fields, so no per-step fact can
+ * ever change these bytes.
+ */
+function frozenPrefixOf(state: GuardState, options?: AnchorRenderOptions): { full: string; bounded: string } {
+  if (options?.frozenPrefix !== undefined) {
+    // Keep reporting the TRUE unbudgeted prefix so `originalBytes` and
+    // `truncated` stay honest after a mount pins the bytes: a pinned prefix is
+    // the bounded rendering, not the untruncated one.
+    const full = frozenPrefixOf(state, { ...options, frozenPrefix: undefined }).full
+    return { full, bounded: options.frozenPrefix }
+  }
+  const head = headOf(state, options)
+  const completed = state.status === 'completed'
+  // A finished run stops being a supervisor (the tool guard stands down for the
+  // same reason): its rules would otherwise forbid the human's next request.
+  const rules = completed ? '' : rulesFor(state.enforcement, ledgerLabelOf(state, options))
+  const goalLine = state.goal.split(/\r?\n/).map(line => line.trim()).find(line => line !== '') ?? state.goal
+  const fields: readonly (readonly [string, string])[] = [
+    ['目标：', goalLine],
+    ['验收：', state.acceptance],
+    ['纪律：', state.discipline],
+  ]
+  const full = [head, ...fields.map(([label, value]) => `${label}${value}`), rules, STOP]
+    .filter(text => text !== '')
+    .join('\n')
+  const fixedBytes = Buffer.byteLength(head, 'utf8')
+    + Buffer.byteLength(STOP, 'utf8')
+    + (rules === '' ? 0 : Buffer.byteLength(rules, 'utf8') + 1)
+    + 2
+    + fields.reduce((sum, [label]) => sum + Buffer.byteLength(label, 'utf8') + 1, 0)
+  const room = Math.max(0, ANCHOR_PREFIX_BUDGET_BYTES - fixedBytes)
+  // Fixed shares, never redistributed: redistributing would make the bytes of
+  // one field depend on the length of another and break the cache promise the
+  // moment a field is edited.
+  const quotas = [Math.floor(room * 0.4), Math.floor(room * 0.35), Math.floor(room * 0.25)]
+  const boundedLines = fields.map(([label, value], index) => `${label}${clipField(value, quotas[index] ?? 0)}`)
+  // Hard promise: the frozen prefix never exceeds its own budget, whatever the
+  // run directory spelling did to the fixed part.
+  const bounded = clipBytes(
+    [head, ...boundedLines, rules, STOP].filter(text => text !== '').join('\n'),
+    ANCHOR_PREFIX_BUDGET_BYTES,
+  )
+  return { full, bounded }
+}
+
+/** The dynamic tail: the live task, progress, blocks and judge gaps. */
+function dynamicOf(state: GuardState, options?: AnchorRenderOptions): { display: Segment[]; priority: string[] } {
+  const ledgerLabel = ledgerLabelOf(state, options)
+  if (state.status === 'completed') {
+    const done = state.tasks.filter(task => task.status === 'DONE').length
+    const progress = state.tasks.length === 0 ? '（全部完成）' : `（全部完成 ${done}/${state.tasks.length}）`
+    const lines = [
+      `当前任务：${progress}`,
+      '本次督导运行已收口：任务表、scope、探针与逐任务提交规则不再生效。',
+      '用户的新需求按普通会话处理：可以直接改文件、执行命令，也可以新建 goal 或新的督导运行。',
+      '台账只作历史记录；除非用户要求回退，不要再往 notes.md 写完成声明。',
+    ]
+    return {
+      display: lines.map((text, index) => ({ key: `completed-${index}`, text })),
+      priority: lines.map((_, index) => `completed-${index}`),
+    }
+  }
+  const tasks = runningTasks(state)
+  const passed = state.tasks.filter(item => item.status === 'DONE').length
   const taskLines: string[] = []
   if (tasks.length === 1) {
     for (const task of tasks) {
@@ -206,9 +278,7 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     .filter(task => task.status === 'BLOCKED' && task.blocked !== undefined)
     .map(task => `纠正（${task.id}）：${task.blocked?.reason} → ${task.blocked?.next}`)
   // The task judge's last rejection is the only place the running session can
-  // learn what the evidence was missing. Before this, an `insufficient` verdict
-  // lived only in `state.jsonl`, so the session re-wrote prose and the judge
-  // re-read the same starved payload until the streak blocked the task.
+  // learn what the evidence was missing.
   const evalLines = tasks
     .filter(task => task.status === 'IN_PROGRESS' && task.lastEval !== undefined)
     .map((task) => {
@@ -221,14 +291,11 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     })
     .filter(text => text !== '')
   // A task whose probes pass but which produced neither a scope change nor a new
-  // completion declaration is idle. Say so in the highest-priority section: the
-  // loop blocks it at `IDLE_STALL_LIMIT`, and this line is the way out.
+  // completion declaration is idle. Say so in the highest-priority section.
   const idleLines = tasks
     .filter(task => (task.idleStreak ?? 0) > 0)
     .map(task => `待验收（${task.id}）：探针已通过，但已连续 ${task.idleStreak} 轮无代码改动且未新增「## 完成声明」。请审查产物后在 ${ledgerLabel}/tasks/${task.id}/notes.md 追加「## 完成声明」并立刻结束本回合。`)
   // A declaration the plugin refuses to judge must say WHY (docs/17 §23.1).
-  // Without this line the main session only sees "still running" and rewrites
-  // the same template, so the 0 ms gate would stop the run without an exit.
   const declarationLines = tasks
     .filter(task => task.declarationIssue !== undefined)
     .map((task) => {
@@ -242,21 +309,15 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     : ''
   const progressLine = `进度：${passed}/${state.tasks.length}；状态：${state.status}`
 
-  // Display order is fixed; the budget is spent in PRIORITY order instead, so a
-  // long future-scope list or a long goal can never crowd out the running task,
-  // the progress line or a blocked sibling's correction. Before this, the whole
-  // task block (future scopes included) was written first and the goal/progress
-  // lines were dropped when it happened to fill the budget.
   const display: Segment[] = [
     ...taskLines.map((text, index) => ({ key: `task-${index}`, text })),
     ...(goalBlockedLine === '' ? [] : [{ key: 'goal-blocked', text: goalBlockedLine }]),
-    ...(otherScopes === '' ? [] : [{ key: 'other-scopes', text: otherScopes }]),
-    { key: 'goal', text: `目标：${goalLine}` },
     { key: 'progress', text: progressLine },
     ...evalLines.map((text, index) => ({ key: `eval-${index}`, text })),
     ...corrections.map((text, index) => ({ key: `correction-${index}`, text })),
     ...idleLines.map((text, index) => ({ key: `idle-${index}`, text })),
     ...declarationLines.map((text, index) => ({ key: `declaration-${index}`, text })),
+    ...(otherScopes === '' ? [] : [{ key: 'other-scopes', text: otherScopes }]),
   ]
   const priority = [
     ...taskLines.map((_, index) => `task-${index}`),
@@ -266,13 +327,14 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     ...idleLines.map((_, index) => `idle-${index}`),
     ...declarationLines.map((_, index) => `declaration-${index}`),
     'progress',
-    'goal',
     'other-scopes',
   ]
-  const full = [head, ...display.map(segment => segment.text).filter(text => text !== ''), tail].join('\n')
+  return { display, priority }
+}
 
-  const fixed = Buffer.byteLength(head, 'utf8') + Buffer.byteLength(tail, 'utf8') + 2
-  let room = ANCHOR_BUDGET_BYTES - fixed
+/** Spend a byte budget in priority order; display order is unchanged. */
+function clipDynamic(display: readonly Segment[], priority: readonly string[], budget: number): { text: string; clipped: boolean } {
+  let room = budget
   const placed = new Map<string, string>()
   let clipped = false
   for (const key of priority) {
@@ -294,11 +356,40 @@ function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody 
     placed.set(key, kept)
     room = 0
   }
-  const middle = display
+  const text = display
     .map(segment => placed.get(segment.key))
-    .filter((text): text is string => text !== undefined && text !== '')
-  const body = [head, ...middle, tail].join('\n')
-  return { body, full, clipped: clipped || body !== full }
+    .filter((item): item is string => item !== undefined && item !== '')
+    .join('\n')
+  return { text, clipped }
+}
+
+/**
+ * Render the block split at the cache boundary.
+ *
+ * The prefix is budgeted from invariant fields only; the dynamic budget is
+ * whatever remains, so a long tail can never rewrite one prefix byte.
+ */
+function splitBody(state: GuardState, options?: AnchorRenderOptions): SplitBody {
+  const frozen = frozenPrefixOf(state, options)
+  const { display, priority } = dynamicOf(state, options)
+  const dynamicFull = display.map(segment => segment.text).filter(text => text !== '').join('\n')
+  const budget = Math.max(0, ANCHOR_BUDGET_BYTES - Buffer.byteLength(frozen.bounded, 'utf8')
+    - Buffer.byteLength(ANCHOR_DYNAMIC_MARKER, 'utf8') - 2)
+  const clippedDynamic = clipDynamic(display, priority, budget)
+  return {
+    prefixFull: frozen.full,
+    prefix: frozen.bounded,
+    dynamicFull,
+    dynamic: clippedDynamic.text,
+    clipped: frozen.full !== frozen.bounded || clippedDynamic.clipped,
+  }
+}
+
+function buildBody(state: GuardState, options?: AnchorRenderOptions): BuiltBody {
+  const split = splitBody(state, options)
+  const body = `${split.prefix}\n${ANCHOR_DYNAMIC_MARKER}\n${split.dynamic}`
+  const full = `${split.prefixFull}\n${ANCHOR_DYNAMIC_MARKER}\n${split.dynamicFull}`
+  return { body, full, clipped: split.clipped || body !== full }
 }
 
 /** Render the merged state block; never throws and never exceeds the budget. */
@@ -323,4 +414,17 @@ export function renderAnchorDetailed(state: GuardState, options?: AnchorRenderOp
     keptBytes: Buffer.byteLength(text, 'utf8'),
     truncated: clipped || text !== full,
   }
+}
+
+/**
+ * Split the anchor at its cache boundary.
+ *
+ * The prefix is the frozen goal card (goal, acceptance, discipline) plus the
+ * run-scoped rules and stop conditions; it must never contain data that moves
+ * per step. The tail carries the live task, progress and judge gaps, and is the
+ * only part that is allowed to change between two renders of one run.
+ */
+export function renderAnchorParts(state: GuardState, options?: AnchorRenderOptions): RenderedAnchorParts {
+  const split = splitBody(state, options)
+  return { prefix: split.prefix, dynamic: split.dynamic }
 }

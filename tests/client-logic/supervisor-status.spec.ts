@@ -18,7 +18,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
-import { readSupervisor, readSupervisorSnapshot, supervisorOf } from '../../src/client/redlineChannel'
+import { breatheSupervisor, readSupervisor, readSupervisorSnapshot, supervisorOf } from '../../src/client/redlineChannel'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   BLOCK_CATEGORIES,
@@ -165,6 +165,29 @@ describe('U17 · guardTier 落库并透出（旧台账不猜档位）', () => {
   test('旧台账没有 guardTier：不猜 L0/L2，字段保持缺省', async () => {
     const summary = await summaryFor()
     assert.equal(summary.guardTier, undefined, '未分级就是未分级，不能默认成 L2')
+  })
+
+  test('换气通道：发 guard.breathe、回执绑定新会话、缺 sessionId 不假装成功', async () => {
+    const calls: Record<string, unknown>[] = []
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      calls.push(body)
+      if (body.runId === 'run-empty') return envelope({ runId: 'run-empty' })
+      return envelope({ sessionId: 'session-new', runId: body.runId, reused: true })
+    }) as typeof fetch
+
+    const answer = await breatheSupervisor('session-old', 'run-1')
+    assert.equal(answer.ok, true)
+    assert.deepEqual(calls[0], { op: 'guard.breathe', sessionId: 'session-old', runId: 'run-1' })
+    if (answer.ok) {
+      assert.equal(answer.value.sessionId, 'session-new')
+      assert.equal(answer.value.runId, 'run-1')
+      assert.equal(answer.value.reused, true)
+    }
+    // A reply without a session id is a failed handoff, never a silent no-op.
+    const empty = await breatheSupervisor('session-old', 'run-empty')
+    assert.equal(empty.ok, false)
+    if (!empty.ok) assert.match(empty.message, /no session id/)
   })
 })
 

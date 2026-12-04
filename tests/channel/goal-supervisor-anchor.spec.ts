@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
-import { ANCHOR_BUDGET_BYTES, renderAnchor, renderAnchorDetailed, renderAnchorUnclipped } from '../../src/host/goal-supervisor/anchor'
+import {
+  ANCHOR_BUDGET_BYTES, ANCHOR_DYNAMIC_MARKER, ANCHOR_PREFIX_BUDGET_BYTES,
+  renderAnchor, renderAnchorDetailed, renderAnchorParts, renderAnchorUnclipped,
+} from '../../src/host/goal-supervisor/anchor'
 import { GUARD_SCHEMA_VERSION, type GuardState } from '../../src/host/goal-supervisor/schema'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
@@ -381,6 +384,216 @@ describe('goal-supervisor anchor — long run guidance', () => {
 // context plus one static frozen-card SECTION, and a pre-step that navigates a
 // host goal round WITHOUT touching the message `goal-round-driver` reserved.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 阶段 3 · G1: the one state block is split at ONE cache boundary.
+//
+// A prompt cache is a prefix cache: the first byte a step changes invalidates
+// everything after it. The frozen goal card (goal/acceptance/discipline), the
+// run-scoped rules and the stop conditions never change during a run, so they
+// live in a stable prefix; only the live task/progress/gaps move, and only
+// after `ANCHOR_DYNAMIC_MARKER`.
+// ---------------------------------------------------------------------------
+
+const prefixOf = (text: string): string => {
+  const head = text.split(ANCHOR_DYNAMIC_MARKER)[0] ?? text
+  // The marker is joined to the prefix by one newline; the prefix itself does
+  // not carry that separator, so the helper drops exactly one.
+  return head.endsWith('\n') ? head.slice(0, -1) : head
+}
+const dynamicOf = (text: string): string => text.slice(prefixOf(text).length)
+
+describe('goal-supervisor anchor frozen prefix (G1)', () => {
+  function twoTasks(): { t1: GuardState; t2: GuardState } {
+    const t1 = state()
+    const only = t1.tasks[0]!
+    const t2 = state({
+      tasks: [
+        { ...only, status: 'DONE', checkpointRef: 'guard/20261124-demo/T1' },
+        { ...only, id: 'T2', title: '第二步', scope: ['src/other'], status: 'IN_PROGRESS' },
+      ],
+      activeTaskIds: ['T2'],
+    })
+    return { t1, t2 }
+  }
+
+  test('T1 -> T2 keeps the frozen prefix byte-identical and moves only the tail', () => {
+    const { t1, t2 } = twoTasks()
+    const options = { cwd: '/repo', runDir: 'docs/guard/20261124-demo' }
+    const a = renderAnchorParts(t1, options)
+    const b = renderAnchorParts(t2, options)
+    assert.equal(a.prefix, b.prefix, 'the frozen prefix must not change on a task switch')
+    assert.notEqual(a.dynamic, b.dynamic, 'the tail is the only part a task switch may rewrite')
+    assert.match(a.dynamic, /当前任务：T1/)
+    assert.match(b.dynamic, /当前任务：T2/)
+    // The frozen goal card really is in the stable prefix.
+    assert.match(a.prefix, /目标：把目标漂移修好/)
+    assert.match(a.prefix, /验收：所有任务 DONE/)
+    assert.match(a.prefix, /纪律：主会话只规划\/分派\/审查/)
+    assert.match(a.prefix, /硬规则：/)
+    assert.match(a.prefix, /停止条件：/)
+    // The joined text is exactly prefix + boundary + tail.
+    const text = renderAnchor(t1, options)
+    assert.ok(text.startsWith(a.prefix), 'the rendered block starts with the frozen prefix')
+    assert.equal(text, `${a.prefix}\n${ANCHOR_DYNAMIC_MARKER}\n${a.dynamic}`)
+    assert.equal(prefixOf(text), a.prefix)
+    assert.equal(dynamicOf(text), `\n${ANCHOR_DYNAMIC_MARKER}\n${a.dynamic}`)
+  })
+
+  test('per-step facts never leak into the frozen prefix', () => {
+    const only = state().tasks[0]!
+    const parts = renderAnchorParts(state({
+      tasks: [{
+        ...only,
+        idleStreak: 2,
+        lastEval: { verdict: 'insufficient', missing: ['截图'], correction: '补图', reason: '缺证据', at: 1, model: 'm' },
+      }],
+    }))
+    assert.ok(!parts.prefix.includes('待验收'), 'idle streak belongs to the tail')
+    assert.ok(!parts.prefix.includes('上次评估'), 'the judge gap belongs to the tail')
+    assert.ok(!parts.prefix.includes('进度：'), 'progress belongs to the tail')
+    assert.match(parts.dynamic, /待验收（T1）/)
+    assert.match(parts.dynamic, /上次评估（T1）/)
+    // A run-level block reason is per-step too.
+    const blocked = renderAnchorParts(state({ status: 'blocked', goalBlocked: '里程碑未过' }))
+    assert.ok(!blocked.prefix.includes('阻塞原因'), 'the block reason belongs to the tail')
+    assert.match(blocked.dynamic, /阻塞原因：里程碑未过/)
+  })
+
+  test('a mutated frozen card changes the prefix; a switched task does not', () => {
+    const { t1, t2 } = twoTasks()
+    const options = { cwd: '/repo' }
+    assert.equal(renderAnchorParts(t1, options).prefix, renderAnchorParts(t2, options).prefix)
+    // Negative control: the assertion above is not "prefix ignores everything".
+    const edited = state({ goal: '被篡改的目标' })
+    assert.notEqual(renderAnchorParts(t1, options).prefix, renderAnchorParts(edited, options).prefix)
+    // Instrumentation control: the two states really do render different tails,
+    // so equality of the prefix is a property of the split, not of empty output.
+    assert.notEqual(renderAnchorParts(t1, options).dynamic, renderAnchorParts(t2, options).dynamic)
+  })
+
+  test('a crowded tail cannot shrink the fixed prefix budget', () => {
+    const only = state().tasks[0]!
+    const crowded = state({
+      tasks: [
+        { ...only, scope: ['src/one', 'src/two', 'src/three'] },
+        ...Array.from({ length: 12 }, (_, index) => ({
+          ...only,
+          id: `T${index + 2}`,
+          title: `未来任务 ${index + 2}`,
+          status: 'TODO' as const,
+          scope: [`very/long/declared/scope/segment-${index}`, 'another/long/declared/path'],
+        })),
+      ],
+      activeTaskIds: ['T1'],
+    })
+    const plain = renderAnchorParts(state(), { cwd: '/repo' })
+    const fat = renderAnchorParts(crowded, { cwd: '/repo' })
+    assert.equal(fat.prefix, plain.prefix, 'the tail must never feed back into the prefix')
+    assert.ok(Buffer.byteLength(fat.prefix, 'utf8') <= ANCHOR_PREFIX_BUDGET_BYTES)
+    // The tail itself is still bounded by the remaining block budget.
+    assert.ok(Buffer.byteLength(fat.prefix, 'utf8') + Buffer.byteLength(fat.dynamic, 'utf8')
+      + Buffer.byteLength(ANCHOR_DYNAMIC_MARKER, 'utf8') + 2 <= ANCHOR_BUDGET_BYTES)
+  })
+
+  test('a realistic long run directory still leaves rules and a non-empty card', () => {
+    const cwd = '/Volumes/SSD/Home/lionm4/my_project/_dsh/idoall/dsh-context-redline/.agents/worktrees/dsh-2617ca45-2faf'
+    const runDir = '/Users/lionm4/.dsh/dsh-context-redline/runs/20261204-stage3-long-run'
+    const parts = renderAnchorParts(state({
+      discipline: '主会话只规划/分派/审查，不直接写业务代码；严格按需求判定表验收',
+    }), { cwd, runDir })
+    assert.ok(Buffer.byteLength(parts.prefix, 'utf8') <= ANCHOR_PREFIX_BUDGET_BYTES)
+    assert.match(parts.prefix, /硬规则：/)
+    assert.match(parts.prefix, /停止条件：/)
+    // The fixed 45/35/20 split used to leave too little for discipline;
+    // the tightened fixed part plus 40/35/25 keeps the actual value readable.
+    assert.match(parts.prefix, /纪律：主会话只规划/)
+  })
+
+  test('a pinned prefix still reports the true untruncated size', () => {
+    const long = state({ goal: '很长的目标描述。'.repeat(40) })
+    const options = { cwd: '/repo', runDir: 'docs/guard/20261124-demo' }
+    const pinned = renderAnchorParts(long, options).prefix
+    const rendered = renderAnchorDetailed(long, { ...options, frozenPrefix: pinned })
+    assert.ok(rendered.text.startsWith(pinned))
+    assert.ok(rendered.truncated, 'a clipped prefix must still be reported as truncated after pinning')
+    assert.ok(rendered.originalBytes > rendered.keptBytes, `original=${rendered.originalBytes} kept=${rendered.keptBytes}`)
+    assert.equal(rendered.originalBytes, Buffer.byteLength(renderAnchorUnclipped(long, options), 'utf8'))
+  })
+
+  test('a pinned prefix survives an edited ledger: the cache bytes are authoritative', () => {
+    const pinned = renderAnchorParts(state()).prefix
+    const edited = state({ goal: '外部改写的目标', acceptance: '外部改写的验收' })
+    const rendered = renderAnchorDetailed(edited, { frozenPrefix: pinned })
+    assert.ok(rendered.text.startsWith(pinned), 'the pinned bytes are served verbatim')
+    assert.match(prefixOf(rendered.text), /目标：把目标漂移修好/)
+    assert.ok(!rendered.text.includes('外部改写的目标'))
+  })
+
+  test('a completed run has its own stable prefix and drops the task rules', () => {
+    const only = state().tasks[0]!
+    const completed = (updatedAt: number): GuardState => state({
+      tasks: [{ ...only, status: 'DONE' }],
+      activeTaskIds: [],
+      status: 'completed',
+      updatedAt,
+    })
+    const a = renderAnchorParts(completed(1), { cwd: '/repo' })
+    const b = renderAnchorParts(completed(2), { cwd: '/repo' })
+    assert.equal(a.prefix, b.prefix)
+    assert.ok(!a.prefix.includes('只改本任务 scope 内的文件'))
+    assert.match(a.dynamic, /已收口/)
+    assert.match(renderAnchor(completed(2), { cwd: '/repo' }), /全部完成 1\/1/)
+  })
+
+  test('a mounted run pins the prefix across task switches and ledger edits', async () => {
+    const mounted = await mountRun()
+    const context = mounted.contexts[0]
+    assert.ok(context !== undefined)
+    const before = textOfContribution(context)
+    const pinned = prefixOf(before)
+    await patchState(mounted.tasksPath, current => {
+      const only = current.tasks[0]!
+      return {
+        ...current,
+        tasks: [
+          { ...only, status: 'DONE' },
+          { ...current.tasks[1]!, status: 'IN_PROGRESS' },
+        ],
+        activeTaskIds: ['T2'],
+      }
+    })
+    await mounted.attached.refresh()
+    const afterSwitch = textOfContribution(context)
+    assert.equal(prefixOf(afterSwitch), pinned, 'a task switch must not rewrite the cached bytes')
+    assert.match(dynamicOf(afterSwitch), /当前任务：T2/)
+    // Even a hand-edited frozen card cannot rewrite the bytes mid-run: the
+    // attachment captured them once and serves that exact string.
+    await patchState(mounted.tasksPath, current => ({ ...current, goal: '外部改写的目标' }))
+    await mounted.attached.refresh()
+    const afterEdit = textOfContribution(context)
+    assert.equal(prefixOf(afterEdit), pinned)
+    assert.ok(!afterEdit.includes('外部改写的目标'), 'the pinned prefix is authoritative')
+  })
+
+  test('finishing the run is the one legitimate prefix change: the rules disappear', async () => {
+    const mounted = await mountRun()
+    const context = mounted.contexts[0]
+    assert.ok(context !== undefined)
+    assert.match(prefixOf(textOfContribution(context)), /只改本任务 scope 内的文件/)
+    await patchState(mounted.tasksPath, current => ({
+      ...current,
+      tasks: current.tasks.map(task => ({ ...task, status: 'DONE' as const })),
+      activeTaskIds: [],
+      status: 'completed',
+    }))
+    await mounted.attached.refresh()
+    const after = textOfContribution(context)
+    assert.ok(!prefixOf(after).includes('只改本任务 scope 内的文件'), 'a finished run must drop the task rules')
+    assert.match(dynamicOf(after), /已收口/)
+    assert.match(dynamicOf(after), /全部完成 2\/2/)
+  })
+})
 
 interface ContextContribution {
   readonly name: string

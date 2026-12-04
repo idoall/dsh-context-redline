@@ -216,6 +216,9 @@ export const DICT_ZH: Record<string, string> = {
   'supervisor.overrideMilestone': '人工放行并继续',
   'supervisor.overrideMilestoneArmed': '再次点击确认放行里程碑阻塞',
   'supervisor.rollback': '回退到最近检查点',
+  'supervisor.breathe': '换气：开干净新会话',
+  'supervisor.breatheArmed': '再点一次确认换气（保留 runId、工作树与台账）',
+  'supervisor.breatheFailed': '换气失败',
   'supervisor.worktreeBranch': '隔离分支 {branch}：提交在这个分支上，不会自动合入，需要手动 merge。',
   // ── v4.1 · 工作树选项（L2 与迁移 L0 共用）与完工合并确认（`docs/23` §4.6）──
   // 文案刻意精简（T4-C5）：标题一行说清"是什么 + 回收方式"，hint 只留三个必须听懂
@@ -839,6 +842,9 @@ export const DICT_EN: Record<string, string> = {
   'supervisor.overrideMilestone': 'Override milestone & continue',
   'supervisor.overrideMilestoneArmed': 'Click again to override milestone block',
   'supervisor.rollback': 'Roll back to the last checkpoint',
+  'supervisor.breathe': 'Breathe: continue in a clean session',
+  'supervisor.breatheArmed': 'Click again to confirm the handoff (same run, same worktree)',
+  'supervisor.breatheFailed': 'Handoff failed',
   'supervisor.agentDown': 'This session is not loaded right now, so the card is a read-only view of disk. Reopen the session to roll back.',
   'supervisor.worktreeBranch': 'Isolated branch {branch}: commits land there and are not merged back — merge it yourself.',
   // ── v4.1 · the worktree option (L2 and the L0 migration path) and the finished-run merge confirmation (`docs/23` §4.6) ──

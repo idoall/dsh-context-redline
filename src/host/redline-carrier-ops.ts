@@ -20,19 +20,23 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  anchorGate,
   CARRIER_ANCHOR_LIMIT,
   carrierControl,
   confirmedConfigOf,
   dataDirOf,
   dshHomeOf,
   fail,
+  guardStoreFor,
   guardTierArgOf,
   isPtcPreset,
   isSafeRunId,
   messageOf,
   missingSourceWorkspaceError,
+  ownershipGate,
   probeGuardRunRoot,
   readTable,
+  resolveAnchorSource,
   resolveSupervisedConfig,
   sessionIdOf,
   turnStateOfSession,
@@ -87,6 +91,12 @@ import { runDiagnostic } from './redline-diagnostics'
 import { DiagnosticStoreError, createRedlineDiagnosticStore } from './redline-diagnostic-store'
 import type { CarrierSessionRequest } from './redline-session-control'
 import { runCarrierToReturn } from './redline-carrier-runner'
+import { effectiveCwdOf } from './effective-cwd'
+import { anchorCardText, forgetSessionAttachments } from './goal-supervisor/attach'
+import { checkoutUsability } from './goal-supervisor/git'
+import { runDirLabel } from './goal-supervisor/run-location'
+import { forgetSupervisorRun, rememberSupervisorRun } from './goal-supervisor/status'
+import { REDLINE_DATA_DIR_NAME } from '../shared/redline-paths'
 
 interface CarrierPlanValue {
   readonly operationId: string
@@ -975,6 +985,259 @@ export const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
  */
 export const readCapacity: RedlineOpHandler = ({ ctx }) =>
   Promise.resolve(redlineOk(capacityFromService(ctx.get('agentTeams'))))
+
+// ── G3 · 主会话无痛换气（long-run session handoff）─────────────────────────
+//
+// A supervised L2 conversation eventually fills its context window. A long run
+// is better served by a clean command session that continues the SAME run:
+// same `runId`, same worktree, same ledger, same checkpoints and DONE rows.
+// This op starts one zero-history session bound to the existing run and then
+// hands the binding over:
+//
+//   · it NEVER creates a worktree (`dshWorktree` is absent) and never calls
+//     `prepareGuardRun`, so the run directory and the ledger are untouched;
+//   · the new session's first message is the cold-start three-step pointer
+//     (`docs/25` §4 S6), not a replay of the original task;
+//   · `attachSupervisor` inside `control.start` re-points `run.json.sessionId`
+//     at the new session, which is what makes the OLD session lose ownership;
+//   · the old session's attachment is detached and its host goal paused, so no
+//     second supervisor keeps driving the same ledger.
+
+/** The deterministic id of the clean session one handoff creates. */
+export function breatheSessionId(runId: string, sessionId: string): string {
+  return `session-breathe-${stableFingerprint(`${runId}\u0000${sessionId}`).slice(0, 24)}`
+}
+
+/** The cold-start three-step pointer the new command session receives first. */
+export function breathePointerText(input: {
+  readonly runId: string
+  readonly runDir: string
+  readonly done: number
+  readonly total: number
+  readonly currentTaskId?: string
+  readonly currentTitle?: string
+  readonly worktreePath?: string
+}): string {
+  const current = input.currentTaskId === undefined
+    ? '当前任务：无（全部 DONE 或已阻塞）'
+    : `当前任务：${input.currentTaskId}${input.currentTitle === undefined ? '' : ` | ${input.currentTitle}`}`
+  return [
+    '【督导换气 · 冷启三步】',
+    `runId：${input.runId}${input.worktreePath === undefined ? '' : `；工作树：${input.worktreePath}`}`,
+    `进度：${input.done}/${input.total}；${current}`,
+    '旧的指挥会话已解绑；台账、已 DONE 的任务与检查点全部保留，不要新建第二个 worktree。',
+    `① 读 ${input.runDir}/tasks.json（唯一真相源）；`,
+    '② 读域 A 的 docs/<topic>/index.md（存在就读；不存在即按不存在继续）；',
+    `③ 读 ${input.runDir}/tasks/<ID>/notes.md 与 evidence/<topic>/<ID>/summary.md（当前任务用实际 ID）。`,
+    '恢复后直接从当前任务继续；不要重做 DONE 任务，也不要重建工作树。',
+  ].join('\n')
+}
+
+/** The session controller this handoff drives (injectable for tests). */
+interface BreatheControlFace {
+  start(request: CarrierSessionRequest): Promise<{ readonly ok: boolean; readonly cause?: string }>
+}
+
+/**
+ * The permission preset a handoff must carry over.
+ *
+ * A long supervised run is often launched with `danger-full-access`; silently
+ * dropping that on the new session would make every worker tool call wait for
+ * an approval the human already granted. The service's `current(session)` is a
+ * read-only derivation, and anything other than the one wire-legal value is
+ * left to the host default.
+ */
+function permissionPresetOf(ctx: Context, session: unknown): 'danger-full-access' | undefined {
+  const presets = ctx.get('permissionPresets') as { current?(session: unknown): unknown } | undefined
+  if (typeof presets?.current !== 'function') return undefined
+  try {
+    return presets.current(session) === 'danger-full-access' ? 'danger-full-access' : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export interface BreatheRunDeps {
+  readonly ctx: Context
+  readonly sessionId: string
+  readonly runId: string
+  /** Test seam; production uses the shared session controller. */
+  readonly control?: BreatheControlFace
+}
+
+/**
+ * Stop the old command session's host goal.
+ *
+ * `pause` is the honest state ("this session is no longer the active command
+ * seat"), and it stops the round driver without faking a block. A host without
+ * `pause` falls back to `block`, whose only job here is to disarm the driver.
+ */
+async function pauseGoalOf(ctx: Context, agent: unknown): Promise<void> {
+  const goals = ctx.get('goals') as {
+    get?(target: unknown): { id?: unknown; revision?: unknown; phase?: unknown } | undefined
+    pause?(target: unknown, ref: { id: string; revision: number }): unknown
+    block?(target: unknown, ref: { id: string; revision: number }, reason: { code: string; message: string }): unknown
+  } | undefined
+  let view: { id?: unknown; revision?: unknown; phase?: unknown } | undefined
+  try { view = goals?.get?.(agent) } catch { return }
+  if (view === undefined || typeof view.id !== 'string' || typeof view.revision !== 'number') return
+  const ref = { id: view.id, revision: view.revision }
+  try {
+    if (typeof goals?.pause === 'function') {
+      await goals.pause(agent, ref)
+      return
+    }
+  } catch {
+    /* fall through to block: a paused host is not a failed handoff */
+  }
+  try {
+    if (view.phase !== 'paused' && typeof goals?.block === 'function') {
+      await goals.block(agent, ref, { code: 'SESSION_BREATHED', message: '会话已换气到新的指挥会话' })
+    }
+  } catch {
+    /* the new session already owns the run; a stale goal must not fail the op */
+  }
+}
+
+/**
+ * Start a clean command session for one existing run and hand the binding over.
+ *
+ * Exported so the host wiring stays one line and the whole handoff can be
+ * tested with a fake controller (no real session is created by the test).
+ */
+export async function breatheSupervisorRun(deps: BreatheRunDeps): Promise<RedlineEnvelope<unknown>> {
+  const { ctx, sessionId, runId } = deps
+  const gate = await anchorGate(ctx, sessionId)
+  if (gate !== null) return gate
+  const agents = ctx.get('agents') as { get?(id: string): CarrierSourceAgentFace | undefined } | undefined
+  const agent = agents?.get?.(sessionId)
+  const headerCwd = agent?.session?.header?.cwd
+  if (agent === undefined || headerCwd === undefined) return fail(REDLINE_ERROR.notLive)
+  const cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
+  const home = dshHomeOf(ctx)
+  const { store, root } = await guardStoreFor(ctx, cwd, runId)
+  const meta = await store.readMeta()
+  const state = await store.readState()
+  if (meta === null || state === null) return fail(REDLINE_ERROR.badRequest, 'run ledger is missing')
+  const previousSessionId = meta.sessionId
+  const targetId = breatheSessionId(runId, sessionId)
+  // A double click (or a retried request) after a successful handoff: the run is
+  // already bound to the session this very call would create, so return it and
+  // create nothing. This is the worktree idempotency the UI relies on.
+  if (meta.sessionId === targetId) return redlineOk({ sessionId: targetId, runId, reused: true })
+  const owner = await ownershipGate(store, sessionId)
+  if (owner !== null) return owner
+  if (state.status !== 'active' || state.goalBlocked !== undefined) {
+    return fail(REDLINE_ERROR.badRequest, '只有进行中的督导运行可以换气')
+  }
+  const config = confirmedConfigOf(ctx, agent)
+  if (config === null) return fail(REDLINE_ERROR.internal, 'source session configuration is incomplete')
+  const supervised = await resolveSupervisedConfig(ctx, config)
+  if (!supervised.ok) return supervised.envelope
+  const source = await resolveAnchorSource(ctx, sessionId)
+  if (!source.ok) return source.envelope
+  const recordedWorktree = state.worktree.enabled && typeof state.worktree.path === 'string' && state.worktree.path !== ''
+    ? state.worktree.path
+    : undefined
+  const runCwd = recordedWorktree ?? cwd
+  // A missing/foreign checkout is refused instead of silently handoff-ing the
+  // run back into the source repository (that would reopen the R1 defect).
+  if (recordedWorktree !== undefined) {
+    const usability = await checkoutUsability(headerCwd, recordedWorktree)
+    if (usability !== 'ok') {
+      return fail(REDLINE_ERROR.badRequest, 'the run worktree is missing or belongs to another repository')
+    }
+  }
+  const done = state.tasks.filter(task => task.status === 'DONE').length
+  const current = state.tasks.find(task => state.activeTaskIds.includes(task.id))
+    ?? state.tasks.find(task => task.status === 'IN_PROGRESS')
+  const runLabel = runDirLabel(meta.storageMode ?? 'legacy-docs', root, runId)
+  const promptText = breathePointerText({
+    runId,
+    runDir: runLabel,
+    done,
+    total: state.tasks.length,
+    ...(current === undefined ? {} : { currentTaskId: current.id, currentTitle: current.title }),
+    ...(recordedWorktree === undefined ? {} : { worktreePath: recordedWorktree }),
+  })
+  const fingerprint = stableFingerprint(`${runId}\u0000${sessionId}`)
+  const permissionPreset = permissionPresetOf(ctx, agent.session)
+  const request: CarrierSessionRequest = {
+    carrierId: targetId,
+    cwd: runCwd,
+    ...(headerCwd === runCwd ? {} : { projectCwd: headerCwd }),
+    workspaceId: source.source.workspaceId,
+    title: `换气 · ${runId}`,
+    agentPreset: supervised.config.agentPreset,
+    agentOptions: {
+      provider: supervised.config.provider,
+      model: supervised.config.model,
+      ...(supervised.config.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: supervised.config.reasoningEffort }),
+    },
+    ...(permissionPreset === undefined ? {} : { permissionPreset }),
+    promptRequestId: `breathe-prompt-${fingerprint.slice(24, 48)}`,
+    promptText,
+    runtimeAnchor: anchorCardText(state),
+    guardTier: 'supervised',
+    guardRunId: runId,
+  }
+  const control = deps.control ?? carrierControl(ctx)
+  /**
+   * Undo half a handoff.
+   *
+   * `control.start` mounts the supervisor inside its creation `setup`, which
+   * writes `run.json.sessionId` BEFORE the session is moved/prompted. If a
+   * later step fails, the binding must go back to the old seat (and the
+   * half-mounted target must be forgotten), or the old session would lose its
+   * card while the idempotency check would hand a half-built session out as a
+   * successful retry.
+   */
+  const restoreBinding = async (): Promise<void> => {
+    const current = await store.readMeta().catch(() => null)
+    if (current === null || current.sessionId !== targetId) return
+    await store.updateMeta(meta => ({ ...meta, sessionId: previousSessionId, updatedAt: Date.now() }))
+      .catch(() => undefined)
+    forgetSessionAttachments(targetId)
+  }
+  let started: { readonly ok: boolean; readonly cause?: string }
+  try {
+    started = await control.start(request)
+  } catch (error) {
+    await restoreBinding()
+    return fail(REDLINE_ERROR.internal, `breathe session creation failed: ${messageOf(error)}`)
+  }
+  if (!started.ok) {
+    await restoreBinding()
+    return fail(REDLINE_ERROR.internal, `breathe session creation held: ${started.cause ?? 'unknown'}`)
+  }
+  // The binding is the whole handoff: write it even on a host whose attach would
+  // have skipped `updateMeta`, and never touch `tasks.json`.
+  await store.updateMeta(currentMeta => currentMeta.sessionId === targetId
+    ? currentMeta
+    : { ...currentMeta, sessionId: targetId, updatedAt: Date.now() })
+  // Release the old seat: its listeners must stop judging, and its host goal must
+  // stop driving rounds, or two supervisors would race the same ledger.
+  // Drop every live attachment of the old session (L2 guard + bypass). The run
+  // now belongs to the new session; leaving listeners behind would let two
+  // auditors race the same ledger.
+  forgetSessionAttachments(sessionId)
+  await pauseGoalOf(ctx, agent)
+  const indexDir = home === null ? null : join(home, REDLINE_DATA_DIR_NAME, 'supervisor')
+  await rememberSupervisorRun(indexDir, { sessionId: targetId, cwd: runCwd, runId })
+  // The old session no longer owns a mount; its index row would only mislead a
+  // later `guard.supervisor` read of a tab that is still open.
+  await forgetSupervisorRun(indexDir, sessionId, runId)
+  return redlineOk({ sessionId: targetId, runId, reused: false })
+}
+
+/** `guard.breathe`:换气到一个干净的新指挥会话，保留 runId、工作树与台账。 */
+export const breatheSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
+  const sessionId = sessionIdOf(call)
+  if (sessionId === null) return fail(REDLINE_ERROR.badRequest)
+  const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
+  if (!isSafeRunId(runId)) return fail(REDLINE_ERROR.badRequest)
+  return await withSessionLock(sessionId, async () => await breatheSupervisorRun({ ctx, sessionId, runId }))
+}
 
 /** Read the live model catalog without changing any session or global default. */
 export const readCarrierModels: RedlineOpHandler = async ({ ctx }) => {
