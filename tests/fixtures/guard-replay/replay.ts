@@ -58,8 +58,11 @@ export const INITIAL_PAYLOAD_BUDGET = EVAL_INITIAL_PAYLOAD_BUDGET
 export const SUMMARY_CHAR_BUDGET = 4_000
 /** Contract §4.8 cap for the whole diff excerpt: 12,000 B plan + 2,400 B ignored. */
 export const DIFF_EXCERPT_CAP = 14_400
-/** `notesExcerptOf` default: 800 chars head + 2,400 chars declaration, plus markers. */
-export const NOTES_EXCERPT_CAP = 3_400
+/**
+ * Upper bound for the task judge's notes excerpt: 6,000 B budget plus the
+ * head/omission-marker overhead `notesExcerptOf` adds around it.
+ */
+export const NOTES_EXCERPT_CAP = 6_400
 /** Contract §4.8: one probe payload the evaluator receives. */
 export const PROBE_EXCERPT_CAP = 1_500
 /** `changed_paths` cap the judge reads. */

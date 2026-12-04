@@ -32,7 +32,9 @@ import { redlineOk, type RedlineCall } from '../shared/redline-route'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
 import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
-import { locateRunRoot, pluginDataRunRoot } from './goal-supervisor/run-location'
+import {
+  acceptanceNeedsVisualEvidence, locateRunRoot, pluginDataRunRoot, VISUAL_EVIDENCE_TERMS,
+} from './goal-supervisor/run-location'
 import { probeEnv, shellishProbeArg } from './goal-supervisor/probes'
 import { parseGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { GuardStore } from './goal-supervisor/store'
@@ -768,14 +770,20 @@ async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[])
   return { id, level: 'green', title, detail: String(entries.length) + ' 条 scope 路径都存在' }
 }
 
-/** 验收点名截图/视觉证据的口径，中英文都认。 */
-const VISUAL_ACCEPTANCE = /截图|截屏|screenshot|视觉|visual|UAT|浏览器验收/i
-
 function preflightVisualRule(request: PreflightRequest): PreflightCheck {
   const id = 'rules.visual'
   const title = '视觉验收一致性'
-  if (!VISUAL_ACCEPTANCE.test(request.acceptance)) {
-    return { id, level: 'green', title, detail: '验收没有点名截图/视觉证据，无需视觉见证' }
+  if (!acceptanceNeedsVisualEvidence([request.acceptance])) {
+    // The same SSOT the task audit uses decides this too: an explicit
+    // "无需截图" is an exemption, not the contradiction this row looks for.
+    return {
+      id,
+      level: 'green',
+      title,
+      detail: VISUAL_EVIDENCE_TERMS.test(request.acceptance)
+        ? '验收已声明无需视觉证据，已豁免'
+        : '验收没有点名截图/视觉证据，无需视觉见证',
+    }
   }
   if (request.visualEnabled === true) {
     return { id, level: 'green', title, detail: '验收点名截图/UAT，且已开启视觉见证' }

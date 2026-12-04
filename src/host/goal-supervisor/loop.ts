@@ -32,7 +32,7 @@ import {
 import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, probeOutputExcerpt } from './evidence'
 import { isNetworkUse, PROBE_CONCURRENCY, runCommand as runProbeCommand, runProbe, runWithConcurrency, type ProbeOutcome } from './probes'
 import { processScopeRequests } from './scope'
-import { buildClaimPayload } from './run-location'
+import { acceptanceNeedsVisualEvidence, buildClaimPayload } from './run-location'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
@@ -411,7 +411,7 @@ const EVIDENCE_CAP = 2_400
 /** Gitignored in-scope artifacts (screenshots, logs) get their own, smaller budget. */
 const IGNORED_EXCERPT_BUDGET = 1_200
 /** Bytes of the notes excerpt the judge reads (the latest declaration, not the history). */
-const NOTES_EXCERPT_BYTES = 1_200
+const NOTES_EXCERPT_BYTES = 6_000
 /** Bytes of one probe payload the judge reads (its tail carries the verdict). */
 const PROBE_EXCERPT_BUDGET = 600
 /** Longest path label a candidate list may carry; the tail is what identifies it. */
@@ -595,18 +595,13 @@ export function imageCandidates(
 }
 
 /**
- * Words in an acceptance line that only a screenshot can prove.
+ * True when this task's acceptance says a human/model must look at a picture.
  *
- * English words carry word boundaries (`render` must not match "rendered by the
- * test runner", `preview` must not match "previewer"), and `mock` is deliberately
- * absent: "mock 数据" is ordinary unit-test prose, and matching it made a pure
- * logic task require a screenshot it never promised.
+ * The words and the negation rules live in `run-location.ts` so the launch
+ * pre-flight and this audit cannot drift into two different tables.
  */
-const VISUAL_ACCEPTANCE = /截图|截屏|视觉|画面|渲染|贴图|穿模|穿帮|\bHUD\b|\bUAT\b|\bpreview\b|\bscreenshot\b|\brender\b|\bvisual\b|mockup/i
-
-/** True when this task's acceptance says a human/model must look at a picture. */
 export function needsVisualEvidence(task: GuardTask): boolean {
-  return task.acceptance.some(item => VISUAL_ACCEPTANCE.test(item))
+  return acceptanceNeedsVisualEvidence(task.acceptance)
 }
 
 /** Image paths among the changed files, in the order the audit collected them. */

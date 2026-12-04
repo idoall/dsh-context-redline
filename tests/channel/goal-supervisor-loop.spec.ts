@@ -2768,6 +2768,53 @@ describe('goal-supervisor audit turn and null ledgers', () => {
   })
 })
 
+describe('task judge notes excerpt window', () => {
+  const notesExcerptOfPrompt = (prompt: string): string => {
+    const line = prompt.split('\n').find(item => item.includes('"candidate"'))
+    assert.ok(line !== undefined, 'the evidence segment carries the candidate')
+    const payload = JSON.parse(line) as { candidate?: { notes_excerpt?: string } }
+    return payload.candidate?.notes_excerpt ?? ''
+  }
+
+  test('a 5.4 KB declaration stays fully visible in the judge candidate', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    await writeFile(join(cwd, 'a.ts'), 'ok')
+    // 1,800 Chinese characters are ~5,400 UTF-8 bytes: the old 1,200 B window
+    // cut this declaration, the 6,000 B window must keep it whole.
+    const declaration = `## 完成声明\n\n${'验'.repeat(1800)}\n声明尾部-可见`
+    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
+    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n${declaration}\n`, 'utf8')
+    let prompt = ''
+    const attached = await attachSupervisor({
+      ...deps(cwd, runId, { onEvalPrompt: (text) => { prompt = text } }), cwd, runId,
+    } as never)
+    await attached.handler()
+    const excerpt = notesExcerptOfPrompt(prompt)
+    assert.ok(excerpt.includes(declaration.trimEnd()), 'the whole ~5.4 KB declaration must reach the judge')
+    assert.ok(!excerpt.includes('省略'), 'a declaration inside the 6 KB window is never marked as cut')
+    assert.ok(Buffer.byteLength(excerpt, 'utf8') >= 5_400, `the excerpt carries the declaration, got ${Buffer.byteLength(excerpt, 'utf8')} B`)
+  })
+
+  test('a 100 KB notes.md is bounded with an omission marker instead of pasted whole', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    await writeFile(join(cwd, 'a.ts'), 'ok')
+    const declaration = `## 完成声明\n\n${'证'.repeat(34000)}\n声明尾部-大文件`
+    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
+    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n${declaration}\n`, 'utf8')
+    let prompt = ''
+    const attached = await attachSupervisor({
+      ...deps(cwd, runId, { onEvalPrompt: (text) => { prompt = text } }), cwd, runId,
+    } as never)
+    await attached.handler()
+    const excerpt = notesExcerptOfPrompt(prompt)
+    const bytes = Buffer.byteLength(excerpt, 'utf8')
+    assert.ok(bytes <= 6_400, `notes excerpt must stay within 6,400 B, got ${bytes} B`)
+    assert.match(excerpt, /省略/, 'an over-budget excerpt says what it dropped')
+  })
+})
+
 describe('visual evidence requirement', () => {
   const taskWith = (acceptance: string[]): Parameters<typeof needsVisualEvidence>[0] => ({
     id: 'T1', title: '任务', status: 'IN_PROGRESS', scope: [], dependsOn: [], acceptance,
@@ -2780,10 +2827,26 @@ describe('visual evidence requirement', () => {
     assert.equal(needsVisualEvidence(taskWith(['截图里没有穿模'])), true)
     assert.equal(needsVisualEvidence(taskWith(['有头 UAT 通过'])), true)
     assert.equal(needsVisualEvidence(taskWith(['render matches the mockup'])), true)
+    // The union table also serves the pre-flight: a word only the pre-flight
+    // used to know must not become invisible on this side of the SSOT.
+    assert.equal(needsVisualEvidence(taskWith(['浏览器验收通过'])), true)
     // `mock` inside a unit-test line is not a screenshot requirement: the old
     // substring rule vetoed every "mock 数据" acceptance and made the task
     // impossible to pass.
     assert.equal(needsVisualEvidence(taskWith(['用 mock 数据跑单测'])), false)
+  })
+
+  test('a negated visual requirement is exempt, per clause', () => {
+    // Positive: the visual word is present and not negated.
+    assert.equal(needsVisualEvidence(taskWith(['截图里没有穿模'])), true)
+    // Negative: an explicit exemption is not a missing screenshot.
+    assert.equal(needsVisualEvidence(taskWith(['无需截图，逻辑单测通过即可'])), false)
+    assert.equal(needsVisualEvidence(taskWith(['不需要截图'])), false)
+    assert.equal(needsVisualEvidence(taskWith(['不涉及界面渲染'])), false)
+    assert.equal(needsVisualEvidence(taskWith(['without screenshots'])), false)
+    assert.equal(needsVisualEvidence(taskWith(['no screenshot required'])), false)
+    // Mixed: one clause is exempt, another still demands visual evidence.
+    assert.equal(needsVisualEvidence(taskWith(['无需截图，但有头 UAT 必须通过'])), true)
   })
 
   test('a disabled witness never vetoes a model pass, even when acceptance names UAT/render', async () => {
