@@ -39,6 +39,7 @@ import {
 } from '../shared/redline-route'
 import { anchorPlan, anchorStart } from './redline-anchor-ops'
 import {
+  breatheSupervisor,
   planCarrier,
   planChild,
   readCapacity,
@@ -108,6 +109,7 @@ const OPS = new Map<string, RedlineOpHandler>([
   ['guard.supervisor', readSupervisor],
   ['guard.continue', resumeSupervisor],
   ['guard.switch', switchSupervisorModel],
+  ['guard.breathe', breatheSupervisor],
   ['guard.rollback', guardRollback],
 ])
 

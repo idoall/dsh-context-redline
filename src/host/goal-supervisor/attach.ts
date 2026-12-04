@@ -26,7 +26,7 @@ import { judgeRouteLabel } from './judge-runtime'
 import { resolveEvaluatorRoutes } from './evaluator'
 import { SideEvalController } from './side-eval'
 import type { LiveActivitySnapshot, SideEvalEvent, SideEvalFrozenCard, SideEvalLlm, SideEvalTaskCard } from './side-eval'
-import { clipBytes, renderAnchorDetailed } from './anchor'
+import { clipBytes, renderAnchorDetailed, renderAnchorParts } from './anchor'
 import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL } from './budget'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
 import { changedPaths, hashPath, pathInScope } from './git'
@@ -1559,6 +1559,17 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   const initial = await store.readState()
   if (initial === null) throw new Error('supervisor run is missing')
   let live = initial
+  const anchorOptions = { cwd: deps.cwd, runDir: runLabel }
+  /**
+   * The frozen prefix is captured ONCE and served byte-for-byte on every step.
+   *
+   * A prompt cache is a prefix cache, so a single changed byte in the frozen
+   * goal card costs the whole cached prefix. Recomputing it from `live` each
+   * step would also let a hand-edited ledger silently rewrite bytes the model
+   * already saw. It is recomputed only on the one legitimate transition: the
+   * run finishing (rules must disappear) or a rollback reopening it.
+   */
+  let anchorPrefix = renderAnchorParts(initial, anchorOptions).prefix
 
   const systemPrompt = systemPromptOf(deps.agentCtx)
   const anchorsAvailable = typeof systemPrompt?.context === 'function'
@@ -1568,7 +1579,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
    * task switch, a new judged gap and a scope change are visible immediately.
    */
   const stateText = (): string => {
-    const rendered = renderAnchorDetailed(live, { cwd: deps.cwd, runDir: runLabel })
+    const rendered = renderAnchorDetailed(live, { ...anchorOptions, frozenPrefix: anchorPrefix })
     if (rendered.truncated && !truncationRecorded) {
       truncationRecorded = true
       void store.appendEvents([{
@@ -1584,17 +1595,26 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     }
     return rendered.text
   }
+  let anchorDispose: (() => void) | undefined
   if (systemPrompt?.context === undefined) {
     // An anchor-less session still gets the audit; record the degraded mount.
     await store.appendEvents([{ type: 'setup.failed', at: Date.now(), step: 'anchors', message: 'systemPrompt.context is unavailable' }])
   } else {
-    systemPrompt.context({
+    const contribution = systemPrompt.context({
       name: SUPERVISOR_ANCHOR_STATE,
       order: SUPERVISOR_ANCHOR_STATE_ORDER,
       text: stateText,
       interpolate: false,
       required: true,
     })
+    // A handoff (or any release) must remove the anchor from the OLD session, or
+    // it keeps re-sending supervisor rules after it no longer owns the run.
+    anchorDispose = typeof contribution === 'function'
+      ? contribution as () => void
+      : contribution !== null && typeof contribution === 'object'
+        && typeof (contribution as { dispose?: unknown }).dispose === 'function'
+        ? () => { (contribution as { dispose(): void }).dispose() }
+        : undefined
   }
 
   const meta = await store.readMeta()
@@ -1650,6 +1670,11 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   const activeTaskKey = (state: GuardState): string => runningTasks(state).map(task => task.id).join(',')
   const applyLiveState = (next: GuardState | null, observedPhase?: RunMeta['phase']): void => {
     if (next === null) return
+    // Finishing and reopening are the only legitimate prefix changes: the
+    // frozen card itself must never move while the run is in the same phase.
+    if ((next.status === 'completed') !== (live.status === 'completed')) {
+      anchorPrefix = renderAnchorParts(next, anchorOptions).prefix
+    }
     const switched = activeTaskKey(next) !== activeTaskKey(live)
     live = next
     if (next.status === 'completed') sideEvalAbort.current?.()
@@ -1811,6 +1836,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     activeSubagents.clear()
     pendingSendMessages.clear()
     sideEval.dispose()
+    try { anchorDispose?.() } catch { /* a host disposer that throws must not break detach */ }
     for (const dispose of l2Disposers.splice(0)) {
       try { dispose() } catch { /* disposer error must not break detach */ }
     }

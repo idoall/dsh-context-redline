@@ -21,7 +21,7 @@ import { makeContextBrowser } from './browser'
 import { makeDiagnosticsCard } from './diagnostics'
 import { useRedlineDrafts } from '../redlineDrafts'
 import {
-  applyMerge, planChild, previewMerge, readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor,
+  applyMerge, breatheSupervisor, planChild, previewMerge, readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor,
   startChild, switchSupervisor, preflight as runPreflight,
 } from '../redlineChannel'
 import type {
@@ -114,6 +114,49 @@ const SUPERVISOR_BLOCK_CATEGORY_SET = new Set<string>([
   'scope-violation',
   'human-gate',
 ])
+
+/**
+ * 换气按钮：把一个正在长跑的 L2 指挥会话交接到干净的新会话。
+ *
+ * 两次点击确认（第一次只上膛），因为点下去会新建一个会话并停掉旧会话的宿主
+ * goal；文案明确说“保留 runId / 工作树 / 台账”，避免被读成“重新开始”。
+ */
+export interface SupervisorBreatheButtonProps {
+  readonly t: ViewKit['t']
+  readonly armed: boolean
+  readonly busy?: boolean
+  readonly disabled?: boolean
+  readonly onClick?: () => void
+}
+
+export function SupervisorBreatheButton(props: SupervisorBreatheButtonProps): ReactElement {
+  return h('button', {
+    type: 'button',
+    className: 'redline-confirm-btn redline-confirm-btn-ok',
+    'data-redline-supervisor-breathe': '1',
+    disabled: props.busy === true || props.disabled === true,
+    onClick: props.onClick,
+  }, props.armed ? props.t('supervisor.breatheArmed') : props.t('supervisor.breathe'))
+}
+
+/**
+ * Whether the card may offer a handoff at all.
+ *
+ * Kept as a pure predicate so the negative states (L1 card, failed setup, a
+ * run-level block, a vanished worktree) are testable without mounting the
+ * whole panel. The host op repeats the decisive checks; this only avoids
+ * offering a button the host is guaranteed to refuse.
+ */
+export function canBreatheSupervisor(
+  summary: Pick<SupervisorSummary, 'status' | 'phase' | 'blockedReason' | 'worktreeMissing'>,
+  l1Card: boolean,
+): boolean {
+  return summary.status === 'active'
+    && summary.phase !== 'setup-failed'
+    && summary.blockedReason === undefined
+    && summary.worktreeMissing !== true
+    && !l1Card
+}
 
 export interface SupervisorBlockRowProps {
   readonly category?: SupervisorBlockCategory
@@ -815,10 +858,11 @@ export function makeContextView(
     const [switchEffort, setSwitchEffort] = useState('')
     const [rollbackArmed, setRollbackArmed] = useState(false)
     const [overrideArmed, setOverrideArmed] = useState(false)
+    const [breatheArmed, setBreatheArmed] = useState(false)
     // Which action failed, so the card never labels a failed "continue" as a
     // failed rollback.
     const [supervisorError, setSupervisorError] = useState<{
-      readonly action: 'rollback' | 'resume' | 'switch'
+      readonly action: 'rollback' | 'resume' | 'switch' | 'breathe'
       readonly message: string
     } | null>(null)
     // `goalResumed:false` is an ACTION result, not a durable ledger fact, so it
@@ -978,6 +1022,7 @@ export function makeContextView(
       // does the card: showing session A's run while session B is selected is
       // worse than showing nothing.
       setRollbackArmed(false)
+      setBreatheArmed(false)
       setOverrideArmed(false)
       setSupervisorError(null)
       setSupervisor(null)
@@ -1228,6 +1273,37 @@ export function makeContextView(
       })
     }
 
+    /**
+     * 换气：把长跑交接到干净新会话（两次点击确认）。
+     *
+     * 成功后新会话已拥有 runId；旧会话的卡片不再有意义，所以停轮询、清卡片并
+     * 直接跳到新会话。失败时保留原卡片与可读原因，绝不假装交接成功。
+     */
+    const breatheSupervisorRun = (): void => {
+      if (supervisor === null || supervisorBusy || typeof sessionId !== 'string' || sessionId === '') return
+      if (supervisor.agentLive === false) return
+      if (!breatheArmed) { setBreatheArmed(true); return }
+      setBreatheArmed(false)
+      supervisorPollGen.current += 1
+      setSupervisorBusy(true)
+      setSupervisorError(null)
+      setGoalResumeHint(false)
+      setResumeRefused(null)
+      const generation = rollbackGeneration.current
+      void breatheSupervisor(sessionId, supervisor.runId).then((answer) => {
+        if (rollbackGeneration.current !== generation) return
+        setSupervisorBusy(false)
+        if (!answer.ok) {
+          setSupervisorError({ action: 'breathe', message: answer.message })
+          return
+        }
+        // The answer's session owns the run now. Clearing the old card prevents a
+        // stale 3-second poll from repainting a run this session no longer owns.
+        setSupervisor(null)
+        openSessionVia(ctx, answer.value.sessionId)
+      })
+    }
+
     // Explicit judge switch for a run whose configured routes are unusable — the
     // card must keep offering it even when a fallback is configured.
     const switchEvaluatorTo = (): void => {
@@ -1455,6 +1531,18 @@ export function makeContextView(
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-danger', 'data-redline-supervisor-rollback': '1',
               disabled: supervisorBusy || supervisor.agentLive === false, onClick: rollbackSupervisorRun,
             }, rollbackArmed ? t('supervisor.rollbackArmed') : t('supervisor.rollback')))
+          : null,
+        // 长跑换气：只对进行中的 L2 运行开放；L1 没有 runId 可交接，完成/阻塞的
+        // 运行没有“继续跑”的语义。两次点击确认，成功后跳到新会话。
+        canBreatheSupervisor(supervisor, l1Card)
+          ? h('div', { className: 'redline-guard-actions' },
+            h(SupervisorBreatheButton, {
+              t,
+              armed: breatheArmed,
+              busy: supervisorBusy,
+              disabled: supervisor.agentLive === false,
+              onClick: breatheSupervisorRun,
+            }))
           : null,
         // The configured fallback may itself be the unusable route, so the
         // explicit picker is offered whenever the catalog is known — never

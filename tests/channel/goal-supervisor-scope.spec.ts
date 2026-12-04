@@ -9,7 +9,8 @@ import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import { captureBlockedPatch } from '../../src/host/goal-supervisor/patch'
 import {
-  isBroadScopePath, isSafeScopePath, isSensitivePath, normalizeScopePath, processScopeRequests,
+  AUTO_TEST_SCOPE_LIMIT, applyAutoTestScope, decideAutoTestScope, isBroadScopePath, isExistingSpecPath,
+  isSafeScopePath, isSensitivePath, normalizeScopePath, processScopeRequests, writeAutoTestScopeAudit,
 } from '../../src/host/goal-supervisor/scope'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
@@ -82,6 +83,148 @@ describe('goal-supervisor scope changes', () => {
     const outcome = await processScopeRequests(store, withCount, task)
     assert.equal(outcome.pending.length, 1)
     assert.equal(outcome.approved.length, 0)
+  })
+})
+
+describe('goal-supervisor test-only automatic scope (G2)', () => {
+  /** A git workspace whose base commit already contains one unit-test file. */
+  async function specWorkspace(): Promise<{ cwd: string; base: string }> {
+    const cwd = await workspace()
+    await run('git', ['init', '-q'], { cwd })
+    await run('git', ['config', 'user.email', 'g@test'], { cwd })
+    await run('git', ['config', 'user.name', 'g'], { cwd })
+    await mkdir(join(cwd, 'tests'), { recursive: true })
+    await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// base\n')
+    await writeFile(join(cwd, 'tests', 'linked.spec.ts'), '// base\n')
+    await writeFile(join(cwd, 'src.ts'), 'base\n')
+    await run('git', ['add', '.'], { cwd })
+    await run('git', ['commit', '-qm', 'base'], { cwd })
+    const base = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    return { cwd, base }
+  }
+
+  function task(overrides: Partial<NonNullable<GuardState['tasks'][number]>> = {}): NonNullable<GuardState['tasks'][number]> {
+    return {
+      id: 'T1', title: 't', status: 'IN_PROGRESS', scope: ['src.ts'], dependsOn: [],
+      acceptance: [], probes: [], requiredProbes: [], probeResults: {}, evidence: [], attempts: [],
+      scopeApprovedCount: 0, baselineDirty: {},
+      ...overrides,
+    }
+  }
+
+  test('an existing tests/ spec is the only shape the rule accepts', async () => {
+    const { cwd, base } = await specWorkspace()
+    assert.ok(isExistingSpecPath('tests/existing.spec.ts'))
+    assert.ok(isExistingSpecPath('tests/unit/a.test.tsx'))
+    assert.ok(!isExistingSpecPath('src/existing.spec.ts'))
+    assert.ok(!isExistingSpecPath('tests/new.spec.ts.bak'))
+    assert.ok(!isExistingSpecPath('tests/fixtures/data.json'))
+    assert.ok(!isExistingSpecPath('tests/../src/existing.spec.ts'), 'a .. segment is never an existing test')
+    const decision = await decideAutoTestScope({
+      cwd, task: task(), tasks: [task()], paths: ['tests/existing.spec.ts'],
+      baseCommit: base, probesAllPass: true,
+    })
+    assert.equal(decision.ok, true, decision.ok ? '' : decision.reason)
+    if (!decision.ok) return
+    assert.deepEqual(decision.paths, ['tests/existing.spec.ts'])
+    assert.equal(decision.index, 1)
+  })
+
+  test('src/, config, docs and NEW test files stay hard-blocked', async () => {
+    const { cwd, base } = await specWorkspace()
+    for (const path of ['src.ts', 'package.json', 'docs/12-user-guide.md', 'tests/new.spec.ts']) {
+      const decision = await decideAutoTestScope({
+        cwd, task: task(), tasks: [task()], paths: [path], baseCommit: base, probesAllPass: true,
+      })
+      assert.equal(decision.ok, false, `${path} must never be auto-approved`)
+    }
+  })
+
+  test('deleting an existing test is not an adaptation either', async () => {
+    const { cwd, base } = await specWorkspace()
+    await rm(join(cwd, 'tests', 'existing.spec.ts'))
+    const decision = await decideAutoTestScope({
+      cwd, task: task(), tasks: [task()], paths: ['tests/existing.spec.ts'], baseCommit: base, probesAllPass: true,
+    })
+    assert.equal(decision.ok, false)
+    if (decision.ok) return
+    assert.match(decision.reason, /已被删除/)
+  })
+
+  test('a symlinked spec and a dot-dot path stay blocked', async () => {
+    const { cwd, base } = await specWorkspace()
+    await rm(join(cwd, 'tests', 'linked.spec.ts'))
+    await symlink(join(cwd, 'src.ts'), join(cwd, 'tests', 'linked.spec.ts'))
+    const linked = await decideAutoTestScope({
+      cwd, task: task(), tasks: [task()], paths: ['tests/linked.spec.ts'], baseCommit: base, probesAllPass: true,
+    })
+    assert.equal(linked.ok, false)
+    if (linked.ok) return
+    assert.match(linked.reason, /已被删除/)
+    const dotdot = await decideAutoTestScope({
+      cwd, task: task(), tasks: [task()], paths: ['tests/../src.ts'], baseCommit: base, probesAllPass: true,
+    })
+    assert.equal(dotdot.ok, false)
+    if (dotdot.ok) return
+    assert.match(dotdot.reason, /安全的相对路径/)
+  })
+
+  test('a path inside another task scope is never auto-approved', async () => {
+    const { cwd, base } = await specWorkspace()
+    const other = task({ id: 'T2', status: 'TODO', scope: ['tests/existing.spec.ts'] })
+    const decision = await decideAutoTestScope({
+      cwd, task: task(), tasks: [task(), other], paths: ['tests/existing.spec.ts'],
+      baseCommit: base, probesAllPass: true,
+    })
+    assert.equal(decision.ok, false)
+    if (decision.ok) return
+    assert.match(decision.reason, /T2/)
+  })
+
+  test('a red probe or an exhausted automatic budget refuses the adaptation', async () => {
+    const { cwd, base } = await specWorkspace()
+    const red = await decideAutoTestScope({
+      cwd, task: task(), tasks: [task()], paths: ['tests/existing.spec.ts'],
+      baseCommit: base, probesAllPass: false,
+    })
+    assert.equal(red.ok, false)
+    const capped = await decideAutoTestScope({
+      cwd,
+      task: task({ autoScopeApprovedCount: AUTO_TEST_SCOPE_LIMIT }),
+      tasks: [task({ autoScopeApprovedCount: AUTO_TEST_SCOPE_LIMIT })],
+      paths: ['tests/existing.spec.ts'], baseCommit: base, probesAllPass: true,
+    })
+    assert.equal(capped.ok, false)
+    // No base commit = no proof the file is existing, so no automatic grant.
+    const noBase = await decideAutoTestScope({
+      cwd, task: task(), tasks: [task()], paths: ['tests/existing.spec.ts'], probesAllPass: true,
+    })
+    assert.equal(noBase.ok, false)
+  })
+
+  test('the approved record is persisted and the scope is applied to the ledger row', async () => {
+    const { cwd, base } = await specWorkspace()
+    const { store, state } = await prepared(cwd, ['src.ts'])
+    const decision = await decideAutoTestScope({
+      cwd, task: { ...state.tasks[0]!, baseCommit: base }, tasks: state.tasks,
+      paths: ['tests/existing.spec.ts'], baseCommit: base, probesAllPass: true,
+    })
+    assert.equal(decision.ok, true)
+    if (!decision.ok) return
+    const request = await writeAutoTestScopeAudit(store, 'T1', decision)
+    assert.equal(request.status, 'approved')
+    assert.equal(request.decidedBy, 'auto')
+    assert.match(request.decisionNote ?? '', /探针全过/)
+    const saved = JSON.parse(await readFile(join(store.root, 'requests', 'scope-auto-T1-1.json'), 'utf8')) as
+      { status: string; decidedBy: string; addedPaths: string[] }
+    assert.equal(saved.status, 'approved')
+    assert.equal(saved.decidedBy, 'auto')
+    assert.deepEqual(saved.addedPaths, ['tests/existing.spec.ts'])
+    const applied = applyAutoTestScope(state, 'T1', decision)
+    assert.deepEqual(applied.tasks[0]?.scope, ['src.ts', 'tests/existing.spec.ts'])
+    assert.equal(applied.tasks[0]?.autoScopeApprovedCount, 1)
+    // The human-review budget is untouched by an automatic adaptation.
+    assert.equal(applied.tasks[0]?.scopeApprovedCount, 0)
   })
 })
 

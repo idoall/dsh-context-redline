@@ -123,6 +123,14 @@
 - **可选产品场景验收矩阵。** 任务或 run 可声明 `gates`：每条绑定一个产品场景与一条已确认探针，并标明是否必选。`TASKS.md` 与状态摘要会输出「门禁矩阵：18/20 通过，距目标差距 2（未通过：G7、G12）」；已声明但没跑出结果的探针是 `unknown`，绝不算通过。没声明该字段的老台账逐字节保持原样。
 - **脚本化 Skill 与固定四行仪表盘。** 交接技能在出卡前先跑 `guard-card-lint`，并携带正常 / 异常 / 兼容 / 交互组合四类矩阵；执行期技能新增 M10（宣布完成前先跑两条快检）与固定四行轮次汇报：本轮完成、距目标差距、当前卡点、关键证据路径。
 
+## 阶段 3 长跑架构升级（未发布）
+
+阶段 3 让长跑督导更省上下文、也更省人工。仍然只是本地自动化：没有发布、push、打 tag、安装，也**没有**重启生产 `dsh web`。行为格验收表见 [docs/17 §25](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)。
+
+- **缓存稳定的锚点前缀。** 单块状态锚点在 `ANCHOR_DYNAMIC_MARKER` 处切分：前缀是冻结目标卡（目标、验收、纪律、硬规则、停止条件），尾部是动态状态（当前任务、scope、进度、阻塞原因、上次评估缺口、空转与声明提示）。前缀有独立的 1700 B 预算与固定字段配额，拥挤的尾部永远改不动前缀；T1 → T2 只改尾部。`attachSupervisor` 在挂载时捕获一次前缀并逐字节复用；只有运行收口（规则须消失）或回退重开才允许重算。
+- **`enforce` 下 tests/ 既有单测的窄口径自动放行。** 越界集合全部是本任务 `baseCommit` 中已存在且当前仍在磁盘上的单测文件、所有启用探针通过、不与任何其他任务 scope 相交、且本任务自动放行未满 3 次时，不再阻塞：插件写 `requests/scope-auto-<taskId>-<n>.json`（`status: approved`、`decidedBy: auto`）、追加 `scope.auto_approved` 事件，并把这份测试文件随任务一起提交。任何 `src/`、配置、文档、删除既有测试或新建测试文件仍然触发原样的 `scope 外改动` 硬阻断。
+- **无痛换气（`guard.breathe`）。** 状态卡上两次点击即可为同一个 run 开一个干净、零历史的新指挥会话：同一个 `runId`、同一个工作树、同一份 `tasks.json`。首条消息是冷启三步指针，`run.json.sessionId` 切到新会话，旧会话的 Attachment 被释放、宿主 goal 被 pause。不调用 `prepareGuardRun`、不建第二个 worktree、不重置 DONE 任务与检查点；目标会话 id 由 `runId + 旧 sessionId` 确定性派生，双击幂等。
+
 ## 安装
 
 需要 DeepSeek Harness `0.2.3-alpha.2` 或更新且受支持的 `0.2.x`，以及 Node.js `24.22.3+`（26.x 系列为 `26.13.1+`）。旧版 DSH 请先使用插件 `0.8.4`，升级 DSH 后再更新插件。

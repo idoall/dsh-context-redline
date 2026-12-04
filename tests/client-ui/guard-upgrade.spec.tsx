@@ -18,14 +18,16 @@ import {
   GuardTierPicker, PROBE_TEMPLATES, PreflightPanel, makeChildCard, probeLineOf,
   type ChildCardProps,
 } from '../../src/client/components/childCard'
-import { SupervisorBlockRow, SupervisorTrajectory } from '../../src/client/components/contextView'
+import {
+  canBreatheSupervisor, SupervisorBlockRow, SupervisorBreatheButton, SupervisorTrajectory,
+} from '../../src/client/components/contextView'
 import {
   preflightReportOf,
   type GuardPrepareInput, type GuardPreflightInput, type PreflightReport, type SupervisorBlockCategory,
   type SupervisorTrajectoryEntry,
 } from '../../src/client/redlineChannel'
-import { DICT_EN } from '../../src/client/i18n'
-import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
+import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
+import { click, makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 const kit = makeKit()
 const Card = makeChildCard(kit)
@@ -697,5 +699,45 @@ describe('U18 · 负例与红线', () => {
   test('迁移/锚定两条确认路径都不在客户端 import Host runtime', () => {
     const body = readFileSync(join(process.cwd(), 'src/client/components/childCard.tsx'), 'utf8')
     assert.ok(!body.includes("src/host"), '组件里连字符串都不该出现 host 路径')
+  })
+
+  test('换气按钮：两次确认、忙/停用不可点，中英文文案齐全', async () => {
+    let clicks = 0
+    const on = (): void => { clicks += 1 }
+    const mounted = await mount(h(SupervisorBreatheButton, { t, armed: false, onClick: on }))
+    const button = query<HTMLButtonElement>(mounted.container, '[data-redline-supervisor-breathe]')
+    assert.ok(text(mounted.container).includes(DICT_EN['supervisor.breathe']))
+    assert.equal(button.disabled, false)
+    await click(button)
+    assert.equal(clicks, 1)
+    await mounted.update(h(SupervisorBreatheButton, { t, armed: true, onClick: on }))
+    assert.ok(text(mounted.container).includes(DICT_EN['supervisor.breatheArmed']), '第二次点击前要变成确认文案')
+    await mounted.unmount()
+
+    const busy = await mount(h(SupervisorBreatheButton, { t, armed: false, busy: true }))
+    assert.equal(query<HTMLButtonElement>(busy.container, '[data-redline-supervisor-breathe]').disabled, true)
+    await busy.unmount()
+    const stopped = await mount(h(SupervisorBreatheButton, { t, armed: false, disabled: true }))
+    assert.equal(query<HTMLButtonElement>(stopped.container, '[data-redline-supervisor-breathe]').disabled, true)
+    await stopped.unmount()
+
+    // The two dictionaries document one product: both languages must carry the
+    // handoff copy, and it must say the run/worktree survive.
+    assert.ok((DICT_ZH['supervisor.breathe'] ?? '').includes('换气'))
+    assert.match(DICT_ZH['supervisor.breatheArmed'] ?? '', /runId/)
+    assert.match(DICT_ZH['supervisor.breatheArmed'] ?? '', /工作树/)
+    assert.match(DICT_EN['supervisor.breatheArmed'] ?? '', /same run/)
+    assert.equal(DICT_ZH['supervisor.breatheFailed'], '换气失败')
+  })
+
+  test('换气入口只在可交接的运行上出现：L1/失败/阻塞/工作树缺失都不给按钮', () => {
+    const running = { status: 'active' as const, phase: 'running' as const }
+    assert.equal(canBreatheSupervisor(running, false), true)
+    assert.equal(canBreatheSupervisor(running, true), false, 'L1 has no runId to hand over')
+    assert.equal(canBreatheSupervisor({ ...running, phase: 'setup-failed' }, false), false)
+    assert.equal(canBreatheSupervisor({ ...running, blockedReason: '评估器不可用' }, false), false)
+    assert.equal(canBreatheSupervisor({ ...running, worktreeMissing: true }, false), false)
+    assert.equal(canBreatheSupervisor({ ...running, status: 'completed' }, false), false)
+    assert.equal(canBreatheSupervisor({ ...running, status: 'blocked' }, false), false)
   })
 })

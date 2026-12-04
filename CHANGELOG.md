@@ -26,6 +26,15 @@
 - **文档 SSOT 收敛**：`scripts/check-docs.mjs` 导出 `REQUIRED_DOCS` 并只在直接执行时跑 CLI，`doc-drift-scan.mjs` 直接复用该清单；卡片字段预算从 `docs/13`、handoff 预算从 `docs/23` 读取，不新增数字副本。
 - **复审修复（P1–P3，2026-12-04）**：`guard-card-lint` 对缺任务表/探针/四字段、重复任务 ID、悬空探针、场景矩阵中不可执行或含 shell 的命令一律红灯，并识别 `pnpm --dir … exec`；`guard-claim-check` 按 `baselineDirty` 豁免任务启动前已脏的文件、把重命名的新旧两端都计入 scope、并对该任务未通过的必选 `gates` 报 `gate.unmet`；`doc-drift-scan` 用保留换行的遮罩修正占位行号；`redline-guard-ops` 删除第二套 gates 形状校验，把带门禁名的具体错误原样返回；`execution-skill` 元数据同步为 M1–M10。
 
+### 阶段 3 · 长跑架构升级：高缓存命中、低摩擦微调、无痛换气（本批）
+
+> 需求判定表、正反例与变异证据见 [docs/17 §25](<docs/17-goal-supervisor-design.md>)。本批仍**未提交、未 push、未打 tag、未发布**，也**没有**重启生产 `dsh web`；生产人工视觉/真机验收尚未执行，不得写成已通过。
+
+- **锚点前缀与动态尾部分离（保 Prompt Cache）**：`renderAnchorParts()` 把状态块切成冻结前缀（目标 / 验收 / 纪律 / 硬规则 / 停止条件）与动态尾部（当前任务 / scope / 进度 / 阻塞 / 上次评估 / 空转与声明提示）。前缀使用独立的 1700 B 预算，字段配额固定且不随尾部长度重分配；任务 T1 → T2 切换时前缀逐字节不变，只有尾部变化。`attachSupervisor` 在挂载时钉住前缀字节，只有运行收口或回退重开才重算，因此台账被外部手改也不会悄悄破坏缓存前缀。
+- **`enforce` 下 tests/ 既有单测的窄口径自动放行**：越界集合**全部**是 `baseCommit` 中已存在的 `tests/**/*.spec.ts(x)`、探针全过、不落在其他任务 scope、且本任务自动放行未满 3 次时，插件写 `requests/scope-auto-<taskId>-<n>.json`（`status: approved`、`decidedBy: auto`）并追加 `scope.auto_approved` 事件，不再把任务置为 BLOCKED；检查点提交同时包含业务文件与测试文件；子会话工具层对同一窄口径（仍存在、非软链、非他人 scope）同步放行，真实运行里 worker 才改得到该文件。任何 `src/`、配置、文档、软链、`tests/../…` 或新建/删除测试文件越界仍 100% 硬阻断，原因保持 `scope 外改动`。
+- **主会话无痛换气（`guard.breathe`）**：从督导卡两次点击发起，用同一个 `runId`、同一工作树、同一份台账开一个零历史新指挥会话；新会话首条消息是冷启三步指针，`run.json.sessionId` 切到新会话，旧会话的 Attachment 被释放、宿主 goal 被 pause。不调用 `prepareGuardRun`、不请求新 worktree，已 DONE 任务与检查点原样保留；目标会话 id 由 `runId + 旧 sessionId` 确定性派生，双击 / 重试幂等。换气继承旧会话的 `danger-full-access` 预设；`control.start` 半失败时 `run.json.sessionId` 回滚到旧会话并释放半挂载 Attachment，旧 supervisor 索引行同时清理。
+- **客户端闭环**：新增 `SupervisorBreatheButton`（两次确认、忙 / 未加载 / 工作树缺失时禁用），成功后清空旧卡并跳转新会话，失败显示 `supervisor.breatheFailed` + 宿主原文；中英文文案齐全，复用既有按钮样式，未新增 CSS 类；`css-closure` 与 `i18n-orphans` 保持全绿。
+
 ### 新增 / Added
 
 - **三档护栏（L0 / L1 / L2）**：迁移批改与新建带规则对话共用一组档位选择器。L0 保持旧路径；L1 把目标/验收/纪律冻结成每轮运行时规则并由 Side-Eval 护航；L2 仍是独立可选的督导运行。宿主、客户端与磁盘共用 `'none' | 'side-eval' | 'supervised'`，非法档位直接拒绝，不再静默降级成 L0。

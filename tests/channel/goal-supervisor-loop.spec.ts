@@ -1094,6 +1094,124 @@ describe('goal-supervisor loop', () => {
   })
 })
 
+describe('goal-supervisor test-only automatic scope in enforce mode (G2)', () => {
+  /** A repo whose base commit already holds one unit-test file. */
+  async function specRepo(): Promise<string> {
+    const cwd = await repo()
+    await mkdir(join(cwd, 'tests'), { recursive: true })
+    await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// base\n')
+    await run('git', ['add', '.'], { cwd })
+    await run('git', ['commit', '-qm', 'base spec'], { cwd })
+    return cwd
+  }
+
+  /** Enforce run: T1 owns only `src/a.ts`; T2 may be blocked on the same spec. */
+  async function enforceRun(cwd: string, withBlockedSibling = false): Promise<string> {
+    const tasks = withBlockedSibling ? 'T1 | 一 | 通过 | src/a.ts\nT2 | 二 | 通过 | tests/existing.spec.ts' : 'T1 | 一 | 通过 | src/a.ts'
+    const result = await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks, enforcement: 'enforce',
+      scopes: withBlockedSibling
+        ? { T1: ['src/a.ts'], T2: ['tests/existing.spec.ts'] }
+        : { T1: ['src/a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
+    })
+    if (withBlockedSibling) {
+      const tasksPath = join(cwd, 'docs/guard', result.runId, 'tasks.json')
+      const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+      await writeFile(tasksPath, JSON.stringify({
+        ...state,
+        tasks: state.tasks.map(task => task.id === 'T2'
+          ? {
+            ...task,
+            status: 'BLOCKED',
+            blocked: { reason: '探针失败', next: '回退', remainingCandidates: [], at: 1 },
+          }
+          : task),
+      }, null, 2), 'utf8')
+    }
+    return result.runId
+  }
+
+  test('an existing tests/ spec adaptation is auto-approved, audited and committed', async () => {
+    const cwd = await specRepo()
+    const runId = await enforceRun(cwd)
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
+    await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// adapted one line\n')
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    const t1 = state.tasks[0]
+    assert.equal(t1?.status, 'DONE', JSON.stringify(t1?.blocked))
+    assert.equal(t1?.autoScopeApprovedCount, 1)
+    assert.deepEqual(t1?.scope, ['src/a.ts', 'tests/existing.spec.ts'])
+    // The audit file is the human-auditable half of the decision.
+    const audit = JSON.parse(await readFile(
+      join(cwd, 'docs/guard', runId, 'requests', 'scope-auto-T1-1.json'), 'utf8',
+    )) as { status: string; decidedBy: string; addedPaths: string[] }
+    assert.equal(audit.status, 'approved')
+    assert.equal(audit.decidedBy, 'auto')
+    assert.deepEqual(audit.addedPaths, ['tests/existing.spec.ts'])
+    // The append-only ledger carries the matching event.
+    const log = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
+    assert.match(log, /"type":"scope\.auto_approved"/)
+    // Both the product file and the adapted test are in the checkpoint commit.
+    const show = await run('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd })
+    assert.match(show.stdout, /src\/a\.ts/)
+    assert.match(show.stdout, /tests\/existing\.spec\.ts/)
+  })
+
+  test('one src/ path still hard-blocks the whole set', async () => {
+    const cwd = await specRepo()
+    const runId = await enforceRun(cwd)
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
+    await writeFile(join(cwd, 'src', 'b.ts'), 'out of scope\n')
+    await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// adapted\n')
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'BLOCKED')
+    assert.equal(state.tasks[0]?.blocked?.reason, 'scope 外改动')
+    const log = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
+    assert.match(log, /"type":"scope\.violation".*src\/b\.ts/)
+    assert.ok(!existsSync(join(cwd, 'docs/guard', runId, 'requests', 'scope-auto-T1-1.json')))
+  })
+
+  test('a NEW test file is a deliverable, not an adaptation, and stays blocked', async () => {
+    const cwd = await specRepo()
+    const runId = await enforceRun(cwd)
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
+    await writeFile(join(cwd, 'tests', 'brand-new.spec.ts'), '// new\n')
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'BLOCKED')
+    assert.equal(state.tasks[0]?.blocked?.reason, 'scope 外改动')
+    const log = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
+    assert.match(log, /"type":"scope\.violation".*brand-new\.spec\.ts/)
+  })
+
+  test('a test file owned by another unfinished task stays blocked', async () => {
+    const cwd = await specRepo()
+    const runId = await enforceRun(cwd, true)
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
+    await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// adapted\n')
+    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'BLOCKED')
+    assert.equal(state.tasks[0]?.blocked?.reason, 'scope 外改动')
+    const log = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
+    assert.match(log, /"type":"scope\.violation"/)
+    assert.ok(!existsSync(join(cwd, 'docs/guard', runId, 'requests', 'scope-auto-T1-1.json')))
+  })
+})
+
 // Round-8 regression: two consecutive `DONE` rollbacks used to leave the second
 // task's restored-to-checkpoint file dirty in the shared worktree, and the first
 // task's retry then saw it as its own out-of-scope change (enforce => BLOCKED).

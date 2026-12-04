@@ -14,9 +14,9 @@
  *     as sensitive, so it can never be auto-approved into a blanket grant.
  */
 
-import { readdir, readFile, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
-import { matchesGlob, normalizeScopePath, scopesOverlap } from './git'
+import { blobAt, matchesGlob, normalizeScopePath, pathInScope, scopesOverlap } from './git'
 import { GUARD_SCHEMA_VERSION } from './schema'
 import type { GuardEvent, GuardState, GuardTask, ScopeChangeRequest } from './schema'
 import type { GuardStore } from './store'
@@ -320,4 +320,148 @@ export async function processScopeRequests(
     ? { ...current, scope, scopeApprovedCount: approvedCount }
     : item)
   return { state: { ...state, tasks, updatedAt: Date.now() }, events, pending: waiting, approved }
+}
+
+// ── test/lint-only automatic adaptation (阶段 3 · G2) ────────────────────────
+//
+// `enforce` must keep every src/config/doc write 100% hard-blocked. There is one
+// class of out-of-scope change that is neither product code nor a scope grab: a
+// task's probes fail only because an EXISTING unit-test file needs a one-line
+// adaptation (a renamed symbol, a new import, a formatting rule). Stopping the
+// whole run and waiting for a human there is pure friction, so this narrow rule
+// may approve it — but only when every one of these proofs holds:
+//
+//   1. every path is an existing `tests/**/*.spec.ts(x)` file at the task's
+//      base commit (a NEW test file is a deliverable, not an adaptation);
+//   2. no path is inside another task's scope;
+//   3. every enabled probe already passed (the adaptation is the last mile,
+//      never a way to skip a red probe);
+//   4. the task has not exhausted its own automatic budget.
+//
+// Anything else — one `src/` path, one config, one doc, one new test file —
+// falls straight back to the historical hard block.
+
+/** How many test-only adaptations one task may receive automatically. */
+export const AUTO_TEST_SCOPE_LIMIT = 3
+
+/** An EXISTING unit-test file under `tests/`, and nothing else. */
+const EXISTING_SPEC = /^tests\/(?:[^/]+\/)*[^/]+\.(?:spec|test)\.tsx?$/
+
+/** True when `path` is shaped like one existing unit-test file. */
+export function isExistingSpecPath(path: string): boolean {
+  const normalized = normalizeScopePath(path)
+  // `[^/]+` alone would accept `tests/../src/x.spec.ts`; a path with a `..`
+  // segment is never an existing test inside the workspace.
+  if (normalized.split('/').includes('..')) return false
+  return EXISTING_SPEC.test(normalized)
+}
+
+export type AutoTestScopeDecision =
+  | { readonly ok: true; readonly paths: readonly string[]; readonly index: number }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * Decide whether one out-of-scope set is exactly the narrow test adaptation.
+ *
+ * Pure except for the `git cat-file` proof that every file existed at the base
+ * commit; the caller owns the probe verdict it passes in.
+ */
+export async function decideAutoTestScope(input: {
+  readonly cwd: string
+  readonly task: GuardTask
+  readonly tasks: readonly GuardTask[]
+  readonly paths: readonly string[]
+  readonly baseCommit?: string
+  readonly probesAllPass: boolean
+}): Promise<AutoTestScopeDecision> {
+  const paths = [...new Set(input.paths.map(normalizeScopePath))]
+  if (paths.length === 0) return { ok: false, reason: '没有越界文件' }
+  if (!input.probesAllPass) return { ok: false, reason: '探针未全部通过' }
+  const count = input.task.autoScopeApprovedCount ?? 0
+  if (count >= AUTO_TEST_SCOPE_LIMIT) {
+    return { ok: false, reason: `本任务自动放行已达 ${AUTO_TEST_SCOPE_LIMIT} 次` }
+  }
+  if (input.baseCommit === undefined || input.baseCommit === '') {
+    return { ok: false, reason: '没有基线提交，无法证明测试文件既存' }
+  }
+  for (const path of paths) {
+    // Same safe-path predicate every other scope decision uses: relative,
+    // non-empty, no `..`, no absolute/drive root. Kept BEFORE the shape test so
+    // a crafted `tests/../…` never reaches the filesystem or git.
+    // Widened on purpose: `isSafeScopePath` is a type predicate, and on a
+    // `string` it narrows the false branch to `never` (which the lint treats as
+    // an invalid template value).
+    const unknownPath: unknown = path
+    if (!isSafeScopePath(unknownPath)) return { ok: false, reason: `${String(unknownPath)} 不是安全的相对路径` }
+    if (!isExistingSpecPath(path)) return { ok: false, reason: `${path} 不是 tests/ 下的既有单测文件` }
+    if (isSensitivePath(path) || isBroadScopePath(path)) return { ok: false, reason: `${path} 属于敏感或整仓路径` }
+    if (await blobAt(input.cwd, input.baseCommit, path) === 'absent') {
+      return { ok: false, reason: `${path} 不在基线提交中（新建文件不是适配）` }
+    }
+    // It must still BE there: deleting an existing test is not an adaptation,
+    // and `git rev-parse <base>:<path>` alone would happily approve the delete.
+    // `lstat`: a symlink swapped in for the spec must not become a write window
+    // (the audit's `stat` used to follow it and answer "regular file").
+    const present = await lstat(join(input.cwd, path))
+      .then(info => info.isFile() && !info.isSymbolicLink())
+      .catch(() => false)
+    if (!present) return { ok: false, reason: `${path} 已被删除，删除既有测试不是适配` }
+    const owner = input.tasks.find(item => item.id !== input.task.id && pathInScope(path, item.scope))
+    if (owner !== undefined) return { ok: false, reason: `${path} 落在任务 ${owner.id} 的 scope 内` }
+  }
+  return { ok: true, paths, index: count + 1 }
+}
+
+/**
+ * Write the approved audit record `requests/scope-auto-<taskId>-<n>.json`.
+ *
+ * The file is the human-auditable half of the decision; the same request id is
+ * appended to `state.jsonl` by the caller. A task id that is not a safe label
+ * never becomes a path segment.
+ */
+export async function writeAutoTestScopeAudit(
+  store: GuardStore,
+  taskId: string,
+  decision: Extract<AutoTestScopeDecision, { ok: true }>,
+): Promise<ScopeChangeRequest> {
+  if (!SAFE_ID.test(taskId)) throw new Error('task id is not a safe audit file label')
+  const dir = join(store.root, 'requests')
+  await mkdir(dir, { recursive: true })
+  const at = Date.now()
+  const request: ScopeChangeRequest = {
+    version: GUARD_SCHEMA_VERSION,
+    id: `auto-${taskId}-${decision.index}`,
+    taskId,
+    requestedBy: 'main',
+    reason: 'enforce 模式下 tests/ 既有单测的窄口径适配（探针全过、未触及他人 scope）',
+    addedPaths: [...decision.paths],
+    evidenceIds: [],
+    requiresHuman: false,
+    status: 'approved',
+    decidedBy: 'auto',
+    decisionNote: '自动放行：仅 tests/ 既有单测文件；探针全过；未触及他人 scope',
+    createdAt: at,
+    decidedAt: at,
+  }
+  await writeFile(join(dir, `scope-auto-${taskId}-${decision.index}.json`), `${JSON.stringify(request, null, 2)}\n`, 'utf8')
+  return request
+}
+
+/** Apply an approved test adaptation onto the task's declared scope. */
+export function applyAutoTestScope(
+  state: GuardState,
+  taskId: string,
+  decision: Extract<AutoTestScopeDecision, { ok: true }>,
+): GuardState {
+  return {
+    ...state,
+    tasks: state.tasks.map(task => task.id === taskId
+      ? {
+        ...task,
+        scope: [...new Set([...task.scope, ...decision.paths])],
+        autoScopeApprovedCount: decision.index,
+      }
+      : task),
+    updatedAt: Date.now(),
+  }
 }

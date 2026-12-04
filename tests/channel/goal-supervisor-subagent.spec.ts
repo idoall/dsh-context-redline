@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
@@ -38,6 +38,7 @@ const ALL_SESSIONS = [
   'wt-main', 'wt-sub',
   'deny-main', 'deny-sub',
   'ledger-main', 'ledger-sub',
+  'spec-main', 'spec-sub', 'spec-sibling-main', 'spec-sibling-sub',
 ]
 
 const roots: string[] = []
@@ -321,6 +322,63 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.match(text, /main-1/)
     assert.match(text, /git/)
     assert.equal(sub.sections.length, 0, 'the frozen card stays on the main session')
+  })
+
+  test('enforce lets a subagent adapt an EXISTING tests/ spec but still blocks new files and symlinks', async () => {
+    const cwd = await workspace()
+    await mkdir(join(cwd, 'tests'), { recursive: true })
+    await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// base\n', 'utf8')
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'spec-main' })
+    const main = agentHarness()
+    const sub = agentHarness()
+    const watch = watcher()
+    await watch.fireCreated(mainAgent('spec-main', cwd, main))
+    await watch.fireCreated(subAgent('spec-sub', cwd, sub, 'spec-main'))
+    const guard = sub.guardFn()
+    assert.ok(guard !== undefined)
+
+    // The real G2 path: the worker may adapt a file that already exists.
+    assert.equal(guard({ name: 'edit', arguments: { file_path: 'tests/existing.spec.ts' } }), undefined)
+    assert.equal(guard({ name: 'write', arguments: { file_path: 'tests/existing.spec.ts' } }), undefined)
+    // A NEW test file is a deliverable, not an adaptation.
+    assert.match(guard({ name: 'write', arguments: { file_path: 'tests/new.spec.ts' } }) ?? '', /scope/)
+    // A symlink swapped in for an existing spec must not become a write window.
+    await symlink(join(cwd, 'README.md'), join(cwd, 'tests', 'linked.spec.ts'))
+    assert.match(guard({ name: 'edit', arguments: { file_path: 'tests/linked.spec.ts' } }) ?? '', /scope/)
+    // A real product file is still denied, and the ledger stays denied in every mode.
+    assert.match(guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? '', /scope/)
+    assert.match(guard({ name: 'write', arguments: { file_path: `docs/guard/${run.runId}/tasks/T1/notes.md` } }) ?? '', /台账/)
+  })
+
+  test('enforce refuses a tests/ spec that another task declared in its scope', async () => {
+    const cwd = await workspace()
+    await mkdir(join(cwd, 'tests'), { recursive: true })
+    await writeFile(join(cwd, 'tests', 'owned.spec.ts'), '// base\n', 'utf8')
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'spec-sibling-main' })
+    const tasksPath = join(run.root, 'tasks.json')
+    const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+    await writeFile(tasksPath, JSON.stringify({
+      ...state,
+      tasks: [
+        ...state.tasks,
+        {
+          ...state.tasks[0]!,
+          id: 'T2',
+          title: '同批兄弟',
+          status: 'TODO',
+          scope: ['tests/owned.spec.ts'],
+          dependsOn: [],
+        },
+      ],
+    }, null, 2), 'utf8')
+    const main = agentHarness()
+    const sub = agentHarness()
+    const watch = watcher()
+    await watch.fireCreated(mainAgent('spec-sibling-main', cwd, main))
+    await watch.fireCreated(subAgent('spec-sibling-sub', cwd, sub, 'spec-sibling-main'))
+    const guard = sub.guardFn()
+    assert.ok(guard !== undefined)
+    assert.match(guard({ name: 'edit', arguments: { file_path: 'tests/owned.spec.ts' } }) ?? '', /scope/)
   })
 
   test('the out-of-scope denial routes the child through the main session instead of telling it to write requests/', async () => {

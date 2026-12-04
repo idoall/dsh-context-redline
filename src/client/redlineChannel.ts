@@ -688,6 +688,44 @@ export async function rollbackSupervisor(sessionId: string, runId: string): Prom
   return await supervisorReply({ op: 'guard.rollback', sessionId, runId, confirm: 'rollback' })
 }
 
+/** The clean command session a handoff created (same run, same worktree). */
+export interface SupervisorBreatheResult {
+  readonly sessionId: string
+  readonly runId: string
+  /** True when the run was already bound to this target: nothing was created. */
+  readonly reused?: boolean
+}
+
+/**
+ * Hand the run to a clean command session without touching the ledger.
+ *
+ * The answer names the NEW session; the caller jumps there. `reused` is the
+ * idempotent answer a double click gets: the run was already bound, so no
+ * second session (and no second worktree) exists.
+ */
+export async function breatheSupervisor(
+  sessionId: string,
+  runId: string,
+): Promise<RedlineResult<SupervisorBreatheResult>> {
+  const answer = await call<unknown>({ op: 'guard.breathe', sessionId, runId })
+  if (!answer.ok) return answer
+  const value = answer.value !== null && typeof answer.value === 'object'
+    ? answer.value as Record<string, unknown>
+    : {}
+  const started = typeof value.sessionId === 'string' ? value.sessionId.trim() : ''
+  if (started === '') {
+    return { ok: false, code: REDLINE_ERROR.internal, message: 'guard.breathe returned no session id' }
+  }
+  return {
+    ok: true,
+    value: {
+      sessionId: started,
+      runId: typeof value.runId === 'string' && value.runId !== '' ? value.runId : runId,
+      ...(value.reused === true ? { reused: true } : {}),
+    },
+  }
+}
+
 /** Read-only repository facts for the anchor dialog (never writes anything). */
 export interface RepoFacts {
   readonly isGit: boolean
