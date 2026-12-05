@@ -643,15 +643,22 @@ export function supervisorRoundOverrideText(state: GuardState, runLabel: string)
         ...tasks.map(task => `- ${task.id} 验收：${task.acceptance.join('；')}`),
       ]
       : ['当前任务：（无在途任务，等待督导收口）']
+  const doneTasks = state.tasks.filter(task => task.status === 'DONE')
   const open = state.tasks.filter(task => task.status !== 'DONE')
-  const done = state.tasks.length - open.length
+  const done = doneTasks.length
   const remaining = open.length === 0
     ? `剩余验收：无（${done}/${state.tasks.length} 已完成）`
     : `剩余验收：${done}/${state.tasks.length} 已完成；未完成 ${open.slice(0, 8).map(task => task.id).join('、')}${open.length > 8 ? ' 等' : ''}`
+  const timelineSync = done === 0
+    ? []
+    : open.length === 0
+      ? ['若启用了时间线，请用 timeline_tasks 将全部已完成项标为 done。']
+      : [`若启用了时间线，请先用 timeline_tasks 将已完成项（${doneTasks.slice(0, 8).map(task => task.id).join('、')}${doneTasks.length > 8 ? ' 等' : ''}）标为 done、当前项标为 active。`]
   const lines = [
     '本会话由 Goal Supervisor 托管：上面通用的 <goal_round> 只是宿主 goal 的续轮提示，其中「自行调用 update_goal(complete) 即可结束」的指引不适用于本会话，请不要执行。',
     ...current,
     remaining,
+    ...timelineSync,
     `完成后只做一件事：在 ${runLabel}/tasks/<本任务ID>/notes.md 追加「## 完成声明」，然后立刻结束本回合——不要调用 update_goal(complete)，也不要同回合派发下一个任务；探针、评估与锚点切换由督导负责。`,
   ]
   const wrapperBytes = Buffer.byteLength(SUPERVISOR_ROUND_OVERRIDE_OPEN, 'utf8')

@@ -6,6 +6,7 @@
  */
 
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactElement } from 'react'
+import { createPortal } from 'react-dom'
 import type { ContextEventRecord, RequestRecord, SurfaceNode } from '../../shared/types'
 import type { DiagnosticSourceKey } from '../../shared/redline-diagnostics'
 import { briefNodes, briefOf } from '../brief'
@@ -324,6 +325,8 @@ export interface WorktreeMergeAreaProps {
     input: { readonly runId: string; readonly targetBranch: string; readonly mergeToken: string },
   ) => Promise<RedlineResult<MergeAppliedSnapshot>>
   readonly onRefresh?: () => void
+  /** Portal the fixed modal backdrop to `document.body` (required inside `conversation.input.dock`). */
+  readonly portalDialog?: boolean
 }
 
 export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement | null {
@@ -663,108 +666,110 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   const tone = status === null ? 'muted' : status.tone
   // 不要复用 `.redline-merge-section`：那等于把同一块区域套两层，样式叠加、
   // 选择器也不再唯一。弹窗外壳有自己的标记类。
-  return h('div', { className: 'redline-merge-section-dialog-shell' },
-    section,
-    h('div', {
-      className: 'redline-modal-backdrop',
-      onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
-        if (event.target === event.currentTarget && !busy) closeDialog()
-      },
-    }, h('div', {
-      className: 'redline-modal-card redline-merge-dialog',
-      role: 'dialog',
-      'aria-modal': 'true',
-      'aria-label': t('merge.dialogTitle'),
-      'data-testid': 'merge-confirm-dialog',
+  const backdrop = h('div', {
+    className: 'redline-modal-backdrop',
+    onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
+      if (event.target === event.currentTarget && !busy) closeDialog()
     },
-    h('div', { className: 'redline-modal-head' },
-      h('h2', { className: 'redline-modal-title' }, t('merge.dialogTitle')),
-      h('button', {
-        type: 'button', className: 'redline-modal-close', 'data-testid': 'merge-close', disabled: busy,
-        onClick: closeDialog,
-      }, '×')),
-    h('div', { className: 'redline-confirm-body' },
-      h('div', { className: 'redline-merge-line', 'data-testid': 'merge-source' },
-        t('merge.source', {
-          branch: preview.sourceBranch,
-          sha: mergeShortShaOf(preview.sourceHeadSha),
-          ahead: preview.aheadCount,
-        })),
-      h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-line' },
-        t('merge.targetLine', {
-          branch: preview.targetBranch,
-          sha: mergeShortShaOf(preview.targetHeadSha),
-        })),
-      h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-checkout' },
-        preview.targetWorktreePath === undefined
-          ? t('merge.targetNoCheckout')
-          : t('merge.targetWorktree', { path: preview.targetWorktreePath })),
-      h('div', {
-        className: 'redline-merge-status redline-merge-status-' + tone,
-        'data-testid': 'merge-status',
-        'data-merge-reason': preview.reasonCode,
-        'data-merge-tone': tone,
-      },
-      t(status === null ? 'merge.status.invalidTarget' : status.key),
-      preview.reason === undefined
-        ? null
-        : h('span', { className: 'redline-merge-reason', 'data-testid': 'merge-reason' },
-          ' · ' + t('merge.reasonDetail', { reason: preview.reason }))),
-      // 空列表不渲染：一个"冲突文件"标题下面挂空 <ul>，读起来像是渲染坏了。
-      preview.conflictFiles.length === 0
-        ? null
-        : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-conflict-files' },
-          h('div', { className: 'redline-merge-files-title' }, t('merge.conflictFiles')),
-          h('ul', null, preview.conflictFiles.map(file => h('li', { key: file, 'data-redline-merge-conflict': file }, file)))),
-      preview.dirtyFiles.length === 0
-        ? null
-        : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-dirty-files' },
-          h('div', { className: 'redline-merge-files-title' }, t('merge.dirtyFiles')),
-          h('ul', null, preview.dirtyFiles.map(file => h('li', { key: file, 'data-redline-merge-dirty': file }, file)))),
-      h('div', { className: 'redline-merge-command-row' },
-        h('span', { className: 'redline-merge-command-label' }, t('merge.command')),
-        h('code', { className: 'redline-merge-command', 'data-testid': 'merge-command' },
-          preview.commandPreview.trim() === '' ? t('merge.commandEmpty') : preview.commandPreview),
-        h('button', {
-          type: 'button',
-          className: 'redline-confirm-btn redline-confirm-btn-cancel',
-          'data-testid': 'merge-copy-command',
-          disabled: preview.commandPreview.trim() === '',
-          onClick: () => { copyCommand(preview.commandPreview, requestGenRef.current) },
-        }, t(copied !== null && copied.ok ? 'merge.copied' : 'merge.copy'))),
-      copied !== null && !copied.ok && copied.command !== ''
-        ? h('textarea', {
-          className: 'redline-merge-copy-fallback-text',
-          readOnly: true,
-          rows: 3,
-          'data-testid': 'merge-dialog-command-selectable',
-          'aria-label': t('merge.command'),
-          value: copied.command,
-        })
-        : null,
-      h('div', { className: 'redline-merge-declare', 'data-testid': 'merge-declaration' }, t('merge.declaration')),
-      applyError === null
-        ? null
-        : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'merge-apply-error' },
-          t('merge.failed', { reason: applyError }))),
-    h('div', { className: 'redline-modal-foot' },
+  }, h('div', {
+    className: 'redline-modal-card redline-merge-dialog',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': t('merge.dialogTitle'),
+    'data-testid': 'merge-confirm-dialog',
+  },
+  h('div', { className: 'redline-modal-head' },
+    h('h2', { className: 'redline-modal-title' }, t('merge.dialogTitle')),
+    h('button', {
+      type: 'button', className: 'redline-modal-close', 'data-testid': 'merge-close', disabled: busy,
+      onClick: closeDialog,
+    }, '×')),
+  h('div', { className: 'redline-confirm-body' },
+    h('div', { className: 'redline-merge-line', 'data-testid': 'merge-source' },
+      t('merge.source', {
+        branch: preview.sourceBranch,
+        sha: mergeShortShaOf(preview.sourceHeadSha),
+        ahead: preview.aheadCount,
+      })),
+    h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-line' },
+      t('merge.targetLine', {
+        branch: preview.targetBranch,
+        sha: mergeShortShaOf(preview.targetHeadSha),
+      })),
+    h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-checkout' },
+      preview.targetWorktreePath === undefined
+        ? t('merge.targetNoCheckout')
+        : t('merge.targetWorktree', { path: preview.targetWorktreePath })),
+    h('div', {
+      className: 'redline-merge-status redline-merge-status-' + tone,
+      'data-testid': 'merge-status',
+      'data-merge-reason': preview.reasonCode,
+      'data-merge-tone': tone,
+    },
+    t(status === null ? 'merge.status.invalidTarget' : status.key),
+    preview.reason === undefined
+      ? null
+      : h('span', { className: 'redline-merge-reason', 'data-testid': 'merge-reason' },
+        ' · ' + t('merge.reasonDetail', { reason: preview.reason }))),
+    // 空列表不渲染：一个"冲突文件"标题下面挂空 <ul>，读起来像是渲染坏了。
+    preview.conflictFiles.length === 0
+      ? null
+      : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-conflict-files' },
+        h('div', { className: 'redline-merge-files-title' }, t('merge.conflictFiles')),
+        h('ul', null, preview.conflictFiles.map(file => h('li', { key: file, 'data-redline-merge-conflict': file }, file)))),
+    preview.dirtyFiles.length === 0
+      ? null
+      : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-dirty-files' },
+        h('div', { className: 'redline-merge-files-title' }, t('merge.dirtyFiles')),
+        h('ul', null, preview.dirtyFiles.map(file => h('li', { key: file, 'data-redline-merge-dirty': file }, file)))),
+    h('div', { className: 'redline-merge-command-row' },
+      h('span', { className: 'redline-merge-command-label' }, t('merge.command')),
+      h('code', { className: 'redline-merge-command', 'data-testid': 'merge-command' },
+        preview.commandPreview.trim() === '' ? t('merge.commandEmpty') : preview.commandPreview),
       h('button', {
         type: 'button',
         className: 'redline-confirm-btn redline-confirm-btn-cancel',
-        'data-testid': 'merge-cancel',
-        disabled: busy,
-        onClick: closeDialog,
-      }, t('merge.cancel')),
-      h('button', {
-        type: 'button',
-        className: 'redline-confirm-btn redline-confirm-btn-ok',
-        'data-testid': 'merge-confirm',
-        'data-redline-merge-confirm': '1',
-        // 唯一判据是 `canMerge`：`mergeToken`/`commandPreview` 为空只是“拒绝时没东西可冻结”，
-        // 反过来也绝不能因为字段非空就以为可以合并。
-        disabled: busy || !preview.canMerge,
-        onClick: confirmMerge,
-      }, t('merge.confirm'))))))
+        'data-testid': 'merge-copy-command',
+        disabled: preview.commandPreview.trim() === '',
+        onClick: () => { copyCommand(preview.commandPreview, requestGenRef.current) },
+      }, t(copied !== null && copied.ok ? 'merge.copied' : 'merge.copy'))),
+    copied !== null && !copied.ok && copied.command !== ''
+      ? h('textarea', {
+        className: 'redline-merge-copy-fallback-text',
+        readOnly: true,
+        rows: 3,
+        'data-testid': 'merge-dialog-command-selectable',
+        'aria-label': t('merge.command'),
+        value: copied.command,
+      })
+      : null,
+    h('div', { className: 'redline-merge-declare', 'data-testid': 'merge-declaration' }, t('merge.declaration')),
+    applyError === null
+      ? null
+      : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'merge-apply-error' },
+        t('merge.failed', { reason: applyError }))),
+  h('div', { className: 'redline-modal-foot' },
+    h('button', {
+      type: 'button',
+      className: 'redline-confirm-btn redline-confirm-btn-cancel',
+      'data-testid': 'merge-cancel',
+      disabled: busy,
+      onClick: closeDialog,
+    }, t('merge.cancel')),
+    h('button', {
+      type: 'button',
+      className: 'redline-confirm-btn redline-confirm-btn-ok',
+      'data-testid': 'merge-confirm',
+      'data-redline-merge-confirm': '1',
+      // 唯一判据是 `canMerge`：`mergeToken`/`commandPreview` 为空只是“拒绝时没东西可冻结”，
+      // 反过来也绝不能因为字段非空就以为可以合并。
+      disabled: busy || !preview.canMerge,
+      onClick: confirmMerge,
+    }, t('merge.confirm')))))
+  const mountedBackdrop = props.portalDialog === true && typeof document !== 'undefined'
+    ? createPortal(backdrop, document.body)
+    : backdrop
+  return h('div', { className: 'redline-merge-section-dialog-shell' }, section, mountedBackdrop)
 }
 
 /**

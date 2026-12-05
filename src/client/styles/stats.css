@@ -96,3 +96,57 @@
   .redline-guard-block-copy { flex: 1 1 auto; }
 }
 
+/* Composer dock card (`conversation.input.dock`): compact bar above the input box,
+   auto-expanded on completed / blocked runs so merge confirmation sits at hand. */
+.redline-supervisor-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+.redline-supervisor-dock-open {
+  padding: 10px 12px 12px;
+}
+.redline-supervisor-dock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.redline-supervisor-dock-brief {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+.redline-supervisor-dock-toggle {
+  flex: none;
+  margin-left: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.redline-supervisor-dock-toggle:hover {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-label-secondary);
+}
+.redline-supervisor-dock-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--dsw-alias-border-l1);
+}
+

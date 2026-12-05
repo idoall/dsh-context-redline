@@ -198,6 +198,23 @@ describe('client entry: conversation.input.overlay slot', () => {
   })
 })
 
+describe('client entry: conversation.input.dock slot', () => {
+  test('registers the supervisor dock above the composer input (order 20)', () => {
+    const ctx = new TestClientCtx()
+    applyTo(ctx)
+    const entries = ctx.slots.of('conversation.input.dock')
+    assert.equal(entries.length, 1)
+    const { registration, component } = entries[0]
+    assert.equal(registration.name, 'conversation.input.dock')
+    assert.equal(registration.id, 'redline-supervisor')
+    assert.equal(registration.order, 20)
+    assert.equal(registration.locale, 'dsh-context-redline')
+    const el = component({ sessionId: 'sess-1' }) as ReactElement
+    assert.equal(typeof el.type, 'function')
+    ctx.dispose()
+  })
+})
+
 describe('client entry: the Context Dashboard (洞察面) seats', () => {
   test('the whole insights surface is REMOVED — no footer entry, no overlay seat', () => {
     const ctx = new TestClientCtx()

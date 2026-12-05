@@ -26,6 +26,7 @@ import { createElement as h } from 'react'
 import { DICT_EN, DICT_ZH } from './i18n'
 import { registerContextCommand } from './command'
 import { makeContextModal } from './components/contextModal'
+import { makeSupervisorDock } from './components/supervisorDock'
 import { makeSettingsCard, makePluginConfigCard } from './components/settingsCard'
 import { modalStoreOf } from './modalStore'
 import type { ClientCtx } from './services'
@@ -126,6 +127,17 @@ function apply(ctx: ClientCtx): void {
       { name: 'conversation.input.overlay', id: 'redline-modal', order: 10, locale: NS,
         inject: (sessionId = '') => ({ hooks: { contextModal: modalStoreOf(sessionId) } }) },
       props => h(ContextModal, props),
+    )
+  })
+
+  // Supervisor run dock: renders above the composer input box (`conversation.input.dock`)
+  // for supervised sessions — collapsed bar while running, auto-expanded on completion
+  // (merge confirmation) or block. Ordinary conversations render null.
+  const SupervisorDock = makeSupervisorDock(kit)
+  ctx.slots.inject('conversation.input.dock', () => {
+    return ctx.slots.register(
+      { name: 'conversation.input.dock', id: 'redline-supervisor', order: 20, locale: NS },
+      props => h(SupervisorDock, props),
     )
   })
 

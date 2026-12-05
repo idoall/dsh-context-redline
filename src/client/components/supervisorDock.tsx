@@ -1,0 +1,229 @@
+/**
+ * Supervisor Dock — mounts the supervised run card into DSH's `conversation.input.dock`
+ * slot (directly above the composer input box at the bottom of the chat).
+ *
+ * Behavior contract:
+ *   - Ordinary (non-supervised) sessions receive `null` from `readSupervisor` and render nothing.
+ *   - Active / paused runs start collapsed into a sleek single-line bar so they do not crowd
+ *     the transcript while running.
+ *   - Completed runs (ready for merge confirmation) and blocked / worktree-missing runs
+ *     auto-expand so the human can inspect and act right above the input box.
+ *   - Any fixed confirmation modal (`WorktreeMergeArea`) portals to `document.body` so it
+ *     escapes the sticky composer's compositor layer.
+ */
+
+import { createElement as h, useCallback, useEffect, useRef, useState, type ReactElement } from 'react'
+import type { SessionStandardProps } from '../services'
+import type { ViewKit } from '../viewkit'
+import {
+  applyMerge as defaultApplyMerge,
+  previewMerge as defaultPreviewMerge,
+  readSupervisor as defaultReadSupervisor,
+  type MergeAppliedSnapshot,
+  type MergePreviewSnapshot,
+  type RedlineResult,
+  type SupervisorStatusSummary,
+} from '../redlineChannel'
+import { WorktreeMergeArea, WorktreeMissingNotice } from './contextView'
+
+const DOCK_POLL_MS = 3_000
+
+/**
+ * Pure policy: whether the dock should auto-expand for a given supervisor snapshot.
+ * Completed runs (merge confirmation ready) and blocked / missing-worktree runs demand
+ * immediate attention; active/paused runs stay compact until the user clicks Expand.
+ */
+export function shouldAutoExpandSupervisorDock(summary: SupervisorStatusSummary): boolean {
+  if (summary.status === 'completed' || summary.status === 'blocked') return true
+  if (summary.worktreeMissing === true) return true
+  if (summary.blockedReason !== undefined) return true
+  return summary.tasks.some(task => task.status === 'BLOCKED')
+}
+
+export interface SupervisorDockDeps {
+  readonly readSupervisor?: (sessionId: string) => Promise<RedlineResult<SupervisorStatusSummary | null>>
+  readonly previewMerge?: (
+    sessionId: string,
+    input: { readonly runId: string; readonly targetBranch: string },
+  ) => Promise<RedlineResult<MergePreviewSnapshot>>
+  readonly applyMerge?: (
+    sessionId: string,
+    input: { readonly runId: string; readonly targetBranch: string; readonly mergeToken: string },
+  ) => Promise<RedlineResult<MergeAppliedSnapshot>>
+  readonly pollMs?: number
+}
+
+export function makeSupervisorDock(
+  kit: ViewKit,
+  deps: SupervisorDockDeps = {},
+): (props: SessionStandardProps) => ReactElement | null {
+  const { t } = kit
+  const fetchSupervisor = deps.readSupervisor ?? defaultReadSupervisor
+  const fetchPreviewMerge = deps.previewMerge ?? defaultPreviewMerge
+  const runApplyMerge = deps.applyMerge ?? defaultApplyMerge
+  const pollMs = deps.pollMs ?? DOCK_POLL_MS
+
+  return function SupervisorDock(props: SessionStandardProps): ReactElement | null {
+    const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+    const [summary, setSummary] = useState<SupervisorStatusSummary | null>(null)
+    const [expanded, setExpanded] = useState(false)
+    const pollGenRef = useRef(0)
+    const prevAutoExpandRef = useRef<boolean | null>(null)
+
+    const applySnapshot = useCallback((value: SupervisorStatusSummary | null): void => {
+      setSummary(value)
+      if (value === null) {
+        prevAutoExpandRef.current = null
+        setExpanded(false)
+        return
+      }
+      const auto = shouldAutoExpandSupervisorDock(value)
+      const prev = prevAutoExpandRef.current
+      if (prev === null) {
+        // First snapshot for this session: follow the default policy.
+        setExpanded(auto)
+      } else if (!prev && auto) {
+        // Transitioned into completed / blocked: surface the card automatically.
+        setExpanded(true)
+      }
+      prevAutoExpandRef.current = auto
+    }, [])
+
+    const refreshNow = useCallback((): void => {
+      if (sessionId === '') return
+      const generation = pollGenRef.current
+      void fetchSupervisor(sessionId).then((answer) => {
+        if (pollGenRef.current !== generation || !answer.ok) return
+        applySnapshot(answer.value)
+      }, () => { /* transport errors are swallowed; next poll retries */ })
+    }, [sessionId, applySnapshot])
+
+    useEffect(() => {
+      pollGenRef.current += 1
+      prevAutoExpandRef.current = null
+      setSummary(null)
+      setExpanded(false)
+      if (sessionId === '') return undefined
+      let cancelled = false
+      let inFlight = false
+      let lastSerialized: string | null = null
+      let timer: ReturnType<typeof setInterval> | null = null
+      const stopPolling = (): void => {
+        if (timer !== null) {
+          clearInterval(timer)
+          timer = null
+        }
+      }
+      const load = (): void => {
+        if (cancelled || inFlight) return
+        if (typeof document !== 'undefined' && document.hidden) return
+        inFlight = true
+        const generation = pollGenRef.current
+        void fetchSupervisor(sessionId).then((answer) => {
+          inFlight = false
+          if (cancelled || pollGenRef.current !== generation) return
+          if (!answer.ok) return
+          const value = answer.value
+          if (value !== null && value.status === 'completed') stopPolling()
+          const serialized = JSON.stringify(value)
+          if (serialized !== lastSerialized) {
+            lastSerialized = serialized
+            applySnapshot(value)
+          }
+        }, () => {
+          inFlight = false
+        })
+      }
+      load()
+      if (pollMs > 0) timer = setInterval(load, pollMs)
+      const onVis = (): void => {
+        if (typeof document !== 'undefined' && !document.hidden) load()
+      }
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis)
+      return () => {
+        cancelled = true
+        stopPolling()
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
+      }
+    }, [sessionId, applySnapshot])
+
+    if (sessionId === '' || summary === null) return null
+
+    const currentTask = summary.tasks.find(task => task.id === summary.currentTaskId)
+    const blockedTask = summary.tasks.find(task => task.status === 'BLOCKED')
+    const chip = `redline-guard-chip redline-guard-chip-${summary.status}`
+
+    return h('div', {
+      className: expanded ? 'redline-supervisor-dock redline-supervisor-dock-open' : 'redline-supervisor-dock',
+      'data-redline-supervisor-dock': '1',
+      'data-redline-supervisor-dock-expanded': expanded ? '1' : '0',
+    },
+    h('div', { className: 'redline-supervisor-dock-bar' },
+      h('span', { className: 'redline-guard-title' }, t('supervisor.title')),
+      h('span', { className: chip }, t(`supervisor.status.${summary.status}`)),
+      h('span', { className: 'redline-guard-progress' }, `${summary.done}/${summary.total}`),
+      !expanded && currentTask !== undefined
+        ? h('span', { className: 'redline-supervisor-dock-brief', title: `${currentTask.id} ${currentTask.title}` },
+          `${currentTask.id} · ${currentTask.title}`)
+        : null,
+      h('button', {
+        type: 'button',
+        className: 'redline-supervisor-dock-toggle',
+        'data-redline-supervisor-dock-toggle': '1',
+        'aria-expanded': expanded ? 'true' : 'false',
+        onClick: () => { setExpanded(prev => !prev) },
+      }, t(expanded ? 'supervisor.dock.collapse' : 'supervisor.dock.expand'))),
+    !expanded
+      ? null
+      : h('div', { className: 'redline-supervisor-dock-body', 'data-redline-supervisor-dock-body': '1' },
+        h('div', { className: 'redline-guard-run', title: summary.runId }, t('supervisor.run', { runId: summary.runId })),
+        h(WorktreeMissingNotice, { summary, t }),
+        h('div', {
+          className: 'redline-guard-eval',
+          'data-redline-supervisor-dock-tier': summary.guardTier ?? 'unknown',
+        }, summary.guardTier === undefined
+          ? t('supervisor.tier.unknown')
+          : t('supervisor.tier', { tier: t('guard.tier.' + summary.guardTier + '.label') })),
+        currentTask === undefined
+          ? null
+          : h('div', { className: 'redline-guard-task' }, t('supervisor.task', { id: currentTask.id, title: currentTask.title })),
+        blockedTask === undefined
+          ? null
+          : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'alert' },
+            t('supervisor.blocked', { reason: blockedTask.blockedReason ?? '' })),
+        summary.blockedReason === undefined || blockedTask?.blockedReason === summary.blockedReason
+          ? null
+          : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'status' },
+            h('div', { className: 'redline-guard-alert-body' }, t('supervisor.runBlocked', { reason: summary.blockedReason }))),
+        summary.setupError === undefined
+          ? null
+          : h('div', { className: 'redline-guard-alert redline-guard-alert-warn', role: 'alert' },
+            t('supervisor.setupError', { reason: summary.setupError })),
+        summary.mirror?.issueUrl === undefined
+          ? null
+          : h('div', { className: 'redline-guard-eval' },
+            h('a', { href: summary.mirror.issueUrl, target: '_blank', rel: 'noreferrer' }, t('supervisor.mirror'))),
+        summary.worktreeBranch === undefined
+          ? null
+          : h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-dock-branch': '1' },
+            t('supervisor.worktreeBranch', { branch: summary.worktreeBranch })),
+        h(WorktreeMergeArea, {
+          sessionId,
+          summary,
+          t,
+          previewMerge: fetchPreviewMerge,
+          applyMerge: runApplyMerge,
+          onRefresh: refreshNow,
+          portalDialog: true,
+        }),
+        summary.evaluatorModel === undefined
+          ? null
+          : h('div', { className: 'redline-guard-eval' }, t('supervisor.evaluator', { model: summary.evaluatorModel })),
+        summary.executorModel === undefined
+          ? null
+          : h('div', { className: 'redline-guard-eval' }, t('supervisor.executor', { model: summary.executorModel })),
+        summary.visualWitness === true
+          ? h('div', { className: 'redline-guard-eval' }, t('supervisor.visual'))
+          : null))
+  }
+}
