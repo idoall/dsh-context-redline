@@ -49,7 +49,7 @@
 
 ### 0.5 规模
 
-本档案收录 **75** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记 + 7 条 v4.0 补记 + 1 条 v4.6 预检补记 + 3 条 v4.6 里程碑阻塞补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
+本档案收录 **77** 条产品/工程问题（47 条 0.1.0/发布线可复核问题 + 17 条 dev 0.2–0.10 补记 + 7 条 v4.0 补记 + 1 条 v4.6 预检补记 + 3 条 v4.6 里程碑阻塞补记 + 1 条 v4.8 主仓 `lib` 补记 + 1 条 v4.9 回合边界补记）和 **6** 条过程性教训；产品问题中 **6 条 P0**，过程教训按实际影响另标。这不是“所有提交的清单”，而是按根因归并后的可复用档案。
 
 ### 0.6 在 dev 上的读法
 
@@ -310,6 +310,14 @@ MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能�
 | DEV-60 · P1 | 用户在上下文批改页面点「继续运行」必失败：宿主返回「里程碑审阅未通过：请先回退并重开相关任务修复缺陷，不能直接继续」，而按钮在里程碑阻塞态仍然可点；没有人工放行出口，一旦误杀只能回退已通过的 T3 重跑，或彻底卡死。 | `canResume()` 对 `goalBlockKind === 'milestone'` 一刀切拒绝；前端 `contextView.tsx` 在 `milestone` 阻塞态仍渲染「继续运行」并绑到 `resumeSupervisorRun`，既无二次确认也无放行入口。 | `canResume` / `resumeBlockedRun` 增加 `options.overrideMilestone`：默认仍硬拒，显式传入才清 `goalBlocked` / `goalBlockKind` 并落可审计 `run.resumed`（仍拒绝 `completed` / `not-blocked`）；`redline-guard-ops.ts` 在 `guard.continue` 透传；`status.ts` 透出 `goalBlockKind`；客户端在里程碑阻塞态显示「人工放行并继续」，首次点击进入「再次点击确认放行里程碑阻塞」，二次点击才发 `overrideMilestone: true`（`0fa0aef`）。 | `tests/channel/goal-supervisor-loop.spec.ts`（默认拒绝 + 显式放行 + 非阻塞仍拒）、`tests/channel/goal-supervisor-channel.spec.ts`（`guard.continue` 透传）、`tests/client-ui/requirements-client-contract.spec.tsx`（二次确认文案与载荷）。 | 已修复·现行（自动门禁） |
 | DEV-61 · P1 | 合并回目标分支后生产 `dsh web` 仍跑旧构建：源码已有 `forgePanel` / `requestWorktree`（worktree 内重建后的 `lib/index.js` 命中 5 处），而主仓 `lib/index.js` 命中 0 处，侧栏分支图标与新修复都不生效（2026-12-04）。 | `lib/` 被 `.gitignore` 忽略（`.gitignore:7`）；web profile 软链主仓且 `package.json` 的 `"main": "lib/index.js"`；guard 只在自身 worktree 执行 `pnpm exec tsdown`，合并只更新被 git 跟踪的文件，不会重建主仓 `lib/`。 | 完工合并回目标分支后，必须在**主仓**执行 `pnpm exec tsdown` 重建 `lib/`，再重启生产 `dsh web`；检查项已写入 `docs/12`（合并成功后）、`docs/23`（合并合同）与 `CHANGELOG` v4.8。 | 文档检查项（`docs/12`、`docs/23`、`CHANGELOG`）；`node scripts/check-docs.mjs` 通过。 | 已修复·现行（流程约束） |
 
+### 2.15 v4.9 督导卡回合边界补记（DEV-62）
+
+2026-12-05 真机：同一个里程碑误杀运行（会话 `session-anchor-7ebf3354a113ecb8d0580128`）里，用户点了一次「回退」，09:31:12 回退**成功**（`checkpoint.rollback`、T3 重开、worktree 回到 T2 检查点），09:31:13 宿主 goal 被 resume、第 9 轮随即开跑；用户以为没生效又点了一次，拿到的是宿主的英文原文 `the session has an open turn`。症状是「按钮承诺了一个到不了的动作」，而不是用户操作错误。
+
+| ID | 症状（真实现场） | 根因 | 修复与证据 | 防回归 | 状态 |
+|---|---|---|---|---|---|
+| DEV-62 · P2 | 回退成功并唤醒 goal 后，卡片仍在渲染可点的「回退 / 继续 / 换执行 / 换评估」；再点一次得到裸英文 `the session has an open turn`，用户据此误判「回退失败」，而台账早已重开 T3 并开跑第 9 轮。 | ① `guard.supervisor` 摘要只带台账与 `agentLive`，不带回合事实，卡片无从判断这一轮是否还在跑；② 客户端 `disabled` 只看 `supervisorBusy` 与 `agentLive === false`；③ 失败提示直接把宿主 `message` 拼进 `{action}: {reason}`，`redline/turn-open` 没有本地化。 | 宿主 `redline-guard-ops.ts` 新增 `withTurnState()`，用 `turnStateOfSession` 给 `guard.supervisor` 与 `guard.continue` / `guard.rollback` / `guard.switch` 的摘要补上 `turnOpen`（`known === false` 时不写，未知不写成 `false`）；shared 类型与 `docs/12` 同步口径；客户端解析器只认 boolean，卡片在 `turnOpen === true` 时禁用全部写按钮并显示 `supervisor.turnOpenNote`，`supervisorError` 带上宿主 `code`，`redline/turn-open` 用本地化文案替换原文。 | `tests/channel/goal-supervisor-channel.spec.ts`「reports the turn boundary so the card can disable its write actions」（A1–A4：开/闭/读不到/动作回答四格）；`tests/client-logic/supervisor-status.spec.ts`「U35 · turnOpen 只认 boolean 事实」；`tests/client/components/contextView.spec.ts`（回合内四个按钮禁用 + 提示行、闭合时可用、竞态拒绝本地化）。四处变异（宿主丢字段 / 解析器放行非 boolean / 卡片忽略 turnOpen / 去掉本地化）分别让对应断言变红后还原。 | 已修复·现行（自动门禁） |
+
 ## 3. 过程性教训
 
 这些不是产品代码缺陷，但都真实发生过，且比单个 bug 更容易复发。
@@ -371,6 +379,8 @@ MarketPilot 现货网格融合的督导运行（`20261202-将现货网格功能�
 14. **DEV-46–DEV-50 的修复尚未在生产进程里验证；其中 DEV-47、DEV-50 只锁住了提示文本。** `1962c70` 是宿主侧改动，生产 `dsh web` 由用户重启，下一次真实督导运行之前无法确认它已生效。DEV-47 / DEV-50 的门禁只证明冻结卡带 `enforcement`、系统提示写明了规则，**不能**证明判官模型一定照做；Side-Eval 也仍然看不到子会话的编辑与验证（本轮没有把子会话事件接进窗口）。影响：严格模式下 Side-Eval 仍可能低置信误判，但不应再要求主会话跑命令；若复现，下一步是把子会话活动摘要接入窗口，而不是再加提示词。
 
 15. **DEV-58–DEV-60 的修复尚未在生产进程里验证。** `0fa0aef` 是宿主与客户端改动，生产 `dsh web` 由用户重启；在重启并对 `session-anchor-7ebf3354a113ecb8d0580128` 那个 run 点「人工放行并继续」之前，无法确认新口径与新按钮已生效。已通过的 T1–T3 检查点提交不受影响，但里程碑事实行是否按新口径报声明字节数、放行是否落 `run.resumed`，只能在下一次真实运行里复核。
+
+16. **DEV-62 的修复尚未在生产进程里验证。** 宿主摘要新增 `turnOpen`、卡片回合内禁用写按钮、`redline/turn-open` 本地化都是插件侧改动，需要 `pnpm exec tsdown` 重建 `lib/` 并由用户重启生产 `dsh web`；在此之前，真实卡片是否在回合内立即置灰、重启后 `guard.supervisor` 是否带 `turnOpen`，只有单测与变异证据，没有真机截图。
 
 ## 6. 维护约定
 

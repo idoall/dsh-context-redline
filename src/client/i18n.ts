@@ -292,6 +292,7 @@ export const DICT_ZH: Record<string, string> = {
   'supervisor.switchApply': '应用并继续',
   'supervisor.evaluator': '评估模型：{model}',
   'supervisor.agentDown': '该会话当前未加载：这是磁盘上的只读状态；重新打开这个会话后才能回退。',
+  'supervisor.turnOpenNote': '当前回合仍在执行 —— 继续、回退与换模型只能等这一轮结束后操作。',
   'supervisor.rollbackArmed': '再点一次确认回退',
   'supervisor.rollbackFailed': '回退失败',
   'supervisor.resumeFailed': '继续运行失败',
@@ -846,6 +847,7 @@ export const DICT_EN: Record<string, string> = {
   'supervisor.breatheArmed': 'Click again to confirm the handoff (same run, same worktree)',
   'supervisor.breatheFailed': 'Handoff failed',
   'supervisor.agentDown': 'This session is not loaded right now, so the card is a read-only view of disk. Reopen the session to roll back.',
+  'supervisor.turnOpenNote': 'This turn is still running — continue, rollback and model switches wait until it ends.',
   'supervisor.worktreeBranch': 'Isolated branch {branch}: commits land there and are not merged back — merge it yourself.',
   // ── v4.1 · the worktree option (L2 and the L0 migration path) and the finished-run merge confirmation (`docs/23` §4.6) ──
   // Kept short on purpose (T4-C5): the title says what it is and how it is reclaimed,

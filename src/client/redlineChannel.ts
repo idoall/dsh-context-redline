@@ -463,6 +463,8 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'mergeTargets',
   // 「合并回原分支」的唯一来源：非空字符串才接受，缺省/非法都不影响卡片其余部分。
   'originBranch',
+  // 回合边界：只有 boolean 才是事实（宿主读不到日志时字段缺省，不许补成 false）。
+  'turnOpen',
 ]
 
 /**
@@ -585,6 +587,10 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
   // an empty branch is not a branch, and a non-string must not ride into the
   // card's label. Absent (old host / legacy ledger) keeps the historical targets.
   const originBranch = nonEmptyString(bag.originBranch)
+  // A turn boundary is a boolean or nothing. `"true"`, `1` and `null` are not
+  // turn states: guessing one would re-enable a rollback button the host is
+  // about to refuse, or keep it dead after the round finished.
+  const turnOpen = typeof bag.turnOpen === 'boolean' ? bag.turnOpen : undefined
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -599,6 +605,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(merged === undefined ? {} : { merged }),
     ...(mergeTargets === undefined ? {} : { mergeTargets }),
     ...(originBranch === undefined ? {} : { originBranch }),
+    ...(turnOpen === undefined ? {} : { turnOpen }),
   } as SupervisorStatusSummary
 }
 
@@ -1234,7 +1241,11 @@ export interface PreflightRoute {
 /** 一次只读体检的输入，逐项对应宿主 `guard.preflight` 的参数。 */
 export interface GuardPreflightInput {
   readonly cwd?: string
-  readonly tasks: readonly { readonly id?: string; readonly scope: readonly string[] }[]
+  readonly tasks: readonly {
+    readonly id?: string
+    readonly scope: readonly string[]
+    readonly dependsOn?: readonly string[]
+  }[]
   readonly probes: readonly { readonly id?: string; readonly cmd: string; readonly args: readonly string[] }[]
   readonly evaluator?: PreflightRoute
   readonly evaluatorFallback?: PreflightRoute
@@ -1316,6 +1327,7 @@ export async function preflight(
     tasks: input.tasks.map(task => ({
       ...(task.id === undefined ? {} : { id: task.id }),
       scope: [...task.scope],
+      ...(task.dependsOn === undefined || task.dependsOn.length === 0 ? {} : { dependsOn: [...task.dependsOn] }),
     })),
     probes: input.probes.map(probe => ({
       ...(probe.id === undefined ? {} : { id: probe.id }),

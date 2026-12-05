@@ -29,6 +29,7 @@ import {
   sameRealDirectory,
   sessionIdOf,
   supervisorIndexDirOf,
+  turnStateOfSession,
   withSessionLock,
   type CarrierLlmDirectoryFace,
   type RedlineOpHandler,
@@ -458,7 +459,7 @@ export const guardRollback: RedlineOpHandler = async ({ ctx, call }) => {
     // The owner is the session HEADER (the source project), never the checkout:
     // a plugin-mode run records only its `.guard/worktrees/<runId>` as its
     // workspace, and comparing the checkout with itself hid a foreign one.
-    const summary = await findSupervisorRun(cwd, sessionId, home, headerCwd)
+    const summary = await withTurnState(ctx, sessionId, await findSupervisorRun(cwd, sessionId, home, headerCwd))
     // The same answer `guard.continue` gives: a reopened ledger whose host goal
     // could not be re-armed must say so, or the card shows "in progress" while
     // nothing drives the next turn.
@@ -631,7 +632,7 @@ export const resumeSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
     // The owner is the session HEADER (the source project), never the checkout:
     // a plugin-mode run records only its `.guard/worktrees/<runId>` as its
     // workspace, and comparing the checkout with itself hid a foreign one.
-    const summary = await findSupervisorRun(cwd, sessionId, home, headerCwd)
+    const summary = await withTurnState(ctx, sessionId, await findSupervisorRun(cwd, sessionId, home, headerCwd))
     const refreshedHostGoal = hostGoalOf(ctx, agent)
     // A cleared ledger whose host goal could not be re-armed must say so: the
     // card would otherwise look resumed while nothing drives the next turn.
@@ -803,7 +804,7 @@ export const switchSupervisorModel: RedlineOpHandler = async ({ ctx, call }) => 
     // The owner is the session HEADER (the source project), never the checkout:
     // a plugin-mode run records only its `.guard/worktrees/<runId>` as its
     // workspace, and comparing the checkout with itself hid a foreign one.
-    const summary = await findSupervisorRun(cwd, sessionId, home, headerCwd)
+    const summary = await withTurnState(ctx, sessionId, await findSupervisorRun(cwd, sessionId, home, headerCwd))
     const hostGoal = hostGoalOf(ctx, agent)
     return redlineOk(summary === null
       ? null
@@ -1061,6 +1062,29 @@ export const applyMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
   })
 }
 
+/**
+ * Attach the session's turn boundary to a supervisor summary.
+ *
+ * The writing card actions (`guard.continue` / `guard.rollback` /
+ * `guard.switch`) already refuse an open turn under the session lock, but the
+ * card only learned that by firing the click and painting the host's raw English
+ * refusal (`the session has an open turn`). Reporting the fact lets the card
+ * disable those buttons first.
+ *
+ * `known: false` (the session is not hosted here, or its log cannot be read)
+ * must NOT become `false`: an unreadable log is unknown, and a fabricated
+ * "closed" would re-enable buttons the host is going to refuse anyway.
+ */
+async function withTurnState(
+  ctx: Context,
+  sessionId: string,
+  summary: SupervisorStatusSummary | null,
+): Promise<SupervisorStatusSummary | null> {
+  if (summary === null) return null
+  const turn = await turnStateOfSession(ctx, sessionId)
+  return turn.known ? { ...summary, turnOpen: turn.open } : summary
+}
+
 /** Read-only supervisor summary for one session (null when it has no run). */
 export const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
@@ -1076,12 +1100,12 @@ export const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
     // as its workspace and proves no `sourceWorkspace`, so a summary that is not
     // told the project asks the checkout about itself and answers `'ok'` for a
     // checkout replaced by another repository.
-    const summary = await findSupervisorRun(
+    const summary = await withTurnState(ctx, sessionId, await findSupervisorRun(
       effectiveCwdOf(ctx, agent.session, headerCwd),
       sessionId,
       dshHomeOf(ctx),
       headerCwd,
-    )
+    ))
     const hostGoal = hostGoalOf(ctx, agent)
     if (summary === null) {
       // No L2 ledger, but an L1 rule session still has something to show: its
@@ -1108,9 +1132,9 @@ export const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   // also the best owner a session with no live agent can offer: it is the
   // source project for every run and the checkout only for the plugin layout,
   // which is exactly the answer this call had before the owner was named at all.
-  const summary = remembered === null
+  const summary = await withTurnState(ctx, sessionId, remembered === null
     ? null
-    : await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx), remembered.cwd)
+    : await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx), remembered.cwd))
   if (summary === null) {
     // No readable L2 mount — but a plugin-minted L1 rule session keeps its card
     // in plugin data and owns no `runs/` entry, so a process restart (or a tab

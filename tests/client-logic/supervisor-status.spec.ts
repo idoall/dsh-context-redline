@@ -100,6 +100,7 @@ interface StatusView {
   readonly suggestedAction?: unknown
   readonly suggestedActionId?: unknown
   readonly trajectory?: unknown
+  readonly turnOpen?: unknown
 }
 
 function viewOf(value: unknown): StatusView {
@@ -495,5 +496,27 @@ describe('U17 · 迟到的回答不许污染当前会话', () => {
     assert.equal(supervisorOf(undefined, currentSnapshot), null)
     assert.equal(supervisorOf('', currentSnapshot), null)
     assert.equal(supervisorOf('session-current', null), null)
+  })
+})
+
+// ── U35 · 回合边界：卡片必须知道「这一轮还没结束」─────────────────────────
+//
+// 宿主把 turnOpen 放进摘要后，客户端只认一个 boolean：字符串 "true"、数字 1、
+// null 都不是回合状态，猜一个就会让本该禁用的回退按钮重新可点；老宿主没有这个
+// 键时保持缺省，不倒退成"永远禁用"。
+describe('U35 · turnOpen 只认 boolean 事实', () => {
+  test('true / false 原样到达卡片', async () => {
+    assert.equal((await readViaChannel(payload({ turnOpen: true })))?.turnOpen, true)
+    assert.equal((await readViaChannel(payload({ turnOpen: false })))?.turnOpen, false)
+  })
+
+  test('非 boolean 一律丢弃（"true" / 1 / null 都不猜）', async () => {
+    for (const raw of ['true', 1, null] as const) {
+      assert.equal((await readViaChannel(payload({ turnOpen: raw })))?.turnOpen, undefined, String(raw))
+    }
+  })
+
+  test('老宿主没有这个键：缺省而不是 false，卡片不因此禁用任何按钮', async () => {
+    assert.equal((await readViaChannel(payload()))?.turnOpen, undefined)
   })
 })

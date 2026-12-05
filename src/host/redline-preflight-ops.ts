@@ -15,7 +15,7 @@
  */
 import { access, readFile, realpath, stat } from 'node:fs/promises'
 import { constants, type Stats } from 'node:fs'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   dshHomeOf,
@@ -31,7 +31,7 @@ import { REDLINE_ERROR } from '../shared/redline-errors'
 import { redlineOk, type RedlineCall } from '../shared/redline-route'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
-import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
+import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, matchesGlob, repoFacts } from './goal-supervisor/git'
 import {
   acceptanceNeedsVisualEvidence, locateRunRoot, pluginDataRunRoot, VISUAL_EVIDENCE_TERMS,
 } from './goal-supervisor/run-location'
@@ -86,6 +86,8 @@ interface PreflightProbe { readonly id: string; readonly cmd: string; readonly a
 interface PreflightTask {
   readonly id?: string
   readonly scope: readonly string[]
+  /** Optional predecessor task ids (5th column), used to tell planned probe scripts from typos. */
+  readonly dependsOn?: readonly string[]
   /**
    * Optional per-task criterion (additive, T5 B4).
    *
@@ -194,9 +196,20 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
         scope.push(/[\\/]$/.test(raw.trim()) ? `${normalized}/` : normalized)
       }
     }
+    let dependsOn: string[] | undefined
+    if (bag.dependsOn !== undefined) {
+      if (!Array.isArray(bag.dependsOn) || !bag.dependsOn.every(dep => typeof dep === 'string')) {
+        return {
+          ok: false,
+          message: 'task ' + (typeof bag.id === 'string' ? bag.id : '?') + ' dependsOn must be an array of task ids',
+        }
+      }
+      dependsOn = bag.dependsOn.map(dep => dep.trim()).filter(dep => dep !== '')
+    }
     tasks.push({
       ...(typeof bag.id === 'string' ? { id: bag.id } : {}),
       scope,
+      ...(dependsOn !== undefined && dependsOn.length > 0 ? { dependsOn } : {}),
       ...(typeof bag.acceptance === 'string' ? { acceptance: bag.acceptance } : {}),
     })
   }
@@ -539,7 +552,52 @@ async function packageScriptsOf(cwd: string): Promise<PackageScripts> {
   }
 }
 
-async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[]): Promise<PreflightCheck> {
+/**
+ * If a missing `node` probe script is covered by its own task's scope or any
+ * transitive predecessor task's scope, return the creating task id; otherwise
+ * `null`. Empty scopes, broad wildcards, and paths outside `cwd` never match.
+ */
+function plannedProbeScriptOwner(
+  cwd: string,
+  script: string,
+  probeId: string,
+  tasks: readonly PreflightTask[],
+): string | null {
+  const abs = isAbsolute(script) ? script : resolve(cwd, script)
+  const rel = relative(cwd, abs).replace(/\\/g, '/')
+  if (rel === '' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null
+
+  const byId = new Map<string, PreflightTask>()
+  for (const task of tasks) {
+    if (typeof task.id === 'string' && task.id.trim() !== '') byId.set(task.id.trim(), task)
+  }
+  const start = byId.get(probeId)
+  if (start === undefined) return null
+
+  const queue: PreflightTask[] = [start]
+  const visited = new Set<string>([probeId])
+  while (queue.length > 0) {
+    const current = queue.shift()
+    if (current === undefined) break
+    const ownerId = typeof current.id === 'string' && current.id.trim() !== '' ? current.id.trim() : probeId
+    if (current.scope.some(glob => !isBroadScopePath(glob) && matchesGlob(rel, glob))) {
+      return ownerId
+    }
+    for (const dep of current.dependsOn ?? []) {
+      if (visited.has(dep)) continue
+      visited.add(dep)
+      const pred = byId.get(dep)
+      if (pred !== undefined) queue.push(pred)
+    }
+  }
+  return null
+}
+
+async function preflightProbeCheck(
+  cwd: string,
+  probes: readonly PreflightProbe[],
+  tasks: readonly PreflightTask[] = [],
+): Promise<PreflightCheck> {
   const id = 'probes.commands'
   const title = '探针命令'
   if (probes.length === 0) return { id, level: 'gray', title, detail: '未配置探针命令，已跳过' }
@@ -595,6 +653,7 @@ async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[
   // is fully decidable before the run: the script file, or the `scripts` key, is
   // either there or it is not. Only paths are resolved here — nothing is run.
   const broken: string[] = []
+  const planned: string[] = []
   const unreadable: string[] = []
   let manifest: PackageScripts | undefined
   for (const probe of probes) {
@@ -604,7 +663,12 @@ async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[
       if (script === null) continue
       const found = await statsOrNull(isAbsolute(script) ? script : resolve(cwd, script))
       if (found === null || !found.isFile()) {
-        broken.push('探针 ' + probe.id + ' 指向的脚本「' + script + '」不存在（按运行目录解析后找不到）')
+        const owner = plannedProbeScriptOwner(cwd, script, probe.id, tasks)
+        if (owner !== null) {
+          planned.push('探针 ' + probe.id + ' → ' + script + '（由 ' + owner + ' 新建）')
+        } else {
+          broken.push('探针 ' + probe.id + ' 指向的脚本「' + script + '」不存在（按运行目录解析后找不到）')
+        }
       }
       continue
     }
@@ -649,6 +713,15 @@ async function preflightProbeCheck(cwd: string, probes: readonly PreflightProbe[
       title,
       detail: '命令存在但没有执行权限：' + notExecutable.join('、'),
       fix: '给文件加执行权限（chmod +x），或改用可执行的命令',
+    }
+  }
+  if (planned.length > 0) {
+    return {
+      id,
+      level: 'green',
+      title,
+      detail: String(probes.length) + ' 个探针命令已通过解析；其中 ' + String(planned.length)
+        + ' 个脚本将在发车后由对应任务新建（若是拼写错误，请先改探针或 scope）：' + planned.join('、'),
     }
   }
   return { id, level: 'green', title, detail: String(probes.length) + ' 个探针命令都能在 probeEnv() 下解析' }
@@ -1510,7 +1583,7 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
   const checks = await Promise.all([
     preflightModelCheck(ctx, 'models.evaluator', '评估模型', request.evaluator),
     preflightModelCheck(ctx, 'models.evaluator-fallback', '评估回退模型', request.evaluatorFallback),
-    preflightProbeCheck(cwd, request.probes),
+    preflightProbeCheck(cwd, request.probes, request.tasks),
     preflightScopeCheck(cwd, request.tasks),
     // Read-only git probes only (`rev-parse --verify`, `for-each-ref`): the whole
     // list stays side-effect free, which is what makes concurrent calls safe.

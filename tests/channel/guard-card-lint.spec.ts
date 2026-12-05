@@ -273,6 +273,48 @@ describe('guard-card-lint · probe defects', () => {
     assert.ok(codes(result).includes('probe.script.missing'), codes(result).join(','))
   })
 
+  test('a node probe naming a script created by its own task or a predecessor scope passes', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const tasks = [
+      '```text',
+      'T1 | 建校验脚本 | 脚本生成 | scripts/new-check.mjs, evidence/demo/T1/ | ',
+      'T2 | 跑前置脚本 | 通过 | scripts/t2-check/, evidence/demo/T2/ | T1',
+      '```',
+    ].join('\n')
+    const probes = [
+      '```text',
+      'T1 | node --test scripts/new-check.mjs',
+      'T2 | node scripts/new-check.mjs',
+      'T2 | node scripts/t2-check/verify.mjs',
+      '```',
+    ].join('\n')
+    await writeFile(file, card({ table: tasks, probes }), 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+  })
+
+  test('a node probe naming a script only in a downstream task scope still fails', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const tasks = [
+      '```text',
+      'T1 | 第一步 | 完成 | evidence/demo/T1/ | ',
+      'T2 | 第二步 | 完成 | scripts/t2-only.mjs, evidence/demo/T2/ | T1',
+      '```',
+    ].join('\n')
+    const probes = [
+      '```text',
+      'T1 | node scripts/t2-only.mjs',
+      'T2 | node scripts/t2-only.mjs',
+      '```',
+    ].join('\n')
+    await writeFile(file, card({ table: tasks, probes }), 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1)
+    assert.ok(codes(result).includes('probe.script.missing'), codes(result).join(','))
+  })
+
   test('pnpm options before exec do not hide a missing target', async () => {
     const root = await fixture()
     const file = join(root, 'card.md')

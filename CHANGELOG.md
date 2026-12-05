@@ -219,6 +219,21 @@
 - 按 `AGENTS.md` Required verification 与 `docs/24` 第 5 节逐条执行；`lib/` 由 `pnpm exec tsdown` 重建，未运行 `scripts/clean-lib.mjs`。
 - 纯宿主机理与文案改动，仅靠单测与全量门禁验证；生产 `dsh web` 未重启，视觉/真机验收**待用户执行**，本文不声称该项通过。
 
+### v4.9 补记 · 本地 dev（2026-12-05，督导卡回合边界）
+
+> 本节只记本轮增量，不改写上面的 v4.1–v4.8 记录。改动只落在本 run 的 guard worktree 分支，**未手动 commit / push / tag、未发布、未安装、未改 profile、未重启生产 `dsh web`**；`package.json` 版本仍是 `0.10.0`。
+
+#### v4.9 · 修复 / Fixed
+
+- **回合进行中的写操作不再「点了才报错」**：`guard.supervisor` 与 `guard.continue` / `guard.rollback` / `guard.switch` 的回答现在带 `turnOpen`（`known === false` 时缺省，未知不写成 `false`）。卡片在回合开着时置灰「继续运行 / 回退 / 换执行 / 换评估」并显示「当前回合仍在执行 —— 继续、回退与换模型只能等这一轮结束后操作」；宿主拒绝 `redline/turn-open` 时，失败提示用同一句本地化文案替换英文原文 `the session has an open turn`。根因是摘要只带台账与 `agentLive`，卡片无从判断回合是否开着（真实现场：回退成功后 goal 被唤醒、第 9 轮已开跑，用户重点一次只拿到英文拒绝）。登记为 [docs/18](<docs/18-problem-register.md>) §2.15 的 DEV-62。
+- **客户端解析**：`turnOpen` 进白名单，只接受 boolean；`"true"`、`1`、`null` 一律丢弃，老宿主缺这个键时保持缺省而不是 `false`。
+
+#### v4.9 · 验证 / Verification
+
+- 先红后绿：`tests/channel/goal-supervisor-channel.spec.ts`（A1–A4）、`tests/client-logic/supervisor-status.spec.ts`（U35 三格）、`tests/client/components/contextView.spec.ts`（回合内禁用 + 提示行、闭合可用、竞态拒绝本地化）。
+- 变异证据 4 处：宿主 `withTurnState` 返回原摘要 → channel 用例红；解析器接受非 boolean → client-logic 用例红；卡片 `writeBlocked` 去掉 `turnOpen` → 卡片用例红；去掉 `redline/turn-open` 本地化 → 竞态用例红；均已还原。
+- 生产 `dsh web` 未重启，真机视觉验收**待用户执行**，本文不声称该项通过。
+
 ## [0.10.0] — 2026-11-25
 
 **兼容性 / Compatibility:** DeepSeek Harness `>=0.2.3-alpha.2 <0.3.0-0`; verified with `0.2.3-alpha.2`. Node.js `^24.22.3 || >=26.13.1`.

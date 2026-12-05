@@ -1218,6 +1218,117 @@ describe('T5-A3 · `node <脚本>` 指向不存在的脚本 → red', () => {
       assert.equal(check.level, 'green', `${script}: ${JSON.stringify(check)}`)
     }
   })
+
+  test('A3c 正例：发车前尚不存在但命中本任务 scope（精确文件 / 目录 / glob / 仓内绝对路径）→ green 且注明由本任务新建', async () => {
+    const ops = await boot()
+    const cases: readonly { label: string; scope: readonly string[]; args: readonly string[] }[] = [
+      {
+        label: 'exact-file',
+        scope: ['apps/web/scripts/verify-docs-index.mjs'],
+        args: ['--test', 'apps/web/scripts/verify-docs-index.mjs'],
+      },
+      {
+        label: 'dir-slash',
+        scope: ['apps/web/scripts/'],
+        args: ['apps/web/scripts/verify-real-gateway-report.mjs'],
+      },
+      {
+        label: 'glob',
+        scope: ['apps/web/scripts/**'],
+        args: ['apps/web/scripts/nested/check.mjs'],
+      },
+      {
+        label: 'abs-in-cwd',
+        scope: ['apps/web/scripts/verify-docs-index.mjs'],
+        args: [join(ops.cwd, 'apps/web/scripts/verify-docs-index.mjs')],
+      },
+    ]
+    for (const item of cases) {
+      const report = value(await ops.call({
+        op: 'guard.preflight',
+        sessionId: ops.sessionId,
+        tasks: [{ id: 'T3', scope: item.scope }],
+        probes: [{ id: 'T3', cmd: 'node', args: item.args }],
+      })) as unknown as PreflightReport
+      const check = checkOf(report, 'probes.commands')
+      assert.equal(check.level, 'green', `${item.label}: ${JSON.stringify(check)}`)
+      assert.ok(check.detail.includes('T3'), `${item.label}: ${check.detail}`)
+      assert.match(check.detail, /新建/, `${item.label}: ${check.detail}`)
+    }
+  })
+
+  test('A3d 正例：发车前尚不存在但命中前置依赖（含传递依赖）的 scope → green 且注明创建者；循环依赖不死循环', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [
+        { id: 'T1', scope: ['scripts/gen-check.mjs'] },
+        { id: 'T2', scope: ['docs/t2.md'], dependsOn: ['T1'] },
+        { id: 'T3', scope: ['docs/t3.md'], dependsOn: ['T2'] },
+      ],
+      probes: [{ id: 'T3', cmd: 'node', args: ['--test', 'scripts/gen-check.mjs'] }],
+    })) as unknown as PreflightReport
+    const check = checkOf(report, 'probes.commands')
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(check.detail.includes('T1'), check.detail)
+    assert.ok(check.detail.includes('scripts/gen-check.mjs'), check.detail)
+
+    // 互环依赖不会死循环，未命中的脚本仍报 red
+    const cyclic = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [
+        { id: 'T1', scope: ['docs/a.md'], dependsOn: ['T2'] },
+        { id: 'T2', scope: ['docs/b.md'], dependsOn: ['T1'] },
+      ],
+      probes: [{ id: 'T1', cmd: 'node', args: ['scripts/never-created.mjs'] }],
+    })) as unknown as PreflightReport
+    assert.equal(checkOf(cyclic, 'probes.commands').level, 'red')
+  })
+
+  test('A3e 反例：脚本仅在后续或无关任务 scope、空 scope、宽通配、或仓外路径中 → 仍 red', async () => {
+    const ops = await boot()
+    const negativeCases: readonly {
+      label: string
+      tasks: readonly Record<string, unknown>[]
+      probes: readonly Record<string, unknown>[]
+    }[] = [
+      {
+        label: 'downstream-task-scope',
+        tasks: [
+          { id: 'T1', scope: ['docs/t1.md'] },
+          { id: 'T2', scope: ['scripts/t2-only.mjs'], dependsOn: ['T1'] },
+        ],
+        probes: [{ id: 'T1', cmd: 'node', args: ['scripts/t2-only.mjs'] }],
+      },
+      {
+        label: 'empty-scope',
+        tasks: [{ id: 'T1', scope: [] }],
+        probes: [{ id: 'T1', cmd: 'node', args: ['scripts/missing.mjs'] }],
+      },
+      {
+        label: 'broad-scope',
+        tasks: [{ id: 'T1', scope: ['**'] }],
+        probes: [{ id: 'T1', cmd: 'node', args: ['scripts/missing.mjs'] }],
+      },
+      {
+        label: 'outside-cwd',
+        tasks: [{ id: 'T1', scope: ['scripts/missing.mjs'] }],
+        probes: [{ id: 'T1', cmd: 'node', args: ['../outside-missing.mjs'] }],
+      },
+    ]
+    for (const item of negativeCases) {
+      const report = value(await ops.call({
+        op: 'guard.preflight',
+        sessionId: ops.sessionId,
+        tasks: item.tasks,
+        probes: item.probes,
+      })) as unknown as PreflightReport
+      const check = checkOf(report, 'probes.commands')
+      assert.equal(check.level, 'red', `${item.label}: ${JSON.stringify(check)}`)
+    }
+  })
 })
 
 describe('T5-A4 · `pnpm run <缺失>` / `pnpm <缺失>` → red', () => {

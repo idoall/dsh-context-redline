@@ -737,7 +737,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   // refused in the dialog with a clear line-numbered message instead of failing
   // silently or after the run directory exists.
   const supervisorTaskIds = new Set<string>()
-  const supervisorScopeTasks: { id: string; scope: string[] }[] = []
+  const supervisorScopeTasks: { id: string; scope: string[]; dependsOn?: string[] }[] = []
   const supervisorPendingDeps: { lineNo: number; id: string; dep: string }[] = []
   let supervisorTasksErr: string | null = null
   // L2 是带规则对话的唯一执行路径（勾选框已下线）：任务表校验从打开第一秒就生效，
@@ -787,15 +787,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       continue
     }
     supervisorTaskIds.add(id)
-    // 每个任务的写域，原样交给 preflight 检查顶层路径是否存在（不替宿主归一化）。
-    supervisorScopeTasks.push({ id, scope: parts.length > 3 ? splitCellList(parts[3] ?? '') : [] })
-    if (parts.length > 3) {
-      for (const entry of splitCellList(parts[3] ?? '')) {
-        if (isBadScope(entry) && supervisorTasksErr === null) {
-          supervisorTasksErr = t('anchor.supervisorTaskBadScope', { line: lineNo, id, path: entry.slice(0, 64) })
-        }
-      }
-    }
+    const rowDeps: string[] = []
     if (parts.length > 4) {
       const deps = splitCellList(parts[4] ?? '')
       if (!(deps.length === 1 && noDepSentinel.test(deps[0] ?? ''))) {
@@ -803,8 +795,22 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
           if (dep === id && supervisorTasksErr === null) {
             supervisorTasksErr = t('anchor.supervisorTaskBadDep', { line: lineNo, id, dep })
           } else {
+            rowDeps.push(dep)
             supervisorPendingDeps.push({ lineNo, id, dep })
           }
+        }
+      }
+    }
+    // 每个任务的写域与前置依赖，原样交给 preflight 检查（不替宿主归一化）。
+    supervisorScopeTasks.push({
+      id,
+      scope: parts.length > 3 ? splitCellList(parts[3] ?? '') : [],
+      ...(rowDeps.length > 0 ? { dependsOn: rowDeps } : {}),
+    })
+    if (parts.length > 3) {
+      for (const entry of splitCellList(parts[3] ?? '')) {
+        if (isBadScope(entry) && supervisorTasksErr === null) {
+          supervisorTasksErr = t('anchor.supervisorTaskBadScope', { line: lineNo, id, path: entry.slice(0, 64) })
         }
       }
     }

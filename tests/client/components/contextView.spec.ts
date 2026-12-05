@@ -1090,6 +1090,96 @@ describe('ContextView — supervisor card', () => {
     await m.unmount()
   })
 
+  // B1 · 回合开着：四个写按钮全部禁用并说明原因。此前它们都可点，点下去只会
+  // 拿到宿主的原文 "the session has an open turn"（`redline/turn-open`）。
+  test('a run with an open turn disables every write action and says why', async () => {
+    const calls: Calls = { supervisor: 0, rollback: [], resume: [] }
+    stubSupervisor(summaryOf({
+      status: 'blocked',
+      blockedReason: '评估器连续 3 次不可用',
+      turnOpen: true,
+      executorFallbackModel: 'dimagent-oauth/kimi-k3',
+      evaluatorFallbackModel: 'dimagent-oauth/kimi-k3',
+      tasks: [
+        { id: 'T1', title: '落盘', status: 'DONE' },
+        { id: 'T2', title: '收尾', status: 'IN_PROGRESS' },
+      ],
+    }), calls)
+    const m = await mountRich('sv-supervisor-turn-open')
+    await until(() => m.container.querySelector('[data-redline-supervisor-resume]') !== null, 'the recovery row renders')
+    for (const selector of [
+      '[data-redline-supervisor-resume]',
+      '[data-redline-supervisor-switch-executor]',
+      '[data-redline-supervisor-switch-evaluator]',
+      '[data-redline-supervisor-rollback]',
+    ]) {
+      const button = m.container.querySelector<HTMLElement>(selector)
+      assert.ok(button !== null, `${selector} is shown, not hidden`)
+      assert.equal(button.hasAttribute('disabled'), true, `${selector} is disabled during a turn`)
+    }
+    const note = m.container.querySelector<HTMLElement>('[data-redline-supervisor-turn-open]')
+    assert.ok(note !== null, 'the card says why the buttons are dead')
+    assert.ok(text(note).includes(DICT_EN['supervisor.turnOpenNote']))
+    // A dead button must not fire the op it belongs to.
+    assert.equal(calls.rollback.length + calls.resume.length, 0, 'nothing reaches the host')
+    await m.unmount()
+  })
+
+  // B2 · 回合闭合：同样的运行，按钮必须可用（不能因为字段回来就永久禁用）。
+  test('a closed turn keeps the same actions usable', async () => {
+    const calls: Calls = { supervisor: 0, rollback: [], resume: [] }
+    stubSupervisor(summaryOf({
+      status: 'blocked',
+      blockedReason: '评估器连续 3 次不可用',
+      turnOpen: false,
+      tasks: [
+        { id: 'T1', title: '落盘', status: 'DONE' },
+        { id: 'T2', title: '收尾', status: 'IN_PROGRESS' },
+      ],
+    }), calls)
+    const m = await mountRich('sv-supervisor-turn-closed')
+    await until(() => m.container.querySelector('[data-redline-supervisor-resume]') !== null, 'the recovery row renders')
+    for (const selector of ['[data-redline-supervisor-resume]', '[data-redline-supervisor-rollback]']) {
+      const button = m.container.querySelector<HTMLElement>(selector)
+      assert.ok(button !== null, selector)
+      assert.equal(button.hasAttribute('disabled'), false, `${selector} is usable between turns`)
+    }
+    assert.equal(m.container.querySelector('[data-redline-supervisor-turn-open]'), null, 'no stale note')
+    await m.unmount()
+  })
+
+  // B4 · 竞态兜底：轮询刚读到"闭合"、点击时回合已开，宿主仍会拒绝。那条拒绝
+  // 必须本地化，而不是把 `the session has an open turn` 原样丢给用户。
+  test('a turn-open refusal that still gets through is localized, not raw English', async () => {
+    const calls: Calls = { supervisor: 0, rollback: [], resume: [] }
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { op?: string, runId?: string }
+      if (body.op === 'guard.supervisor') {
+        calls.supervisor += 1
+        return Promise.resolve({ ok: true, json: async () => ({ ok: true, value: summaryOf({ status: 'blocked', blockedReason: '评估器连续 3 次不可用' }) }) } as Response)
+      }
+      if (body.op === 'guard.rollback') {
+        calls.rollback.push({ runId: body.runId })
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ ok: false, error: { code: 'redline/turn-open', message: 'the session has an open turn' } }),
+        } as Response)
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ ok: false, code: 'redline/unknown-op', message: String(body.op) }) } as Response)
+    })
+    const m = await mountRich('sv-supervisor-turn-open-race')
+    await until(() => rollbackButton(m.container) !== null, 'the rollback button appears')
+    await click(rollbackButton(m.container) as HTMLElement)
+    await click(rollbackButton(m.container) as HTMLElement)
+    await until(() => calls.rollback.length > 0, 'the rollback reaches the host')
+    const expected = DICT_EN['supervisor.actionFailedDetail']
+      .replace('{action}', DICT_EN['supervisor.rollbackFailed'])
+      .replace('{reason}', DICT_EN['redline.err.turn-open'])
+    await until(() => text(card(m.container) as HTMLElement).includes(expected), 'the refusal is localized')
+    assert.ok(!text(card(m.container) as HTMLElement).includes('the session has an open turn'), 'no raw English')
+    await m.unmount()
+  })
+
   test('a CLI-bridge executor says its subagents stay inside the CLI', async () => {
     const calls: Calls = { supervisor: 0, rollback: [], resume: [] }
     stubSupervisor(summaryOf({ executorModel: 'antigravity/gemini-4-neon (high)' }), calls)

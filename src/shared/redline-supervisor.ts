@@ -35,6 +35,19 @@ export interface SupervisorSummary {
    */
   readonly agentLive?: boolean
   /**
+   * The session's turn boundary at the moment this summary was read: `true`
+   * while a turn is still running.
+   *
+   * Every writing card action (`guard.continue` / `guard.rollback` /
+   * `guard.switch`) refuses an open turn with `redline/turn-open`; reporting the
+   * fact is what lets the card disable those buttons instead of firing a click
+   * that can only come back as an English refusal. Absent — never `false` — when
+   * the host could not read the log (the session is not loaded here, or it has
+   * no `sessionQuery`): an unreadable log is unknown, and a fabricated `false`
+   * would re-enable buttons the host is going to refuse anyway.
+   */
+  readonly turnOpen?: boolean
+  /**
    * The branch an isolated run committed to. The merge is the human's job:
    * nothing here merges it back, so the card has to name it.
    */

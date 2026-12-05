@@ -56,6 +56,8 @@ interface Ops {
   goals: GoalsCalls
   /** Switch the session's turn boundary (an open turn refuses writes). */
   setTurnOpen: (open: boolean) => void
+  /** Make the session log unreadable, as a failed `sessionQuery` would. */
+  setTurnReadable: (readable: boolean) => void
   /** Drop the agent from the registry, as a closed tab would. */
   setAgentLive: (live: boolean) => void
   /** Simulate the Host directory move a supervisor worktree run performs. */
@@ -85,6 +87,7 @@ async function boot(): Promise<Ops> {
   workspaces.push(cwd)
 
   let turnOpen = false
+  let turnReadable = true
   let turnReads = 0
   let slowGate: { entered: () => void, wait: Promise<void> } | null = null
   const goals: GoalsCalls = { resume: 0, create: 0, block: 0, complete: 0, edit: 0 }
@@ -102,6 +105,7 @@ async function boot(): Promise<Ops> {
   ctx.provide('sessionQuery', {
     async listEvents() {
       turnReads += 1
+      if (!turnReadable) throw new Error('session log unavailable')
       return turnOpen ? [{ type: 'turn/start' }] : [{ type: 'turn/start' }, { type: 'turn/end' }]
     },
   })
@@ -199,6 +203,7 @@ async function boot(): Promise<Ops> {
     sessionId,
     goals,
     setTurnOpen: (open: boolean) => { turnOpen = open },
+    setTurnReadable: (readable: boolean) => { turnReadable = readable },
     setAgentLive: (live: boolean) => { agentLive = live },
     setWorkingDirectory: (directory: string | undefined) => { workingDirectoryCurrent = directory },
     setSessionModel: (provider: string, model: string) => { sessionProvider = provider; sessionModel = model },
@@ -427,6 +432,55 @@ describe('guard.supervisor', () => {
       assert.equal(summary.total, 1)
       assert.equal(summary.done, 0)
       assert.deepEqual((summary.tasks as { status: string }[])[0]?.status, 'BLOCKED')
+    } finally {
+      ops.cleanup()
+    }
+  })
+
+  // 需求判定表（这次修复的行为格）：
+  //   A1 会话回合开着（日志最后边界是 turn/start）→ 摘要 turnOpen: true
+  //   A2 回合闭合（最后边界是 turn/end）           → 摘要 turnOpen: false
+  //   A3 会话未加载（本进程读不到日志）            → 摘要没有 turnOpen（未知 ≠ false）
+  //   A4 写操作的回答（这里用 guard.continue）     → 同一口径带 turnOpen
+  // 红灯形状：四行此前全失败——摘要里根本没有这个键，卡片只能先点、再吃宿主
+  // 的原文 "the session has an open turn"。
+  test('reports the turn boundary so the card can disable its write actions', async () => {
+    const ops = await boot()
+    try {
+      const prepared = value(await ops.call({ op: 'guard.prepare', sessionId: ops.sessionId, ...prepareBody() }))
+      const root = String(prepared.root)
+      const runId = String(prepared.runId)
+      const metaPath = join(root, 'run.json')
+      const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as RunMeta
+      writeFileSync(metaPath, JSON.stringify({ ...meta, sessionId: ops.sessionId, phase: 'running' }), 'utf8')
+      // The mount index is what lets the op answer a summary after the agent is
+      // gone; without it the fallback correctly answers notLive instead.
+      await rememberSupervisorRun(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor'), {
+        sessionId: ops.sessionId, cwd: ops.cwd, runId,
+      })
+
+      // A2 · a closed turn keeps the write buttons usable.
+      const closed = value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId }))
+      assert.equal(closed.turnOpen, false, 'a closed turn must not disable anything')
+
+      // A1 · the fact the card renders as disabled buttons.
+      ops.setTurnOpen(true)
+      const open = value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId }))
+      assert.equal(open.turnOpen, true, 'an open turn must reach the card')
+
+      // A3 · a log this process cannot read is unknown, never "closed".
+      ops.setTurnReadable(false)
+      const unreadable = value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId }))
+      assert.equal('turnOpen' in unreadable, false, 'unknown is not false')
+      ops.setTurnReadable(true)
+
+      // A4 · the action replies are what the card stores after a click, so they
+      // carry the same field; otherwise a resumed run would re-enable the button
+      // for the next three seconds while the new round is already running.
+      ops.setTurnOpen(false)
+      blockPreparedRun(root, ops.sessionId)
+      const resumed = value(await ops.call({ op: 'guard.continue', sessionId: ops.sessionId, runId }))
+      assert.equal(resumed.turnOpen, false, 'the continue reply carries the same fact')
     } finally {
       ops.cleanup()
     }

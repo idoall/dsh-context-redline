@@ -246,7 +246,51 @@ function parseTasks(text) {
       }
     }
   }
-  return { problems, tasks: tasks.length, ids }
+  return { problems, tasks: tasks.length, ids, list: tasks }
+}
+
+/** Same glob matching rule as `git.ts:matchesGlob` for planned-script scope checks. */
+function matchesScopeGlob(path, glob) {
+  const normalized = normalizeScope(glob)
+  if (normalized === '' || normalized === '.') return false
+  const escaped = normalized
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\//g, '\u0001')
+    .replace(/\*\*/g, '\u0000')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]')
+    .replace(/\u0001/g, '(?:.*/)?')
+    .replace(/\u0000/g, '.*')
+  const last = normalized.split('/').at(-1) ?? ''
+  const suffix = /^[^./][^/]*\.[A-Za-z0-9]+$/.test(last)
+  const branches = /[^/]$/.test(escaped) && suffix ? '' : '(?:/.*)?'
+  return new RegExp(`^${escaped}${branches}$`).test(path)
+}
+
+function plannedScriptCovered(target, taskId, taskList) {
+  if (taskId === null || taskList === null) return false
+  if (isAbsolute(target)) return false
+  const normalized = normalizeScope(target)
+  if (normalized === '' || normalized.split('/').includes('..')) return false
+  const byId = new Map(taskList.map(task => [task.id, task]))
+  const start = byId.get(taskId)
+  if (start === undefined) return false
+  const queue = [start]
+  const visited = new Set([taskId])
+  while (queue.length > 0) {
+    const current = queue.shift()
+    if (current === undefined) break
+    if (current.scope.some(glob => !broadScope(glob) && matchesScopeGlob(normalized, glob))) {
+      return true
+    }
+    for (const dep of current.depends.split(/[,，]/).map(entry => entry.trim()).filter(Boolean)) {
+      if (visited.has(dep)) continue
+      visited.add(dep)
+      const pred = byId.get(dep)
+      if (pred !== undefined) queue.push(pred)
+    }
+  }
+  return false
 }
 
 function packageScripts(root) {
@@ -274,13 +318,14 @@ function firstOperand(tokens, from) {
 }
 
 /** `node <script>` / `pnpm exec <tool>` / `pnpm [run] <script>` must resolve. */
-function probeTargetProblem(command, root) {
+function probeTargetProblem(command, root, taskId = null, taskList = null) {
   const tokens = command.trim().split(/\s+/)
   const head = tokens[0]
   if (head === 'node') {
     const target = firstOperand(tokens, 1)
     if (target === null || !PATH_LIKE.test(target)) return null
-    return scriptExists(root, target) ? null : { code: 'probe.script.missing', message: `探针的 node 脚本不存在：${target}` }
+    if (scriptExists(root, target) || plannedScriptCovered(target, taskId, taskList)) return null
+    return { code: 'probe.script.missing', message: `探针的 node 脚本不存在：${target}` }
   }
   if (head === 'pnpm' || head === 'pnpx') {
     // `pnpm --dir sub exec <tool>` must not hide the tool behind an option:
@@ -291,7 +336,8 @@ function probeTargetProblem(command, root) {
       if (target === null) return null
       if (tokens[subIndex] === 'exec') {
         if (PATH_LIKE.test(target)) {
-          return scriptExists(root, target) ? null : { code: 'probe.script.missing', message: `探针的 pnpm exec 脚本不存在：${target}` }
+          if (scriptExists(root, target) || plannedScriptCovered(target, taskId, taskList)) return null
+          return { code: 'probe.script.missing', message: `探针的 pnpm exec 脚本不存在：${target}` }
         }
         return existsSync(join(root, 'node_modules', '.bin', target))
           ? null
@@ -313,7 +359,7 @@ function probeTargetProblem(command, root) {
   return null
 }
 
-function parseProbes(text, root, taskIds) {
+function parseProbes(text, root, taskIds, taskList = null) {
   const problems = []
   let count = 0
   for (const row of rowsOf(text)) {
@@ -342,7 +388,7 @@ function parseProbes(text, root, taskIds) {
       problems.push({ code: 'probe.shell', line: row.line, message: `第 ${row.line} 行（${id}）的探针需要 shell 语法（引号/管道/重定向/变量）：${command}` })
       continue
     }
-    const target = probeTargetProblem(command, root)
+    const target = probeTargetProblem(command, root, id, taskList)
     if (target !== null) problems.push({ code: target.code, line: row.line, message: `第 ${row.line} 行（${id}）${target.message}` })
   }
   return { problems, count }
@@ -470,7 +516,8 @@ function collect(options) {
   const taskResult = parseTasks(tasksText)
   problems.push(...taskResult.problems)
   const taskIds = tasksText === null ? null : taskResult.ids
-  const probeResult = parseProbes(probesText, options.root, taskIds)
+  const taskList = tasksText === null ? null : taskResult.list
+  const probeResult = parseProbes(probesText, options.root, taskIds, taskList)
   problems.push(...probeResult.problems)
 
   if (cardMode) {

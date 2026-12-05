@@ -31,6 +31,7 @@ import type {
 import { mergeAppliedFor, mergePreviewFor } from '../redlineChannel'
 import type { GuardTier } from '../../shared/redline-guard-tier'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
+import { REDLINE_ERROR } from '../../shared/redline-errors'
 import { useChildSessions } from '../childSessions'
 import { makeChildCard } from './childCard'
 import { useEscapeClose } from './escapeClose'
@@ -864,6 +865,8 @@ export function makeContextView(
     const [supervisorError, setSupervisorError] = useState<{
       readonly action: 'rollback' | 'resume' | 'switch' | 'breathe'
       readonly message: string
+      /** The host's refusal code, so a known one can be shown in the UI language. */
+      readonly code?: string
     } | null>(null)
     // `goalResumed:false` is an ACTION result, not a durable ledger fact, so it
     // lives beside the polled summary: the 3-second poll replaces `supervisor`
@@ -1153,6 +1156,16 @@ export function makeContextView(
     // A run read from disk while its session is unloaded cannot be acted on:
     // loading the catalog would offer a switch that the host must refuse.
     const supervisorAgentDown = supervisor !== null && supervisor.agentLive === false
+    // The host refuses every writing action while a turn is open
+    // (`redline/turn-open`), so the buttons must not promise an action that can
+    // only come back as a refusal. `undefined` (the host could not read the log)
+    // is NOT `false`: an older host keeps the historical enabled buttons.
+    const turnOpen = supervisor !== null && supervisor.turnOpen === true
+    /** Busy, unloaded, or mid-turn: one reason set for every write action. */
+    const writeBlocked = supervisorBusy
+      || supervisor === null
+      || supervisor.agentLive === false
+      || turnOpen
     useEffect(() => {
       if (!blockedRun || supervisorAgentDown || typeof sessionId !== 'string' || sessionId === '') return
       let cancelled = false
@@ -1224,7 +1237,7 @@ export function makeContextView(
         // file is in the way, so surface it instead of going silent. Keep the raw
         // message (an empty one must render the title alone, not the title twice);
         // the localized template is applied at render time.
-        setSupervisorError({ action: 'rollback', message: answer.message })
+        setSupervisorError({ action: 'rollback', message: answer.message, code: answer.code })
       })
     }
 
@@ -1251,7 +1264,7 @@ export function makeContextView(
         if (rollbackGeneration.current !== generation) return
         setSupervisorBusy(false)
         if (answer.ok) { applySupervisorAnswer(answer.value); return }
-        setSupervisorError({ action: 'resume', message: answer.message })
+        setSupervisorError({ action: 'resume', message: answer.message, code: answer.code })
       })
     }
 
@@ -1269,7 +1282,7 @@ export function makeContextView(
         if (rollbackGeneration.current !== generation) return
         setSupervisorBusy(false)
         if (answer.ok) { applySupervisorAnswer(answer.value); return }
-        setSupervisorError({ action: 'switch', message: answer.message })
+        setSupervisorError({ action: 'switch', message: answer.message, code: answer.code })
       })
     }
 
@@ -1294,7 +1307,7 @@ export function makeContextView(
         if (rollbackGeneration.current !== generation) return
         setSupervisorBusy(false)
         if (!answer.ok) {
-          setSupervisorError({ action: 'breathe', message: answer.message })
+          setSupervisorError({ action: 'breathe', message: answer.message, code: answer.code })
           return
         }
         // The answer's session owns the run now. Clearing the old card prevents a
@@ -1332,7 +1345,7 @@ export function makeContextView(
         if (rollbackGeneration.current !== generation) return
         setSupervisorBusy(false)
         if (answer.ok) { applySupervisorAnswer(answer.value); setSwitchTarget(''); setSwitchEffort(''); return }
-        setSupervisorError({ action: 'switch', message: answer.message })
+        setSupervisorError({ action: 'switch', message: answer.message, code: answer.code })
       })
     }
 
@@ -1410,7 +1423,7 @@ export function makeContextView(
           // L1 has no block-level action of its own: every id this row can
           // dispatch (`guard.continue` / `guard.switch` / `guard.rollback`)
           // addresses a real run id, and `l1:` is not one.
-          disabled: supervisorBusy || supervisor.agentLive === false || l1Card,
+          disabled: writeBlocked || l1Card,
           onAct: actOnSupervisorBlock,
         }),
         currentTask === undefined ? null : h('div', { className: 'redline-guard-task' },
@@ -1436,7 +1449,12 @@ export function makeContextView(
             ? t(`supervisor.${supervisorError.action}Failed`)
             : t('supervisor.actionFailedDetail', {
               action: t(`supervisor.${supervisorError.action}Failed`),
-              reason: supervisorError.message,
+              // A known code owns its wording: the host's refusal text is
+              // English (`the session has an open turn`) and must not leak into
+              // a card that speaks the UI language everywhere else.
+              reason: supervisorError.code === REDLINE_ERROR.turnOpen
+                ? t('redline.err.turn-open')
+                : supervisorError.message,
             })),
         goalResumeHint
           ? h('div', {
@@ -1496,13 +1514,20 @@ export function makeContextView(
           ? h('div', { className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-down': '1' },
             t('supervisor.agentDown'))
           : null,
+        // A running turn is not an error: it is a boundary. Say it once, above
+        // the buttons it disables, instead of letting the click explain it.
+        turnOpen
+          ? h('div', {
+            className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-turn-open': '1',
+          }, t('supervisor.turnOpenNote'))
+          : null,
         !recoverable
           ? null
           : h('div', { className: 'redline-guard-actions' },
             // Recovery first; destructive last.
             h('button', {
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-resume': '1',
-              disabled: supervisorBusy || supervisor.agentLive === false, onClick: resumeSupervisorRun,
+              disabled: writeBlocked, onClick: resumeSupervisorRun,
             }, milestoneBlocked
               ? (overrideArmed ? t('supervisor.overrideMilestoneArmed') : t('supervisor.overrideMilestone'))
               : t('supervisor.resume')),
@@ -1510,14 +1535,14 @@ export function makeContextView(
               ? null
               : h('button', {
                 type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', 'data-redline-supervisor-switch-executor': '1',
-                disabled: supervisorBusy || supervisor.agentLive === false,
+                disabled: writeBlocked,
                 onClick: () => { switchSupervisorModel('executor') },
               }, t('supervisor.switchExecutor')),
             supervisor.evaluatorFallbackModel === undefined || evaluatorOnFallback
               ? null
               : h('button', {
                 type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', 'data-redline-supervisor-switch-evaluator': '1',
-                disabled: supervisorBusy || supervisor.agentLive === false,
+                disabled: writeBlocked,
                 onClick: () => { switchSupervisorModel('evaluator') },
               }, t('supervisor.switchEvaluator')),
             null),
@@ -1529,7 +1554,7 @@ export function makeContextView(
           ? h('div', { className: 'redline-guard-actions' },
             h('button', {
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-danger', 'data-redline-supervisor-rollback': '1',
-              disabled: supervisorBusy || supervisor.agentLive === false, onClick: rollbackSupervisorRun,
+              disabled: writeBlocked, onClick: rollbackSupervisorRun,
             }, rollbackArmed ? t('supervisor.rollbackArmed') : t('supervisor.rollback')))
           : null,
         // 长跑换气：只对进行中的 L2 运行开放；L1 没有 runId 可交接，完成/阻塞的
@@ -1554,7 +1579,7 @@ export function makeContextView(
             h('select', {
               className: 'redline-guard-select', 'data-redline-supervisor-switch-target': '1',
               value: switchTarget, 'aria-label': t('supervisor.switchEvaluatorPick'),
-              disabled: supervisorBusy || supervisor.agentLive === false,
+              disabled: writeBlocked,
               onChange: (event: ChangeEvent<HTMLSelectElement>) => {
                 setSwitchTarget(event.target.value)
                 setSwitchEffort('')
@@ -1569,14 +1594,14 @@ export function makeContextView(
               : h('select', {
                 className: 'redline-guard-select', 'data-redline-supervisor-switch-effort': '1',
                 value: switchEffort, 'aria-label': t('supervisor.switchEffortPick'),
-                disabled: supervisorBusy || supervisor.agentLive === false,
+                disabled: writeBlocked,
                 onChange: (event: ChangeEvent<HTMLSelectElement>) => { setSwitchEffort(event.target.value) },
               },
               h('option', { value: '' }, t('supervisor.switchEffortDefault')),
               ...pickedSwitch.efforts.map(level => h('option', { key: level.id, value: level.id }, level.name))),
             h('button', {
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-switch-apply': '1',
-              disabled: supervisorBusy || supervisor.agentLive === false || switchTarget === '',
+              disabled: writeBlocked || switchTarget === '',
               onClick: switchEvaluatorTo,
             }, t('supervisor.switchApply'))),
         // 旁路护航动态：最近 5 条 Side-Eval 轨迹（折叠，避免把卡片撑长）。
