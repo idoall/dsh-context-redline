@@ -10,6 +10,8 @@ import type {
   MergePreviewSnapshot,
   SupervisorStatusSummary,
 } from '../../src/client/redlineChannel'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { makeKit, mount, query } from '../client/helpers/kit'
 
 const kit = makeKit()
@@ -217,5 +219,38 @@ describe('SupervisorDock (conversation.input.dock, R6-R12)', () => {
     await flushMicrotasks()
     assert.equal(m.container.querySelector('[data-redline-supervisor-dock="1"]'), null)
     await m.unmount()
+  })
+})
+
+// The dock sits in the composer's footer band. Its host siblings (TodoPanel,
+// quick replies) never paint full width there: the panel is the composer card
+// minus side clearance and both dock insets, centered. A bare `width: 100%`
+// rendered full-bleed and visibly wider than the input box (user 2026-12-05:
+// 「在输入框上面太宽了，是100%…要参考快捷回复一样的宽度设置」).
+describe('SupervisorDock geometry (composer width, not full bleed)', () => {
+  const CSS = readFileSync(join(process.cwd(), 'src/client/styles/stats.css'), 'utf8')
+
+  /** The declaration block of one flat selector, or '' when absent. */
+  function ruleOf(selector: string): string {
+    const start = CSS.indexOf(`${selector} {`)
+    if (start < 0) return ''
+    const end = CSS.indexOf('}', start)
+    return end < 0 ? '' : CSS.slice(start, end)
+  }
+
+  test('the dock card is clamped and centered by the composer tokens', () => {
+    const rule = ruleOf('.redline-supervisor-dock')
+    assert.notEqual(rule, '', 'the dock rule must exist')
+    assert.match(rule, /var\(--dsh-composer-side-clearance, 16px\)/, 'side clearance token')
+    assert.match(rule, /var\(--dsh-composer-dock-inset, 8px\)/, 'dock inset token')
+    assert.match(rule, /var\(--dsh-composer-card-max-width, 840px\)/, 'composer card max width token')
+    assert.match(rule, /margin: 0 auto/, 'centered like the host dock siblings')
+    assert.match(rule, /box-sizing: border-box/, 'the width calc includes the borders')
+  })
+
+  test('negative: the dock never falls back to a bare 100% width', () => {
+    const rule = ruleOf('.redline-supervisor-dock')
+    assert.doesNotMatch(rule, /width:\s*100%/, 'full-bleed width is the regression this pins')
+    assert.doesNotMatch(rule, /max-width:\s*100%/)
   })
 })

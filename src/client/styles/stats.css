@@ -97,8 +97,17 @@
 }
 
 /* Composer dock card (`conversation.input.dock`): compact bar above the input box,
-   auto-expanded on completed / blocked runs so merge confirmation sits at hand. */
+   auto-expanded on completed / blocked runs so merge confirmation sits at hand.
+   Width follows the host's own dock siblings (TodoPanel / quick replies): the
+   visible panel is the composer card minus side clearance and both dock insets,
+   centered — a bare `width: 100%` reads as full-bleed and much wider than the
+   composer it sits on. Tokens fall back to the host's defaults so a build
+   without them still centers instead of going full width. */
 .redline-supervisor-dock {
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  max-width: calc(var(--dsh-composer-card-max-width, 840px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
