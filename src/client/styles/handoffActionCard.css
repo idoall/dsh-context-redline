@@ -75,9 +75,14 @@
 .redline-handoff-task-title { display: block; font-weight: 600; }
 .redline-handoff-task-acceptance { display: block; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
 .redline-handoff-probes { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
-.redline-handoff-probe { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.redline-handoff-probe { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .redline-handoff-probe-task { flex: 0 0 auto; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
-.redline-handoff-probe-command { min-width: 0; font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.redline-handoff-probe-input { flex: 1 1 auto; min-width: 0; height: 26px; padding: 0 7px; font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 5px; }
+.redline-handoff-probe-input:disabled { opacity: 0.56; }
+.redline-handoff-probe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.redline-handoff-probe-reset { padding: 0 4px; font: inherit; font-size: 11px; color: var(--dsw-alias-label-tertiary); background: transparent; border: none; cursor: pointer; }
+.redline-handoff-probe-reset:hover:not(:disabled) { color: var(--dsw-alias-label-secondary); text-decoration: underline; }
+.redline-handoff-probe-reset:disabled { cursor: not-allowed; opacity: 0.56; }
 
 /* The launched receipt. */
 .redline-handoff-launched { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1); }

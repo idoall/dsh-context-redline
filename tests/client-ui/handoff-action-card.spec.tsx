@@ -123,7 +123,7 @@ async function render(props: HandoffCardFrameProps, ctx: ClientCtx = fakeCtx()) 
 }
 
 function checkbox(container: HTMLElement, id: string): HTMLInputElement {
-  return query<HTMLInputElement>(container, `#redline-handoff-switch-${id}`)
+  return query<HTMLInputElement>(container, `[id$="-redline-handoff-switch-${id}"]`)
 }
 
 describe('supervised handoff card — collapsed body', () => {
@@ -179,7 +179,7 @@ describe('supervised handoff card — collapsed body', () => {
     assert.match(body, /任务表/)
     assert.match(body, /导出切片/)
     assert.match(body, /CSV 文件存在/)
-    assert.match(body, /node --version/)
+    assert.equal(query<HTMLInputElement>(view.container, '.redline-handoff-probe-input').value, 'node --version')
     assert.match(body, /高级模型/)
     assert.match(body, /执行回退模型/)
     assert.match(body, /评估回退模型/)
@@ -200,7 +200,7 @@ describe('supervised handoff card — models and memory', () => {
       () => queryAll<HTMLOptionElement>(view.container, 'option').some(option => option.textContent === 'provider-b/model-b'),
       'the catalogue never reached the card',
     )
-    const evaluator = query<HTMLSelectElement>(view.container, '#redline-handoff-eval-model')
+    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
     assert.equal(evaluator.value, '1', 'the remembered evaluator row is selected (catalogue index 1)')
     assert.equal(text(view.container).includes('已不在本机目录'), false)
   })
@@ -212,7 +212,7 @@ describe('supervised handoff card — models and memory', () => {
     }))
     const view = await render(frameProps())
     await until(() => text(view.container).includes('已不在本机目录'), 'the stale preference was never reported')
-    const evaluator = query<HTMLSelectElement>(view.container, '#redline-handoff-eval-model')
+    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
     assert.equal(evaluator.value, '-1', 'an unlisted model falls back to following the main session')
     assert.match(text(view.container), /provider-gone\/model-gone/)
   })
@@ -221,7 +221,7 @@ describe('supervised handoff card — models and memory', () => {
     globalThis.fetch = (async () => Response.json({ ok: false, error: { code: 'redline/transport', message: 'down' } })) as typeof fetch
     const view = await render(frameProps())
     await until(() => text(view.container).includes('模型目录读取失败'), 'the failure note never appeared')
-    assert.equal(query<HTMLSelectElement>(view.container, '#redline-handoff-exec-model').value, '-1')
+    assert.equal(query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-exec-model"]').value, '-1')
   })
 })
 
@@ -235,7 +235,7 @@ describe('supervised handoff card — actions and decisions', () => {
       'catalogue missing',
     )
     // Pick the first catalogue row as the evaluator, then launch.
-    const evaluator = query<HTMLSelectElement>(view.container, '#redline-handoff-eval-model')
+    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
     await act(async () => {
       evaluator.value = '0'
       evaluator.dispatchEvent(new Event('change', { bubbles: true }))
@@ -329,14 +329,143 @@ describe('supervised handoff card — actions and decisions', () => {
     assert.match(text(view.container), /结果未确认|No reply/)
   })
 
-  test('「暂不创建」 dismisses through the frame verb', async () => {
+  test('「暂不创建」 dismisses through the frame verb without overwriting stored model prefs', async () => {
+    stubCatalog()
+    localStorage.setItem(HANDOFF_PREFS_KEY, JSON.stringify({
+      evaluator: { provider: 'provider-b', model: 'model-b' },
+    }))
     const calls: ActCall[] = []
     const view = await render(frameProps({}, calls))
+    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
+    await act(async () => {
+      evaluator.value = '0'
+      evaluator.dispatchEvent(new Event('change', { bubbles: true }))
+    })
     const dismiss = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '暂不创建')
     assert.ok(dismiss !== undefined)
     await click(dismiss)
     assert.equal(calls[0]?.verb, 'dismiss')
     assert.equal(calls[0]?.payload, undefined)
+    assert.equal(String(localStorage.getItem(HANDOFF_PREFS_KEY)).includes('provider-b'), true)
+  })
+
+  test('P0-3 failed and preflight-failed (without checks) phases surface decision.data.error in an alert', async () => {
+    const failedView = await render(frameProps({
+      decision: {
+        cardId: 'card-1',
+        phase: 'failed',
+        data: { stage: 'prepare', error: 'dirty workspace blocks isolated worktree' },
+      },
+    }))
+    assert.match(text(query(failedView.container, '[role="alert"]')), /dirty workspace blocks isolated worktree/)
+
+    const rpcFailedView = await render(frameProps({
+      decision: {
+        cardId: 'card-1',
+        phase: 'preflight-failed',
+        data: { error: 'preflight rpc timed out' },
+      },
+    }))
+    assert.match(text(query(rpcFailedView.container, '[role="alert"]')), /preflight rpc timed out/)
+  })
+
+  test('P0-4 & P2-9 dismissed hides controls and actions; launching locks actions', async () => {
+    const dismissedView = await render(frameProps({
+      decision: { cardId: 'card-1', phase: 'dismissed' },
+    }))
+    const dismissedText = text(dismissedView.container)
+    assert.match(dismissedText, /已忽略/)
+    assert.equal(queryAll(dismissedView.container, 'select').length, 0)
+    assert.equal(queryAll(dismissedView.container, 'input[type="checkbox"]').length, 0)
+    assert.equal(dismissedText.includes('预检并创建'), false)
+    assert.equal(dismissedText.includes('暂不创建'), false)
+
+    const launchingView = await render(frameProps({
+      decision: { cardId: 'card-1', phase: 'launching' },
+    }))
+    const primary = query<HTMLButtonElement>(launchingView.container, '.redline-handoff-primary')
+    assert.equal(primary.disabled, true)
+    assert.match(primary.textContent ?? '', /正在预检并创建/)
+  })
+
+  test('P1-5 two cards in the same conversation keep isolated DOM ids and switches', async () => {
+    const Card = makeHandoffActionCard(fakeCtx())
+    const view = await mount(h('div', null,
+      h(Card, frameProps({ proposal: { ...frameProps().proposal, cardId: 'card-first' } })),
+      h(Card, frameProps({ proposal: { ...frameProps().proposal, cardId: 'card-second' } })),
+    ))
+    mounted.push(view)
+    const strictInputs = queryAll<HTMLInputElement>(view.container, '[id$="-redline-handoff-switch-strict"]')
+    assert.equal(strictInputs.length, 2)
+    assert.notEqual(strictInputs[0].id, strictInputs[1].id, 'sibling cards must never collide on DOM id')
+    const secondLabel = query<HTMLLabelElement>(view.container, `label[for="${strictInputs[1].id}"]`)
+    await click(secondLabel)
+    assert.equal(strictInputs[0].checked, false, 'clicking card 2 must not toggle card 1')
+    assert.equal(strictInputs[1].checked, true)
+  })
+
+  test('P1-6 suggested reasoning effort stays visible and is applied when picking a supporting model', async () => {
+    stubCatalog()
+    const view = await render(frameProps({
+      proposal: {
+        ...frameProps().proposal,
+        details: {
+          ...details,
+          recommendations: { executorEffort: 'high' },
+        } as unknown as Readonly<Record<string, unknown>>,
+      },
+    }))
+    assert.match(text(view.container), /卡片建议等级：high/)
+    const execSelect = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-exec-model"]')
+    await act(async () => {
+      execSelect.value = '0'
+      execSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    const effortSelect = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-exec-effort"]')
+    assert.equal(effortSelect.value, 'high')
+  })
+
+  test('P1-7 probes can be edited inline in the expanded view and sent in payload.probes', async () => {
+    const calls: ActCall[] = []
+    const view = await render(frameProps({}, calls))
+    const expand = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '展开细看')
+    assert.ok(expand !== undefined)
+    await click(expand)
+    const probeInput = query<HTMLInputElement>(view.container, '.redline-handoff-probe-input')
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+      setter?.call(probeInput, 'pnpm exec tsc --noEmit')
+      probeInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const launch = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '预检并创建')
+    assert.ok(launch !== undefined)
+    await click(launch)
+    assert.deepEqual(calls[0]?.payload?.probes, [{ taskId: 'T1', command: 'pnpm exec tsc --noEmit' }])
+  })
+
+  test('P1-8 & P2-10 switching back to follow-session clears remembered prefs and flags stale checks', async () => {
+    stubCatalog()
+    localStorage.setItem(HANDOFF_PREFS_KEY, JSON.stringify({
+      evaluator: { provider: 'provider-a', model: 'model-a' },
+    }))
+    const view = await render(frameProps({
+      decision: {
+        cardId: 'card-1',
+        phase: 'preflight-ok',
+        data: { checks: [{ id: 'probes.commands', level: 'green', title: '探针命令', detail: 'ok' }] },
+      },
+    }))
+    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
+    assert.equal(evaluator.value, '0')
+    await act(async () => {
+      evaluator.value = '-1'
+      evaluator.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    assert.match(text(view.container), /配置已变更/)
+    const launch = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '预检并创建')
+    assert.ok(launch !== undefined)
+    await click(launch)
+    assert.equal(localStorage.getItem(HANDOFF_PREFS_KEY), null)
   })
 })
 

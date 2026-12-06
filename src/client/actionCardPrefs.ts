@@ -38,6 +38,7 @@ export interface HandoffModelPrefs {
 export interface PrefStorage {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
+  removeItem?(key: string): void
 }
 
 /**
@@ -121,6 +122,11 @@ export function writeModelPrefs(storage: PrefStorage | null, prefs: HandoffModel
     ...(prefs.visual === undefined ? {} : { visual: prefs.visual }),
   }
   try {
+    if (Object.keys(clean).length === 0) {
+      if (typeof storage.removeItem === 'function') storage.removeItem(HANDOFF_PREFS_KEY)
+      else storage.setItem(HANDOFF_PREFS_KEY, '{}')
+      return
+    }
     storage.setItem(HANDOFF_PREFS_KEY, JSON.stringify(clean))
   } catch { /* quota / private mode: the memory is a convenience, not a contract */ }
 }

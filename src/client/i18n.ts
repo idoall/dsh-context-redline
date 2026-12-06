@@ -673,7 +673,7 @@ export const DICT_ZH: Record<string, string> = {
   'handoff.dismiss': '暂不创建',
   'handoff.transport': '没有收到宿主回执：结果未确认，请重新连接后查看卡片状态，不要直接重试。',
   'handoff.unavailable': '这次操作暂不可用：请稍后重试，或打开上下文批改面板用确认框发车。',
-  'handoff.blockedHint': '红灯必须处理：调整模型或开关后重试；预检通过前不会创建任何会话。',
+  'handoff.blockedHint': '红灯必须处理：调整模型、开关或展开修改探针后重试；预检通过前不会创建任何会话。',
   'handoff.acceptance': '验收标准',
   'handoff.discipline': '执行纪律',
   'handoff.expandText': '展开全文',
@@ -696,6 +696,12 @@ export const DICT_ZH: Record<string, string> = {
   'handoff.branch': '工作分支：{branch}',
   'handoff.openSession': '打开督导会话',
   'handoff.footnote': '创建前只跑只读预检；严格模式与 worktree 只按你在这里的勾选生效。',
+  'handoff.effortSuggested': '卡片建议等级：{effort}',
+  'handoff.probeReset': '恢复默认',
+  'handoff.probeCommandAria': '探针 {taskId} 命令',
+  'handoff.checksStale': '配置已变更，以下为上次预检结果；点击「预检并创建」将重新检查。',
+  'handoff.listSep': '；',
+  'handoff.scopeSep': '、',
 
 }
 
@@ -1349,7 +1355,7 @@ export const DICT_EN: Record<string, string> = {
   'handoff.dismiss': 'Not now',
   'handoff.transport': 'No reply from the host: the result is unconfirmed. Reconnect and read the card before trying again.',
   'handoff.unavailable': 'This action is unavailable right now: retry shortly, or launch from the Context Redline confirmation dialog.',
-  'handoff.blockedHint': 'Red lights must be fixed: adjust a model or a switch and retry; nothing is created before the pre-flight passes.',
+  'handoff.blockedHint': 'Red lights must be fixed: adjust a model, a switch, or edit a probe below and retry; nothing is created before the pre-flight passes.',
   'handoff.acceptance': 'Acceptance criteria',
   'handoff.discipline': 'Execution discipline',
   'handoff.expandText': 'Show all',
@@ -1372,5 +1378,11 @@ export const DICT_EN: Record<string, string> = {
   'handoff.branch': 'Working branch: {branch}',
   'handoff.openSession': 'Open supervised session',
   'handoff.footnote': 'Only a read-only pre-flight runs before creation; strict mode and the worktree follow only the ticks you set here.',
+  'handoff.effortSuggested': 'Card suggested level: {effort}',
+  'handoff.probeReset': 'Reset',
+  'handoff.probeCommandAria': 'Probe {taskId} command',
+  'handoff.checksStale': 'Settings changed since this pre-flight; clicking "Pre-flight and create" will re-check.',
+  'handoff.listSep': '; ',
+  'handoff.scopeSep': ', ',
 
 }

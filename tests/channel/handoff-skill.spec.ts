@@ -26,6 +26,7 @@ import {
   SUPERVISED_HANDOFF_ACTION,
   supervisedHandoffCardSchema,
   supervisedHandoffDetailsSchema,
+  supervisedHandoffRecommendationsSchema,
 } from '../../src/shared/redline-action-card'
 
 const content = HANDOFF_SKILL_CONTENT
@@ -698,5 +699,14 @@ describe('context handoff skill (slim card)', () => {
         },
       } as never),
     )
+  })
+
+  test('every recommendations field named in the Action Card instruction matches the strict schema keys verbatim', () => {
+    const match = /recommendations\{([^}]+)\}/.exec(HANDOFF_SKILL_CONTENT)
+    assert.ok(match !== null, 'the skill must list recommendations fields explicitly')
+    const listed = match[1].split(',').map(name => name.trim()).filter(Boolean)
+    const schemaKeys = Object.keys(supervisedHandoffRecommendationsSchema.shape)
+    assert.deepEqual([...listed].sort(), [...schemaKeys].sort(), 'every listed key must match the strict Zod schema verbatim')
+    assert.ok(!HANDOFF_SKILL_CONTENT.includes('exec/evalEffort'), 'abbreviated key names break strict parsing')
   })
 })

@@ -463,4 +463,35 @@ describe('supervised handoff card — the recorded kind contract', () => {
     const runId = String(result.decision?.data?.runId)
     assert.ok(runDir(ops, runId).includes(`/${REDLINE_DATA_DIR_NAME}/`))
   })
+
+  test('P0-1 the executor model and reasoning effort picked on the card reach the created session', async () => {
+    const ops = await boot()
+    const result = await act(ops, 'launch', {
+      ...PAYLOAD,
+      executor: { provider: 'provider-exec', model: 'model-exec', reasoningEffort: 'high' },
+    })
+    assert.equal(result.status, 'settled')
+    assert.equal(result.decision?.phase, 'launched')
+    assert.equal(ops.creates.length, 1)
+    const createdOptions = ops.creates[0]?.agentOptions as { provider?: string; model?: string; reasoningEffort?: string } | undefined
+    assert.deepEqual(createdOptions, {
+      provider: 'provider-exec',
+      model: 'model-exec',
+      reasoningEffort: 'high',
+    })
+  })
+
+  test('P2-11 retrying after a failed start reuses the prepared runId instead of creating an orphan run', async () => {
+    const ops = await boot()
+    ops.setCreateFails(true)
+    const first = await act(ops, 'launch', PAYLOAD)
+    assert.equal(first.decision?.phase, 'failed')
+    const firstRunId = String(first.decision?.data?.runId)
+    assert.ok(firstRunId.length > 0)
+
+    ops.setCreateFails(false)
+    const second = await act(ops, 'launch', PAYLOAD)
+    assert.equal(second.decision?.phase, 'launched')
+    assert.equal(second.decision?.data?.runId, firstRunId)
+  })
 })

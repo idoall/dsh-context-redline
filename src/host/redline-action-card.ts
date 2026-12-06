@@ -221,6 +221,7 @@ function prepareCallOf(
   sessionId: string,
   details: SupervisedHandoffDetails,
   plan: NonNullable<Extract<ReturnType<typeof supervisedHandoffPlanOf>, { ok: true }>>['plan'],
+  reuseRunId?: string,
 ): RedlineCall {
   return {
     op: 'guard.prepare',
@@ -231,6 +232,7 @@ function prepareCallOf(
     discipline: details.discipline,
     tasks: handoffTaskTableOf(plan.tasks),
     probes: handoffProbeDefsOf(plan.probes),
+    ...(reuseRunId === undefined ? {} : { runId: reuseRunId }),
     // The human's explicit switches, and nothing else. `enforcement` is the ONLY
     // strict input the host sees; a card recommendation never reaches this line.
     ...(plan.strict ? { enforcement: 'enforce' as const } : {}),
@@ -308,12 +310,16 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       // ── red line 2: only a green pre-flight reaches the write path ────────
       recordOf(cards, agent, proposal, 'launching', { checks: preflight.checks, elapsedMs: preflight.elapsedMs })
 
-      const prepared = await guardPrepare({ ctx, call: prepareCallOf(agent.id, proposal.details, plan) })
+      const priorRunId = current?.phase === 'failed' && current.data?.useWorktree === plan.useWorktree
+        ? textOf(current.data, 'runId')
+        : undefined
+      const prepared = await guardPrepare({ ctx, call: prepareCallOf(agent.id, proposal.details, plan, priorRunId) })
       if (!prepared.ok) {
         return recordOf(cards, agent, proposal, 'failed', {
           stage: 'prepare',
           code: prepared.error.code,
           error: prepared.error.message,
+          useWorktree: plan.useWorktree,
           checks: preflight.checks,
         })
       }
@@ -322,6 +328,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
         return recordOf(cards, agent, proposal, 'failed', {
           stage: 'prepare',
           error: 'guard.prepare returned no run id',
+          useWorktree: plan.useWorktree,
           checks: preflight.checks,
         })
       }
@@ -343,6 +350,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           code: planned.error.code,
           error: planned.error.message,
           runId,
+          useWorktree: plan.useWorktree,
           checks: preflight.checks,
         })
       }
@@ -353,6 +361,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           stage: 'plan',
           error: 'anchor.plan returned no fingerprints',
           runId,
+          useWorktree: plan.useWorktree,
           checks: preflight.checks,
         })
       }
@@ -370,6 +379,9 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           ...(worktreePath === undefined ? {} : { guardWorktreePath: worktreePath }),
           ...(plan.useWorktree ? { worktree: true } : {}),
           ...(plan.useWorktree && plan.worktreeFrom !== undefined ? { worktreeFrom: plan.worktreeFrom } : {}),
+          // Forward the human's chosen executor model + reasoning effort so the
+          // created session actually runs with the model selected on the card.
+          ...(plan.executor === undefined ? {} : { config: plan.executor }),
           snapshotFingerprint,
           requestFingerprint,
         },
@@ -380,6 +392,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           code: started.error.code,
           error: started.error.message,
           runId,
+          useWorktree: plan.useWorktree,
           ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
           checks: preflight.checks,
         })
@@ -390,6 +403,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           stage: 'start',
           error: 'anchor.start returned no session id',
           runId,
+          useWorktree: plan.useWorktree,
           checks: preflight.checks,
         })
       }

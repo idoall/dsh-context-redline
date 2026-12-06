@@ -20,6 +20,7 @@ function memoryStorage(initial: Record<string, string> = {}): PrefStorage & { re
     bag,
     getItem(key) { return bag[key] ?? null },
     setItem(key, value) { bag[key] = value },
+    removeItem(key) { delete bag[key] },
   }
 }
 
@@ -79,5 +80,14 @@ describe('handoff model prefs', () => {
     assert.deepEqual(resolved.prefs, prefs)
     assert.deepEqual(resolved.stale, [])
     assert.deepEqual(resolvePrefsAgainstCatalog(null, models), { prefs: {}, stale: [] })
+  })
+
+  test('writing an empty preference clears the stored memory (write -> clear round-trip)', () => {
+    const storage = memoryStorage()
+    writeModelPrefs(storage, { evaluator: { provider: 'provider-a', model: 'model-a' } })
+    assert.ok(readModelPrefs(storage) !== null)
+    writeModelPrefs(storage, {})
+    assert.equal(readModelPrefs(storage), null)
+    assert.equal(storage.bag[HANDOFF_PREFS_KEY], undefined)
   })
 })

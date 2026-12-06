@@ -441,4 +441,18 @@ describe('context redline execution skill (anti-drift)', () => {
     assert.doesNotThrow(() => registerExecutionSkill(duplicateCtx as never))
     assert.doesNotThrow(() => registerExecutionSkill(duplicateCtx as never))
   })
+
+  test('M8/M9 anchor execution on user end-to-end needs and full state/cross-layer matrices', () => {
+    for (const marker of [
+      '用户端到端需求',
+      '严禁为了过测试而测试',
+      '全状态 × UI/行为矩阵',
+      '跨层参数端到端追踪',
+      '契约字面一致',
+      '同屏多实例隔离',
+      '写入 → 修改 → 清空',
+    ]) {
+      assert.ok(EXECUTION_SKILL_CONTENT.includes(marker), `missing anti-drift matrix marker: ${marker}`)
+    }
+  })
 })

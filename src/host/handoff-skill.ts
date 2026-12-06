@@ -32,8 +32,8 @@ export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 
 每个任务是**一条可观察的端到端行为切片**：入口 → 行为 → 可见结果；禁止按层横切。
 
-- 坏拆法（按层横切）：T1 数据层 → T2 服务层 → T3 界面 → T4 测试；每片都不可单独观察，先完成的片验证不了行为。
-- 好拆法（一条薄切片贯通）：T1 点「导出」→ 服务返回 CSV → 界面下载 → 探针查文件与首行；入口到可见结果一次打通。
+- **坏拆法（按层横切）**：T1 数据层 → T2 服务层 → T3 界面 → T4 测试；每片不可单独观察。
+- **好拆法（一条薄切片贯通）**：T1 点「导出」→ 服务返回 CSV → 界面下载 → 探针查文件与首行；入口到可见结果一次打通。
 
 ## 四个字段（唯一模板，直接粘贴）
 
@@ -72,14 +72,14 @@ T4 | node scripts/check-docs.mjs
 | --- | --- | --- |
 | 独立评估模型（含推理等级） | 跟随主会话 / 另选文本模型；等级默认值 / high | CLI 桥接型 provider 回空时才另选 |
 | 评估回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 留空则失败判 insufficient，不误判通过 |
-| 对话执行模型（含推理等级） | 保持默认；等级默认值 / high | 真正干活的模型，故障才回退 |
-| 执行回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 免费池限流时留空会停在阻塞态 |
-| 启用视觉取证 | 不勾选 / 勾选并指定多模态视觉模型 | 只在验收含截图/画面时勾，纯文勾了只变慢 |
-| 严格模式 | 建议不勾选 / 建议勾选 | scope 明确且要硬隔离才勾，首跑先不勾 |
+| 对话执行模型（含推理等级） | 保持默认；等级默认值 / high | 主干活模型，故障才回退 |
+| 执行回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 限流时留空会阻塞 |
+| 启用视觉取证 | 不勾选 / 勾选并指定多模态视觉模型 | 仅含截图/画面验收时勾 |
+| 严格模式 | 建议不勾选 / 建议勾选 | 需硬隔离才勾，首跑不勾 |
 | 独立 worktree | 建议勾选 / 建议不勾选 | 在共享池内建树，不动当前检出 |
 
 - 回合边界：「## 完成声明」只能由主会话审查子会话产物后亲自写入 \`tasks/<ID>/notes.md\`，禁止子会话代写；写完立刻结束本回合，让督导跑探针、做评估、打检查点并切锚点。
-- 发车前督导跑只读预检（模型探活 / 探针可解析 / scope 可写）；红灯默认不发出。
+- 发车前只读预检（模型/探针/scope）；红灯默认不发出。
 - 声明只写摘要 + 改动路径 + 证据指针，不粘贴原始日志；原始输出留 \`evidence/\` 按指针引用。
 - 验收要离开对话也能判：写成文件在不在 / 命令退出码 / 报告含哪个字段，不写“体验良好”。
 - scope 与探针以发起会话的工作区为根；要改另一个仓库先切过去开新会话。
@@ -100,7 +100,7 @@ T4 | node scripts/check-docs.mjs
 
 ## 附 Action Card
 
-末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[]}],probes[{taskId,command}],recommendations{exec/evalEffort,wantStrict,wantWorktree,wantVisualWitness,notes}}。严格模式只作建议；无卡片宿主按文本显示。
+末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantStrict,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式只作建议；无卡片宿主按文本显示。
 
 ## 出卡前自检
 

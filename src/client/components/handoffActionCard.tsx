@@ -22,7 +22,10 @@
  * namespaced localStorage key ({@link HANDOFF_PREFS_KEY}).
  */
 
-import { createElement as h, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
+import {
+  createElement as h, useCallback, useEffect, useId, useMemo, useRef, useState,
+  type ComponentType, type ReactNode,
+} from 'react'
 import {
   DISMISSED_PHASE,
   SUPERVISED_HANDOFF_ACTION,
@@ -151,9 +154,23 @@ interface HandoffCardViewProps extends HandoffCardFrameProps {
   readonly details: SupervisedHandoffDetails
 }
 
+function resolveEffortForModel(
+  models: readonly CarrierModelOption[],
+  index: number,
+  preferred: string,
+  suggested: string,
+): string {
+  const efforts = index < 0 ? [] : models.at(index)?.efforts ?? []
+  if (efforts.length === 0) return ''
+  if (preferred !== '' && efforts.some(level => level.id === preferred)) return preferred
+  if (suggested !== '' && efforts.some(level => level.id === suggested)) return suggested
+  return ''
+}
+
 function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   // `sessionId` is consumed by the frame's own layout; the body does not need it.
-  const { act, decision, details, Folded, summary, t, ctx } = props as HandoffCardViewProps & { ctx?: ClientCtx }
+  const { act, decision, details, Folded, proposal, summary, t, ctx } = props as HandoffCardViewProps & { ctx?: ClientCtx }
+  const domPrefix = useId()
   const recommendations = details.recommendations
   const phase = decision?.phase
   const data = launchedOfData(decision?.data)
@@ -174,9 +191,27 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [strict, setStrict] = useState(false)
   const [worktree, setWorktree] = useState(recommendations?.wantWorktree === true)
   const [visualEnabled, setVisualEnabled] = useState(false)
+  const [editedProbes, setEditedProbes] = useState(() => details.probes.map(probe => ({ ...probe })))
+  const [checksStale, setChecksStale] = useState(false)
   const [prefsNotice, setPrefsNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setEditedProbes(details.probes.map(probe => ({ ...probe })))
+    setChecksStale(false)
+  }, [details.probes, proposal.cardId])
+
+  const probesEdited = useMemo(() => (
+    editedProbes.length !== details.probes.length
+    || editedProbes.some((probe, index) => (
+      probe.taskId !== details.probes[index]?.taskId || probe.command !== details.probes[index]?.command
+    ))
+  ), [details.probes, editedProbes])
+
+  const markDirty = useCallback(() => {
+    if (data.checks.length > 0) setChecksStale(true)
+  }, [data.checks.length])
 
   // A generation counter, not a `let alive`: the lint cannot see a closure
   // assignment, so a boolean would be read as "always true" (the same idiom the
@@ -226,10 +261,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       ...(executorFallback === undefined ? {} : { executorFallback }),
       ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
       ...(visualEnabled && visual !== undefined ? { visual } : {}),
+      ...(probesEdited ? { probes: editedProbes.map(probe => ({ taskId: probe.taskId, command: probe.command })) } : {}),
     }
   }, [
-    evalEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackIndex, execIndex,
-    models, strict, visualEffort, visualEnabled, visualIndex, worktree,
+    editedProbes, evalEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackIndex, execIndex,
+    models, probesEdited, strict, visualEffort, visualEnabled, visualIndex, worktree,
   ])
 
   /** Remember the human's model picks after the host accepted the click. */
@@ -246,13 +282,19 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       ...(routeAt(execFallbackIndex) === undefined ? {} : { executorFallback: routeAt(execFallbackIndex) }),
       ...(routeAt(visualIndex) === undefined ? {} : { visual: routeAt(visualIndex) }),
     }
-    if (Object.keys(prefs).length > 0) writeModelPrefs(browserStorageOf(), prefs)
+    writeModelPrefs(browserStorageOf(), prefs)
   }, [evalEffort, evalFallbackIndex, evalIndex, execFallbackIndex, models, visualIndex])
 
+  const launched = phase === 'launched'
+  const dismissed = phase === DISMISSED_PHASE
+  const launching = phase === 'launching'
+  const closed = launched || dismissed
+
   const run = useCallback(async (verb: string, withPayload: boolean): Promise<void> => {
-    if (busy !== null) return
+    if (busy !== null || launching || closed) return
     setBusy(verb)
     setError(null)
+    setChecksStale(false)
     try {
       const result = await act(verb, withPayload ? payloadOf() : undefined)
       if (result === undefined) {
@@ -266,19 +308,18 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
           : t('handoff.unavailable'))
         return
       }
-      remember()
+      if (withPayload) remember()
     } catch (caught) {
       setError(caught instanceof Error && caught.message !== '' ? caught.message : t('handoff.unavailable'))
     } finally {
       setBusy(null)
     }
-  }, [act, busy, payloadOf, remember, t])
+  }, [act, busy, closed, launching, payloadOf, remember, t])
 
   const launch = useCallback(() => { void run('launch', true) }, [run])
   const preflight = useCallback(() => { void run('preflight', true) }, [run])
   const dismiss = useCallback(() => { void run('dismiss', false) }, [run])
 
-  const launched = phase === 'launched'
   const createdSessionId = data.sessionId
   const openSession = useCallback(() => {
     if (ctx === undefined || createdSessionId === undefined) return
@@ -293,7 +334,20 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
   const checkList = data.checks
   const redBlocked = checkList.some(check => check.level === 'red')
-  const busyKey = busy === 'launch' ? 'handoff.launching' : 'handoff.checking'
+  const busyKey = busy === 'launch' || launching ? 'handoff.launching' : 'handoff.checking'
+  const decisionError = (phase === 'failed' || (phase === 'preflight-failed' && checkList.length === 0))
+    ? (data.error ?? null)
+    : null
+  const displayError = error ?? decisionError
+  const controlsLocked = busy !== null || launching
+  const execSuggested = recommendations?.executorEffort ?? ''
+  const evalSuggested = recommendations?.evaluatorEffort ?? ''
+  const execHint = execIndex < 0 && execSuggested !== ''
+    ? `${t('handoff.execModelHint')} ${t('handoff.effortSuggested', { effort: execSuggested })}`
+    : t('handoff.execModelHint')
+  const evalHint = evalIndex < 0 && evalSuggested !== ''
+    ? `${t('handoff.evalModelHint')} ${t('handoff.effortSuggested', { effort: evalSuggested })}`
+    : t('handoff.evalModelHint')
 
   return h('div', { className: 'redline-handoff', 'data-redline-handoff-phase': phase ?? 'new' },
     h('div', { className: 'redline-handoff-head' },
@@ -309,63 +363,82 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         h('dd', { className: 'redline-handoff-fact-value' }, String(details.tasks.length))),
       h('div', { className: 'redline-handoff-fact' },
         h('dt', { className: 'redline-handoff-fact-label' }, t('handoff.probes')),
-        h('dd', { className: 'redline-handoff-fact-value' }, String(details.probes.length)))),
+        h('dd', { className: 'redline-handoff-fact-value' }, String(editedProbes.length)))),
 
-    launched ? null : h('div', { className: 'redline-handoff-models' },
+    closed ? null : h('div', { className: 'redline-handoff-models' },
       modelRow({
         t,
+        domPrefix,
         idPrefix: 'exec',
         label: t('handoff.execModel'),
-        hint: t('handoff.execModelHint'),
+        hint: execHint,
         models,
         index: execIndex,
-        onIndex: (next) => { setExecIndex(next); setExecEffort('') },
+        disabled: controlsLocked,
+        onIndex: (next) => {
+          setExecIndex(next)
+          setExecEffort(resolveEffortForModel(models, next, execEffort, execSuggested))
+          markDirty()
+        },
         effort: execEffort,
         efforts: effortOptions(execIndex),
-        onEffort: setExecEffort,
+        onEffort: (next) => { setExecEffort(next); markDirty() },
       }),
       modelRow({
         t,
+        domPrefix,
         idPrefix: 'eval',
         label: t('handoff.evalModel'),
-        hint: t('handoff.evalModelHint'),
+        hint: evalHint,
         models,
         index: evalIndex,
-        onIndex: (next) => { setEvalIndex(next); setEvalEffort('') },
+        disabled: controlsLocked,
+        onIndex: (next) => {
+          setEvalIndex(next)
+          setEvalEffort(resolveEffortForModel(models, next, evalEffort, evalSuggested))
+          markDirty()
+        },
         effort: evalEffort,
         efforts: effortOptions(evalIndex),
-        onEffort: setEvalEffort,
+        onEffort: (next) => { setEvalEffort(next); markDirty() },
       }),
       catalogFailed ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.catalogFailed')) : null,
       prefsNotice === null ? null : h('p', { className: 'redline-handoff-note', role: 'note' }, prefsNotice)),
 
-    launched ? null : h('div', { className: 'redline-handoff-switches' },
+    closed ? null : h('div', { className: 'redline-handoff-switches' },
       switchRow({
+        domPrefix,
         id: 'strict',
         label: t('handoff.strict'),
         hint: t('handoff.strictHint'),
         checked: strict,
-        disabled: busy !== null,
-        onChange: setStrict,
+        disabled: controlsLocked,
+        onChange: (next) => { setStrict(next); markDirty() },
       }),
       switchRow({
+        domPrefix,
         id: 'worktree',
         label: t('handoff.worktree'),
         hint: t('handoff.worktreeHint'),
         checked: worktree,
-        disabled: busy !== null,
-        onChange: setWorktree,
+        disabled: controlsLocked,
+        onChange: (next) => { setWorktree(next); markDirty() },
       }),
       switchRow({
+        domPrefix,
         id: 'visual',
         label: t('handoff.visual'),
         hint: t('handoff.visualHint'),
         checked: visualEnabled,
-        disabled: busy !== null,
-        onChange: setVisualEnabled,
+        disabled: controlsLocked,
+        onChange: (next) => { setVisualEnabled(next); markDirty() },
       })),
 
-    error === null ? null : h('p', { className: 'redline-handoff-error', role: 'alert' }, error),
+    displayError === null ? null : h('p', { className: 'redline-handoff-error', role: 'alert' }, displayError),
+
+    checksStale && checkList.length > 0 && !closed
+      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.checksStale'))
+      : null,
 
     checkList.length === 0 ? null : h('ul', { className: 'redline-handoff-checks' },
       checkList.map(check => h('li', {
@@ -379,7 +452,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         h('span', { className: 'redline-handoff-check-detail' }, check.detail),
         check.fix === undefined ? null : h('span', { className: 'redline-handoff-check-fix' }, check.fix))))),
 
-    phase === 'preflight-failed' && redBlocked
+    phase === 'preflight-failed' && redBlocked && !closed
       ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.blockedHint'))
       : null,
 
@@ -400,51 +473,83 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
           h('span', { className: 'redline-handoff-cell redline-handoff-cell-id' }, task.id),
           h('span', { className: 'redline-handoff-cell' },
             h('span', { className: 'redline-handoff-task-title' }, task.title),
-            h('span', { className: 'redline-handoff-task-acceptance' }, task.acceptance.join('；'))),
-          h('span', { className: 'redline-handoff-cell redline-handoff-cell-scope' }, task.scope.join('、'))))),
-      h('div', { className: 'redline-handoff-section-title' }, t('handoff.probeTable')),
-      details.probes.length === 0
+            h('span', { className: 'redline-handoff-task-acceptance' }, task.acceptance.join(t('handoff.listSep')))),
+          h('span', { className: 'redline-handoff-cell redline-handoff-cell-scope' }, task.scope.join(t('handoff.scopeSep')))))),
+      h('div', { className: 'redline-handoff-probe-head' },
+        h('div', { className: 'redline-handoff-section-title' }, t('handoff.probeTable')),
+        probesEdited && !closed
+          ? h('button', {
+            type: 'button',
+            className: 'redline-handoff-probe-reset',
+            disabled: controlsLocked,
+            onClick: () => { setEditedProbes(details.probes.map(probe => ({ ...probe }))); markDirty() },
+          }, t('handoff.probeReset'))
+          : null),
+      editedProbes.length === 0
         ? h('p', { className: 'redline-handoff-note' }, t('handoff.noProbes'))
         : h('ul', { className: 'redline-handoff-probes' },
-          details.probes.map((probe, index) => h('li', { key: `${probe.taskId}-${index}`, className: 'redline-handoff-probe' },
+          editedProbes.map((probe, index) => h('li', { key: `${probe.taskId}-${index}`, className: 'redline-handoff-probe' },
             h('span', { className: 'redline-handoff-probe-task' }, probe.taskId),
-            h('code', { className: 'redline-handoff-probe-command' }, probe.command)))),
-      h('div', { className: 'redline-handoff-section-title' }, t('handoff.advanced')),
-      modelRow({
+            h('input', {
+              type: 'text',
+              className: 'redline-handoff-probe-input',
+              value: probe.command,
+              disabled: closed || controlsLocked,
+              'aria-label': t('handoff.probeCommandAria', { taskId: probe.taskId }),
+              onChange: (event: { target: { value: string } }) => {
+                const nextCommand = event.target.value
+                setEditedProbes(current => current.map((item, at) => (
+                  at === index ? { ...item, command: nextCommand } : item
+                )))
+                markDirty()
+              },
+            })))),
+      closed ? null : h('div', { className: 'redline-handoff-section-title' }, t('handoff.advanced')),
+      closed ? null : modelRow({
         t,
+        domPrefix,
         idPrefix: 'exec-fallback',
         label: t('handoff.execFallback'),
         hint: t('handoff.fallbackHint'),
         models,
         index: execFallbackIndex,
-        onIndex: setExecFallbackIndex,
+        disabled: controlsLocked,
+        onIndex: (next) => { setExecFallbackIndex(next); markDirty() },
         effort: '',
         efforts: [],
         onEffort: () => undefined,
       }),
-      modelRow({
+      closed ? null : modelRow({
         t,
+        domPrefix,
         idPrefix: 'eval-fallback',
         label: t('handoff.evalFallback'),
         hint: t('handoff.fallbackHint'),
         models,
         index: evalFallbackIndex,
-        onIndex: setEvalFallbackIndex,
+        disabled: controlsLocked,
+        onIndex: (next) => { setEvalFallbackIndex(next); markDirty() },
         effort: '',
         efforts: [],
         onEffort: () => undefined,
       }),
-      modelRow({
+      closed ? null : modelRow({
         t,
+        domPrefix,
         idPrefix: 'visual',
         label: t('handoff.visualModel'),
         hint: t('handoff.visualModelHint'),
         models,
         index: visualIndex,
-        onIndex: (next) => { setVisualIndex(next); setVisualEffort('') },
+        disabled: controlsLocked,
+        onIndex: (next) => {
+          setVisualIndex(next)
+          setVisualEffort(resolveEffortForModel(models, next, visualEffort, ''))
+          markDirty()
+        },
         effort: visualEffort,
         efforts: effortOptions(visualIndex),
-        onEffort: setVisualEffort,
+        onEffort: (next) => { setVisualEffort(next); markDirty() },
       }),
       recommendations?.notes === undefined
         ? null
@@ -462,44 +567,48 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
             className: 'redline-handoff-primary',
             onClick: openSession,
           }, t('handoff.openSession')))
-      : h('div', { className: 'redline-handoff-actions' },
-        h('button', {
-          type: 'button',
-          className: 'redline-handoff-primary',
-          disabled: busy !== null,
-          onClick: launch,
-        }, busy === 'launch' ? t(busyKey) : t('handoff.launch')),
-        h('button', {
-          type: 'button',
-          className: 'redline-handoff-secondary',
-          disabled: busy !== null,
-          onClick: () => { setExpanded(current => !current) },
-        }, expanded ? t('handoff.collapse') : t('handoff.expand')),
-        h('button', {
-          type: 'button',
-          className: 'redline-handoff-ghost',
-          disabled: busy !== null,
-          onClick: dismiss,
-        }, t('handoff.dismiss')),
-        expanded
-          ? h('button', {
+      : dismissed
+        ? null
+        : h('div', { className: 'redline-handoff-actions' },
+          h('button', {
+            type: 'button',
+            className: 'redline-handoff-primary',
+            disabled: controlsLocked,
+            onClick: launch,
+          }, busy === 'launch' || launching ? t(busyKey) : t('handoff.launch')),
+          h('button', {
+            type: 'button',
+            className: 'redline-handoff-secondary',
+            disabled: busy !== null,
+            onClick: () => { setExpanded(current => !current) },
+          }, expanded ? t('handoff.collapse') : t('handoff.expand')),
+          h('button', {
             type: 'button',
             className: 'redline-handoff-ghost',
-            disabled: busy !== null,
-            onClick: preflight,
-          }, busy === 'preflight' ? t('handoff.checking') : t('handoff.preflightOnly'))
-          : null),
+            disabled: controlsLocked,
+            onClick: dismiss,
+          }, t('handoff.dismiss')),
+          expanded
+            ? h('button', {
+              type: 'button',
+              className: 'redline-handoff-ghost',
+              disabled: controlsLocked,
+              onClick: preflight,
+            }, busy === 'preflight' ? t('handoff.checking') : t('handoff.preflightOnly'))
+            : null),
 
     h('p', { className: 'redline-handoff-footnote' }, t('handoff.footnote')))
 }
 
 interface ModelRowOptions {
   readonly t: Translate
+  readonly domPrefix: string
   readonly idPrefix: string
   readonly label: string
   readonly hint: string
   readonly models: readonly CarrierModelOption[]
   readonly index: number
+  readonly disabled: boolean
   readonly onIndex: (index: number) => void
   readonly effort: string
   readonly efforts: readonly { readonly id: string; readonly name: string }[]
@@ -508,16 +617,19 @@ interface ModelRowOptions {
 
 /** One labelled model + reasoning-level pair; ⌀ index means "follow the session". */
 function modelRow(options: ModelRowOptions): ReactNode {
-  const { t, idPrefix, label, hint, models, index, onIndex, effort, efforts, onEffort } = options
+  const { t, domPrefix, idPrefix, label, hint, models, index, disabled, onIndex, effort, efforts, onEffort } = options
+  const selectId = `${domPrefix}-redline-handoff-${idPrefix}-model`
+  const effortId = `${domPrefix}-redline-handoff-${idPrefix}-effort`
   return h('div', { className: 'redline-handoff-model' },
     h('div', { className: 'redline-handoff-model-meta' },
-      h('label', { className: 'redline-handoff-model-label', htmlFor: `redline-handoff-${idPrefix}-model` }, label),
+      h('label', { className: 'redline-handoff-model-label', htmlFor: selectId }, label),
       h('span', { className: 'redline-handoff-model-hint' }, hint)),
     h('div', { className: 'redline-handoff-model-controls' },
       h('select', {
-        id: `redline-handoff-${idPrefix}-model`,
+        id: selectId,
         className: 'redline-handoff-select',
         value: String(index),
+        disabled,
         onChange: (event: { target: { value: string } }) => { onIndex(Number(event.target.value)) },
       },
       h('option', { value: '-1' }, t('handoff.followSession')),
@@ -525,9 +637,10 @@ function modelRow(options: ModelRowOptions): ReactNode {
       efforts.length === 0
         ? null
         : h('select', {
-          id: `redline-handoff-${idPrefix}-effort`,
+          id: effortId,
           className: 'redline-handoff-select redline-handoff-select-effort',
           value: effort,
+          disabled,
           'aria-label': `${label} · ${t('handoff.effort')}`,
           onChange: (event: { target: { value: string } }) => { onEffort(event.target.value) },
         },
@@ -536,6 +649,7 @@ function modelRow(options: ModelRowOptions): ReactNode {
 }
 
 interface SwitchRowOptions {
+  readonly domPrefix: string
   readonly id: string
   readonly label: string
   readonly hint: string
@@ -546,10 +660,11 @@ interface SwitchRowOptions {
 
 /** One compact checkbox row; the input keeps the native toggle semantics. */
 function switchRow(options: SwitchRowOptions): ReactNode {
-  const { id, label, hint, checked, disabled, onChange } = options
-  return h('label', { className: 'redline-handoff-switch', htmlFor: `redline-handoff-switch-${id}` },
+  const { domPrefix, id, label, hint, checked, disabled, onChange } = options
+  const inputId = `${domPrefix}-redline-handoff-switch-${id}`
+  return h('label', { className: 'redline-handoff-switch', htmlFor: inputId },
     h('input', {
-      id: `redline-handoff-switch-${id}`,
+      id: inputId,
       className: 'redline-handoff-checkbox',
       type: 'checkbox',
       checked,
