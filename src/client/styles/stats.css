@@ -107,7 +107,15 @@
   box-sizing: border-box;
   width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
   max-width: calc(var(--dsh-composer-card-max-width, 840px) - 4 * var(--dsh-composer-dock-inset, 8px));
-  max-height: min(65dvh, 520px);
+  /* ⚠️ The host seats this card inside `.composerSeat`, which is
+     `position: sticky; bottom: 0` INSIDE the transcript scrollport
+     (`ConversationRoot.module.css`). Its height is therefore SUBTRACTED from
+     the band the transcript can be swiped in — a tall card does not just take
+     room, it takes the transcript away. Real-machine report 2026-12-06
+     ("督导卡内部能滑、聊天记录滑不动"): 55dvh of card plus the input card left
+     almost no scrollport on a phone. Cap the card so the transcript keeps most
+     of the screen; the body scrolls inside the cap. */
+  max-height: min(52dvh, 440px);
   overflow: hidden;
   margin: 0 auto;
   display: flex;
@@ -167,9 +175,20 @@
   padding-top: 6px;
   border-top: 1px dashed var(--dsw-alias-border-l1);
 }
+/* Phone: keep the card under roughly a third of the viewport. The composer seat
+   is sticky at the floor of the transcript scrollport, so anything taller than
+   this squeezes the chat into a strip the finger cannot reach; the card's own
+   body still scrolls, and the bar's 「收起」 gives the chat the whole screen back. */
 @media (max-width: 640px) {
   .redline-supervisor-dock {
-    max-height: min(55dvh, 420px);
+    max-height: min(30dvh, 240px);
+  }
+}
+/* Short viewports (phone landscape, small laptops): a fixed dvh share would
+   still dwarf the transcript, so take an even smaller slice. */
+@media (max-height: 720px) {
+  .redline-supervisor-dock {
+    max-height: min(26dvh, 200px);
   }
 }
 

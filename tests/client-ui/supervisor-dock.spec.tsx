@@ -267,6 +267,33 @@ describe('SupervisorDock geometry (composer width, not full bleed)', () => {
     assert.match(CSS, /@media\s*\(max-width:\s*640px\)/, 'mobile viewport clamp must exist')
   })
 
+  // The host seats this card inside `.composerSeat` (`position: sticky; bottom: 0`)
+  // in the transcript scrollport, so the card's height is taken straight out of the
+  // band the chat can be swiped in. Real-machine report 2026-12-06: the card scrolled
+  // internally but the transcript did not move at all.
+  test('the dock never claims more than a third of a phone viewport', () => {
+    const capOf = (block: string): number => {
+      const match = /max-height:\s*min\((\d+(?:\.\d+)?)dvh/.exec(block)
+      assert.ok(match !== null, `expected a dvh max-height, got: ${block.slice(0, 160)}`)
+      return Number(match[1])
+    }
+    const blockAfter = (marker: string): string => {
+      const start = CSS.indexOf(marker)
+      assert.ok(start >= 0, `${marker} must exist`)
+      const open = CSS.indexOf('{', start)
+      const close = CSS.indexOf('}', open)
+      return CSS.slice(open, close)
+    }
+    const phone = blockAfter('@media (max-width: 640px)') + blockAfter('@media (max-height: 720px)')
+    assert.ok(capOf(ruleOf('.redline-supervisor-dock') + '}') <= 52, 'desktop cap stays at most 52dvh')
+    const phoneCaps = [...phone.matchAll(/max-height:\s*min\((\d+(?:\.\d+)?)dvh/g)].map(m => Number(m[1]))
+    assert.ok(phoneCaps.length >= 2, `both phone rules must cap the dock: ${phone}`)
+    for (const cap of phoneCaps) {
+      assert.ok(cap <= 32, `a phone cap of ${cap}dvh leaves no transcript to swipe`)
+    }
+    assert.match(CSS, /@media\s*\(max-height:\s*720px\)/, 'short viewports need their own, smaller cap')
+  })
+
   test('shows visual witness trigger count transparently when enabled', async () => {
     const Dock = makeSupervisorDock(kit, {
       readSupervisor: async (id) => ({
