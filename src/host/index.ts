@@ -34,6 +34,7 @@ import { createFallbackActivityDefinition, createFallbackHeadersDefinition, crea
 import { createContextHeadersDefinition } from './headers'
 import { watchRedlineChannel } from './redline-channel'
 import { registerHandoffSkill } from './handoff-skill'
+import { registerSupervisedHandoffActionCard } from './redline-action-card'
 import { registerExecutionSkill } from './execution-skill'
 import { watchGoalSupervisors } from './goal-supervisor/attach'
 import { watchCarrierRecovery } from './redline-carrier-recovery'
@@ -58,6 +59,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // skills registry exists still gets the guidance.
   registerHandoffSkill(ctx)
   registerExecutionSkill(ctx)
+  // 方案 A 的极简主入口：宿主支持 Action Cards 时注册「一键预检并创建」卡片。
+  // 走防御式可选注入（`ctx.inject(['actionCards'])`），**不**进模块级 inject，
+  // 所以不支持卡片的宿主照旧启动、面板零影响。同样在 baseline gate 之前武装：
+  // 它只依赖自己的 route 与可选卡片服务，与投影代际无关。
+  registerSupervisedHandoffActionCard(ctx)
   // OUR edit-surface channel (redline-channel.ts — the single file of ours that
   // upstream's host entry wires). Armed BEFORE the baseline gate and therefore
   // on BOTH sides of it: it owns its own namespaced route and depends on no

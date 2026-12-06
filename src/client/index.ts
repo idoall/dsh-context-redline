@@ -33,6 +33,8 @@ import type { ClientCtx } from './services'
 import { createContextSettings, type ConfigFormsFace, type SettingsField, type SettingsScopeBinderFace } from './settings'
 import { makeContextView } from './components/contextView'
 import { makeContextJumpButton } from './components/contextJump'
+import { makeHandoffActionCard } from './components/handoffActionCard'
+import { SUPERVISED_HANDOFF_ACTION } from '../shared/redline-action-card'
 import { watchHistoryFaces } from './historyPage'
 import { watchPlacement } from './placement'
 import { watchSidebarContextTab } from './sidebar'
@@ -59,6 +61,8 @@ import './styles/browser.css'
 import './styles/childCard.css'
 // 「上下文体检」卡（docs/19 §7）：自有 redline- 命名空间与自有 --redline-diag-* 令牌。
 import './styles/diagnostics.css'
+// 方案 A · 督导 Action Card 的独立样式表（自有 redline- 命名空间）。
+import './styles/handoffActionCard.css'
 import './styles/detailSections.css'
 import './styles/attachments.css'
 // agentGraph.css 已随孤岛 A（Agent 网络卡 + 费用/子 agent 模块）删除（docs/10 M6-17）
@@ -176,6 +180,33 @@ function apply(ctx: ClientCtx): void {
   //     card rides the configForms transport and the Plugins page's keyed
   //     `plugins.bundle.config` seat, alive only while the Host serves the
   //     namespace (the entry Config's volatile preference fields).
+  // 方案 A · 督导 Action Card 的 Body。防御式可选注入：宿主没有卡片服务时
+  // 这段回调永不触发，插件与面板照常工作（模块级 inject 里**没有** actionCards）。
+  ctx.inject(['actionCards'], (raw) => {
+    const c = raw as ClientCtx & {
+      actionCards?: {
+        register?(descriptor: {
+          action: string
+          locale: string
+          Body: (props: never) => unknown
+        }): () => void
+      }
+    }
+    const cards = c.actionCards
+    if (cards === undefined || typeof cards.register !== 'function') return
+    const Body = makeHandoffActionCard(c)
+    try {
+      c.effect(() => (cards.register as NonNullable<typeof cards.register>)({
+        action: SUPERVISED_HANDOFF_ACTION,
+        // Our own locale namespace: the body's copy lives with every other string.
+        locale: NS,
+        Body: Body as unknown as (props: never) => unknown,
+      }), 'dsh-context-redline: handoff action card body')
+    } catch {
+      // A duplicate action or a hostile registry must never take the panel down.
+    }
+  })
+
   ctx.inject(['settingsScope'], (raw) => {
     const c = raw as ClientCtx & { settingsScope?: SettingsScopeBinderFace }
     const binder = c.settingsScope

@@ -16,7 +16,8 @@
 
 import { lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
-import { blobAt, matchesGlob, normalizeScopePath, pathInScope, scopesOverlap } from './git'
+import { blobAt, matchesGlob, pathInScope, scopesOverlap } from './git'
+import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from '../../shared/redline-scope'
 import { GUARD_SCHEMA_VERSION } from './schema'
 import type { GuardEvent, GuardState, GuardTask, ScopeChangeRequest } from './schema'
 import type { GuardStore } from './store'
@@ -76,10 +77,11 @@ const SENSITIVE_DIR_NAMES: readonly string[] = [
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/
 
 /**
- * One normalization for every scope decision; it lives in `git.ts` next to the
- * matcher so the sensitive check, the matcher and the ledger cannot disagree.
+ * The scope vocabulary is ONE module (`shared/redline-scope`): imported above and
+ * re-exported here, so the sensitive check, the matcher, the ledger and the
+ * Action Card schema cannot disagree.
  */
-export { normalizeScopePath }
+export { isBroadScopePath, isSafeScopePath, normalizeScopePath }
 
 /**
  * True when one glob SEGMENT can spell one guarded directory name.
@@ -160,46 +162,6 @@ export function isSensitivePath(path: string): boolean {
   }
   return SENSITIVE_DIRS.some(pattern => pattern.test(normalized))
     || SENSITIVE_FILES.some(pattern => pattern.test(normalized))
-}
-
-/**
- * A scope entry that would grant the whole workspace.
- *
- * `src/**` is a directory grant and stays auto-approvable; `**`, `*`, `.`, an
- * empty string, or a wildcard in the FIRST segment (a star followed by a slash)
- * would cover everything and must reach a human. The last case matters: such a
- * pattern also matches `.github/workflows/ci.yml`, `.git/config` and
- * `infra/prod.tf` in one entry.
- */
-export function isBroadScopePath(path: string): boolean {
-  const normalized = normalizeScopePath(path)
-  if (normalized === '' || normalized === '.') return true
-  if (normalized.startsWith('**')) return true
-  const head = normalized.split('/')[0] ?? ''
-  // A wildcard at the top level is no anchor at all.
-  if (head === '' || head === '.' || head === '..' || /[*?]/.test(head)) return true
-  // Without a separator the glob has no directory anchor: `*`, `?.ts`, `**/*.yml`.
-  return !normalized.includes('/') && /[*?]/.test(normalized)
-}
-
-/** A declared path must be relative, non-empty and free of `..` segments. */
-export function isSafeScopePath(path: unknown): path is string {
-  if (typeof path !== 'string') return false
-  const trimmed = path.trim()
-  if (trimmed === '') return false
-  const normalized = normalizeScopePath(trimmed)
-  // `.` and `./` fold to an empty segment list. An empty scope is not a harmless
-  // no-op: `matchesGlob(path, '')` accepts every path, so accepting it here would
-  // turn a dot request into a whole-workspace grant. The absolute root (`/`)
-  // keeps its leading slash and is refused by `isAbsolute` below.
-  if (normalized === '') return false
-  // `normalizeScopePath('C:/')` drops the trailing separator and returns `'C:'`,
-  // which the old `/^[A-Za-z]:\//` test no longer matched — so a Windows drive
-  // ROOT was accepted as a safe relative scope. Match the bare drive too.
-  if (isAbsolute(normalized) || /^[A-Za-z]:(?:\/|$)/.test(normalized)) return false
-  // Segment-level check: `src/..` escapes exactly like `../src` does.
-  if (normalized.split('/').includes('..')) return false
-  return true
 }
 
 interface PendingEntry {

@@ -12,6 +12,7 @@ import { constants } from 'node:fs'
 import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { normalizeScopePath } from '../../shared/redline-scope'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
 import { sanitizeRefSegment } from './run-id'
 
@@ -1211,32 +1212,13 @@ export async function matchesTaskBaseline(
 }
 
 /**
- * One normalization for every scope decision: trim, backslashes, empty
- * segments, `.` segments, leading/trailing slashes.
- *
- * It lives here, next to the matcher, and every producer (`create`, the channel,
- * the scope adjudicator) stores its result: a scope saved as `././src/a.ts` or
- * `src\a.ts` would otherwise never match the worktree-relative paths `git
- * status` reports, and would not even be seen as overlapping the same path
- * declared another way.
- *
- * Empty and `.` segments are folded too: `docs//guard/x` and `docs/./guard/x`
- * address exactly the same file, yet the sensitive-directory rules run on the
- * literal string — two separators used to make a guarded path look ordinary.
- * A leading separator is preserved, so an absolute path stays recognizably
- * absolute for `isSafeScopePath`.
+ * The scope normalizer and the two scope predicates live in `shared/redline-scope`
+ * (PURE MOVE, byte-identical bodies): the Action Card's shared schema must refuse
+ * an illegal scope before the host writes anything, and one authoritative copy
+ * beats two that drift. Re-exported here so every historical call site
+ * (`create.ts`, the channel, the pre-flight) keeps working unchanged.
  */
-export function normalizeScopePath(path: string): string {
-  const trimmed = path.trim().replace(/\\/g, '/')
-  const absolute = trimmed.startsWith('/')
-  const segments = trimmed.split('/').filter(segment => segment !== '' && segment !== '.')
-  const joined = segments.join('/')
-  // The root itself has no segments. Dropping the separator turned `/`, `///` and
-  // `/.` into `''`, which every caller read as "no scope": `isSafeScopePath('')`
-  // accepted it, `matchesGlob(path, '')` matched everything, and a request adding
-  // `/` was parked as an innocuous empty scope. Keep the root recognizable.
-  return absolute ? `/${joined}` : joined
-}
+export { normalizeScopePath } from '../../shared/redline-scope'
 
 /** A glob matcher sufficient for scope declarations (`*`, `?`, `**`). */
 export function matchesGlob(path: string, glob: string): boolean {

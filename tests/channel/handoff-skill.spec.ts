@@ -22,6 +22,11 @@ import {
   handoffSkillRegistration,
   registerHandoffSkill,
 } from '../../src/host/handoff-skill'
+import {
+  SUPERVISED_HANDOFF_ACTION,
+  supervisedHandoffCardSchema,
+  supervisedHandoffDetailsSchema,
+} from '../../src/shared/redline-action-card'
 
 const content = HANDOFF_SKILL_CONTENT
 
@@ -501,6 +506,76 @@ describe('context handoff skill (slim card)', () => {
     assert.ok(!/Goal Guard/.test(skill.description + skill.whenToUse), 'legacy Goal Guard is gone')
     assert.deepEqual(Object.keys(skill), ['name', 'description', 'whenToUse', 'source', 'content'])
     assert.equal(skill.content, HANDOFF_SKILL_CONTENT, 'the registered body is the live constant')
+  })
+
+
+  test('the Action Card the skill asks for passes the DSH shape and our details schema', () => {
+    // K2: the body must tell the model WHAT to write, not just "emit a card".
+    for (const marker of [
+      '```action-card',
+      SUPERVISED_HANDOFF_ACTION,
+      'title/brief',
+      'firstTask',
+      'goal',
+      'acceptance',
+      'discipline',
+      'tasks',
+      'probes',
+      'recommendations',
+    ]) {
+      assert.ok(content.includes(marker), `the action-card instruction is missing ${marker}`)
+    }
+    // The fallback sentence is required: a host without cards shows the block as
+    // text, and the model must not think the card silently disappeared.
+    assert.match(content, /无卡片宿主按文本/, 'the no-card fallback is stated')
+
+    // K3: a sample built from the SKILL's own field list — not from the schema —
+    // must satisfy both the DSH top-level shape and this plugin's details schema.
+    const sampleText = JSON.stringify({
+      action: SUPERVISED_HANDOFF_ACTION,
+      title: '一键创建督导会话',
+      brief: '目标、任务表与探针都已就绪，等你点预检并创建',
+      details: {
+        firstTask: '先读计划；建任务清单并把第一个任务派给子会话；不要直接写代码',
+        goal: '把导出功能做成可验证的一条端到端切片',
+        acceptance: 'pnpm exec tsc --noEmit 退出码 0；evidence/ 有报告',
+        discipline: '证据真实；不扩范围；状态以磁盘为准',
+        tasks: [
+          { id: 'T1', title: '导出切片', acceptance: ['CSV 文件存在'], scope: ['src'] },
+          { id: 'T2', title: '门禁全绿', acceptance: ['命令退出码 0'], scope: ['src'], dependsOn: ['T1'] },
+        ],
+        probes: [{ taskId: 'T1', command: 'pnpm exec tsc --noEmit' }],
+        recommendations: { evaluatorEffort: 'high', wantWorktree: true, wantStrict: false, notes: '首跑先不勾严格模式' },
+      },
+    })
+
+    /**
+     * DSH's own `cardFieldsSchema` (dsh-action-cards/lib/index.js), re-stated as a
+     * predicate: `action` non-empty, `title`/`brief` non-blank after trimming,
+     * `details` a plain JSON object. A card failing this never reaches a kind.
+     */
+    const dshAdmits = (value: unknown): boolean => {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+      const bag = value as Record<string, unknown>
+      if (typeof bag.action !== 'string' || bag.action === '') return false
+      if (typeof bag.title !== 'string' || bag.title.trim() === '') return false
+      if (typeof bag.brief !== 'string' || bag.brief.trim() === '') return false
+      return bag.details !== null && typeof bag.details === 'object' && !Array.isArray(bag.details)
+    }
+
+    const sample: unknown = JSON.parse(sampleText)
+    assert.equal(dshAdmits(sample), true, 'the sample must be admitted by the DSH card shape')
+    const details = supervisedHandoffDetailsSchema.safeParse((sample as { details: unknown }).details)
+    assert.equal(details.success, true, details.success ? '' : JSON.stringify(details.error.issues))
+    const card = supervisedHandoffCardSchema.safeParse(sample)
+    assert.equal(card.success, true, card.success ? '' : JSON.stringify(card.error.issues))
+
+    // A negative proves the two checks are not decoration: a blank brief, a
+    // missing action and a detail field the schema requires all stay refused.
+    const broken = (patch: Record<string, unknown>): unknown => ({ ...(sample as Record<string, unknown>), ...patch })
+    assert.equal(dshAdmits(broken({ brief: '   ' })), false, 'a blank brief is not a card')
+    assert.equal(supervisedHandoffCardSchema.safeParse(broken({ action: 'someone-else:action' })).success, false)
+    assert.equal(supervisedHandoffCardSchema.safeParse(broken({ details: { goal: 'only' } })).success, false)
   })
 
   test('the host entry arms both runtime skills before the baseline gate', async () => {
