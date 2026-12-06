@@ -216,6 +216,25 @@ function asRecord(value: unknown): UnknownRecord | undefined {
 }
 
 /**
+ * One call's arguments.
+ *
+ * `tool/call` persists the model's arguments as JSON text (the real session
+ * stream carries a string), while a PTC `tool/ptc-dispatch*` carries the
+ * already-normalized value. Both shapes funnel through here.
+ */
+function callArgsOf(value: unknown): UnknownRecord {
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value) as unknown
+      return asRecord(parsed) ?? {}
+    } catch {
+      return {}
+    }
+  }
+  return asRecord(value) ?? {}
+}
+
+/**
  * Text prefixes the supervisor itself injects as `user/message`.
  *
  * They are real user-role events, but not a human instruction: treating them as
@@ -415,7 +434,7 @@ function readWindowOf(text: string, meta: ReadMeta | undefined, args: UnknownRec
   }
 }
 
-const WRITE_TOOLS: readonly string[] = ['write', 'edit']
+const WRITE_TOOLS: readonly string[] = ['write', 'edit', 'apply_patch']
 const SUBAGENT_TOOLS: readonly string[] = ['subagent', 'subagent_fork']
 const VERIFICATION_TOOLS: readonly string[] = ['bash', 'run_code', 'shell']
 const VERIFICATION_PATTERN = /\b(?:vitest|jest|mocha|tsc|oxlint|eslint|lint|test|build)\b/i
@@ -441,6 +460,33 @@ function filePathOfArgs(args: UnknownRecord): string | undefined {
 
 function isWriteTool(name: string): boolean {
   return WRITE_TOOLS.includes(name)
+}
+
+/**
+ * Every path a write-shaped call declares.
+ *
+ * `apply_patch` carries its file names inside the patch body (`*** Add File:`,
+ * `*** Update File:`, `*** Delete File:`, `*** Move to:`), so a naive
+ * `file_path` lookup would silently drop multi-file edits from the histogram.
+ * Paths are de-duplicated per call: one call touches a file once, however many
+ * hunks it contains.
+ */
+function writePathsOf(name: string, args: UnknownRecord): readonly string[] {
+  const direct = filePathOfArgs(args)
+  if (name !== 'apply_patch') return direct === undefined ? [] : [direct]
+  const paths: string[] = []
+  const body = stringOf(args.input ?? args.patch ?? args.diff)
+  if (body !== undefined) {
+    for (const line of body.split(/\r?\n/)) {
+      const match = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/.exec(line.trim())
+        ?? /^\*\*\* Move to: (.+)$/.exec(line.trim())
+      if (match?.[1] === undefined) continue
+      const path = match[1].trim()
+      if (path !== '') paths.push(path)
+    }
+  }
+  if (paths.length === 0 && direct !== undefined) paths.push(direct)
+  return [...new Set(paths)]
 }
 
 function isSubagentTool(name: string): boolean {
@@ -511,6 +557,10 @@ export class LiveActivityWindow {
       if (this.stepValue === 0) this.stepValue = 1
       return this.onToolCall(data)
     }
+    // PTC (Code Mode): the model's step counted once above; each nested
+    // `tools.*` dispatch is a sub-call of that same step, never a new one.
+    if (type === 'tool/ptc-dispatch-start') return this.onPtcDispatchStart(data)
+    if (type === 'tool/ptc-dispatch') return this.onPtcDispatchResult(data)
     if (type === 'tool/result') return this.onToolResult(data)
     if (type === 'assistant/message') return this.onAssistant(data)
     return []
@@ -597,12 +647,25 @@ export class LiveActivityWindow {
     if (data === undefined) return []
     const name = stringOf(data.name) ?? ''
     const callId = stringOf(data.callId) ?? ''
-    const args = asRecord(data.arguments) ?? {}
+    const args = callArgsOf(data.arguments)
     if (name !== '' && callId !== '') this.rememberCall(callId, name, args)
+    return this.recordCallActivity(name, args)
+  }
+
+  /** One nested PTC dispatch: the same activity as a native `tool/call`. */
+  private onPtcDispatchStart(data: UnknownRecord | undefined): ActivitySignal[] {
+    if (data === undefined) return []
+    const name = stringOf(data.name) ?? ''
+    const subCallId = stringOf(data.subCallId) ?? ''
+    const args = callArgsOf(data.arguments)
+    if (name !== '' && subCallId !== '') this.rememberCall(subCallId, name, args)
+    return this.recordCallActivity(name, args)
+  }
+
+  private recordCallActivity(name: string, args: UnknownRecord): ActivitySignal[] {
     const signals: ActivitySignal[] = []
     if (isWriteTool(name)) {
-      const path = filePathOfArgs(args)
-      if (path !== undefined) {
+      for (const path of writePathsOf(name, args)) {
         const normalized = normalizePath(path)
         this.edits.push({ path: normalized, step: this.stepValue })
         this.prune()
@@ -618,8 +681,38 @@ export class LiveActivityWindow {
 
   private onToolResult(data: UnknownRecord | undefined): ActivitySignal[] {
     if (data === undefined) return []
+    return this.recordToolResult(this.resolveCall(data), data)
+  }
+
+  /**
+   * One settled PTC dispatch: the same result handling as a native
+   * `tool/result`, resolved by `subCallId` against the start record.
+   */
+  private onPtcDispatchResult(data: UnknownRecord | undefined): ActivitySignal[] {
+    if (data === undefined) return []
+    const subCallId = stringOf(data.subCallId) ?? ''
+    let call: CallRecord | undefined
+    if (subCallId !== '') {
+      call = this.calls.get(subCallId)
+      if (call !== undefined) this.calls.delete(subCallId)
+    }
+    // A dispatch event repeats the start fields, so a truncated stream that
+    // lost the start still yields the right tool identity.
+    if (call === undefined) {
+      const name = stringOf(data.name) ?? ''
+      if (name !== '') call = { name, args: callArgsOf(data.arguments) }
+    }
+    const content = Array.isArray(data.content) ? data.content : []
+    const message: UnknownRecord = { content }
+    if (data.isError === true) message.isError = true
+    const result: UnknownRecord = { message }
+    if (data.error !== undefined) result.error = data.error
+    if (data.meta !== undefined) result.meta = data.meta
+    return this.recordToolResult(call, result)
+  }
+
+  private recordToolResult(call: CallRecord | undefined, data: UnknownRecord): ActivitySignal[] {
     const signals: ActivitySignal[] = []
-    const call = this.resolveCall(data)
     const text = toolResultText(data)
     const failed = toolResultFailed(data)
     if (failed) {
@@ -1315,7 +1408,9 @@ export class SideEvalController {
     let streak = 0
     for (let step = snapshot.step - 1; step >= 1 && streak < SIDE_EVAL_DISCUSSION_DRIFT_STEPS; step -= 1) {
       const events = snapshot.events.filter(item => item.step === step)
-      const calledTool = events.some(item => item.type === 'tool/call')
+      const calledTool = events.some(item => item.type === 'tool/call'
+        || item.type === 'tool/ptc-dispatch-start'
+        || item.type === 'tool/ptc-dispatch')
       const spoke = events.some(item => item.type === 'assistant/message')
       if (calledTool || !spoke) break
       streak += 1

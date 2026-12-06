@@ -164,8 +164,7 @@ export const anchorPlan: RedlineOpHandler = async ({ ctx, call }) => {
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
   const { config, cwd, workspaceId } = resolved.source
-  const effective = await resolveSupervisedConfig(ctx, config)
-  if (!effective.ok) return effective.envelope
+  const effective = resolveSupervisedConfig(ctx, config)
   return redlineOk({
     snapshot: composed.value.text,
     snapshotFingerprint: composed.value.fingerprint,
@@ -178,7 +177,6 @@ export const anchorPlan: RedlineOpHandler = async ({ ctx, call }) => {
     cwd,
     config: {
       agentPreset: effective.config.agentPreset,
-      ...(effective.presetFrom === undefined ? {} : { presetFrom: effective.presetFrom }),
       provider: effective.config.provider,
       model: effective.config.model,
       ...(effective.config.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: effective.config.reasoningEffort }),
@@ -206,8 +204,7 @@ export const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
     || call.requestFingerprint !== anchorRequestFingerprint(draft)) return fail(REDLINE_ERROR.draftsChanged)
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
-  const effective = await resolveSupervisedConfig(ctx, resolved.source.config)
-  if (!effective.ok) return effective.envelope
+  const effective = resolveSupervisedConfig(ctx, resolved.source.config)
   const { cwd: sourceCwd, workspaceId: sourceWorkspaceId } = resolved.source
   const baseConfig = effective.config
   const guardRunId = typeof call.guardRunId === 'string' ? call.guardRunId.trim() : ''

@@ -868,3 +868,47 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
 - **G1 截断统计**：让 `frozenPrefixOf` 在传入 `frozenPrefix` 时同时把 `full` 也设为钉住值 → 「a pinned prefix still reports the true untruncated size」变红。
 
 每个能力至少保留了上述一条变异；其余行只给“该格应有的负例/变异方向”，不声称本批逐条执行过。只跑正例不算验收。
+
+## 26. PTC（Code Mode）督导支持（2026-12-06）
+
+DSH `0.2.3-alpha.4` 把 PTC（Code Mode）做成一条完整链路：`dsh-cua-bundle` 把 `cua-macos` / `cua-windows` 绑定为 `agentPreset: ptc`，模型只产生 `tool/call(name='run_code')` 与 `tool/result`，程序内的每个 `tools.*` 调用都经 `ctx.tools.guard()` 再走一遍 `ToolExecutionPipeline`，并携带 `exec.name`（真实子工具名）、`exec.arguments`（归一化后的参数）与 `exec.parent = { token, environment }`；外层直接调用 `run_code` 时 `exec.parent === undefined`。嵌套调用同时落 `tool/ptc-dispatch-start` / `tool/ptc-dispatch` 事件（`rootCallId` / `parentCallId` / `subCallId` / `name` / `arguments`，settled 时再加 `isError` / `content` / `meta?` / `error?`）。
+
+本批据此补齐督导全链路，不再把 PTC 会话降级成 `standard`。
+
+### 26.1 需求判定表
+
+| ID | 场景 / 输入 | 期望可观测结果 |
+|---|---|---|
+| **R1** | 源会话 `agentPreset: 'ptc'` 调 `anchor.plan` / `anchor.start` | 保留 `ptc`，`presetFrom` 为 `undefined`，新会话以 `ptc` 挂载；宿主没有 `standard` 预设也照常发车 |
+| **R2** | 源会话 `ptc` 调带 L2 督导的 `carrier.plan` / `carrier.start` | 新承接会话与冻结的 `returnConfig` 都是 `ptc`，`presetFrom` 为 `undefined`，摘要行显示 `ptc` |
+| **R3** | 源会话 `standard` 或自定义非 PTC 预设 | 预设原样保留、无 `presetFrom`，行为与改动前一致 |
+| **R4** | PTC + `enforce`，主会话外层 `run_code`（无 `parent`，程序正文无破坏性 git） | `checkTool` 返回 `undefined`（放行入口） |
+| **R5** | PTC + `enforce`，程序内嵌套调用 `bash` / `terminal_*` / `apply_patch` / 越界 `write` / `update_goal(complete)` | 逐个拦截，文案与 native 模式一致；scope 内 `write` 与 `subagent` 仍放行 |
+| **R6** | PTC（`warn-only` 或 `enforce`），外层 `run_code` 正文含 `git commit` / `git push` / `git tag` / `git reset --hard` | 拦截该 `run_code`，提示「提交与打标签由督导负责」 |
+| **R7** | 非 PTC + `enforce`，主会话直接调用 `run_code` | 保持原拦截（`guard: 主会话不直接执行命令…`），零回归 |
+| **R8** | PTC `session/event` 收到 `send_message` 的 `ptc-dispatch-start` + 成功 `ptc-dispatch` | 目标 agent 记入 `activeSubagents`，`turn-stopping` 延后审计；`isError: true` 不记入 |
+| **R9** | PTC 遥测事件（`write`/`edit`/`apply_patch`、截断 `read`、`bash` 测试、`subagent`、连续报错） | `side-eval` 按 `subCallId` 记入 `fileEdits` / `verifications` / `truncatedReads` / `subagentEvents` / `consecutiveToolErrors`，嵌套调用不额外增加步数 |
+| **R10** | 任意会话调用 `apply_patch` | 计入 `WRITE_TOOLS` 编辑统计，补丁正文声明的每个文件（Add / Update / Delete / Move to）各记一次 |
+| **R11** | 构建与文档一致性 | `src/host/compat.ts` 基线注释、双 README、CHANGELOG、本文与全量门禁一致 |
+
+### 26.2 实现与单一真相源
+
+- **预设**：`resolveSupervisedConfig()` 仍是 anchor 与 L2 carrier 的唯一解析点，但现在只做「保留源预设」；`isPtcPreset()` 保留导出，`attach.ts` 用它判定会话模式。删除 `SUPERVISED_STANDARD_PRESET` 与失败分支，预设不可读时仍在 `confirmedConfigOf()` 阶段 fail-closed。
+- **守卫**：`checkTool(exec)` 从 `deps.agent.session.header.agentPreset` 读取会话预设。仅当「PTC + `name === 'run_code'` + `exec.parent === undefined`」时先做 `destructiveGitDenial(code)` 文本拦截，再在 `enforce` 放行入口；其余一切调用（含所有嵌套 `tools.*`）继续走原有台账 / git / scope / shell 规则。破坏性 git 判定复用 `subagent-guard.ts` 的纯函数，不复制规则。
+- **遥测**：`trackSubagentEvent` 用 `subCallId` 关联 `ptc-dispatch-start` 与 settled 事件；`LiveActivityWindow` 把 `ptc-dispatch-start` 折叠为 `tool/call`、`ptc-dispatch` 折叠为 `tool/result`（`content` / `error` / `meta` 走同一套 `recordToolResult`），因此 `subCallId` 是唯一的关联键。`tool/call` 的 `arguments` 在真实会话里是 JSON 文本，统一由 `callArgsOf()` 解析，PTC 的已归一化参数直接使用。
+- **`apply_patch`**：`WRITE_TOOLS` 补入该工具，路径从补丁正文的 `*** Add/Update/Delete File:` 与 `*** Move to:` 读取，按调用去重；这正是 native 模式下此前漏记的形态。
+
+### 26.3 `enforce` 下的三重防线（必须透明说明）
+
+1. **`tools.*` 实时守卫**：程序里每一次 `tools.write` / `tools.bash` / `tools.apply_patch` / `tools.update_goal` / `tools.subagent` 都由 `ctx.tools.guard()` 在 `prepare` 阶段拦截，与 native 模式同一套规则与文案。
+2. **`run_code` 破坏性 git 文本拦截**：外层程序正文若出现破坏性 git 写命令（`commit` / `push` / `tag` / `reset --hard` / `checkout --` / `clean` / `rebase` / `merge` 等），整段程序被拒绝；这是文本级静态拦截，不执行代码、也不理解变量拼接。
+3. **回合末 git diff scope 强检查**：督导自己的审计仍按任务的 `scope` 校验真实改动，越界拒绝提交并落 `scope.violation`，不因入口被放行而放宽。
+
+**已知边界**：`dsh-ptc-runtime-node` 在受文件沙箱约束的 Node 进程里运行 TypeScript，程序可以直接 `node:fs` 写工作区文件。第 1 层只覆盖 `tools.*`，第 2 层只做文本匹配，因此 `enforce` 的最终裁决仍是第 3 层的回合末 scope 检查；三层缺一不可，界面与文档不得把第 1、2 层描述成完整沙箱。
+
+### 26.4 验证与变异证据
+
+- `tests/channel/supervised-preset.spec.ts`：R1–R3 正例 + 预设不可读 fail-closed 负例。
+- `tests/channel/ptc-supervisor-guard.spec.ts`：R4–R7 正反例（含 `warn-only` 与外层/嵌套形状）。
+- `tests/channel/ptc-telemetry.spec.ts`：R8–R10 正反例（成功/失败 `send_message`、截断读、连续报错、`apply_patch` 多文件）。
+- 变异：临时关闭 `checkTool` 的 PTC 分支 → R4/R6 三条断言变红；临时移除 PTC 事件折叠 → R8/R9/R10 五条变红；临时把 `apply_patch` 移出 `WRITE_TOOLS` → R10 两条变红。恢复后各自复跑全绿。

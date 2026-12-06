@@ -187,7 +187,7 @@ See the [user guide](https://github.com/idoall/dsh-context-redline/blob/main/doc
 
 - Never rewrites or deletes source history.
 - System prompts and tool schemas come from the target preset; migrated prose never pretends to alter those layers.
-- Supervised (L2) runs always use the `standard` preset (even when DSH's global default preset is `ptc`), without modifying global DSH settings; the confirmation dialog explicitly displays the `standard` preset before launch, and fails closed if the host does not provide `standard`. Plain L0 migrations keep the source session's preset unchanged.
+- Supervised (L2) runs keep the source session's agent preset. On DSH `0.2.3-alpha.4`, `ptc` (Code Mode) sessions are supervised directly: the outer `run_code` program is admitted in strict mode while every nested `tools.*` call is still guarded, a destructive git command written in the program text is refused, and the turn-end git diff scope check still rejects out-of-scope writes. Plain L0 migrations and non-PTC presets are unchanged.
 - Tool results require a matching call identity.
 - No history/version UI, rollback, compaction, team task board, or session deletion UI.
 - A supervised run's strict mode is **opt-in and off by default**: only a confirmed strict run denies out-of-scope writes and shell tools; otherwise the run records verdicts and commits passing tasks without denying anything.

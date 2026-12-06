@@ -1,20 +1,23 @@
 /**
- * Supervised sessions always run in `standard` mode even when the user's global
- * DSH preset is `ptc`:
+ * PTC (Code Mode) supervision keeps the source agent preset. DSH 0.2.3-alpha.4
+ * routes every nested `tools.*` call through `ctx.tools.guard()`, so a
+ * supervised run no longer has to be downgraded to `standard`:
  *
- *   - R1: `anchor.plan` resolves `ptc` -> `standard` and reports `presetFrom: 'ptc'`.
- *   - R2: `anchor.plan` leaves non-PTC presets (`standard`, custom native) untouched.
- *   - R3: `anchor.start` mounts `standard` (never `ptc`) on the new supervised session.
- *   - R4: `anchor.plan` and `anchor.start` fail closed when `ptc` is active and `standard`
- *         is unavailable in `agentPresets`, with zero sessions created.
- *   - R5: `carrier.plan` and `carrier.start` with L2 supervision (`guardRunId`) switch
- *         `ptc` -> `standard` for the new carrier while keeping `returnConfig` on `ptc`.
- *   - R6: Plain L0 `carrier.plan` / `carrier.start` (no supervisor) preserves `ptc`.
+ *   - R1: `anchor.plan` / `anchor.start` keep `agentPreset: 'ptc'` and never
+ *         report `presetFrom`; the new session mounts `ptc` exactly like the
+ *         source session, even when no `standard` preset is registered.
+ *   - R2: L2 supervised `carrier.plan` / `carrier.start` keep `ptc` for the new
+ *         carrier AND for `returnConfig`; the summary line says `ptc`.
+ *   - R3: `standard` (and any custom non-PTC preset) stays byte-identical to
+ *         the pre-change behavior: unchanged preset, no `presetFrom`.
+ *   - negative: an unreadable source preset still fails closed with zero
+ *         sessions created (the handoff never guesses a preset).
  */
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -55,6 +58,9 @@ interface CapturedRoute {
 
 interface HarnessOptions {
   readonly sourcePreset: string
+  /** The host's preset registry cannot name this session's preset. */
+  readonly presetUnknown?: boolean
+  /** Kept to prove a PTC supervised run never depends on `standard` existing. */
   readonly standardAvailable?: boolean
 }
 
@@ -158,7 +164,7 @@ async function boot(options: HarnessOptions) {
 
   const standardAvailable = options.standardAvailable ?? true
   ctx.provide('agentPresets', {
-    presetForSession() { return options.sourcePreset },
+    presetForSession() { return options.presetUnknown === true ? null : options.sourcePreset },
     async resolve(preset: string) {
       if (preset === 'standard' && !standardAvailable) return undefined
       return { id: preset }
@@ -232,8 +238,8 @@ async function boot(options: HarnessOptions) {
   return { ctx, home, cwd, sessionId, mountedPresets, createdMetas, call }
 }
 
-describe('supervised preset enforcement (PTC -> standard)', () => {
-  test('R1 + R3: anchor.plan and anchor.start switch ptc to standard and report presetFrom', async () => {
+describe('supervised preset preservation (PTC support)', () => {
+  test('R1: anchor.plan and anchor.start keep ptc and never report presetFrom', async () => {
     const h = await boot({ sourcePreset: 'ptc' })
     const planned = await h.call({ op: 'anchor.plan', sessionId: h.sessionId, ...CARD })
     assert.equal(planned.ok, true)
@@ -242,8 +248,8 @@ describe('supervised preset enforcement (PTC -> standard)', () => {
       requestFingerprint: string
       config: { agentPreset: string; presetFrom?: string }
     }
-    assert.equal(planValue.config.agentPreset, 'standard', 'anchor.plan must resolve ptc to standard')
-    assert.equal(planValue.config.presetFrom, 'ptc', 'anchor.plan must report the original ptc preset')
+    assert.equal(planValue.config.agentPreset, 'ptc', 'anchor.plan must keep the source ptc preset')
+    assert.equal(planValue.config.presetFrom, undefined, 'a preserved preset has no downgrade to report')
 
     const started = await h.call({
       op: 'anchor.start',
@@ -254,11 +260,86 @@ describe('supervised preset enforcement (PTC -> standard)', () => {
       ...CARD,
     })
     assert.equal(started.ok, true, JSON.stringify(started))
-    assert.deepEqual(h.mountedPresets, ['standard'], 'anchor.start must mount standard, never ptc')
-    assert.equal(h.createdMetas[0]?.agentPreset, 'standard')
+    assert.deepEqual(h.mountedPresets, ['ptc'], 'anchor.start must mount ptc, never standard')
+    assert.equal(h.createdMetas[0]?.agentPreset, 'ptc')
   })
 
-  test('R2: anchor.plan leaves non-PTC presets unchanged without presetFrom', async () => {
+  test('R1: a ptc anchored start succeeds even when the host has no standard preset', async () => {
+    const h = await boot({ sourcePreset: 'ptc', standardAvailable: false })
+    const planned = await h.call({ op: 'anchor.plan', sessionId: h.sessionId, ...CARD })
+    assert.equal(planned.ok, true, JSON.stringify(planned))
+    const planValue = planned.value as { snapshotFingerprint: string; requestFingerprint: string; config: { agentPreset: string } }
+    assert.equal(planValue.config.agentPreset, 'ptc')
+    const started = await h.call({
+      op: 'anchor.start',
+      sessionId: h.sessionId,
+      operationId: 'op-ptc-no-standard',
+      snapshotFingerprint: planValue.snapshotFingerprint,
+      requestFingerprint: planValue.requestFingerprint,
+      ...CARD,
+    })
+    assert.equal(started.ok, true, 'a missing standard preset must not block a ptc supervised run')
+    assert.deepEqual(h.mountedPresets, ['ptc'])
+  })
+
+  test('R2: L2 supervised carrier.plan and carrier.start keep ptc for the carrier and returnConfig', async () => {
+    const h = await boot({ sourcePreset: 'ptc' })
+    const runPrepared = await prepareGuardRun(h.cwd, {
+      goal: CARD.goal,
+      acceptance: CARD.acceptance,
+      discipline: CARD.discipline,
+      tasks: TASKS,
+      dshHome: h.home,
+      enforcement: 'enforce',
+      worktree: false,
+    })
+
+    const planned = await h.call({
+      op: 'carrier.plan',
+      sessionId: h.sessionId,
+      humanTask: HUMAN_TASK,
+      guardTier: 'supervised',
+      guardRunId: runPrepared.runId,
+    })
+    assert.equal(planned.ok, true, JSON.stringify(planned))
+    const planValue = planned.value as {
+      operationId: string
+      draftRevision: string
+      prompt: string
+      config: { agentPreset: string; presetFrom?: string }
+      items: { label: string; text: string }[]
+    }
+    assert.equal(planValue.config.agentPreset, 'ptc', 'L2 carrier.plan must keep ptc')
+    assert.equal(planValue.config.presetFrom, undefined)
+    const configItem = planValue.items.find(item => item.label === '新会话配置与回程')
+    assert.ok(configItem !== undefined && configItem.text.includes('ptc'), 'summary item must show ptc')
+
+    const started = await h.call({
+      op: 'carrier.start',
+      sessionId: h.sessionId,
+      humanTask: HUMAN_TASK,
+      confirmationToken: planValue.draftRevision,
+      finalText: planValue.prompt,
+      guardTier: 'supervised',
+      guardRunId: runPrepared.runId,
+    })
+    assert.equal(started.ok, true, JSON.stringify(started))
+    assert.deepEqual(h.mountedPresets, ['ptc'], 'L2 carrier.start must mount ptc')
+    assert.equal(h.createdMetas[0]?.agentPreset, 'ptc')
+
+    // The frozen ledger is the return-path authority: both the carrier and the
+    // config it will hand back must carry the untouched `ptc` preset.
+    const dataDir = join(h.home, 'dsh-context-redline')
+    const carrierFiles = (await readdir(dataDir)).filter(file => file.startsWith('redline-carrier-'))
+    assert.equal(carrierFiles.length, 1, 'exactly one carrier operation must be persisted')
+    const stored = JSON.parse(await readFile(join(dataDir, carrierFiles[0] as string), 'utf8')) as {
+      executionInput: { confirmedConfig: { agentPreset: string }; returnConfig: { agentPreset: string } }
+    }
+    assert.equal(stored.executionInput.confirmedConfig.agentPreset, 'ptc')
+    assert.equal(stored.executionInput.returnConfig.agentPreset, 'ptc')
+  })
+
+  test('R3: standard preset stays unchanged without presetFrom', async () => {
     const h = await boot({ sourcePreset: 'standard' })
     const planned = await h.call({ op: 'anchor.plan', sessionId: h.sessionId, ...CARD })
     assert.equal(planned.ok, true)
@@ -267,124 +348,47 @@ describe('supervised preset enforcement (PTC -> standard)', () => {
     assert.equal(planValue.config.presetFrom, undefined)
   })
 
-  test('R4: anchor.plan and anchor.start fail closed when ptc is active and standard preset is missing', async () => {
-    const h = await boot({ sourcePreset: 'ptc', standardAvailable: false })
+  test('R3: a custom non-PTC preset is preserved verbatim', async () => {
+    const h = await boot({ sourcePreset: 'redline-custom' })
+    const planned = await h.call({ op: 'anchor.plan', sessionId: h.sessionId, ...CARD })
+    assert.equal(planned.ok, true)
+    const planValue = planned.value as {
+      snapshotFingerprint: string
+      requestFingerprint: string
+      config: { agentPreset: string; presetFrom?: string }
+    }
+    assert.equal(planValue.config.agentPreset, 'redline-custom')
+    assert.equal(planValue.config.presetFrom, undefined)
+    const started = await h.call({
+      op: 'anchor.start',
+      sessionId: h.sessionId,
+      operationId: 'op-custom-preset',
+      snapshotFingerprint: planValue.snapshotFingerprint,
+      requestFingerprint: planValue.requestFingerprint,
+      ...CARD,
+    })
+    assert.equal(started.ok, true, JSON.stringify(started))
+    assert.deepEqual(h.mountedPresets, ['redline-custom'])
+  })
+
+  test('negative: an unreadable source preset fails closed and creates nothing', async () => {
+    const h = await boot({ sourcePreset: 'ptc', presetUnknown: true })
     const planned = await h.call({ op: 'anchor.plan', sessionId: h.sessionId, ...CARD })
     assert.equal(planned.ok, false)
-    assert.equal((planned.error as { code: string }).code, REDLINE_ERROR.badRequest)
-    assert.match(String((planned.error as { message?: string }).message ?? ''), /standard/i)
+    assert.equal((planned.error as { code: string }).code, REDLINE_ERROR.internal)
+    assert.match(String((planned.error as { message?: string }).message ?? ''), /incomplete/i)
 
     const composed = composeAnchorOrProblem(CARD)
     assert.equal(composed.ok, true)
     const started = await h.call({
       op: 'anchor.start',
       sessionId: h.sessionId,
-      operationId: 'op-ptc-missing-std',
+      operationId: 'op-unknown-preset',
       snapshotFingerprint: composed.value.fingerprint,
       requestFingerprint: anchorRequestFingerprint(CARD),
       ...CARD,
     })
     assert.equal(started.ok, false)
-    assert.equal((started.error as { code: string }).code, REDLINE_ERROR.badRequest)
-    assert.equal(h.createdMetas.length, 0, 'no session may be created when standard preset is missing')
-  })
-
-  test('R5: L2 supervised carrier.plan and carrier.start switch ptc to standard while keeping returnConfig', async () => {
-    const h = await boot({ sourcePreset: 'ptc' })
-    const runPrepared = await prepareGuardRun(h.cwd, {
-      goal: CARD.goal,
-      acceptance: CARD.acceptance,
-      discipline: CARD.discipline,
-      tasks: TASKS,
-      dshHome: h.home,
-      enforcement: 'enforce',
-      worktree: false,
-    })
-
-    const planned = await h.call({
-      op: 'carrier.plan',
-      sessionId: h.sessionId,
-      humanTask: HUMAN_TASK,
-      guardTier: 'supervised',
-      guardRunId: runPrepared.runId,
-    })
-    assert.equal(planned.ok, true)
-    const planValue = planned.value as {
-      operationId: string
-      draftRevision: string
-      prompt: string
-      config: { agentPreset: string; presetFrom?: string }
-      items: { label: string; text: string }[]
-    }
-    assert.equal(planValue.config.agentPreset, 'standard', 'L2 carrier.plan must switch ptc to standard')
-    assert.equal(planValue.config.presetFrom, 'ptc')
-    const configItem = planValue.items.find(item => item.label === '新会话配置与回程')
-    assert.ok(configItem !== undefined && configItem.text.includes('standard'), 'summary item must show standard')
-
-    const started = await h.call({
-      op: 'carrier.start',
-      sessionId: h.sessionId,
-      humanTask: HUMAN_TASK,
-      confirmationToken: planValue.draftRevision,
-      finalText: planValue.prompt,
-      guardTier: 'supervised',
-      guardRunId: runPrepared.runId,
-    })
-    assert.equal(started.ok, true, JSON.stringify(started))
-    assert.deepEqual(h.mountedPresets, ['standard'], 'L2 carrier.start must mount standard')
-    assert.equal(h.createdMetas[0]?.agentPreset, 'standard')
-  })
-
-  test('R6: plain L0 carrier.plan and carrier.start preserve ptc preset', async () => {
-    const h = await boot({ sourcePreset: 'ptc' })
-    const planned = await h.call({
-      op: 'carrier.plan',
-      sessionId: h.sessionId,
-      humanTask: HUMAN_TASK,
-    })
-    assert.equal(planned.ok, true)
-    const planValue = planned.value as {
-      operationId: string
-      draftRevision: string
-      prompt: string
-      config: { agentPreset: string; presetFrom?: string }
-    }
-    assert.equal(planValue.config.agentPreset, 'ptc', 'plain L0 migration must keep ptc')
-    assert.equal(planValue.config.presetFrom, undefined)
-
-    const started = await h.call({
-      op: 'carrier.start',
-      sessionId: h.sessionId,
-      humanTask: HUMAN_TASK,
-      confirmationToken: planValue.draftRevision,
-      finalText: planValue.prompt,
-    })
-    assert.equal(started.ok, true, JSON.stringify(started))
-    assert.deepEqual(h.mountedPresets, ['ptc'], 'plain L0 carrier.start must mount ptc')
-  })
-
-  test('R5-negative: L2 supervised carrier.plan fails closed when ptc is active and standard preset is missing', async () => {
-    const h = await boot({ sourcePreset: 'ptc', standardAvailable: false })
-    const runPrepared = await prepareGuardRun(h.cwd, {
-      goal: CARD.goal,
-      acceptance: CARD.acceptance,
-      discipline: CARD.discipline,
-      tasks: TASKS,
-      dshHome: h.home,
-      enforcement: 'enforce',
-      worktree: false,
-    })
-
-    const planned = await h.call({
-      op: 'carrier.plan',
-      sessionId: h.sessionId,
-      humanTask: HUMAN_TASK,
-      guardTier: 'supervised',
-      guardRunId: runPrepared.runId,
-    })
-    assert.equal(planned.ok, false)
-    assert.equal((planned.error as { code: string }).code, REDLINE_ERROR.badRequest)
-    assert.match(String((planned.error as { message?: string }).message ?? ''), /standard/i)
-    assert.equal(h.createdMetas.length, 0)
+    assert.equal(h.createdMetas.length, 0, 'no session may be created without a known preset')
   })
 })

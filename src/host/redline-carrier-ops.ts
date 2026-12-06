@@ -29,7 +29,6 @@ import {
   fail,
   guardStoreFor,
   guardTierArgOf,
-  isPtcPreset,
   isSafeRunId,
   messageOf,
   missingSourceWorkspaceError,
@@ -577,12 +576,9 @@ async function prepareCarrierPlan(
   if (sourceConfig === null || cwd === undefined) return fail(REDLINE_ERROR.internal, 'source session configuration is incomplete')
   const supervisedCarrier = guardTier === 'supervised' || guardRunId !== undefined
   let config = sourceConfig
-  let presetFrom: string | undefined
   if (supervisedCarrier) {
-    const effective = await resolveSupervisedConfig(ctx, sourceConfig)
-    if (!effective.ok) return effective.envelope
+    const effective = resolveSupervisedConfig(ctx, sourceConfig)
     config = effective.config
-    presetFrom = effective.presetFrom
   }
   const registry = ctx.get('workspaceRegistry') as CarrierWorkspaceRegistryFace | undefined
   if (typeof registry?.resolveByPath !== 'function') return fail(REDLINE_ERROR.internal, 'workspace registry is unavailable')
@@ -673,7 +669,7 @@ async function prepareCarrierPlan(
         : [{ label: '锚点（首尾各一次）', text: anchor }]),
     {
       label: '新会话配置与回程',
-      text: `工作区 ${workspace.id}；预设 ${config.agentPreset}${presetFrom === undefined ? '' : `（督导固定标准模式，原会话 ${presetFrom}）`}；模型 ${config.provider}/${config.model}；任务结束后原样回到当前会话。`,
+      text: `工作区 ${workspace.id}；预设 ${config.agentPreset}；模型 ${config.provider}/${config.model}；任务结束后原样回到当前会话。`,
     },
     { label: '取消', text: '取消就是什么都不发生：不建会话、不写任何会话日志。' },
   ]
@@ -688,7 +684,6 @@ async function prepareCarrierPlan(
     prompt,
     config: {
       agentPreset: config.agentPreset,
-      ...(presetFrom === undefined ? {} : { presetFrom }),
       provider: config.provider,
       model: config.model,
       ...(config.reasoningEffort.startsWith('not-') ? {} : { reasoningEffort: config.reasoningEffort }),
@@ -919,12 +914,9 @@ export const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
 
     const input = operation.executionInput
     if (input === undefined) return fail(REDLINE_ERROR.internal, 'carrier execution input is missing')
-    let effectiveStartConfig = input.confirmedConfig
-    if ((input.guardTier === 'supervised' || input.guardRunId !== undefined) && isPtcPreset(effectiveStartConfig.agentPreset)) {
-      const resolvedStart = await resolveSupervisedConfig(ctx, effectiveStartConfig)
-      if (!resolvedStart.ok) return resolvedStart.envelope
-      effectiveStartConfig = resolvedStart.config
-    }
+    // The human confirmed this exact preset. DSH 0.2.3-alpha.4 supports PTC
+    // supervision, so re-resolving here would rewrite a confirmed `ptc` start.
+    const effectiveStartConfig = input.confirmedConfig
     if (operation.taskState === 'authorized') operation = await advanceCarrierStore(store, operationId, 'creating')
     const request: CarrierSessionRequest = {
       carrierId: operation.carrierId,
@@ -1132,8 +1124,7 @@ export async function breatheSupervisorRun(deps: BreatheRunDeps): Promise<Redlin
   }
   const config = confirmedConfigOf(ctx, agent)
   if (config === null) return fail(REDLINE_ERROR.internal, 'source session configuration is incomplete')
-  const supervised = await resolveSupervisedConfig(ctx, config)
-  if (!supervised.ok) return supervised.envelope
+  const supervised = resolveSupervisedConfig(ctx, config)
   const source = await resolveAnchorSource(ctx, sessionId)
   if (!source.ok) return source.envelope
   const recordedWorktree = state.worktree.enabled && typeof state.worktree.path === 'string' && state.worktree.path !== ''

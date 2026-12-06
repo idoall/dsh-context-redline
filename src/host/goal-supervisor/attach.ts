@@ -37,8 +37,9 @@ import { GuardStore, SerialLock } from './store'
 import { guardDirRelOf, locateRunRoot, runDirLabel, scanRuns, type StorageMode } from './run-location'
 import { notesSnapshot } from './evidence'
 import { rememberSupervisorRun } from './status'
-import { installSubagentGuard, resolveSupervisedAncestor } from './subagent-guard'
+import { destructiveGitDenial, installSubagentGuard, resolveSupervisedAncestor } from './subagent-guard'
 import { effectiveCwdOf } from '../effective-cwd'
+import { isPtcPreset } from '../redline-domain'
 import { AnchorStoreError, createRedlineAnchorStore } from '../redline-anchor-store'
 import type { AnchorRecord, RedlineAnchorStore } from '../redline-anchor-store'
 
@@ -92,6 +93,23 @@ const SHELL_TOOLS = new Set(['bash', 'run_code', 'shell', 'exec', 'terminal'])
 
 function isShellTool(name: string): boolean {
   return SHELL_TOOLS.has(name) || /^terminal(?:_|$)/.test(name)
+}
+
+/**
+ * A destructive git write command found in a PTC program's source text.
+ *
+ * The nested `tools.*` calls are guarded one by one; this is the extra layer
+ * for a program that hands the command to something the tool guard never sees.
+ */
+const PTC_RUN_CODE_GIT_DENIAL
+  = 'guard: run_code 内禁止执行破坏性 git 写命令（commit/push/tag/reset --hard 等）；提交与打标签由督导负责。'
+
+/** The preset the live session header reports, when the host publishes one. */
+function sessionAgentPreset(agent: SupervisorAgentFace): string | undefined {
+  const header = (agent as {
+    readonly session?: { readonly header?: { readonly agentPreset?: unknown } }
+  }).session?.header
+  return typeof header?.agentPreset === 'string' ? header.agentPreset : undefined
 }
 
 /** The `agent.model.select` surface the fallback listener calls (DSH owns the type). */
@@ -1798,6 +1816,25 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       if (callId !== '' && target !== '') pendingSendMessages.set(callId, target)
       return
     }
+    // PTC (Code Mode): the same send_message arrives as a nested dispatch keyed
+    // by `subCallId`; the start records the target, the settled dispatch proves
+    // whether the worker was actually reached.
+    if (type === 'tool/ptc-dispatch-start' && data.name === 'send_message') {
+      const subCallId = typeof data.subCallId === 'string' ? data.subCallId : ''
+      const args = argsOf(data.arguments)
+      const target = typeof args.agent === 'string' ? args.agent.trim() : ''
+      if (subCallId !== '' && target !== '') pendingSendMessages.set(subCallId, target)
+      return
+    }
+    if (type === 'tool/ptc-dispatch') {
+      const subCallId = typeof data.subCallId === 'string' ? data.subCallId : ''
+      const target = subCallId === '' ? undefined : pendingSendMessages.get(subCallId)
+      if (target === undefined) return
+      pendingSendMessages.delete(subCallId)
+      const failed = data.isError === true || data.error !== undefined
+      if (!failed) activeSubagents.add(target)
+      return
+    }
     if (type === 'tool/result') {
       const message = data.message !== null && typeof data.message === 'object' ? data.message as Record<string, unknown> : undefined
       const callId = typeof data.callId === 'string'
@@ -1964,6 +2001,17 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       if (claimed !== undefined) {
         return `guard: 当前任务（${claimed.id}）已写入「## 完成声明」，请先结束本回合让督导完成探针与评估并切换锚点，再派发下一个任务。`
       }
+    }
+    // DSH 0.2.3-alpha.4 PTC (Code Mode): `run_code` is the only directly
+    // callable entry, and every nested `tools.*` call comes back through this
+    // guard with a `parent`. Admit the outer program in enforce mode — its
+    // nested calls are still guarded one by one — but never one whose own text
+    // writes git history: commits and tags belong to the supervisor.
+    if (name === 'run_code' && exec.parent === undefined && isPtcPreset(sessionAgentPreset(deps.agent) ?? '')) {
+      if (destructiveGitDenial(typeof args.code === 'string' ? args.code : '') !== undefined) {
+        return PTC_RUN_CODE_GIT_DENIAL
+      }
+      if (live.enforcement === 'enforce') return undefined
     }
     if (live.enforcement !== 'enforce') return undefined
     if (DENIED_IN_ENFORCE.has(name) || isShellTool(name)) {
