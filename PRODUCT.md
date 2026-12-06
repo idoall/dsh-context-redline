@@ -57,7 +57,7 @@ It exists because a long autonomous run is only as good as the context it starts
 
 **Hard constraints (must not be relaxed by a design or product decision):**
 
-- Supported host: DSH `>=0.2.3-alpha.2 <0.3.0-0`; Node `^24.22.3 || >=26.13.1`. DSH `0.3.0` prereleases are excluded.
+- Supported host: DSH `>=0.2.3-alpha.4 <0.3.0-0`; Node `^24.22.3 || >=26.13.1`. DSH `0.3.0` prereleases are excluded.
 - Never modify DSH source, the preset-owned system prompt, or tool definitions; guard context stays a reviewed runtime-context layer.
 - Never rewrite, delete or truncate the source session log; read it only through public session-query services.
 - The plugin itself never runs `push`, `tag`, `publish`, `reset`, `clean`, `branch -D` or `worktree remove`, and never deletes a branch or worktree for the user.

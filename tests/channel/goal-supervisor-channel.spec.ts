@@ -17,7 +17,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import { scaledTimeout } from '../shared/test-budget'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
@@ -113,7 +113,7 @@ async function boot(): Promise<Ops> {
   await ctx.plugin(SessionProjectionRegistry)
   // The source session must carry a workspace cwd: `guard.prepare` resolves the
   // run directory from it.
-  const session = ctx.sessions.create(undefined, { meta: { cwd } })
+  const session = createSession(ctx, undefined, { meta: { cwd } })
   const sessionId = session.id as unknown as string
 
   const selections: Record<string, unknown>[] = []
@@ -220,7 +220,7 @@ async function boot(): Promise<Ops> {
       return { entered: reached, open: () => { release() } }
     },
     addAgent(id: string) {
-      const extraSession = ctx.sessions.create(id as never, { meta: { cwd } })
+      const extraSession = createSession(ctx, id as never, { meta: { cwd } })
       extraAgents.set(id, {
         id,
         session: extraSession,

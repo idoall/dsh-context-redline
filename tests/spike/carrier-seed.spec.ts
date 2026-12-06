@@ -21,16 +21,17 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
-  Session,
   SessionId,
   SessionLogOffset,
   SessionSeq,
-  SESSION_FORMAT_VERSION,
+  buildSessionHeader,
   buildForkSeed,
+  checkSessionLog,
   deriveEventMessage,
-  foldSurface,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { Session, foldSurface } from '@deepseek-ai/dsh-session-store'
 
 const PROVIDER = 'spike-provider'
 const MODEL = 'spike-model'
@@ -48,7 +49,9 @@ const DROPPED = 'REDLINE_DROPPED_7F3A 这一段在批改里被标记为不迁移
  * Hand-written JSON is what this spike is trying to avoid relying on.
  */
 function scratchEvents(): SessionEvent[] {
-  const session = Session.create(SessionId('session-spike-scratch'))
+  const sessionId = SessionId('session-spike-scratch')
+  const log = checkSessionLog(sessionId, buildSessionHeader(sessionId), undefined, undefined, 'snapshot')
+  const session = Session.fromData(new ArraySessionData(log), { mode: 'create' })
   session.append('request/header', {
     header: { config: { provider: PROVIDER, model: MODEL } },
     reason: 'initial',
@@ -70,16 +73,13 @@ function renumber(events: readonly SessionEvent[]): SessionEvent[] {
 
 /** The accept side: the header `SessionStore.prepare` builds from a partial `meta`. */
 function openCarrier(seed: readonly SessionEvent[]): Session {
-  // `prepare(id, { seed, meta })` normalizes a partial meta into a complete
-  // header before it reaches `Session.create`; raw `Session.create` does not,
-  // so the spike spells out the normalized shape the service path produces.
-  return Session.create(SessionId('session-spike-carrier'), seed, {
-    version: SESSION_FORMAT_VERSION,
-    id: SessionId('session-spike-carrier'),
-    createdAt: Date.now(),
-    cwd: WORKSPACE,
-    isSeeded: false,
-  })
+  // The alpha.4 construction path builds data first, then hands it to the
+  // Session; the header the old `Session.create` spelled out is now the
+  // `buildSessionHeader` shape the service path produces.
+  const sessionId = SessionId('session-spike-carrier')
+  const header = buildSessionHeader(sessionId, { cwd: WORKSPACE })
+  const log = checkSessionLog(sessionId, header, seed, undefined, 'snapshot')
+  return Session.fromData(new ArraySessionData(log), { mode: 'create' })
 }
 
 /** Model-visible text in surface order — what the model would actually read. */
@@ -145,18 +145,13 @@ describe('carrier seed spike: the condensation edit', () => {
   test('contrast: the fork path looks different — inherited, marked, and counted', () => {
     const source = scratchEvents()
     const forkSeed = buildForkSeed(source, SessionSeq(source.length - 1))
-    const fork = Session.create(
-      SessionId('session-spike-fork'),
-      forkSeed,
-      {
-        version: SESSION_FORMAT_VERSION,
-        id: SessionId('session-spike-fork'),
-        createdAt: Date.now(),
-        parentSession: SessionId('session-spike-scratch'),
-        isSeeded: true,
-      },
-      SessionLogOffset(source.length),
-    )
+    const forkId = SessionId('session-spike-fork')
+    const forkHeader = buildSessionHeader(forkId, {
+      parentSession: SessionId('session-spike-scratch'),
+      isSeeded: true,
+    })
+    const forkLog = checkSessionLog(forkId, forkHeader, forkSeed, SessionLogOffset(source.length), 'snapshot')
+    const fork = Session.fromData(new ArraySessionData(forkLog), { mode: 'create' })
     const marker = [...fork.snapshotEvents()][source.length]
 
     assert.equal(fork.header.isSeeded, true)

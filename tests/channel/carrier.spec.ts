@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { createRedlineCarrierStore } from '../../src/host/redline-carrier-store'
@@ -164,7 +164,7 @@ async function boot(
 
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const sourceSession = ctx.sessions.create()
+  const sourceSession = createSession(ctx, )
   const sourceAgent = {
     options: { provider: 'provider-exact', model: 'model-exact', reasoningEffort: 'high' },
     session: { id: sourceSession.id, header: { cwd: sourceCwd, agentPreset: 'preset-exact' } },

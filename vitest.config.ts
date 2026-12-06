@@ -1,4 +1,6 @@
 import { availableParallelism } from 'node:os'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import { defineConfig } from 'vitest/config'
 import {
   boundedIntegrationWorkers,
@@ -8,6 +10,18 @@ import {
   isInspecting,
   scaledTimeout,
 } from './tests/shared/test-budget.ts'
+
+// The alpha.4 primitives package root is the empty Host entry and its
+// `./client` dist is a browser module-loader wrapper (`window.__ModuleLoader__`).
+// Vitest runs neither, so both spellings point at the package's source entry —
+// the same substitution the upstream guide prescribes for tests.
+const requireFromHere = createRequire(import.meta.url)
+const primitivesRoot = dirname(requireFromHere.resolve('@deepseek-ai/dsh-client-ui-primitives/package.json'))
+const primitivesClientSource = join(primitivesRoot, 'src/client/index.ts')
+const PRIMITIVES_ALIAS = [
+  { find: /^@deepseek-ai\/dsh-client-ui-primitives\/client$/, replacement: primitivesClientSource },
+  { find: /^@deepseek-ai\/dsh-client-ui-primitives$/, replacement: primitivesClientSource },
+]
 
 // Specs import src/ directly (never the built lib/ artifacts), so the suite
 // runs with no build step.
@@ -75,6 +89,7 @@ const INTEGRATION = scaledTimeout(INTEGRATION_TEST_TIMEOUT_MS, { execArgv: PROCE
 const INSPECTING = isInspecting(PROCESS_ARGS, process.env.NODE_OPTIONS ?? '')
 
 export default defineConfig({
+  resolve: { alias: PRIMITIVES_ALIAS },
   test: {
     // Strict by default: a lane added without a class gets FAST, not a silent 30s.
     testTimeout: FAST,
@@ -109,11 +124,12 @@ export default defineConfig({
           include: ['tests/client-ui/**/*.spec.ts', 'tests/client-ui/**/*.spec.tsx'],
           environment: 'jsdom',
           setupFiles: ['tests/client/setup.ts'],
+          alias: PRIMITIVES_ALIAS,
           server: {
             deps: {
               // The primitives dist imports .module.css; inlining lets vite
               // transform it (externalized Node ESM would reject the .css).
-              inline: ['@deepseek-ai/dsh-client-ui-primitives'],
+              inline: ['@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-primitives/client'],
             },
           },
         },
@@ -152,11 +168,12 @@ export default defineConfig({
           include: ['tests/client/**/*.spec.ts', 'tests/client/**/*.spec.tsx'],
           environment: 'jsdom',
           setupFiles: ['tests/client/setup.ts'],
+          alias: PRIMITIVES_ALIAS,
           server: {
             deps: {
               // The primitives dist imports .module.css; inlining lets vite
               // transform it (externalized Node ESM would reject the .css).
-              inline: ['@deepseek-ai/dsh-client-ui-primitives'],
+              inline: ['@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-primitives/client'],
             },
           },
         },

@@ -13,7 +13,7 @@
  */
 
 import { useEffect, useRef, useState, type ReactElement } from 'react'
-import { Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { IconChevronDown } from '../primitives'
 import { consumeCardExpand } from '../settingsJump'
 import type { SettingsField, SettingsState } from '../settings'

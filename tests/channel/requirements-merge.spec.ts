@@ -27,7 +27,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeAll, describe, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { createRedlineSessionControl, type CarrierAgentOptions } from '../../src/host/redline-session-control'
@@ -512,7 +512,7 @@ async function boot(options: {
   ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const sourceSession = ctx.sessions.create(undefined, { meta: { cwd } })
+  const sourceSession = createSession(ctx, undefined, { meta: { cwd } })
   const sessionId = sourceSession.id as unknown as string
 
   const sourceAgent = {

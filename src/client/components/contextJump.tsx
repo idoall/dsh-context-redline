@@ -14,7 +14,7 @@
  */
 
 import { type ReactElement } from 'react'
-import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ClientCtx, ConversationNodeLike, UseChatLike } from '../services'
 import { conversationNodesOf } from '../services'
 import { activateContextTab, openContextSidebar, requestContextFocus } from '../viewFocus'

@@ -52,7 +52,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
 import { apply, inject, name } from '../../src/host/index'
@@ -345,7 +345,7 @@ async function bootChannel(
   if (options.home !== false) ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const sourceSession = ctx.sessions.create(undefined, { meta: { cwd } })
+  const sourceSession = createSession(ctx, undefined, { meta: { cwd } })
   const sessionId = sourceSession.id as unknown as string
 
   const sourceAgent = {
