@@ -927,5 +927,6 @@ DSH `0.2.3-alpha.4` 把 PTC（Code Mode）做成一条完整链路：`dsh-cua-bu
 | **P2-4** | `trackSubagentEvent` 对缺失 `ptc-dispatch-start` 的 settled 事件直接返回，截断流下会漏记后台子会话 | 与 Side-Eval 对齐：`send_message` 的 settled 事件从自身 `arguments` 兜底恢复目标 | `ptc-telemetry.spec.ts`「a dispatch event without its start still marks the worker」 |
 | **P2-5** | 客户端仍保留 `presetFrom` 切换提示的死分支与文案，且文案仍宣称「固定标准模式」 | 删除 `presetFrom` 渲染分支、wire 类型字段与 `presetSwitchedHint` 文案；`presetStandardHint` 改为 `presetKeptHint`（「沿用当前会话预设」） | `child-card.spec.ts` R7 重写：显示 `ptc`、无 `preset-from` 属性、不再出现「标准模式」 |
 | **P3** | 守卫单测用 `\\n` 字面量代替换行，与真实载荷形态不符 | 改为真实换行 | 同一批单测 |
+| **P2-6（第二轮）** | 子会话 `run_code` 仍走旧 `destructiveGitDenial`：Node 数组写法漏拦、纯文档写入误拦，与主会话的新判定不一致 | `subagent-guard.ts` 的 shell 分支对 `run_code` 改用 `destructiveGitProgramDenial`；其余 shell 工具保持 `destructiveGitDenial` 原样 | `goal-supervisor-adversarial.spec.ts` A3：`tools.bash` 与 `execFileSync('git', ['commit', …])` 形态被拦、文档写入放行 |
 
-**变异口径**：把 `VERIFICATION_TOOLS` 改回含 `run_code` → P1-1 用例变红；删掉 `PROGRAM_EXECUTION_HINT` 判断 → 文档写入用例变红；把 `destructiveGitProgramDenial` 换回 `destructiveGitDenial` → Node 数组用例变红；删掉 `nestedFailurePending` 保留分支 → P2-1 用例变红。恢复后全部复跑绿。
+**变异口径**：把 `VERIFICATION_TOOLS` 改回含 `run_code` → P1-1 用例变红；删掉 `PROGRAM_EXECUTION_HINT` 判断 → 文档写入用例变红；把 `destructiveGitProgramDenial` 换回 `destructiveGitDenial` → Node 数组用例变红；把子会话 `run_code` 分支换回 `destructiveGitDenial` → A3 的文档写入用例变红；删掉 `nestedFailurePending` 保留分支 → P2-1 用例变红。恢复后全部复跑绿。

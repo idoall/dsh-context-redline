@@ -30,6 +30,7 @@
 - **P2 连续报错被吞**：程序内嵌套失败不再被 `run_code` 的成功结果清零，直到出现干净的运行结果。
 - **P2 类型与 SSOT**：`SupervisorAgentFace` 正式声明 `session`（`id` / `header.cwd` / `header.agentPreset`）；`apply_patch` 路径解析抽到 `write-paths.ts`，守卫与 Side-Eval 共用。
 - **P2 截断流兜底**：缺失 `ptc-dispatch-start` 的 `send_message` settled 事件仍能恢复后台子会话。
+- **P2 子会话一致性（第二轮复审）**：子会话护栏的 `run_code` 也改走 `destructiveGitProgramDenial()`，与主会话同一套执行入口判定；Node 数组写法不再漏拦，纯文档写入不再误拦。
 - **P2/P3 客户端与测试**：删除 `presetFrom` 死分支与「固定标准模式」文案（改为「沿用当前会话预设」），单测不再用 `\n` 字面量代替换行。
 
 ### 阶段 1 · 督导控制面止血降噪（本批）

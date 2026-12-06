@@ -634,7 +634,12 @@ export async function installSubagentGuard(
     const name = typeof exec.name === 'string' ? exec.name : ''
     const args = argsOf(exec.arguments)
     if (isShellTool(name)) {
-      const denial = destructiveGitDenial(shellText(args))
+      // A PTC `run_code` is a program entry, not a shell command: use the same
+      // program-level scan as the main-session guard so executable Node shapes
+      // are caught and a documentation write that merely names git is not.
+      const denial = name === 'run_code'
+        ? destructiveGitProgramDenial(typeof args.code === 'string' ? args.code : '')
+        : destructiveGitDenial(shellText(args))
       if (denial !== undefined) return denial
     }
     if (!WRITE_TOOLS.has(name)) return undefined

@@ -577,7 +577,24 @@ describe('A3 · 子会话越界（台账 / scope 外写入 / git 写命令，0 �
     // 破坏性 git 写命令：bash / run_code 都不许；只读 git 仍然可用。
     assert.equal(guard?.({ name: 'bash', arguments: { command: 'git commit -m x' } }), SUBAGENT_DENIAL_GIT)
     assert.equal(guard?.({ name: 'bash', arguments: { command: 'cd sub && git push origin HEAD' } }), SUBAGENT_DENIAL_GIT)
-    assert.equal(guard?.({ name: 'run_code', arguments: { code: 'git push origin HEAD' } }), SUBAGENT_DENIAL_GIT)
+    // PTC 子会话的 run_code 与主会话同一套程序级判定：程序实际能执行的
+    // `tools.bash` 与 Node 数组形态都要拦，纯文档写入不误拦。
+    assert.equal(
+      guard?.({ name: 'run_code', arguments: { code: "await tools.bash({ command: 'git push origin HEAD' })" } }),
+      SUBAGENT_DENIAL_GIT,
+    )
+    assert.equal(
+      guard?.({ name: 'run_code', arguments: { code: "execFileSync('git', ['commit', '-m', 'x'])" } }),
+      SUBAGENT_DENIAL_GIT,
+    )
+    assert.equal(
+      guard?.({
+        name: 'run_code',
+        arguments: { code: "await tools.write({ file_path: 'docs/n.md', content: 'run git commit manually' })" },
+      }),
+      undefined,
+      '文档正文提到 git 命令不是执行',
+    )
     assert.equal(guard?.({ name: 'bash', arguments: { command: 'git status --short' } }), undefined)
 
     const after = await snapshot(cwd)
