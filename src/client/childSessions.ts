@@ -21,7 +21,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { planAnchor, planChild, prepareGuard, readCapacity, readCarrierModels, readCarriers, readOrigins, readRepo, readTurnState, startAnchor, startChild, type AnchorInput, type AnchorPlan, type AnchorStarted, type CarrierAnchorMode, type CarrierModelOption, type ChildPlan, type ChildStarted, type GuardPrepareInput, type GuardPrepared, type RedlineResult, type RepoFacts } from './redlineChannel'
+import { carrierModelsOf, planAnchor, planChild, prepareGuard, readCapacity, readCarrierModels, readCarriers, readOrigins, readRepo, readTurnState, startAnchor, startChild, type AnchorInput, type AnchorPlan, type AnchorStarted, type CarrierAnchorMode, type CarrierModelOption, type ChildPlan, type ChildStarted, type GuardPrepareInput, type GuardPrepared, type RedlineResult, type RepoFacts } from './redlineChannel'
 import { viaOf, type OriginRecord, type OriginVia } from '../shared/redline-origins'
 import { REDLINE_ERROR as ERR } from '../shared/redline-errors'
 import { UNKNOWN_CAPACITY, capacityOf, type ChildCapacity } from '../shared/redline-capacity'
@@ -140,35 +140,11 @@ export interface ChildController {
  * @param sessionId - the child's own session id.
  * @returns `live`/`open`, or `null`s when the read failed (never a guess).
  */
-export function carrierModelsOf(raw: unknown): CarrierModelOption[] {
-  if (!Array.isArray(raw)) return []
-  const models: CarrierModelOption[] = []
-  for (const item of raw) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
-    const model = item as Record<string, unknown>
-    if (typeof model.provider !== 'string' || model.provider === '' || typeof model.providerName !== 'string'
-      || typeof model.model !== 'string' || model.model === '' || typeof model.modelName !== 'string'
-      || !Array.isArray(model.efforts)) continue
-    const efforts: { id: string; name: string }[] = []
-    for (const rawEffort of model.efforts) {
-      if (rawEffort === null || typeof rawEffort !== 'object' || Array.isArray(rawEffort)) continue
-      const effort = rawEffort as Record<string, unknown>
-      if (typeof effort.id === 'string' && effort.id !== '' && typeof effort.name === 'string') {
-        efforts.push({ id: effort.id, name: effort.name })
-      }
-    }
-    models.push({
-      provider: model.provider,
-      providerName: model.providerName,
-      model: model.model,
-      modelName: model.modelName,
-      efforts,
-      ...(typeof model.defaultEffort === 'string' ? { defaultEffort: model.defaultEffort } : {}),
-    })
-  }
-  return models
-}
-
+/** Probe one row's state through the same read-only op the editor's gate uses.
+ *
+ * @param sessionId - the child's own session id.
+ * @returns `live`/`open`, or `null`s when the read failed (never a guess).
+ */
 async function probeChild(sessionId: string): Promise<{ live: boolean; open: boolean } | null> {
   const state = await readTurnState(sessionId)
   if (!state.ok) return null

@@ -6,7 +6,9 @@
 
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import { carrierModelsOf, childRowsOf } from '../../src/client/childSessions'
+import { childRowsOf } from '../../src/client/childSessions'
+// `carrierModelsOf` 已移到 `redlineChannel`（确认框与 Action Card 共用同一份目录解析）。
+import { carrierModelsOf } from '../../src/client/redlineChannel'
 
 describe('模型目录的运行时校验', () => {
   test('只保留可证明的模型与推理档，不让坏 RPC 数据炸掉确认框', () => {

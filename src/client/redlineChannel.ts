@@ -1414,6 +1414,43 @@ export interface CarrierModelOption {
   readonly defaultEffort?: string
 }
 
+/**
+ * Strict sanitizer of the `carrier.models` catalogue.
+ *
+ * PURE MOVE out of `childSessions.ts` so the Action Card body and the
+ * confirmation dialog parse the host catalogue through ONE function: an entry
+ * missing a provider/model/name (or with a non-array `efforts`) is dropped, never
+ * guessed.
+ */
+export function carrierModelsOf(raw: unknown): CarrierModelOption[] {
+  if (!Array.isArray(raw)) return []
+  const models: CarrierModelOption[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const model = item as Record<string, unknown>
+    if (typeof model.provider !== 'string' || model.provider === '' || typeof model.providerName !== 'string'
+      || typeof model.model !== 'string' || model.model === '' || typeof model.modelName !== 'string'
+      || !Array.isArray(model.efforts)) continue
+    const efforts: { id: string; name: string }[] = []
+    for (const rawEffort of model.efforts) {
+      if (rawEffort === null || typeof rawEffort !== 'object' || Array.isArray(rawEffort)) continue
+      const effort = rawEffort as Record<string, unknown>
+      if (typeof effort.id === 'string' && effort.id !== '' && typeof effort.name === 'string') {
+        efforts.push({ id: effort.id, name: effort.name })
+      }
+    }
+    models.push({
+      provider: model.provider,
+      providerName: model.providerName,
+      model: model.model,
+      modelName: model.modelName,
+      efforts,
+      ...(typeof model.defaultEffort === 'string' ? { defaultEffort: model.defaultEffort } : {}),
+    })
+  }
+  return models
+}
+
 export async function readCarrierModels(): Promise<RedlineResult<{ models: readonly CarrierModelOption[] }>> {
   return await call<{ models: readonly CarrierModelOption[] }>({ op: 'carrier.models' })
 }
