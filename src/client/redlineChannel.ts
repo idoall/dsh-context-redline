@@ -169,7 +169,7 @@ export interface ChildPlan {
   /** 组装好的最终发送全文；被拒绝时为 `null`。用户可在确认框直接编辑。 */
   prompt: string | null
   /** 默认冻结配置；修改只作用于即将创建的普通新会话。 */
-  config?: { agentPreset: string; presetFrom?: string; provider: string; model: string; reasoningEffort?: string }
+  config?: { agentPreset: string; provider: string; model: string; reasoningEffort?: string }
   /** 首条任务的读数（M2-20）：UTF-8 字节 / 行 / 带了几条改动；被拒绝时为 `null`。 */
   metrics: { bytes: number; lines: number; edits: number } | null
   /** 被拒绝时给一句人话（例如"第一句话必须你自己写"）。 */
@@ -291,7 +291,7 @@ export interface AnchorPlan {
   readonly workspaceId: string
   /** Directory the new session runs in; probes and relative paths resolve here. */
   readonly cwd?: string
-  readonly config?: { agentPreset: string; presetFrom?: string; provider: string; model: string; reasoningEffort?: string }
+  readonly config?: { agentPreset: string; provider: string; model: string; reasoningEffort?: string }
 }
 
 export interface AnchorStarted {

@@ -1848,14 +1848,14 @@ describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () =
     }
   })
 
-  test('R7: 新建带规则对话弹窗显式告知使用 standard 模式，且全局为 ptc 时说明不改全局设置', async () => {
+  test('R7: 弹窗显示本次运行预设，PTC 会话不再出现预设切换提示', async () => {
     const m = await open({
       planAnchor: () => Promise.resolve({
         ok: true as const,
         value: {
           snapshot: '目标：目标\n\n验收：验收\n\n纪律：纪律', snapshotFingerprint: 'sf', requestFingerprint: 'rf',
           title: '目标', workspaceId: 'workspace',
-          config: { agentPreset: 'standard', presetFrom: 'ptc', provider: 'provider-a', model: 'model-a' },
+          config: { agentPreset: 'ptc', provider: 'provider-a', model: 'model-a' },
           cwd: '/Volumes/SSD/Home/lionm4/my_project/_AI/mingpan-web',
         },
       }),
@@ -1869,11 +1869,11 @@ describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () =
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
 
       const badge = query<HTMLElement>(modal, '[data-redline-anchor-preset]')
-      assert.equal(badge.getAttribute('data-redline-anchor-preset'), 'standard')
-      assert.equal(badge.getAttribute('data-redline-anchor-preset-from'), 'ptc')
+      assert.equal(badge.getAttribute('data-redline-anchor-preset'), 'ptc')
+      assert.equal(badge.getAttribute('data-redline-anchor-preset-from'), null, '保留预设时不再有切换来源')
       const bodyText = text(modal)
-      assert.ok(bodyText.includes('standard'), '弹窗必须明示 standard 预设')
-      assert.ok(bodyText.includes('ptc'), '全局为 ptc 时弹窗必须说明由 ptc 切换而来')
+      assert.ok(bodyText.includes('ptc'), '弹窗必须显示本次运行的预设')
+      assert.ok(!bodyText.includes('标准模式'), 'PTC 会话不得再宣称固定标准模式')
     } finally {
       await m.unmount()
     }

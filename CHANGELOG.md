@@ -11,6 +11,28 @@
 - **客户端 primitives 改走 `./client` 子路径**：alpha.4 的包根在 Node 中是空 Host 入口，`ui-primitives` 的 `./client` 才是浏览器模块；源码与 tsdown 平台外置表同步改为 `@deepseek-ai/dsh-client-ui-primitives/client`。Vitest 把两种拼写都别名到该包的 `src/client/index.ts`（浏览器 dist 依赖 `window.__ModuleLoader__`，Node 测试环境没有），避免测试把 Host 空入口当成组件表。
 - **React 19 客户端运行时对齐**：开发依赖与类型升到 React `19.3.1` / `@types/react` `19.3.3`，对等依赖接受 `^18.3.1 || ^19.0.0`；类型检查、构建与全部 jsdom 用例在 React 19 下通过。
 
+### PTC（Code Mode）督导支持（本批）
+
+> 需求判定表与三重防线说明见 [docs/17 §26](<docs/17-goal-supervisor-design.md>)。本批仍**未提交推送、未打 tag、未发布**，也**没有**重启生产 `dsh web`。
+
+- **不再把 PTC 会话降级成 `standard`**：`anchor.plan` / `anchor.start` 与 L2 `carrier.plan` / `carrier.start` 保留源会话预设，`presetFrom` 不再出现；宿主没有 `standard` 预设也照常发车。预设不可读仍在解析阶段 fail-closed。
+- **外层 `run_code` 放行、嵌套 `tools.*` 逐个守卫**：`checkTool` 依据 `agent.session.header.agentPreset` 与 `exec.parent` 区分外层程序与嵌套子调用；严格模式下只放行入口，程序内的 `bash` / `terminal_*` / `apply_patch` / 越界 `write` / `update_goal(complete)` 仍按原规则拒绝。非 PTC 会话直接调用 `run_code` 保持原拦截。
+- **程序正文的破坏性 git 拦截**：只有具备执行入口的程序才扫描，字符串字面量按源码顺序拼成命令行后判定 `commit` / `push` / `tag` / `reset --hard` 等写历史命令（`warn-only` 与 `enforce` 都拦）；`enforce` 的最终裁决仍是回合末 git diff scope 强检查，文档如实标注 `node:fs` 直写这一已知边界。
+- **PTC 遥测接入**：`tool/ptc-dispatch-start` / `tool/ptc-dispatch` 按 `subCallId` 折叠进 Side-Eval（编辑、验证、截断读、子会话、连续报错），成功/失败 `send_message` 也走同一关联；嵌套调用不重复增加步数。`tool/call` 的 JSON 文本参数统一解析，`apply_patch` 计入写入并按补丁正文的每个文件记账。
+- **证据**：`tests/channel/supervised-preset.spec.ts`、`tests/channel/ptc-supervisor-guard.spec.ts`、`tests/channel/ptc-telemetry.spec.ts`；三处变异（关闭 PTC 守卫分支、移除事件折叠、移除 `apply_patch`）均实测变红后恢复全绿。
+
+#### 复审修复（Gemini 4 Neon / high，第 1 轮）
+
+> 全部按 TDD 修复并复跑门禁；需求判定表 R1–R11 口径未变，明细见 [docs/17 §26.5](<docs/17-goal-supervisor-design.md>)。
+
+- **P1 验证双计**：`run_code` 移出 `VERIFICATION_TOOLS`——外层程序正文不是命令，验证只由真正执行的 `bash` / `shell`（含嵌套 dispatch）记录；只读 `tests/*.spec.ts` 或描述里出现 `test` 不再误记。
+- **P1 破坏性 git 漏拦/误拦**：新增 `destructiveGitProgramDenial()`，先判断程序是否具备执行入口（模块名或调用形态），再把字符串字面量拼成命令行判定；`execFileSync('git', ['commit', …])` 等 Node 数组写法被覆盖，纯 `tools.write` 写文档不再误拦。
+- **P2 连续报错被吞**：程序内嵌套失败不再被 `run_code` 的成功结果清零，直到出现干净的运行结果。
+- **P2 类型与 SSOT**：`SupervisorAgentFace` 正式声明 `session`（`id` / `header.cwd` / `header.agentPreset`）；`apply_patch` 路径解析抽到 `write-paths.ts`，守卫与 Side-Eval 共用。
+- **P2 截断流兜底**：缺失 `ptc-dispatch-start` 的 `send_message` settled 事件仍能恢复后台子会话。
+- **P2 子会话一致性（第二轮复审）**：子会话护栏的 `run_code` 也改走 `destructiveGitProgramDenial()`，与主会话同一套执行入口判定；Node 数组写法不再漏拦，纯文档写入不再误拦。
+- **P2/P3 客户端与测试**：删除 `presetFrom` 死分支与「固定标准模式」文案（改为「沿用当前会话预设」），单测不再用 `\n` 字面量代替换行。
+
 ### 阶段 1 · 督导控制面止血降噪（本批）
 
 > 复审修复（Gemini 4 Neon / high 对第 1 轮的 P1/P2/P3）：完成声明门禁补齐“模板原样未改”路径（D2b），`declarationWritten` 收敛到 `declarationState === 'real'`；side-eval 增加在途完工竞态检查、回滚后 `runPhase` 复位与非 `user` source 过滤；里程碑 `insufficient` 独立 severity，英文红线词不被 process 标签洗白；lib 提醒落台账/事件并在刷新后保留，目标检出自身命中同样提醒。对应测试：D2b、S5/S6/S7、M6/M7、L1b/④c。

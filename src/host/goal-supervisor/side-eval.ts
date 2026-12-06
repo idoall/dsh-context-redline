@@ -33,6 +33,7 @@ import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import { callJudge } from './judge-runtime'
 import type { ConfigureJudgeCall, JudgePrepared, JudgeRoute, JudgeRouteResult, PrepareJudgeCall } from './judge-runtime'
 import type { EnforcementMode } from './schema'
+import { declaredWritePaths } from './write-paths'
 import { findJsonObject } from '../../shared/redline-json'
 
 /** Summary events the window retains (the contract's bounded memory). */
@@ -213,6 +214,25 @@ function resolveOptions(options: SideEvalOptions): ResolvedSideEvalOptions {
 function asRecord(value: unknown): UnknownRecord | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   return value as UnknownRecord
+}
+
+/**
+ * One call's arguments.
+ *
+ * `tool/call` persists the model's arguments as JSON text (the real session
+ * stream carries a string), while a PTC `tool/ptc-dispatch*` carries the
+ * already-normalized value. Both shapes funnel through here.
+ */
+function callArgsOf(value: unknown): UnknownRecord {
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value) as unknown
+      return asRecord(parsed) ?? {}
+    } catch {
+      return {}
+    }
+  }
+  return asRecord(value) ?? {}
 }
 
 /**
@@ -415,9 +435,18 @@ function readWindowOf(text: string, meta: ReadMeta | undefined, args: UnknownRec
   }
 }
 
-const WRITE_TOOLS: readonly string[] = ['write', 'edit']
+const WRITE_TOOLS: readonly string[] = ['write', 'edit', 'apply_patch']
 const SUBAGENT_TOOLS: readonly string[] = ['subagent', 'subagent_fork']
-const VERIFICATION_TOOLS: readonly string[] = ['bash', 'run_code', 'shell']
+/**
+ * Tools that execute a command themselves.
+ *
+ * `run_code` is deliberately absent: in PTC mode it is the program ENTRY, and
+ * its `code` text is not an execution. Counting it would both double-count a
+ * nested `tools.bash({ command: 'npm test' })` and treat a program that merely
+ * mentions a test filename as verified. The nested dispatch records the real
+ * execution instead.
+ */
+const VERIFICATION_TOOLS: readonly string[] = ['bash', 'shell']
 const VERIFICATION_PATTERN = /\b(?:vitest|jest|mocha|tsc|oxlint|eslint|lint|test|build)\b/i
 const READ_COMPLETION_CLAIM = new RegExp(
   [
@@ -479,6 +508,12 @@ export class LiveActivityWindow {
   private turnValue = 0
   private stepsSinceEval = 0
   private consecutiveErrors = 0
+  /**
+   * A nested PTC dispatch failed inside the current `run_code` and its outer
+   * result has not been seen yet. A successful program must not erase the
+   * streak it swallowed, or the "same failing command repeated" nudge dies.
+   */
+  private nestedFailurePending = false
   private lastErrorSummary = ''
   private subagentCalls = 0
   private subagentCompleted = 0
@@ -511,6 +546,10 @@ export class LiveActivityWindow {
       if (this.stepValue === 0) this.stepValue = 1
       return this.onToolCall(data)
     }
+    // PTC (Code Mode): the model's step counted once above; each nested
+    // `tools.*` dispatch is a sub-call of that same step, never a new one.
+    if (type === 'tool/ptc-dispatch-start') return this.onPtcDispatchStart(data)
+    if (type === 'tool/ptc-dispatch') return this.onPtcDispatchResult(data)
     if (type === 'tool/result') return this.onToolResult(data)
     if (type === 'assistant/message') return this.onAssistant(data)
     return []
@@ -597,12 +636,25 @@ export class LiveActivityWindow {
     if (data === undefined) return []
     const name = stringOf(data.name) ?? ''
     const callId = stringOf(data.callId) ?? ''
-    const args = asRecord(data.arguments) ?? {}
+    const args = callArgsOf(data.arguments)
     if (name !== '' && callId !== '') this.rememberCall(callId, name, args)
+    return this.recordCallActivity(name, args)
+  }
+
+  /** One nested PTC dispatch: the same activity as a native `tool/call`. */
+  private onPtcDispatchStart(data: UnknownRecord | undefined): ActivitySignal[] {
+    if (data === undefined) return []
+    const name = stringOf(data.name) ?? ''
+    const subCallId = stringOf(data.subCallId) ?? ''
+    const args = callArgsOf(data.arguments)
+    if (name !== '' && subCallId !== '') this.rememberCall(subCallId, name, args)
+    return this.recordCallActivity(name, args)
+  }
+
+  private recordCallActivity(name: string, args: UnknownRecord): ActivitySignal[] {
     const signals: ActivitySignal[] = []
     if (isWriteTool(name)) {
-      const path = filePathOfArgs(args)
-      if (path !== undefined) {
+      for (const path of declaredWritePaths(name, args)) {
         const normalized = normalizePath(path)
         this.edits.push({ path: normalized, step: this.stepValue })
         this.prune()
@@ -618,17 +670,55 @@ export class LiveActivityWindow {
 
   private onToolResult(data: UnknownRecord | undefined): ActivitySignal[] {
     if (data === undefined) return []
+    return this.recordToolResult(this.resolveCall(data), data)
+  }
+
+  /**
+   * One settled PTC dispatch: the same result handling as a native
+   * `tool/result`, resolved by `subCallId` against the start record.
+   */
+  private onPtcDispatchResult(data: UnknownRecord | undefined): ActivitySignal[] {
+    if (data === undefined) return []
+    const subCallId = stringOf(data.subCallId) ?? ''
+    let call: CallRecord | undefined
+    if (subCallId !== '') {
+      call = this.calls.get(subCallId)
+      if (call !== undefined) this.calls.delete(subCallId)
+    }
+    // A dispatch event repeats the start fields, so a truncated stream that
+    // lost the start still yields the right tool identity.
+    if (call === undefined) {
+      const name = stringOf(data.name) ?? ''
+      if (name !== '') call = { name, args: callArgsOf(data.arguments) }
+    }
+    const content = Array.isArray(data.content) ? data.content : []
+    const message: UnknownRecord = { content }
+    if (data.isError === true) message.isError = true
+    const result: UnknownRecord = { message }
+    if (data.error !== undefined) result.error = data.error
+    if (data.meta !== undefined) result.meta = data.meta
+    const signals = this.recordToolResult(call, result)
+    if (toolResultFailed(result)) this.nestedFailurePending = true
+    return signals
+  }
+
+  private recordToolResult(call: CallRecord | undefined, data: UnknownRecord): ActivitySignal[] {
     const signals: ActivitySignal[] = []
-    const call = this.resolveCall(data)
     const text = toolResultText(data)
     const failed = toolResultFailed(data)
     if (failed) {
       this.consecutiveErrors += 1
       this.lastErrorSummary = errorSummaryOf(data, text)
+      this.nestedFailurePending = false
       signals.push({ kind: 'tool-error', count: this.consecutiveErrors, summary: this.lastErrorSummary })
+    } else if (call?.name === 'run_code' && this.nestedFailurePending) {
+      // The program reported success but nested calls failed: keep the streak
+      // so the next clean result — not the program's own summary — clears it.
+      this.nestedFailurePending = false
     } else {
       this.consecutiveErrors = 0
       this.lastErrorSummary = ''
+      this.nestedFailurePending = false
     }
     if (call !== undefined && isSubagentTool(call.name)) this.subagentCompleted += 1
     if (!failed && (call?.name === 'read' || readMetaOf(data) !== undefined)) {
@@ -1315,7 +1405,9 @@ export class SideEvalController {
     let streak = 0
     for (let step = snapshot.step - 1; step >= 1 && streak < SIDE_EVAL_DISCUSSION_DRIFT_STEPS; step -= 1) {
       const events = snapshot.events.filter(item => item.step === step)
-      const calledTool = events.some(item => item.type === 'tool/call')
+      const calledTool = events.some(item => item.type === 'tool/call'
+        || item.type === 'tool/ptc-dispatch-start'
+        || item.type === 'tool/ptc-dispatch')
       const spoke = events.some(item => item.type === 'assistant/message')
       if (calledTool || !spoke) break
       streak += 1

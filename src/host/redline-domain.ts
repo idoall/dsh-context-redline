@@ -722,8 +722,6 @@ export async function isDirectoryPath(path: string): Promise<boolean> {
   }
 }
 
-export const SUPERVISED_STANDARD_PRESET = 'standard'
-
 /** True when an agent preset is PTC (Code Mode), which wraps tools in `run_code`. */
 export function isPtcPreset(name: string): boolean {
   const lower = name.trim().toLowerCase()
@@ -737,44 +735,17 @@ export function isPtcPreset(name: string): boolean {
 /**
  * Resolve the effective preset for a supervised run (SSOT for anchor + L2 carrier).
  *
- * Supervised runs rely on per-tool native guards and telemetry; when the source
- * session runs in PTC (`selectedDefault: ptc`), this switches ONLY the new
- * supervised session to `standard` without touching global DSH settings, and
- * fails closed if the host has no `standard` preset registered.
+ * DSH 0.2.3-alpha.4 guards PTC (Code Mode) nested calls through
+ * `ctx.tools.guard()`, so a supervised session keeps the source preset — `ptc`
+ * included — instead of being downgraded to `standard`. The resolver stays the
+ * single place anchor and carrier ask for that answer, and it never guesses: an
+ * unreadable source preset already failed closed in `confirmedConfigOf`.
  */
-export async function resolveSupervisedConfig(
-  ctx: Context,
+export function resolveSupervisedConfig(
+  _ctx: Context,
   config: CarrierConfirmedConfig,
-): Promise<
-  | { readonly ok: true; readonly config: CarrierConfirmedConfig; readonly presetFrom?: string }
-  | { readonly ok: false; readonly envelope: RedlineEnvelope<never> }
-> {
-  if (!isPtcPreset(config.agentPreset)) return { ok: true, config }
-  const presets = ctx.get('agentPresets') as {
-    resolve?(preset: string): unknown
-  } | undefined
-  if (typeof presets?.resolve === 'function') {
-    let resolved: unknown
-    try {
-      resolved = await presets.resolve(SUPERVISED_STANDARD_PRESET)
-    } catch {
-      resolved = undefined
-    }
-    if (resolved === undefined || resolved === null) {
-      return {
-        ok: false,
-        envelope: fail(
-          REDLINE_ERROR.badRequest,
-          `督导会话不支持 PTC 模式，且当前宿主缺少 ${SUPERVISED_STANDARD_PRESET} 预设，无法切换到标准模式。`,
-        ),
-      }
-    }
-  }
-  return {
-    ok: true,
-    config: { ...config, agentPreset: SUPERVISED_STANDARD_PRESET },
-    presetFrom: config.agentPreset,
-  }
+): { readonly ok: true; readonly config: CarrierConfirmedConfig } {
+  return { ok: true, config }
 }
 
 export function confirmedConfigOf(ctx: Context, agent: CarrierSourceAgentFace): CarrierConfirmedConfig | null {
