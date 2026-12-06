@@ -32,6 +32,7 @@ import { isExistingSpecPath } from './scope'
 import { locateRunRoot, runDirLabel, scanRuns, type StorageMode } from './run-location'
 import type { EnforcementMode, GuardState } from './schema'
 import { GuardStore } from './store'
+import { declaredWritePaths } from './write-paths'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 
 /** `systemPrompt.context` 名称：子会话边界声明。 */
@@ -290,6 +291,52 @@ export function destructiveGitDenial(command: string): string | undefined {
   return undefined
 }
 
+/**
+ * Program text that can actually start a process.
+ *
+ * A PTC program that only writes documentation may mention `git commit` in its
+ * payload; that is not an execution and must not be refused. Every real git
+ * invocation goes through one of these shapes (shell tool, child_process, or a
+ * runtime-specific process API).
+ */
+const PROGRAM_EXECUTION_HINT = new RegExp(
+  String.raw`\bchild_process\b`
+  + String.raw`|\b(?:execSync|execFileSync|execFile|exec|spawnSync|spawn|fork)\s*\(`
+  + String.raw`|\b(?:Deno\.Command|Bun\.spawn)\b`
+  + String.raw`|\btools\s*\.\s*(?:bash|shell|terminal\w*)\s*\(`,
+)
+
+/**
+ * The program's string literals in source order, joined into one command line.
+ *
+ * Node's process APIs take the binary and its arguments as separate literals
+ * (`execFileSync('git', ['commit', '-m', 'wip'])`), so scanning the raw source
+ * as whitespace-separated words misses them. Joining the literal VALUES makes
+ * both shapes read as `git commit -m wip`.
+ */
+const STRING_LITERAL = /'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`/g
+
+function programLiterals(code: string): string {
+  const literals: string[] = []
+  for (const token of code.match(STRING_LITERAL) ?? []) {
+    literals.push(token.slice(1, -1).replace(/\\(['"`\\])/g, '$1'))
+  }
+  return literals.join(' ')
+}
+
+/**
+ * Denial for a destructive git write command written inside a PTC program.
+ *
+ * Static, best-effort defense: only programs that can start a process are
+ * scanned, and a text-level match refuses the whole program. It cannot see a
+ * command assembled at runtime, which is why the turn-end git diff scope check
+ * remains the final authority (docs/17 §26.3).
+ */
+export function destructiveGitProgramDenial(code: string): string | undefined {
+  if (!PROGRAM_EXECUTION_HINT.test(code)) return undefined
+  return destructiveGitDenial(programLiterals(code))
+}
+
 /** Every string a shell-shaped tool call carries (command / code / terminal text). */
 function shellText(args: Record<string, unknown>): string {
   const parts: string[] = []
@@ -303,26 +350,6 @@ function shellText(args: Record<string, unknown>): string {
   }
   for (const value of Object.values(args)) walk(value, 0)
   return parts.join('\n')
-}
-
-/** Paths a write-shaped call declares, including the ones inside an apply_patch body. */
-function declaredPaths(name: string, args: Record<string, unknown>): string[] {
-  const out: string[] = []
-  for (const key of ['file_path', 'filePath', 'path']) {
-    const value = args[key]
-    if (typeof value === 'string' && value.trim() !== '') out.push(value.trim())
-  }
-  if (name === 'apply_patch' || name === 'patch') {
-    const body = args.input ?? args.patch ?? args.diff
-    if (typeof body === 'string') {
-      for (const line of body.split(/\r?\n/)) {
-        const match = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/.exec(line.trim())
-          ?? /^\*\*\* Move to: (.+)$/.exec(line.trim())
-        if (match !== null) out.push(match[1].trim())
-      }
-    }
-  }
-  return out
 }
 
 /** The unresolved-path denial: an unscoped mutation is refused while enforcing. */
@@ -611,7 +638,7 @@ export async function installSubagentGuard(
       if (denial !== undefined) return denial
     }
     if (!WRITE_TOOLS.has(name)) return undefined
-    const paths = declaredPaths(name, args)
+    const paths = declaredWritePaths(name, args)
     // The ledger ban holds in every mode: even the main session's `notes.md`
     // exception does not extend to a subagent.
     for (const path of paths) {

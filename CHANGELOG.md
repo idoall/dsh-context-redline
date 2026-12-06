@@ -17,9 +17,20 @@
 
 - **不再把 PTC 会话降级成 `standard`**：`anchor.plan` / `anchor.start` 与 L2 `carrier.plan` / `carrier.start` 保留源会话预设，`presetFrom` 不再出现；宿主没有 `standard` 预设也照常发车。预设不可读仍在解析阶段 fail-closed。
 - **外层 `run_code` 放行、嵌套 `tools.*` 逐个守卫**：`checkTool` 依据 `agent.session.header.agentPreset` 与 `exec.parent` 区分外层程序与嵌套子调用；严格模式下只放行入口，程序内的 `bash` / `terminal_*` / `apply_patch` / 越界 `write` / `update_goal(complete)` 仍按原规则拒绝。非 PTC 会话直接调用 `run_code` 保持原拦截。
-- **程序正文的破坏性 git 拦截**：外层 `run_code` 文本含 `commit` / `push` / `tag` / `reset --hard` 等写历史命令时整段拒绝（`warn-only` 与 `enforce` 都拦），复用 `subagent-guard` 的纯判定；`enforce` 的最终裁决仍是回合末 git diff scope 强检查，文档如实标注 `node:fs` 直写这一已知边界。
+- **程序正文的破坏性 git 拦截**：只有具备执行入口的程序才扫描，字符串字面量按源码顺序拼成命令行后判定 `commit` / `push` / `tag` / `reset --hard` 等写历史命令（`warn-only` 与 `enforce` 都拦）；`enforce` 的最终裁决仍是回合末 git diff scope 强检查，文档如实标注 `node:fs` 直写这一已知边界。
 - **PTC 遥测接入**：`tool/ptc-dispatch-start` / `tool/ptc-dispatch` 按 `subCallId` 折叠进 Side-Eval（编辑、验证、截断读、子会话、连续报错），成功/失败 `send_message` 也走同一关联；嵌套调用不重复增加步数。`tool/call` 的 JSON 文本参数统一解析，`apply_patch` 计入写入并按补丁正文的每个文件记账。
 - **证据**：`tests/channel/supervised-preset.spec.ts`、`tests/channel/ptc-supervisor-guard.spec.ts`、`tests/channel/ptc-telemetry.spec.ts`；三处变异（关闭 PTC 守卫分支、移除事件折叠、移除 `apply_patch`）均实测变红后恢复全绿。
+
+#### 复审修复（Gemini 4 Neon / high，第 1 轮）
+
+> 全部按 TDD 修复并复跑门禁；需求判定表 R1–R11 口径未变，明细见 [docs/17 §26.5](<docs/17-goal-supervisor-design.md>)。
+
+- **P1 验证双计**：`run_code` 移出 `VERIFICATION_TOOLS`——外层程序正文不是命令，验证只由真正执行的 `bash` / `shell`（含嵌套 dispatch）记录；只读 `tests/*.spec.ts` 或描述里出现 `test` 不再误记。
+- **P1 破坏性 git 漏拦/误拦**：新增 `destructiveGitProgramDenial()`，先判断程序是否具备执行入口（模块名或调用形态），再把字符串字面量拼成命令行判定；`execFileSync('git', ['commit', …])` 等 Node 数组写法被覆盖，纯 `tools.write` 写文档不再误拦。
+- **P2 连续报错被吞**：程序内嵌套失败不再被 `run_code` 的成功结果清零，直到出现干净的运行结果。
+- **P2 类型与 SSOT**：`SupervisorAgentFace` 正式声明 `session`（`id` / `header.cwd` / `header.agentPreset`）；`apply_patch` 路径解析抽到 `write-paths.ts`，守卫与 Side-Eval 共用。
+- **P2 截断流兜底**：缺失 `ptc-dispatch-start` 的 `send_message` settled 事件仍能恢复后台子会话。
+- **P2/P3 客户端与测试**：删除 `presetFrom` 死分支与「固定标准模式」文案（改为「沿用当前会话预设」），单测不再用 `\n` 字面量代替换行。
 
 ### 阶段 1 · 督导控制面止血降噪（本批）
 

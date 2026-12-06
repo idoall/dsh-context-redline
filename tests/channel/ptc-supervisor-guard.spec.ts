@@ -92,7 +92,7 @@ describe('PTC supervisor guard: outer run_code (R4)', () => {
     const { check } = await guarded({ preset: 'ptc', enforcement: 'enforce' })
     assert.equal(check({
       name: 'run_code',
-      arguments: { code: 'const text = await tools.read({ file_path: "src/a.ts" })\\nreturn text' },
+      arguments: { code: 'const text = await tools.read({ file_path: "src/a.ts" })\nreturn text' },
     }), undefined, 'the PTC program entry must be callable in enforce mode')
 
     assert.equal(check({
@@ -121,7 +121,7 @@ describe('PTC supervisor guard: nested tools.* (R5)', () => {
   test('R5: nested apply_patch is still refused', async () => {
     const { check } = await guarded({ preset: 'ptc', enforcement: 'enforce' })
     assert.match(check(nested('apply_patch', {
-      input: '*** Begin Patch\\n*** Add File: src/b.ts\\n+export {}\\n*** End Patch',
+      input: '*** Begin Patch\n*** Add File: src/b.ts\n+export {}\n*** End Patch',
     })) ?? '', /apply_patch/)
   })
 
@@ -167,6 +167,28 @@ describe('PTC supervisor guard: destructive git in program text (R6)', () => {
       assert.ok(denial !== undefined, `enforce must refuse: ${code}`)
       assert.match(denial, /提交与打标签由督导负责/)
     }
+  })
+
+  test('R6: Node child_process array invocations are refused too', async () => {
+    const { check } = await guarded({ preset: 'ptc', enforcement: 'enforce' })
+    const programs = [
+      "execFileSync('git', ['commit', '-m', 'wip'])",
+      "spawnSync('git', ['push', 'origin', 'HEAD'])",
+      "await (await import('node:child_process')).execFile('git', ['tag', 'guard/x'])",
+      "const { execSync } = require('node:child_process'); execSync('git reset --hard HEAD~1')",
+    ]
+    for (const code of programs) {
+      const denial = check({ name: 'run_code', arguments: { code } })
+      assert.ok(denial !== undefined, `a Node-array git write must be refused: ${code}`)
+      assert.match(denial, /提交与打标签由督导负责/)
+    }
+  })
+
+  test('R6: a program that only writes documentation is not a git execution', async () => {
+    const { check } = await guarded({ preset: 'ptc', enforcement: 'enforce' })
+    const code = "await tools.write({ file_path: 'docs/notes.md', content: 'use exec to run git commit manually before merging' })"
+    assert.equal(check({ name: 'run_code', arguments: { code } }), undefined,
+      'documentation text must not trip the program-text git scan')
   })
 })
 

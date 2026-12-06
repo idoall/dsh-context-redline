@@ -153,6 +153,20 @@ describe('PTC telemetry: background send_message (R8)', () => {
     const during = await h.store.readState()
     assert.equal(during?.tasks[0]?.attempts.length ?? 0, 0, 'the pre-existing native telemetry must keep working')
   })
+
+  test('R8: a dispatch event without its start still marks the worker', async () => {
+    const h = await attached('ptc')
+    const emit = (...events: unknown[]): void => {
+      for (const event of events) h.handlers['session/event']?.({ sessionId: 's' }, event)
+    }
+    // A truncated stream can lose `tool/ptc-dispatch-start`; the settled event
+    // repeats name/arguments, so the target must still be recoverable.
+    emit(settle('root-1:ptc:7', 'send_message', { agent: 'worker-7' }))
+    await h.handlers['agent/turn-stopping']?.({ turn: 1 })
+    const during = await h.store.readState()
+    assert.equal(during?.tasks[0]?.attempts.length ?? 0, 0, 'a start-less dispatch must still postpone the audit')
+    assert.equal(h.steers.length, 0)
+  })
 })
 
 describe('PTC telemetry: LiveActivityWindow folding (R9)', () => {
@@ -211,6 +225,51 @@ describe('PTC telemetry: LiveActivityWindow folding (R9)', () => {
     assert.equal(win.snapshot().consecutiveToolErrors, 3)
     win.observe(start('root-1:ptc:4', 'bash', { command: 'npm test' }))
     win.observe(settle('root-1:ptc:4', 'bash', { command: 'npm test' }))
+    assert.equal(win.snapshot().consecutiveToolErrors, 0)
+  })
+
+  test('R9: the outer PTC program is not a verification by itself', () => {
+    const win = new LiveActivityWindow()
+    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
+    // The program TEXT mentions a test command and reads a spec file; neither
+    // is an execution, so the window must not count a verification yet.
+    win.observe({
+      type: 'tool/call',
+      data: {
+        callId: 'root-1',
+        name: 'run_code',
+        arguments: JSON.stringify({
+          code: "const out = await tools.bash({ command: 'npm test' })\nawait tools.read({ file_path: 'tests/foo.spec.ts' })\nreturn out",
+          description: 'run the test suite',
+        }),
+      },
+    })
+    assert.equal(win.snapshot().verifications.length, 0, 'the program text is not a command')
+
+    win.observe(start('root-1:ptc:9', 'bash', { command: 'npm test' }))
+    win.observe(settle('root-1:ptc:9', 'bash', { command: 'npm test' }))
+    assert.equal(win.snapshot().verifications.length, 1, 'the nested execution is the one verification')
+  })
+
+  test('R9: a successful run_code does not hide nested failures it swallowed', () => {
+    const win = new LiveActivityWindow()
+    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
+    win.observe({ type: 'tool/call', data: { callId: 'root-1', name: 'run_code', arguments: '{"code":"..."}' } })
+    for (const index of [1, 2, 3]) {
+      win.observe(start(`root-1:ptc:${index}`, 'bash', { command: 'npm test' }))
+      win.observe(settle(`root-1:ptc:${index}`, 'bash', { command: 'npm test' }, {
+        isError: true,
+        error: { name: 'Error', code: 'E_TEST' },
+      }))
+    }
+    assert.equal(win.snapshot().consecutiveToolErrors, 3)
+    win.observe({ type: 'tool/result', data: { callId: 'root-1', message: { content: [{ type: 'text', text: 'handled' }] } } })
+    assert.equal(win.snapshot().consecutiveToolErrors, 3, 'a successful program must not erase nested failures')
+
+    // A later program with no nested failure is a real recovery and clears it.
+    win.observe({ type: 'step/start', data: { turn: 1, step: 2 } })
+    win.observe({ type: 'tool/call', data: { callId: 'root-2', name: 'run_code', arguments: '{"code":"..."}' } })
+    win.observe({ type: 'tool/result', data: { callId: 'root-2', message: { content: [{ type: 'text', text: 'ok' }] } } })
     assert.equal(win.snapshot().consecutiveToolErrors, 0)
   })
 })

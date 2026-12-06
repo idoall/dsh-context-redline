@@ -1665,13 +1665,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
               h('div', { className: 'redline-guard-row-meta' },
                 h('div', { className: 'redline-guard-row-title' }, t('anchor.presetLabel')),
                 h('div', { className: 'redline-guard-row-hint' },
-                  plan.config.presetFrom !== undefined
-                    ? t('anchor.presetSwitchedHint', { from: plan.config.presetFrom, to: plan.config.agentPreset })
-                    : t('anchor.presetStandardHint'))),
+                  t('anchor.presetKeptHint'))),
               h('div', {
                 className: 'redline-guard-run-dir',
                 'data-redline-anchor-preset': plan.config.agentPreset,
-                ...(plan.config.presetFrom === undefined ? {} : { 'data-redline-anchor-preset-from': plan.config.presetFrom }),
               }, plan.config.agentPreset))
             : null,
           h('div', { className: 'redline-guard-checks' },
@@ -2594,10 +2591,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                   ? h('div', {
                     key: 'preset-note', className: 'redline-guard-run-hint',
                     'data-redline-child-preset': plan.config.agentPreset,
-                    ...(plan.config.presetFrom === undefined ? {} : { 'data-redline-child-preset-from': plan.config.presetFrom }),
-                  }, plan.config.presetFrom !== undefined
-                    ? t('anchor.presetSwitchedHint', { from: plan.config.presetFrom, to: plan.config.agentPreset })
-                    : `${t('anchor.presetLabel')}：${plan.config.agentPreset} · ${t('anchor.presetStandardHint')}`)
+                  }, `${t('anchor.presetLabel')}：${plan.config.agentPreset} · ${t('anchor.presetKeptHint')}`)
                   : null,
                 // 拿不到 runId 时的唯一出路：改走「新建带规则的对话」，而不是假装能挂载。
                 childRunId.trim() === ''

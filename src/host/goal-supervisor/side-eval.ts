@@ -33,6 +33,7 @@ import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import { callJudge } from './judge-runtime'
 import type { ConfigureJudgeCall, JudgePrepared, JudgeRoute, JudgeRouteResult, PrepareJudgeCall } from './judge-runtime'
 import type { EnforcementMode } from './schema'
+import { declaredWritePaths } from './write-paths'
 import { findJsonObject } from '../../shared/redline-json'
 
 /** Summary events the window retains (the contract's bounded memory). */
@@ -436,7 +437,16 @@ function readWindowOf(text: string, meta: ReadMeta | undefined, args: UnknownRec
 
 const WRITE_TOOLS: readonly string[] = ['write', 'edit', 'apply_patch']
 const SUBAGENT_TOOLS: readonly string[] = ['subagent', 'subagent_fork']
-const VERIFICATION_TOOLS: readonly string[] = ['bash', 'run_code', 'shell']
+/**
+ * Tools that execute a command themselves.
+ *
+ * `run_code` is deliberately absent: in PTC mode it is the program ENTRY, and
+ * its `code` text is not an execution. Counting it would both double-count a
+ * nested `tools.bash({ command: 'npm test' })` and treat a program that merely
+ * mentions a test filename as verified. The nested dispatch records the real
+ * execution instead.
+ */
+const VERIFICATION_TOOLS: readonly string[] = ['bash', 'shell']
 const VERIFICATION_PATTERN = /\b(?:vitest|jest|mocha|tsc|oxlint|eslint|lint|test|build)\b/i
 const READ_COMPLETION_CLAIM = new RegExp(
   [
@@ -460,33 +470,6 @@ function filePathOfArgs(args: UnknownRecord): string | undefined {
 
 function isWriteTool(name: string): boolean {
   return WRITE_TOOLS.includes(name)
-}
-
-/**
- * Every path a write-shaped call declares.
- *
- * `apply_patch` carries its file names inside the patch body (`*** Add File:`,
- * `*** Update File:`, `*** Delete File:`, `*** Move to:`), so a naive
- * `file_path` lookup would silently drop multi-file edits from the histogram.
- * Paths are de-duplicated per call: one call touches a file once, however many
- * hunks it contains.
- */
-function writePathsOf(name: string, args: UnknownRecord): readonly string[] {
-  const direct = filePathOfArgs(args)
-  if (name !== 'apply_patch') return direct === undefined ? [] : [direct]
-  const paths: string[] = []
-  const body = stringOf(args.input ?? args.patch ?? args.diff)
-  if (body !== undefined) {
-    for (const line of body.split(/\r?\n/)) {
-      const match = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/.exec(line.trim())
-        ?? /^\*\*\* Move to: (.+)$/.exec(line.trim())
-      if (match?.[1] === undefined) continue
-      const path = match[1].trim()
-      if (path !== '') paths.push(path)
-    }
-  }
-  if (paths.length === 0 && direct !== undefined) paths.push(direct)
-  return [...new Set(paths)]
 }
 
 function isSubagentTool(name: string): boolean {
@@ -525,6 +508,12 @@ export class LiveActivityWindow {
   private turnValue = 0
   private stepsSinceEval = 0
   private consecutiveErrors = 0
+  /**
+   * A nested PTC dispatch failed inside the current `run_code` and its outer
+   * result has not been seen yet. A successful program must not erase the
+   * streak it swallowed, or the "same failing command repeated" nudge dies.
+   */
+  private nestedFailurePending = false
   private lastErrorSummary = ''
   private subagentCalls = 0
   private subagentCompleted = 0
@@ -665,7 +654,7 @@ export class LiveActivityWindow {
   private recordCallActivity(name: string, args: UnknownRecord): ActivitySignal[] {
     const signals: ActivitySignal[] = []
     if (isWriteTool(name)) {
-      for (const path of writePathsOf(name, args)) {
+      for (const path of declaredWritePaths(name, args)) {
         const normalized = normalizePath(path)
         this.edits.push({ path: normalized, step: this.stepValue })
         this.prune()
@@ -708,7 +697,9 @@ export class LiveActivityWindow {
     const result: UnknownRecord = { message }
     if (data.error !== undefined) result.error = data.error
     if (data.meta !== undefined) result.meta = data.meta
-    return this.recordToolResult(call, result)
+    const signals = this.recordToolResult(call, result)
+    if (toolResultFailed(result)) this.nestedFailurePending = true
+    return signals
   }
 
   private recordToolResult(call: CallRecord | undefined, data: UnknownRecord): ActivitySignal[] {
@@ -718,10 +709,16 @@ export class LiveActivityWindow {
     if (failed) {
       this.consecutiveErrors += 1
       this.lastErrorSummary = errorSummaryOf(data, text)
+      this.nestedFailurePending = false
       signals.push({ kind: 'tool-error', count: this.consecutiveErrors, summary: this.lastErrorSummary })
+    } else if (call?.name === 'run_code' && this.nestedFailurePending) {
+      // The program reported success but nested calls failed: keep the streak
+      // so the next clean result — not the program's own summary — clears it.
+      this.nestedFailurePending = false
     } else {
       this.consecutiveErrors = 0
       this.lastErrorSummary = ''
+      this.nestedFailurePending = false
     }
     if (call !== undefined && isSubagentTool(call.name)) this.subagentCompleted += 1
     if (!failed && (call?.name === 'read' || readMetaOf(data) !== undefined)) {
