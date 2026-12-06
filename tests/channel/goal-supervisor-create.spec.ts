@@ -41,7 +41,7 @@ describe('goal-supervisor run creation', () => {
     const cwd = await workspace()
     const prepared = await prepareGuardRun(cwd, card)
 
-    assert.match(prepared.runId, /^\d{8}-把目标漂移修好$/)
+    assert.match(prepared.runId, /^\d{8}-goal-drift$/)
     assert.equal(prepared.root, join(cwd, 'docs', 'guard', prepared.runId))
     assert.ok(prepared.files.includes('tasks.json'))
     assert.ok(prepared.files.includes('TASKS.md'))
@@ -323,15 +323,18 @@ describe('goal-supervisor run creation', () => {
     assert.deepEqual(state.tasks[0]?.scope, ['src/**'])
   })
 
-  test('a run id keeps non-CJK letters so the channel accepts its own ids', async () => {
+  test('auto-minted run ids are pure ASCII and reject non-ASCII explicit runId', async () => {
     const cwd = await workspace()
-    // `café`, kana and Hangul all survive `sanitizeRefSegment`; the channel's
-    // pattern must accept exactly what this module can mint.
-    for (const topic of ['café 重构', 'テスト実行', 'über fix']) {
+    for (const topic of ['café 重构', 'テスト実行', 'über fix', '完成品牌全站接入']) {
       const prepared = await prepareGuardRun(cwd, { ...card, goal: topic, tasks: 'T1 | 一条 | 通过' })
-      assert.equal(SAFE_RUN_ID.test(prepared.runId), true, `${prepared.runId} must pass the shared pattern`)
+      assert.equal(SAFE_RUN_ID.test(prepared.runId), true, `${prepared.runId} must pass SAFE_RUN_ID`)
+      assert.match(prepared.runId, /^[A-Za-z0-9_][A-Za-z0-9_-]{0,49}$/, `${prepared.runId} must be pure ASCII`)
       assert.equal(prepared.runId.startsWith('-'), false, 'a run id never looks like a flag')
     }
+    await assert.rejects(
+      () => prepareGuardRun(cwd, { ...card, runId: '20261206-中文分支', tasks: 'T1 | 一条 | 通过' }),
+      /run id is invalid/,
+    )
   })
 
   test('a dependency cycle is refused instead of deadlocking the run', async () => {

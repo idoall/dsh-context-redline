@@ -1606,15 +1606,21 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
 
   const systemPrompt = systemPromptOf(deps.agentCtx)
   const anchorsAvailable = typeof systemPrompt?.context === 'function'
-  let truncationRecorded = false
+  // Deduplicate `anchor.truncated` across process restarts / re-attaches: only
+  // append a new event when the run has not yet recorded truncation, or when
+  // the truncated byte shape actually changed.
+  let lastRecordedTruncation = await store.readLastAnchorTruncation()
   /**
    * The ONE dynamic block: rebuilt from the live ledger on every step, so a
    * task switch, a new judged gap and a scope change are visible immediately.
    */
   const stateText = (): string => {
     const rendered = renderAnchorDetailed(live, { ...anchorOptions, frozenPrefix: anchorPrefix })
-    if (rendered.truncated && !truncationRecorded) {
-      truncationRecorded = true
+    const sameAsLast = lastRecordedTruncation !== null
+      && lastRecordedTruncation.originalBytes === rendered.originalBytes
+      && lastRecordedTruncation.keptBytes === rendered.keptBytes
+    if (rendered.truncated && !sameAsLast) {
+      lastRecordedTruncation = { originalBytes: rendered.originalBytes, keptBytes: rendered.keptBytes }
       void store.appendEvents([{
         type: 'anchor.truncated',
         at: Date.now(),

@@ -203,6 +203,29 @@ export class GuardStore {
     return this.readJson<RunMeta>(this.metaPath)
   }
 
+  /** Last recorded `anchor.truncated` byte pair, or null when none exists yet. */
+  async readLastAnchorTruncation(): Promise<{ readonly originalBytes: number; readonly keptBytes: number } | null> {
+    try {
+      const raw = await readFile(this.eventsPath, 'utf8')
+      const lines = raw.trim().split('\n')
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i]?.trim()
+        if (!line) continue
+        try {
+          const parsed = JSON.parse(line) as { type?: unknown; originalBytes?: unknown; keptBytes?: unknown }
+          if (parsed.type === 'anchor.truncated'
+            && typeof parsed.originalBytes === 'number'
+            && typeof parsed.keptBytes === 'number') {
+            return { originalBytes: parsed.originalBytes, keptBytes: parsed.keptBytes }
+          }
+        } catch { /* ignore malformed lines */ }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
   async readProbeFile(taskId: string): Promise<TaskProbeFile | null> {
     return this.readJson<TaskProbeFile>(this.probePath(taskId))
   }

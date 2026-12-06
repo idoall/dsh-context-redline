@@ -110,6 +110,8 @@ export interface SupervisorSummary {
   readonly activeExecutorModel?: string
   /** Observation-only visual witness is enabled for this run. */
   readonly visualWitness?: boolean
+  /** Number of `visual.witness` runs recorded in `state.jsonl` (only when enabled). */
+  readonly visualWitnessCount?: number
   /**
    * Result of re-arming the host goal after a `guard.continue` / `guard.switch`
    * with `resume`. False means the ledger is open but nothing drives the next

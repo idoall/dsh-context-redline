@@ -66,6 +66,30 @@ describe('goal-supervisor evidence plan', () => {
     const plan = planEvidence([piece('src/big.ts', 'X'.repeat(10_000))], limits)
     assert.ok(/src\/big\.ts \(tracked, 10000 B, shown \d+ B\)/.test(plan.text), plan.text.slice(0, 200))
   })
+
+  test('named source files outrank named docs/evidence even when docs sort earlier alphabetically', () => {
+    // T9 real-run regression: `docs/plans/six-modules/00-index.md` and
+    // `evidence/six-modules-final/regression.md` both appeared in task.scope
+    // and sorted alphabetically before `services/gateway-go/internal/gateway/server.go`,
+    // pushing server.go to the tail where fitDiff clipped it away.
+    const t9Priority = [
+      '全站联调路由挂接与总回归',
+      'services/gateway-go/internal/gateway/server.go',
+      'docs/plans/six-modules/00-index.md',
+      'evidence/six-modules-final',
+    ].join('\n')
+    const pieces = [
+      piece('docs/plans/six-modules/00-index.md', 'D'.repeat(4000)),
+      piece('evidence/six-modules-final/regression.md', 'E'.repeat(4000)),
+      piece('services/gateway-go/internal/gateway/server.go', 'SERVER_ROUTE_MEIHUA_CAST'.repeat(120)),
+    ]
+    const plan = planEvidence(pieces, { ...limits, total: 5000, floor: 600, cap: 4000, priorityText: t9Priority })
+    const serverPos = plan.text.indexOf('services/gateway-go/internal/gateway/server.go')
+    const docPos = plan.text.indexOf('docs/plans/six-modules/00-index.md')
+    assert.ok(serverPos >= 0, 'server.go must appear in diff_excerpt')
+    assert.ok(docPos > serverPos, 'core source file must sort ahead of docs/evidence so tail clipping preserves code')
+    assert.ok(plan.text.includes('SERVER_ROUTE_MEIHUA_CAST'))
+  })
 })
 
 describe('goal-supervisor notes excerpt', () => {

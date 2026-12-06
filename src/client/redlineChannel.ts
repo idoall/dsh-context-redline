@@ -465,6 +465,8 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'originBranch',
   // 回合边界：只有 boolean 才是事实（宿主读不到日志时字段缺省，不许补成 false）。
   'turnOpen',
+  // 视觉取证触发次数：仅非负整数才是事实（老宿主缺省时保留原有兼容文案）。
+  'visualWitnessCount',
 ]
 
 /**
@@ -591,6 +593,10 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
   // turn states: guessing one would re-enable a rollback button the host is
   // about to refuse, or keep it dead after the round finished.
   const turnOpen = typeof bag.turnOpen === 'boolean' ? bag.turnOpen : undefined
+  const visualWitnessCount = typeof bag.visualWitnessCount === 'number'
+    && Number.isInteger(bag.visualWitnessCount) && bag.visualWitnessCount >= 0
+    ? bag.visualWitnessCount
+    : undefined
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -606,6 +612,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(mergeTargets === undefined ? {} : { mergeTargets }),
     ...(originBranch === undefined ? {} : { originBranch }),
     ...(turnOpen === undefined ? {} : { turnOpen }),
+    ...(visualWitnessCount === undefined ? {} : { visualWitnessCount }),
   } as SupervisorStatusSummary
 }
 

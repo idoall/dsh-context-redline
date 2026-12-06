@@ -253,4 +253,46 @@ describe('SupervisorDock geometry (composer width, not full bleed)', () => {
     assert.doesNotMatch(rule, /width:\s*100%/, 'full-bleed width is the regression this pins')
     assert.doesNotMatch(rule, /max-width:\s*100%/)
   })
+
+  test('the expanded dock clamps height and scrolls its body vertically on mobile', () => {
+    const dock = ruleOf('.redline-supervisor-dock')
+    const bar = ruleOf('.redline-supervisor-dock-bar')
+    const body = ruleOf('.redline-supervisor-dock-body')
+    assert.match(dock, /max-height:\s*min\(/, 'dock must clamp max-height so the header never clips off screen')
+    assert.match(dock, /overflow:\s*hidden/, 'dock clips outer shell while body scrolls')
+    assert.match(bar, /flex:\s*0 0 auto/, 'header bar stays pinned above the scrolling body')
+    assert.match(body, /overflow-y:\s*auto/, 'body must scroll vertically')
+    assert.match(body, /min-height:\s*0/, 'flex child needs min-height: 0 to shrink and scroll')
+    assert.match(body, /overscroll-behavior:\s*contain/, 'prevent scroll chaining on mobile')
+    assert.match(CSS, /@media\s*\(max-width:\s*640px\)/, 'mobile viewport clamp must exist')
+  })
+
+  test('shows visual witness trigger count transparently when enabled', async () => {
+    const Dock = makeSupervisorDock(kit, {
+      readSupervisor: async (id) => ({
+        ok: true,
+        value: summaryOf({
+          status: 'completed',
+          phase: 'completed',
+          done: 2,
+          total: 2,
+          visualWitness: true,
+          visualWitnessCount: id === 'sess-zero' ? 0 : 2,
+        }),
+      }),
+      previewMerge: async () => { throw new Error('unused') },
+      applyMerge: async () => { throw new Error('unused') },
+      pollMs: 0,
+    })
+    const m = await mount(h(Dock, { sessionId: 'sess-zero' }))
+    await flushMicrotasks()
+    const zeroText = query<HTMLElement>(m.container, '[data-redline-supervisor-dock-visual="1"]').textContent ?? ''
+    assert.match(zeroText, /not triggered yet|尚未触发/)
+
+    await m.update(h(Dock, { sessionId: 'sess-two' }))
+    await flushMicrotasks()
+    const twoText = query<HTMLElement>(m.container, '[data-redline-supervisor-dock-visual="1"]').textContent ?? ''
+    assert.match(twoText, /2 run\(s\)|已取证 2 次/)
+    await m.unmount()
+  })
 })

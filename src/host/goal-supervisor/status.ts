@@ -421,6 +421,10 @@ function summaryOf(
   const originBranch = textOf(state.worktree.originBranch)
   const merged = state.merged
   const gateMatrix = gateMatrixOf(state)
+  const visualWitnessCount = state.visual?.enabled === true
+    ? events.filter(entry => entry !== null && typeof entry === 'object'
+      && (entry as { type?: unknown }).type === 'visual.witness').length
+    : undefined
   return {
     runId,
     phase: meta.phase,
@@ -481,7 +485,7 @@ function summaryOf(
     ...(state.executor === undefined ? {} : { executorModel: routeLabel(state.executor) }),
     ...(state.executorFallback === undefined ? {} : { executorFallbackModel: routeLabel(state.executorFallback) }),
     ...(state.activeExecutor === undefined ? {} : { activeExecutorModel: routeLabel(state.activeExecutor) }),
-    ...(state.visual?.enabled === true ? { visualWitness: true } : {}),
+    ...(state.visual?.enabled === true ? { visualWitness: true, visualWitnessCount } : {}),
     ...(meta.mirror.issueUrl === undefined && meta.mirror.reason === undefined && meta.mirror.lastError === undefined
       ? {}
       : {
