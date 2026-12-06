@@ -32,7 +32,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
@@ -1001,7 +1001,7 @@ async function supervisorChannel(input: {
   ctx.provide('sessionQuery', { async listEvents() { return [{ type: 'turn/start' }, { type: 'turn/end' }] } })
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const session = ctx.sessions.create(undefined, { meta: { cwd: input.sourceCwd } })
+  const session = createSession(ctx, undefined, { meta: { cwd: input.sourceCwd } })
   const sessionId = session.id as unknown as string
   const agent = { id: sessionId, session, ctx }
   ctx.provide('agents', { get: (id: string) => (id === sessionId ? agent : undefined) })

@@ -20,7 +20,7 @@
 
 > A DeepSeek Harness community plugin. It does not modify DSH source or rewrite the source session log.
 >
-> **Version `0.10.0` — supports DSH `>=0.2.3-alpha.2 <0.3.0-0`.** Built and regression-tested against `0.2.3-alpha.2`; Node.js `^24.22.3 || >=26.13.1` is required. DSH `0.3.0` prereleases are excluded.
+> **Version `0.10.0` — supports DSH `>=0.2.3-alpha.4 <0.3.0-0`.** Built and regression-tested against `0.2.3-alpha.4`; Node.js `^24.22.3 || >=26.13.1` is required. DSH `0.3.0` prereleases are excluded.
 
 Edits stay local until confirmation. The plugin then opens a zero-history ordinary session in the current workspace and sends the exact final message you approved. When the task finishes, its bound result returns verbatim to the source session.
 
@@ -133,7 +133,7 @@ Stage 3 makes a long supervised run cheaper to keep alive and cheaper to continu
 
 ## Install
 
-Requires DeepSeek Harness `0.2.3-alpha.2` or a newer supported `0.2.x`, plus Node.js `24.22.3+` (or `26.13.1+` on the 26.x line). Older DSH installations should stay on plugin `0.8.4` until upgrading DSH.
+Requires DeepSeek Harness `0.2.3-alpha.4` or a newer supported `0.2.x`, plus Node.js `24.22.3+` (or `26.13.1+` on the 26.x line). Older DSH installations should stay on plugin `0.8.4` until upgrading DSH.
 
 Install or upgrade to this exact release:
 

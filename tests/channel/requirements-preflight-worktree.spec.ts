@@ -25,7 +25,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
@@ -125,7 +125,7 @@ async function boot(options: { readonly worktrees?: boolean } = {}): Promise<Ops
   ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const session = ctx.sessions.create(undefined, { meta: { cwd } })
+  const session = createSession(ctx, undefined, { meta: { cwd } })
   const sessionId = session.id as unknown as string
 
   const notFound = (): Error => Object.assign(new Error('missing'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })

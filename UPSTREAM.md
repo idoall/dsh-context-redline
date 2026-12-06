@@ -164,6 +164,12 @@ New Host modules under `src/host/redline-*` and pure modules under `src/redline`
 
 - Adds a second, separate opt-in layer beside the observe-only goal guard: a supervised run whose confirmed card freezes into a run directory, whose deterministic probes the plugin runs itself, whose independent evaluator judges each task, and whose passing tasks are committed with exactly their declared paths and tagged. Strict mode (out-of-scope write denial plus shell-tool denial) is a per-run human choice and is never a default; the 0.9.0 guard stays observe-only. Rollback, scope change requests, milestone review and an optional remote mirror are part of the same layer.
 
+### DSH 0.2.3-alpha.4 compatibility (unreleased)
+
+- Move the verified baseline, dependency floors and `BASELINE_DSH_VERSION` to DSH 0.2.3-alpha.4; alpha.2/alpha.3 now take the existing fallback path.
+- Follow the alpha.4 Session data split in tests only: `SessionStore.create`, the removed default export and `foldSurface` move to `checkSessionLog` + `ArraySessionData` + `prepare`/`enter`/`announce` or `@deepseek-ai/dsh-session-store`. Production creation/resume still goes through `ctx.agents.create`/`resume`.
+- Import `@deepseek-ai/dsh-client-ui-primitives/client` for client values (the alpha.4 package root is an empty Host entry), externalize that specifier in tsdown, and alias both spellings to the package source in Vitest. Client types move to React 19.
+
 ### Tests and tooling
 
 The fork adds independent edit/channel/client logic/client UI lanes, namespace and CSS isolation checks, i18n orphan detection, demo rendering checks, release readiness checks, and a consolidated release gate.

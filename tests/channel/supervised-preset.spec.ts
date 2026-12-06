@@ -20,7 +20,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
@@ -107,7 +107,7 @@ async function boot(options: HarnessOptions) {
   await ctx.plugin(SessionStore)
   ;(ctx.sessions as unknown as { flush: () => Promise<boolean> }).flush = async () => true
   await ctx.plugin(SessionProjectionRegistry)
-  const sourceSession = ctx.sessions.create(undefined, { meta: { cwd, agentPreset: options.sourcePreset } })
+  const sourceSession = createSession(ctx, undefined, { meta: { cwd, agentPreset: options.sourcePreset } })
   const sessionId = sourceSession.id as unknown as string
 
   const sourceAgent = {

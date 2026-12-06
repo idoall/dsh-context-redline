@@ -4,6 +4,13 @@
 
 > 状态：**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
 
+### 兼容性 · DSH 0.2.3-alpha.4（本批）
+
+- **验证基线提升到 DSH `0.2.3-alpha.4`**：`engines.dsh`、直接 `@deepseek-ai/dsh-*` 对等依赖下限、`BASELINE_DSH_VERSION` 与开发依赖同步到该版本；README、PRODUCT 与 0.10.0 发布说明的兼容性声明同步更新。alpha.2/alpha.3 视为低于基线，运行时走既有 fallback 单元而不是加载不兼容契约。
+- **alpha.4 Session 数据层拆分没有改生产路径**：插件仍通过 `ctx.agents.create/resume`、`ctx.sessions.flush` 与 `sessionQuery` 工作；`SessionStore.create`、默认导出与 `foldSurface` 的移除只影响测试夹具。新增 `tests/helpers/session-store.ts`，用官方 `checkSessionLog → ArraySessionData → prepare/enter/announce` 路径恢复测试所需的 `ctx.sessions.create()` 形状；`tests/spike/carrier-seed.spec.ts` 同步迁到 `Session.fromData`。
+- **客户端 primitives 改走 `./client` 子路径**：alpha.4 的包根在 Node 中是空 Host 入口，`ui-primitives` 的 `./client` 才是浏览器模块；源码与 tsdown 平台外置表同步改为 `@deepseek-ai/dsh-client-ui-primitives/client`。Vitest 把两种拼写都别名到该包的 `src/client/index.ts`（浏览器 dist 依赖 `window.__ModuleLoader__`，Node 测试环境没有），避免测试把 Host 空入口当成组件表。
+- **React 19 客户端运行时对齐**：开发依赖与类型升到 React `19.3.1` / `@types/react` `19.3.3`，对等依赖接受 `^18.3.1 || ^19.0.0`；类型检查、构建与全部 jsdom 用例在 React 19 下通过。
+
 ### 阶段 1 · 督导控制面止血降噪（本批）
 
 > 复审修复（Gemini 4 Neon / high 对第 1 轮的 P1/P2/P3）：完成声明门禁补齐“模板原样未改”路径（D2b），`declarationWritten` 收敛到 `declarationState === 'real'`；side-eval 增加在途完工竞态检查、回滚后 `runPhase` 复位与非 `user` source 过滤；里程碑 `insufficient` 独立 severity，英文红线词不被 process 标签洗白；lib 提醒落台账/事件并在刷新后保留，目标检出自身命中同样提醒。对应测试：D2b、S5/S6/S7、M6/M7、L1b/④c。

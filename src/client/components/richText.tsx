@@ -5,7 +5,7 @@
  */
 
 import { useCallback, useMemo, useState, type ReactElement } from 'react'
-import { MarkdownText, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
+import { MarkdownText, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { IconCheck, IconCopy } from '../primitives'
 import type { ViewKit } from '../viewkit'
 

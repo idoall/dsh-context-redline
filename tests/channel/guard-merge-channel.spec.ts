@@ -27,7 +27,7 @@ import { join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
@@ -163,7 +163,7 @@ async function boot(options: { readonly worktrees?: boolean, readonly home?: boo
   }
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const sourceSession = ctx.sessions.create(undefined, { meta: { cwd } })
+  const sourceSession = createSession(ctx, undefined, { meta: { cwd } })
   const sessionId = sourceSession.id as unknown as string
 
   const sourceAgent = {

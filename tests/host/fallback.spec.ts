@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import type { Session } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { createFallbackActivityDefinition, createFallbackHeadersDefinition, createFallbackTimelineDefinition } from '../../src/host/fallback'
@@ -38,7 +38,7 @@ function appendAnything(session: Session): void {
 describe('fallback units over the real registry', () => {
   test('the gate value arrives through the snapshot cut regardless of the log', async () => {
     const ctx = await boot()
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     appendAnything(session)
 
     const timeline = ctx.sessionProjections.snapshot(session).values.redlineTimeline

@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import type { Session } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
@@ -79,7 +79,7 @@ describe('dsh-context-redline host plugin', () => {
 
   test('registers all three units and serves the folded views over real appends', async () => {
     const { ctx } = await boot()
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     appendRealEnvelopes(session)
 
     const snapshot = ctx.sessionProjections.snapshot(session)
@@ -107,7 +107,7 @@ describe('dsh-context-redline host plugin', () => {
 
   test('the change feed fires with the schema-validated view', async () => {
     const { ctx } = await boot()
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     const seen: Array<{ key: string; value: unknown }> = []
     ctx.sessionProjections.onChanged((changedSession, key, value) => {
       if (changedSession === session) seen.push({ key, value })
@@ -128,7 +128,7 @@ describe('dsh-context-redline host plugin', () => {
 
   test('tool schema rows carry best-effort plugin attribution through real appends', async () => {
     const { ctx } = await boot()
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     session.append('request/header', {
       header: {
         config: { model: 'deepseek-v4-flash', provider: 'deepseek' },
@@ -160,7 +160,7 @@ describe('dsh-context-redline host plugin', () => {
         tools.register({ name: 'custom_dynamic_tool', description: 'd', parameters: { type: 'object' } })
       },
     })
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     session.append('request/header', {
       header: {
         config: { model: 'deepseek-v4-flash', provider: 'deepseek' },
@@ -180,7 +180,7 @@ describe('dsh-context-redline host plugin', () => {
 
   test('disposing the plugin fiber removes both keys from later snapshots', async () => {
     const { ctx, fiber } = await boot()
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     appendRealEnvelopes(session)
     assert.ok(ctx.sessionProjections.snapshot(session).values.redlineTimeline !== undefined)
 
@@ -206,7 +206,7 @@ describe('dsh-context-redline host plugin', () => {
     await ctx.plugin(SessionStore)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(plugin, noConfig)
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     appendRealEnvelopes(session)
     // A file-tool pair: the fold-derived op log serves through the detail endpoint.
     const call = session.append('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: JSON.stringify({ file_path: 'src/a.ts' }) } as never)
@@ -245,7 +245,7 @@ describe('dsh-context-redline host plugin', () => {
 
   test('without the connection service the wire value stays inline', async () => {
     const { ctx } = await boot()
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     appendRealEnvelopes(session)
     const timeline = ctx.sessionProjections.snapshot(session).values.redlineTimeline
     assert.ok(timeline !== undefined)
@@ -257,7 +257,7 @@ describe('dsh-context-redline host plugin', () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
     const fiber = ctx.plugin(plugin, noConfig)
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     assert.doesNotThrow(() => appendRealEnvelopes(session), 'an absent registry leaves the plugin inert')
     assert.equal(ctx.get('sessionProjections'), undefined)
     assert.notEqual((fiber as unknown as { state: number }).state, 2, 'the fiber is not ACTIVE without its inject')
@@ -275,7 +275,7 @@ describe('dsh-context-redline host plugin', () => {
 describe('the baseline gate', () => {
   test('a below-baseline harness gets the fallback units instead of the folds', async () => {
     const { ctx } = await bootWithHome('old')
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     appendRealEnvelopes(session)
 
     const timeline = ctx.sessionProjections.snapshot(session).values.redlineTimeline
@@ -293,7 +293,7 @@ describe('the baseline gate', () => {
   test('the baseline itself and newer compose the real units', async () => {
     for (const home of ['baseline', 'future']) {
       const { ctx } = await bootWithHome(home)
-      const session = ctx.sessions.create()
+      const session = createSession(ctx, )
       appendRealEnvelopes(session)
       const timeline = ctx.sessionProjections.snapshot(session).values.redlineTimeline
       assert.ok(timeline !== undefined, home)
@@ -304,7 +304,7 @@ describe('the baseline gate', () => {
 
   test('an unparseable harness version fails open into the real units', async () => {
     const { ctx } = await bootWithHome('dev')
-    const session = ctx.sessions.create()
+    const session = createSession(ctx, )
     appendRealEnvelopes(session)
     const timeline = ctx.sessionProjections.snapshot(session).values.redlineTimeline
     assert.ok(timeline !== undefined)

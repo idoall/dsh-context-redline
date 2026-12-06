@@ -49,7 +49,7 @@ import { join, relative } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeAll, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
@@ -362,7 +362,7 @@ async function boot(options: BootOptions = {}): Promise<Ops> {
   ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const sourceSession = ctx.sessions.create(undefined, { meta: { cwd: repo.cwd } })
+  const sourceSession = createSession(ctx, undefined, { meta: { cwd: repo.cwd } })
   const sessionId = sourceSession.id as unknown as string
 
   const sourceAgent = {
@@ -689,7 +689,7 @@ async function startPrepared(ops: Ops, prepared: Prepared, label: string): Promi
   // The merge ops take the RUN's session id and require it to be live: register
   // it in the real store so `sessions.get` answers (the fake agent factory does
   // not own a real session, exactly like `agents.create` in a unit rig).
-  try { ops.ctx.sessions.create(sessionId as never, { meta: { cwd: ops.cwd } }) } catch { /* already live */ }
+  try { createSession(ops.ctx, sessionId as never, { meta: { cwd: ops.cwd } }) } catch { /* already live */ }
   const state = readState(prepared.runRoot)
   return {
     ops,

@@ -14,10 +14,12 @@ const pkg = JSON.parse(read('package.json')) as {
 describe('release metadata stays synchronized', () => {
   test('publishes a fresh patch with the current DSH and Node baseline', () => {
     assert.equal(pkg.version, '0.10.0')
-    assert.equal(BASELINE_DSH_VERSION, '0.2.3-alpha.2')
-    assert.equal(pkg.engines.dsh, '>=0.2.3-alpha.2 <0.3.0-0')
+    assert.equal(BASELINE_DSH_VERSION, '0.2.3-alpha.4')
+    assert.equal(pkg.engines.dsh, '>=0.2.3-alpha.4 <0.3.0-0')
     assert.equal(pkg.engines.node, '^24.22.3 || >=26.13.1')
-    assert.equal(meetsBaseline('0.2.3-alpha.2'), true)
+    assert.equal(meetsBaseline('0.2.3-alpha.4'), true)
+    assert.equal(meetsBaseline('0.2.3-alpha.3'), false)
+    assert.equal(meetsBaseline('0.2.3-alpha.2'), false)
     assert.equal(meetsBaseline('0.2.2-rc.5'), false)
     assert.equal(meetsBaseline('0.2.3-alpha.1'), false)
     assert.equal(meetsBaseline('0.2.2-alpha.3'), false)
