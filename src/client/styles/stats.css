@@ -107,6 +107,8 @@
   box-sizing: border-box;
   width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
   max-width: calc(var(--dsh-composer-card-max-width, 840px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  max-height: min(65dvh, 520px);
+  overflow: hidden;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -122,6 +124,7 @@
   padding: 10px 12px 12px;
 }
 .redline-supervisor-dock-bar {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -152,10 +155,21 @@
   border-color: var(--dsw-alias-label-secondary);
 }
 .redline-supervisor-dock-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   display: flex;
   flex-direction: column;
   gap: 7px;
   padding-top: 6px;
   border-top: 1px dashed var(--dsw-alias-border-l1);
+}
+@media (max-width: 640px) {
+  .redline-supervisor-dock {
+    max-height: min(55dvh, 420px);
+  }
 }
 

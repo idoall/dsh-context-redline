@@ -1511,7 +1511,12 @@ export function makeContextView(
           }, t('supervisor.executorBridgeWarn'))
           : null,
         supervisor.visualWitness === true
-          ? h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-visual': '1' }, t('supervisor.visual'))
+          ? h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-visual': '1' },
+            supervisor.visualWitnessCount === undefined
+              ? t('supervisor.visual')
+              : supervisor.visualWitnessCount === 0
+                ? t('supervisor.visual.none')
+                : t('supervisor.visual.count', { count: supervisor.visualWitnessCount }))
           : null,
         // The run was read from disk because this session is not loaded: say so
         // instead of hiding the card, or a restart reads as "my run vanished".

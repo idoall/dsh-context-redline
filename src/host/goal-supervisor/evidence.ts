@@ -82,16 +82,21 @@ function namedByCard(path: string, priorityText: string): boolean {
 }
 
 /**
- * Lower sorts first. 0 = named by the card, 1 = source/config, 2 = other
- * artifacts (reports, logs, docs), 3 = repository furniture (README, lockfiles).
+ * Lower sorts first:
+ *   0 = source/config named by the card (so `services/.../server.go` always
+ *       outranks `docs/.../00-index.md` even when both appear in `scope`)
+ *   1 = non-code artifact named by the card (docs, reports, evidence)
+ *   2 = other source/config
+ *   3 = other artifacts (reports, logs, docs)
+ *   4 = repository furniture (README, lockfiles)
  */
 export function evidenceRank(piece: Pick<EvidencePiece, 'path'>, priorityText: string): number {
   const path = piece.path
-  if (namedByCard(path, priorityText)) return 0
   const base = path.split('/').at(-1) ?? path
-  if (NOISE_EXT.test(base) || NOISE_NAME.test(base)) return 3
-  if (SOURCE_EXT.test(base)) return 1
-  return 2
+  if (namedByCard(path, priorityText)) return SOURCE_EXT.test(base) ? 0 : 1
+  if (NOISE_EXT.test(base) || NOISE_NAME.test(base)) return 4
+  if (SOURCE_EXT.test(base)) return 2
+  return 3
 }
 
 /** Clip to a UTF-8 byte budget without splitting a code point. */

@@ -223,7 +223,12 @@ export function makeSupervisorDock(
           ? null
           : h('div', { className: 'redline-guard-eval' }, t('supervisor.executor', { model: summary.executorModel })),
         summary.visualWitness === true
-          ? h('div', { className: 'redline-guard-eval' }, t('supervisor.visual'))
+          ? h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-dock-visual': '1' },
+            summary.visualWitnessCount === undefined
+              ? t('supervisor.visual')
+              : summary.visualWitnessCount === 0
+                ? t('supervisor.visual.none')
+                : t('supervisor.visual.count', { count: summary.visualWitnessCount }))
           : null))
   }
 }

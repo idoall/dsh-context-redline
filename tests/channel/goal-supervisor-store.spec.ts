@@ -9,7 +9,7 @@ import {
   type GuardState,
   type RunMeta,
 } from '../../src/host/goal-supervisor/schema'
-import { buildRunId, sanitizeRefSegment } from '../../src/host/goal-supervisor/run-id'
+import { ASCII_RUN_ID, asciiTopicSlug, buildRunId, SAFE_RUN_ID, sanitizeRefSegment } from '../../src/host/goal-supervisor/run-id'
 import { GuardStore, renderTasksMarkdown } from '../../src/host/goal-supervisor/store'
 
 const roots: string[] = []
@@ -64,8 +64,28 @@ function event(at: number, taskId = 'T1'): GuardEvent {
 }
 
 describe('goal-supervisor run ids', () => {
-  test('keeps the date prefix and safe characters', () => {
-    assert.equal(buildRunId(new Date(2026, 10, 24), '目标:漂移/修复?'), '20261124-目标-漂移-修复')
+  test('translates common Chinese terms and keeps pure ASCII slugs', () => {
+    const id = buildRunId(new Date(2026, 10, 24), '目标:漂移/修复?')
+    assert.equal(id, '20261124-goal-drift-fix')
+    assert.equal(ASCII_RUN_ID.test(id), true)
+    assert.equal(SAFE_RUN_ID.test(id), true)
+  })
+
+  test('folds diacritics and strips Chinese from mixed topics into ASCII', () => {
+    assert.equal(asciiTopicSlug('café 重构'), 'cafe-refactor')
+    const mixed = buildRunId(new Date(2026, 11, 6), '完成「命盘」到「九宫（9gong.ai）」的品牌与 Logo 全站接入')
+    assert.equal(ASCII_RUN_ID.test(mixed), true, mixed)
+    assert.match(mixed, /9gong/)
+    assert.match(mixed, /brand/)
+    assert.match(mixed, /logo/)
+  })
+
+  test('hashes untranslatable non-ASCII topics deterministically into ASCII', () => {
+    const a = buildRunId(new Date(2026, 10, 24), 'テスト実行')
+    const b = buildRunId(new Date(2026, 10, 24), '別の目標')
+    assert.equal(ASCII_RUN_ID.test(a), true, a)
+    assert.equal(ASCII_RUN_ID.test(b), true, b)
+    assert.notEqual(a, b)
   })
 
   test('collapses unsafe runs and trims separators', () => {
@@ -78,6 +98,7 @@ describe('goal-supervisor run ids', () => {
     const id = buildRunId(new Date(2026, 10, 24), '主题'.repeat(40))
     assert.ok(id.length <= 50, id)
     assert.ok(id.startsWith('20261124-'))
+    assert.equal(ASCII_RUN_ID.test(id), true, id)
   })
 
   test('adds a numeric suffix on collision', () => {
@@ -98,6 +119,13 @@ describe('goal-supervisor store', () => {
     const events = (await readFile(join(root, 'state.jsonl'), 'utf8')).trim().split('\n')
     assert.equal(events.length, 1)
     assert.equal((JSON.parse(events[0] ?? '{}') as GuardEvent).type, 'task.done')
+    assert.equal(await store.readLastAnchorTruncation(), null)
+
+    await store.appendEvents([
+      { type: 'anchor.truncated', at: 20, side: 'head', originalBytes: 4500, keptBytes: 2400 },
+      { type: 'anchor.truncated', at: 30, side: 'head', originalBytes: 3900, keptBytes: 2399 },
+    ])
+    assert.deepEqual(await store.readLastAnchorTruncation(), { originalBytes: 3900, keptBytes: 2399 })
 
     const rendered = await readFile(join(root, 'TASKS.md'), 'utf8')
     assert.match(rendered, /## T1 · 第一条/)

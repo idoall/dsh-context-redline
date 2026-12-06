@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'vitest'
 import { runVisualWitness } from '../../src/host/goal-supervisor/visual'
+import { acceptanceNeedsVisualEvidence } from '../../src/host/goal-supervisor/run-location'
 import { GUARD_SCHEMA_VERSION, type GuardState, type GuardTask } from '../../src/host/goal-supervisor/schema'
 
 function task(overrides: Partial<GuardTask> = {}): GuardTask {
@@ -36,6 +37,14 @@ function storeFace(root: string) {
 }
 
 describe('visual witness', () => {
+  test('acceptanceNeedsVisualEvidence recognizes UI visual terms and respects negation', () => {
+    assert.equal(acceptanceNeedsVisualEvidence(['顶栏/个人中心/Favicon/iOS图标完成切换']), true)
+    assert.equal(acceptanceNeedsVisualEvidence(['360px 响应式盘面']), true)
+    assert.equal(acceptanceNeedsVisualEvidence(['全站 a11y/responsive 归档']), true)
+    assert.equal(acceptanceNeedsVisualEvidence(['无需截图，仅后端单测通过']), false)
+    assert.equal(acceptanceNeedsVisualEvidence(['网关挂接全部模块路由，go test 退出 0']), false)
+  })
+
   test('stays off unless the run enabled it', async () => {
     const root = await mkdtemp(join(tmpdir(), 'visual-off-'))
     try {

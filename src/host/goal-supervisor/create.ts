@@ -35,7 +35,7 @@ import type {
 } from './schema'
 import { isDshCreatedWorktree, isSafeBaseBranchRef } from '../dsh-worktree'
 import type { DshCreatedWorktree } from '../dsh-worktree'
-import { buildRunId, SAFE_RUN_ID, sanitizeRefSegment } from './run-id'
+import { ASCII_RUN_ID, buildRunId, sanitizeRefSegment } from './run-id'
 import {
   guardDirRelOf, isStorageMode, locateRunRoot, pluginDataRunsRoot, readRunMetaAt, runDirLabel, runRootFor,
   WORKSPACE_IGNORED_EXCLUDE,
@@ -501,7 +501,7 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   let runId: string
   if (input.runId !== undefined && input.runId !== '') {
     const candidate = input.runId.trim()
-    if (!SAFE_RUN_ID.test(candidate) || candidate.length > 50) throw new Error('run id is invalid')
+    if (!ASCII_RUN_ID.test(candidate) || candidate.length > 50) throw new Error('run id is invalid')
     runId = candidate
   } else {
     runId = buildRunId(new Date(), goal.split(/\r?\n/).find(line => line.trim() !== '') ?? goal, taken)
