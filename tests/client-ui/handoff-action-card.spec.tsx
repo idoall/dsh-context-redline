@@ -110,11 +110,18 @@ afterEach(async () => {
  * `carrier.models` (the catalogue) and `guard.supervisor` (whether this session
  * already has a completed + merged run, which folds the card to one line).
  */
-function stubCatalog(models: unknown = CATALOG, supervisor: unknown = null): void {
+function stubCatalog(
+  models: unknown = CATALOG,
+  supervisor: unknown = null,
+  preflightChecks: readonly { id: string; level: 'green' | 'yellow' | 'red' | 'gray'; title: string; detail: string; fix?: string }[] = [],
+): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     assert.equal(String(input), REDLINE_CHANNEL_ROUTE)
     const body = JSON.parse(String(init?.body ?? '{}')) as { op?: string }
     if (body.op === 'guard.supervisor') return Response.json({ ok: true, value: supervisor })
+    if (body.op === 'guard.preflight') {
+      return Response.json({ ok: true, value: { ok: true, checks: preflightChecks, elapsedMs: 12 } })
+    }
     assert.equal(body.op, 'carrier.models')
     return Response.json({ ok: true, value: models })
   }) as typeof fetch
@@ -148,6 +155,26 @@ async function render(props: HandoffCardFrameProps, ctx: ClientCtx = fakeCtx()) 
 
 function checkbox(container: HTMLElement, id: string): HTMLInputElement {
   return query<HTMLInputElement>(container, `[id$="-redline-handoff-switch-${id}"]`)
+}
+
+function modelTrigger(container: HTMLElement, pickerKey: string): HTMLButtonElement {
+  return query<HTMLButtonElement>(container, `[data-redline-handoff-picker="${pickerKey}"]`)
+}
+
+function effortTrigger(container: HTMLElement, pickerKey: string): HTMLButtonElement {
+  return query<HTMLButtonElement>(container, `[data-redline-handoff-effort="${pickerKey}"]`)
+}
+
+async function pickModel(container: HTMLElement, pickerKey: string, optionValue: string): Promise<void> {
+  await click(modelTrigger(container, pickerKey))
+  const option = query<HTMLButtonElement>(container, `[data-redline-handoff-option="${optionValue}"]`)
+  await click(option)
+}
+
+async function pickEffort(container: HTMLElement, pickerKey: string, effortId: string): Promise<void> {
+  await click(effortTrigger(container, pickerKey))
+  const option = query<HTMLButtonElement>(container, `[data-redline-handoff-effort-option="${effortId}"]`)
+  await click(option)
 }
 
 describe('supervised handoff card — collapsed body', () => {
@@ -213,7 +240,7 @@ describe('supervised handoff card — collapsed body', () => {
 })
 
 describe('supervised handoff card — models and memory', () => {
-  test('C4 the live catalogue fills the dropdowns and a remembered pick is restored', async () => {
+  test('C4 the live catalogue fills the provider-grouped pickers and a remembered pick is restored', async () => {
     stubCatalog()
     localStorage.setItem(HANDOFF_PREFS_KEY, JSON.stringify({
       evaluator: { provider: 'provider-b', model: 'model-b' },
@@ -221,11 +248,10 @@ describe('supervised handoff card — models and memory', () => {
     }))
     const view = await render(frameProps())
     await until(
-      () => queryAll<HTMLOptionElement>(view.container, 'option').some(option => option.textContent === 'provider-b/model-b'),
-      'the catalogue never reached the card',
+      () => modelTrigger(view.container, 'eval').dataset.redlineHandoffValue === '1',
+      'the remembered evaluator row was never restored',
     )
-    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
-    assert.equal(evaluator.value, '1', 'the remembered evaluator row is selected (catalogue index 1)')
+    assert.match(modelTrigger(view.container, 'eval').textContent ?? '', /Model B/)
     assert.equal(text(view.container).includes('已不在本机目录'), false)
   })
 
@@ -236,8 +262,7 @@ describe('supervised handoff card — models and memory', () => {
     }))
     const view = await render(frameProps())
     await until(() => text(view.container).includes('已不在本机目录'), 'the stale preference was never reported')
-    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
-    assert.equal(evaluator.value, '-1', 'an unlisted model falls back to following the main session')
+    assert.equal(modelTrigger(view.container, 'eval').dataset.redlineHandoffValue, '-1')
     assert.match(text(view.container), /provider-gone\/model-gone/)
   })
 
@@ -245,7 +270,7 @@ describe('supervised handoff card — models and memory', () => {
     globalThis.fetch = (async () => Response.json({ ok: false, error: { code: 'redline/transport', message: 'down' } })) as typeof fetch
     const view = await render(frameProps())
     await until(() => text(view.container).includes('模型目录读取失败'), 'the failure note never appeared')
-    assert.equal(query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-exec-model"]').value, '-1')
+    assert.equal(modelTrigger(view.container, 'exec').dataset.redlineHandoffValue, '-1')
   })
 })
 
@@ -254,16 +279,14 @@ describe('supervised handoff card — actions and decisions', () => {
     stubCatalog()
     const calls: ActCall[] = []
     const view = await render(frameProps({}, calls))
+    await click(modelTrigger(view.container, 'eval'))
     await until(
-      () => queryAll<HTMLOptionElement>(view.container, 'option').some(option => option.textContent === 'provider-a/model-a'),
+      () => queryAll<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]').length === 1,
       'catalogue missing',
     )
-    // Pick the first catalogue row as the evaluator, then launch.
-    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
-    await act(async () => {
-      evaluator.value = '0'
-      evaluator.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    // Pick the first catalogue row as the evaluator and set effort via the effort pill, then launch.
+    await click(query<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]'))
+    await pickEffort(view.container, 'eval', 'high')
     const launch = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '预检并创建')
     assert.ok(launch !== undefined)
     await click(launch)
@@ -274,7 +297,7 @@ describe('supervised handoff card — actions and decisions', () => {
     assert.equal(payload.strict, false, 'strict is explicitly false, never omitted and never inferred')
     assert.equal(payload.useWorktree, false)
     assert.equal(payload.visualEnabled, false)
-    assert.deepEqual(payload.evaluator, { provider: 'provider-a', model: 'model-a' })
+    assert.deepEqual(payload.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
     assert.equal(payload.executor, undefined, 'the executor follows the session unless the human picks one')
     // The pick is remembered for the next card.
     assert.equal(String(localStorage.getItem(HANDOFF_PREFS_KEY)).includes('provider-a'), true)
@@ -360,11 +383,8 @@ describe('supervised handoff card — actions and decisions', () => {
     }))
     const calls: ActCall[] = []
     const view = await render(frameProps({}, calls))
-    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
-    await act(async () => {
-      evaluator.value = '0'
-      evaluator.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    await until(() => modelTrigger(view.container, 'eval').dataset.redlineHandoffValue === '1', 'pref not loaded')
+    await pickModel(view.container, 'eval', '0')
     const dismiss = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '暂不创建')
     assert.ok(dismiss !== undefined)
     await click(dismiss)
@@ -399,7 +419,7 @@ describe('supervised handoff card — actions and decisions', () => {
     }))
     const dismissedText = text(dismissedView.container)
     assert.match(dismissedText, /已忽略/)
-    assert.equal(queryAll(dismissedView.container, 'select').length, 0)
+    assert.equal(queryAll(dismissedView.container, '[data-redline-handoff-picker]').length, 0)
     assert.equal(queryAll(dismissedView.container, 'input[type="checkbox"]').length, 0)
     assert.equal(dismissedText.includes('预检并创建'), false)
     assert.equal(dismissedText.includes('暂不创建'), false)
@@ -440,13 +460,13 @@ describe('supervised handoff card — actions and decisions', () => {
       },
     }))
     assert.match(text(view.container), /卡片建议等级：high/)
-    const execSelect = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-exec-model"]')
-    await act(async () => {
-      execSelect.value = '0'
-      execSelect.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-    const effortSelect = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-exec-effort"]')
-    assert.equal(effortSelect.value, 'high')
+    await click(modelTrigger(view.container, 'exec'))
+    await until(
+      () => queryAll<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]').length === 1,
+      'catalogue missing',
+    )
+    await click(query<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]'))
+    assert.equal(effortTrigger(view.container, 'exec').dataset.redlineHandoffValue, 'high')
   })
 
   test('P1-7 probes can be edited inline in the expanded view and sent in payload.probes', async () => {
@@ -479,12 +499,8 @@ describe('supervised handoff card — actions and decisions', () => {
         data: { checks: [{ id: 'probes.commands', level: 'green', title: '探针命令', detail: 'ok' }] },
       },
     }))
-    const evaluator = query<HTMLSelectElement>(view.container, '[id$="-redline-handoff-eval-model"]')
-    assert.equal(evaluator.value, '0')
-    await act(async () => {
-      evaluator.value = '-1'
-      evaluator.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    await until(() => modelTrigger(view.container, 'eval').dataset.redlineHandoffValue === '0', 'pref not loaded')
+    await pickModel(view.container, 'eval', '-1')
     assert.match(text(view.container), /配置已变更/)
     const launch = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '预检并创建')
     assert.ok(launch !== undefined)
@@ -503,14 +519,14 @@ describe('supervised handoff card — folded when the run is already merged', ()
     )
     const folded = text(view.container)
     assert.match(folded, /20261206-demo-run → dev/)
-    assert.equal(queryAll(view.container, 'select').length, 0, 'a folded card shows no controls')
+    assert.equal(queryAll(view.container, '[data-redline-handoff-picker]').length, 0, 'a folded card shows no controls')
     assert.equal(queryAll(view.container, 'input[type="checkbox"]').length, 0)
     assert.equal(folded.includes('预检并创建'), false)
 
     const show = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '展开')
     assert.ok(show !== undefined)
     await click(show)
-    assert.equal(queryAll(view.container, 'select').length > 0, true, 'Show restores the full card')
+    assert.equal(queryAll(view.container, '[data-redline-handoff-picker]').length > 0, true, 'Show restores the full card')
     assert.match(text(view.container), /预检并创建/)
   })
 
@@ -518,18 +534,52 @@ describe('supervised handoff card — folded when the run is already merged', ()
     stubCatalog(CATALOG, { ...MERGED_RUN, merged: undefined })
     const view = await render(frameProps())
     await until(
-      () => queryAll<HTMLOptionElement>(view.container, 'option').length > 0,
-      'catalogue missing',
+      () => queryAll(view.container, '[data-redline-handoff-picker]').length > 0,
+      'picker missing',
     )
     assert.equal(text(view.container).includes('这张发车卡已收起'), false)
-    assert.equal(queryAll(view.container, 'select').length > 0, true)
+    assert.equal(queryAll(view.container, '[data-redline-handoff-picker]').length > 0, true)
   })
 
-  test('P1-10 the three switches stack one per row instead of sharing a line', () => {
+  test('P1-10 the three switches stack one per row and the card body owns inset padding', () => {
     const css = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'client', 'styles', 'handoffActionCard.css'), 'utf8')
-    const rule = /\.redline-handoff-switches\s*\{([^}]*)\}/.exec(css)
-    assert.ok(rule !== null, 'the switch row must own a CSS rule')
-    assert.match(rule[1], /flex-direction:\s*column/, 'the three switches are one per row')
+    const switchesRule = /\.redline-handoff-switches\s*\{([^}]*)\}/.exec(css)
+    assert.ok(switchesRule !== null, 'the switch row must own a CSS rule')
+    assert.match(switchesRule[1], /flex-direction:\s*column/, 'the three switches are one per row')
+    const rootRule = /\.redline-handoff\s*\{([^}]*)\}/.exec(css)
+    assert.ok(rootRule !== null, 'the card body root must own a CSS rule')
+    assert.match(rootRule[1], /padding:\s*16px\s+20px\s+20px/, 'custom body must supply inset padding inside DSH zero-padding card frame')
+  })
+
+  test('automatic static preflight surfaces red lights on mount and shows a compact note when green', async () => {
+    stubCatalog(CATALOG, null, [
+      { id: 'probes.commands', level: 'red', title: '探针命令', detail: '探针脚本不存在', fix: '请改路径' },
+      { id: 'tasks.scope', level: 'green', title: '任务 scope 路径', detail: 'ok' },
+    ])
+    const redView = await render(frameProps())
+    await until(() => text(redView.container).includes('探针脚本不存在'), 'auto preflight red light never appeared')
+    assert.match(text(redView.container), /自动静态预检发现红灯/)
+
+    stubCatalog(CATALOG, null, [
+      { id: 'probes.commands', level: 'green', title: '探针命令', detail: 'ok' },
+      { id: 'tasks.scope', level: 'green', title: '任务 scope 路径', detail: 'ok' },
+    ])
+    const greenView = await render(frameProps())
+    await until(() => text(greenView.container).includes('静态预检已通过'), 'auto preflight green note never appeared')
+    assert.equal(queryAll(greenView.container, '.redline-handoff-check').length, 0, 'green static preflight stays compact')
+  })
+
+  test('automatic static preflight does not fire on launched or dismissed cards', async () => {
+    let preflightCalls = 0
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { op?: string }
+      if (body.op === 'guard.preflight') preflightCalls += 1
+      if (body.op === 'guard.supervisor') return Response.json({ ok: true, value: null })
+      return Response.json({ ok: true, value: CATALOG })
+    }) as typeof fetch
+    await render(frameProps({ decision: { cardId: 'card-1', phase: 'dismissed' } }))
+    await render(frameProps({ decision: { cardId: 'card-1', phase: 'launched', data: { sessionId: 's-1' } } }))
+    assert.equal(preflightCalls, 0)
   })
 })
 

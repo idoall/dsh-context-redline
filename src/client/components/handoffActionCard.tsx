@@ -29,6 +29,8 @@ import {
 import {
   DISMISSED_PHASE,
   SUPERVISED_HANDOFF_ACTION,
+  handoffPreflightProbesOf,
+  handoffPreflightTasksOf,
   supervisedHandoffDetailsSchema,
   type HandoffCheckSummary,
   type SupervisedHandoffDetails,
@@ -36,7 +38,10 @@ import {
 import { browserStorageOf, readModelPrefs, resolvePrefsAgainstCatalog, writeModelPrefs, type HandoffModelPrefs, type HandoffRoutePref } from '../actionCardPrefs'
 import { handoffCollapsedLineOf, handoffCollapsesForRun } from '../handoffCardCollapse'
 import type { Translate } from '../i18n'
-import { carrierModelsOf, readCarrierModels, readSupervisor, type CarrierModelOption, type SupervisorStatusSummary } from '../redlineChannel'
+import {
+  carrierModelsOf, preflight as preflightGuard, readCarrierModels, readSupervisor,
+  type CarrierModelOption, type SupervisorStatusSummary,
+} from '../redlineChannel'
 import { openSessionVia, type ClientCtx } from '../services'
 
 /** What the frame hands a body (only the fields this card reads). */
@@ -201,6 +206,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [priorRun, setPriorRun] = useState<SupervisorStatusSummary | null | undefined>(undefined)
   /** 收起态只由「本会话已有已完成并合并的运行」自动打开，人点开后就归人。 */
   const [collapsed, setCollapsed] = useState(false)
+  /** 卡片挂载时自动静默跑的一次纯静态预检（零模型 ping、零写入），提前暴露探针/scope/工作区问题。 */
+  const [autoChecks, setAutoChecks] = useState<readonly HandoffCheckSummary[]>([])
 
   useEffect(() => {
     setEditedProbes(details.probes.map(probe => ({ ...probe })))
@@ -215,8 +222,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   ), [details.probes, editedProbes])
 
   const markDirty = useCallback(() => {
-    if (data.checks.length > 0) setChecksStale(true)
-  }, [data.checks.length])
+    if (data.checks.length > 0 || autoChecks.length > 0) setChecksStale(true)
+  }, [autoChecks.length, data.checks.length])
 
   // A generation counter, not a `let alive`: the lint cannot see a closure
   // assignment, so a boolean would be read as "always true" (the same idiom the
@@ -260,6 +267,30 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       if (handoffCollapsesForRun(answer.value)) setCollapsed(true)
     })()
   }, [sessionId])
+
+  // 卡片展示时自动做一次纯静态预检（不传评估模型，零 token、纯本地只读），
+  // 让探针/scope/工作区问题在点击「预检并创建」前就能被看到并处理。
+  const autoPreflightGeneration = useRef(0)
+  const isTerminalOrBusy = phase === 'launched' || phase === DISMISSED_PHASE || phase === 'launching'
+  useEffect(() => {
+    autoPreflightGeneration.current += 1
+    const mine = autoPreflightGeneration.current
+    if (isTerminalOrBusy || data.checks.length > 0 || typeof sessionId !== 'string' || sessionId === '') return
+    void (async () => {
+      const answer = await preflightGuard(sessionId, {
+        tasks: handoffPreflightTasksOf(details.tasks),
+        probes: handoffPreflightProbesOf(details.probes),
+        worktree: recommendations?.wantWorktree === true,
+        acceptance: details.acceptance,
+        guardTier: 'supervised',
+      })
+      if (autoPreflightGeneration.current !== mine || !answer.ok) return
+      setAutoChecks(answer.value.checks)
+    })()
+  }, [
+    data.checks.length, details.acceptance, details.probes, details.tasks,
+    isTerminalOrBusy, proposal.cardId, recommendations?.wantWorktree, sessionId,
+  ])
 
   const effortOptions = useCallback((index: number): readonly { id: string; name: string }[] => {
     return index < 0 ? [] : models.at(index)?.efforts ?? []
@@ -354,6 +385,13 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
   const checkList = data.checks
   const redBlocked = checkList.some(check => check.level === 'red')
+  const autoIssues = useMemo(
+    () => (checkList.length === 0 ? autoChecks.filter(check => check.level === 'red' || check.level === 'yellow') : []),
+    [autoChecks, checkList.length],
+  )
+  const autoHasRed = autoIssues.some(check => check.level === 'red')
+  const autoPassed = checkList.length === 0 && autoChecks.length > 0 && autoIssues.length === 0
+  const shownChecks = checkList.length > 0 ? checkList : autoIssues
   const busyKey = busy === 'launch' || launching ? 'handoff.launching' : 'handoff.checking'
   const decisionError = (phase === 'failed' || (phase === 'preflight-failed' && checkList.length === 0))
     ? (data.error ?? null)
@@ -406,7 +444,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         h('dd', { className: 'redline-handoff-fact-value' }, String(editedProbes.length)))),
 
     closed ? null : h('div', { className: 'redline-handoff-models' },
-      modelRow({
+      h(ModelPickerRow, {
         t,
         domPrefix,
         idPrefix: 'exec',
@@ -424,7 +462,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         efforts: effortOptions(execIndex),
         onEffort: (next) => { setExecEffort(next); markDirty() },
       }),
-      modelRow({
+      h(ModelPickerRow, {
         t,
         domPrefix,
         idPrefix: 'eval',
@@ -476,12 +514,16 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
     displayError === null ? null : h('p', { className: 'redline-handoff-error', role: 'alert' }, displayError),
 
-    checksStale && checkList.length > 0 && !closed
+    checksStale && shownChecks.length > 0 && !closed
       ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.checksStale'))
       : null,
 
-    checkList.length === 0 ? null : h('ul', { className: 'redline-handoff-checks' },
-      checkList.map(check => h('li', {
+    autoPassed && !closed
+      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.autoPreflightOk'))
+      : null,
+
+    shownChecks.length === 0 ? null : h('ul', { className: 'redline-handoff-checks' },
+      shownChecks.map(check => h('li', {
         key: check.id,
         className: 'redline-handoff-check',
         'data-redline-handoff-level': check.level,
@@ -494,7 +536,10 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
     phase === 'preflight-failed' && redBlocked && !closed
       ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.blockedHint'))
-      : null,
+      : (autoIssues.length > 0 && !closed
+        ? h('p', { className: 'redline-handoff-note', role: 'note' },
+          t(autoHasRed ? 'handoff.autoPreflightBlocked' : 'handoff.autoPreflightWarn'))
+        : null),
 
     expanded ? h('div', { className: 'redline-handoff-detail' },
       h('div', { className: 'redline-handoff-section-title' }, t('handoff.acceptance')),
@@ -545,7 +590,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
               },
             })))),
       closed ? null : h('div', { className: 'redline-handoff-section-title' }, t('handoff.advanced')),
-      closed ? null : modelRow({
+      closed ? null : h(ModelPickerRow, {
         t,
         domPrefix,
         idPrefix: 'exec-fallback',
@@ -559,7 +604,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         efforts: [],
         onEffort: () => undefined,
       }),
-      closed ? null : modelRow({
+      closed ? null : h(ModelPickerRow, {
         t,
         domPrefix,
         idPrefix: 'eval-fallback',
@@ -573,7 +618,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         efforts: [],
         onEffort: () => undefined,
       }),
-      closed ? null : modelRow({
+      closed ? null : h(ModelPickerRow, {
         t,
         domPrefix,
         idPrefix: 'visual',
@@ -655,37 +700,207 @@ interface ModelRowOptions {
   readonly onEffort: (effort: string) => void
 }
 
-/** One labelled model + reasoning-level pair; ⌀ index means "follow the session". */
-function modelRow(options: ModelRowOptions): ReactNode {
+interface ModelGroupBucket {
+  readonly key: string
+  readonly title: string
+  readonly items: readonly { readonly model: CarrierModelOption; readonly index: number }[]
+}
+
+/** Group catalogue rows by provider (preserving host order), filtered by query. */
+function groupModels(models: readonly CarrierModelOption[], query: string): ModelGroupBucket[] {
+  const needle = query.trim().toLowerCase()
+  const buckets = new Map<string, { title: string; items: { model: CarrierModelOption; index: number }[] }>()
+  for (let index = 0; index < models.length; index += 1) {
+    const model = models[index]
+    if (needle !== '') {
+      const hay = `${model.provider} ${model.providerName} ${model.model} ${model.modelName}`.toLowerCase()
+      if (!hay.includes(needle)) continue
+    }
+    let bucket = buckets.get(model.provider)
+    if (bucket === undefined) {
+      bucket = { title: model.providerName === '' ? model.provider : model.providerName, items: [] }
+      buckets.set(model.provider, bucket)
+    }
+    bucket.items.push({ model, index })
+  }
+  return [...buckets.entries()].map(([key, value]) => ({ key, title: value.title, items: value.items }))
+}
+
+/**
+ * Conversation-style model + reasoning-effort picker row: trigger pill with
+ * provider-grouped searchable menu, plus a paired effort pill when supported.
+ */
+function ModelPickerRow(options: ModelRowOptions): ReactNode {
   const { t, domPrefix, idPrefix, label, hint, models, index, disabled, onIndex, effort, efforts, onEffort } = options
+  const [openMenu, setOpenMenu] = useState<'model' | 'effort' | null>(null)
+  const [query, setQuery] = useState('')
+  const rootRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (openMenu === null) return undefined
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Node | null
+      if (rootRef.current !== null && target !== null && !rootRef.current.contains(target)) {
+        setOpenMenu(null)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpenMenu(null)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [openMenu])
+
   const selectId = `${domPrefix}-redline-handoff-${idPrefix}-model`
   const effortId = `${domPrefix}-redline-handoff-${idPrefix}-effort`
+  const selectedModel = index < 0 ? undefined : models.at(index)
+  const modelDisplay = selectedModel === undefined
+    ? t('handoff.followSession')
+    : (selectedModel.modelName === '' ? labelOf(selectedModel) : selectedModel.modelName)
+  const selectedEffort = efforts.find(level => level.id === effort)
+  const effortDisplay = selectedEffort === undefined ? t('handoff.effortDefault') : selectedEffort.name
+  const groups = useMemo(() => groupModels(models, query), [models, query])
+  const showSearch = models.length > 6
+
   return h('div', { className: 'redline-handoff-model' },
     h('div', { className: 'redline-handoff-model-meta' },
       h('label', { className: 'redline-handoff-model-label', htmlFor: selectId }, label),
       h('span', { className: 'redline-handoff-model-hint' }, hint)),
-    h('div', { className: 'redline-handoff-model-controls' },
-      h('select', {
-        id: selectId,
-        className: 'redline-handoff-select',
-        value: String(index),
-        disabled,
-        onChange: (event: { target: { value: string } }) => { onIndex(Number(event.target.value)) },
-      },
-      h('option', { value: '-1' }, t('handoff.followSession')),
-      models.map((model, at) => h('option', { key: `${model.provider}/${model.model}`, value: String(at) }, labelOf(model)))),
+    h('div', { className: 'redline-handoff-model-controls', ref: rootRef },
+      h('div', { className: 'redline-handoff-picker' },
+        h('button', {
+          id: selectId,
+          type: 'button',
+          className: 'redline-handoff-picker-trigger',
+          disabled,
+          'data-redline-handoff-picker': idPrefix,
+          'data-redline-handoff-value': String(index),
+          'aria-haspopup': 'listbox',
+          'aria-expanded': openMenu === 'model',
+          title: selectedModel === undefined ? t('handoff.followSession') : labelOf(selectedModel),
+          onClick: () => {
+            setQuery('')
+            setOpenMenu(current => (current === 'model' ? null : 'model'))
+          },
+        },
+        h('span', { className: 'redline-handoff-picker-label' }, modelDisplay),
+        h('span', {
+          className: openMenu === 'model'
+            ? 'redline-handoff-picker-chevron redline-handoff-picker-chevron-open'
+            : 'redline-handoff-picker-chevron',
+          'aria-hidden': 'true',
+        }, '▾')),
+        openMenu === 'model'
+          ? h('div', { className: 'redline-handoff-picker-menu', role: 'listbox', 'aria-label': label },
+            showSearch
+              ? h('div', { className: 'redline-handoff-picker-search-wrap' },
+                h('input', {
+                  type: 'search',
+                  className: 'redline-handoff-picker-search',
+                  value: query,
+                  placeholder: t('handoff.searchModels'),
+                  'aria-label': t('handoff.searchModels'),
+                  onChange: (event: { target: { value: string } }) => { setQuery(event.target.value) },
+                }))
+              : null,
+            h('div', { className: 'redline-handoff-picker-list' },
+              query.trim() === ''
+                ? h('button', {
+                  type: 'button',
+                  role: 'option',
+                  'aria-selected': index === -1,
+                  'data-redline-handoff-option': '-1',
+                  className: index === -1
+                    ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+                    : 'redline-handoff-picker-item',
+                  onClick: () => { onIndex(-1); setOpenMenu(null) },
+                },
+                h('span', { className: 'redline-handoff-picker-item-text' }, t('handoff.followSession')),
+                index === -1 ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓') : null)
+                : null,
+              groups.length === 0 && query.trim() !== ''
+                ? h('div', { className: 'redline-handoff-picker-empty' }, t('handoff.noModelsMatch'))
+                : groups.map(group => h('div', { key: group.key },
+                  h('div', { className: 'redline-handoff-picker-group' }, group.title),
+                  group.items.map(entry => h('button', {
+                    key: `${entry.model.provider}/${entry.model.model}`,
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': index === entry.index,
+                    'data-redline-handoff-option': String(entry.index),
+                    className: index === entry.index
+                      ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+                      : 'redline-handoff-picker-item',
+                    onClick: () => { onIndex(entry.index); setOpenMenu(null) },
+                  },
+                  h('span', { className: 'redline-handoff-picker-item-text' },
+                    entry.model.modelName === '' ? entry.model.model : entry.model.modelName,
+                    h('span', { className: 'redline-handoff-picker-item-sub' }, labelOf(entry.model))),
+                  index === entry.index
+                    ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓')
+                    : null))))))
+          : null),
       efforts.length === 0
         ? null
-        : h('select', {
-          id: effortId,
-          className: 'redline-handoff-select redline-handoff-select-effort',
-          value: effort,
-          disabled,
-          'aria-label': `${label} · ${t('handoff.effort')}`,
-          onChange: (event: { target: { value: string } }) => { onEffort(event.target.value) },
-        },
-        h('option', { value: '' }, t('handoff.effortDefault')),
-        efforts.map(level => h('option', { key: level.id, value: level.id }, level.name)))))
+        : h('div', { className: 'redline-handoff-picker' },
+          h('button', {
+            id: effortId,
+            type: 'button',
+            className: 'redline-handoff-picker-trigger redline-handoff-picker-trigger-effort',
+            disabled,
+            'data-redline-handoff-effort': idPrefix,
+            'data-redline-handoff-value': effort,
+            'aria-label': `${label} · ${t('handoff.effort')}`,
+            'aria-haspopup': 'listbox',
+            'aria-expanded': openMenu === 'effort',
+            onClick: () => { setOpenMenu(current => (current === 'effort' ? null : 'effort')) },
+          },
+          h('span', { className: 'redline-handoff-picker-label' }, effortDisplay),
+          h('span', {
+            className: openMenu === 'effort'
+              ? 'redline-handoff-picker-chevron redline-handoff-picker-chevron-open'
+              : 'redline-handoff-picker-chevron',
+            'aria-hidden': 'true',
+          }, '▾')),
+          openMenu === 'effort'
+            ? h('div', {
+              className: 'redline-handoff-picker-menu redline-handoff-picker-menu-effort',
+              role: 'listbox',
+              'aria-label': `${label} · ${t('handoff.effort')}`,
+            },
+            h('div', { className: 'redline-handoff-picker-list' },
+              h('button', {
+                type: 'button',
+                role: 'option',
+                'aria-selected': effort === '',
+                'data-redline-handoff-effort-option': '',
+                className: effort === ''
+                  ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+                  : 'redline-handoff-picker-item',
+                onClick: () => { onEffort(''); setOpenMenu(null) },
+              },
+              h('span', { className: 'redline-handoff-picker-item-text' }, t('handoff.effortDefault')),
+              effort === '' ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓') : null),
+              efforts.map(level => h('button', {
+                key: level.id,
+                type: 'button',
+                role: 'option',
+                'aria-selected': effort === level.id,
+                'data-redline-handoff-effort-option': level.id,
+                className: effort === level.id
+                  ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+                  : 'redline-handoff-picker-item',
+                onClick: () => { onEffort(level.id); setOpenMenu(null) },
+              },
+              h('span', { className: 'redline-handoff-picker-item-text' }, level.name),
+              effort === level.id
+                ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓')
+                : null))))
+            : null)))
 }
 
 interface SwitchRowOptions {

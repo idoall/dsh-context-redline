@@ -220,7 +220,7 @@ describe('state machine and plan merge', () => {
       enabled: true,
     }])
     assert.deepEqual(handoffPreflightProbesOf(parsed.probes), [
-      { id: 'C1', cmd: 'pnpm', args: ['exec', 'tsc', '--noEmit'] },
+      { id: 'T1', cmd: 'pnpm', args: ['exec', 'tsc', '--noEmit'] },
     ])
     assert.deepEqual(handoffPreflightTasksOf(parsed.tasks), [
       { id: 'T1', scope: ['evidence/baseline', 'docs/baseline.md'] },

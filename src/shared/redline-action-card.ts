@@ -304,11 +304,17 @@ export function handoffProbeDefsOf(probes: readonly SupervisedHandoffProbe[]): S
   })
 }
 
-/** The pre-flight probe rows (`guard.preflight`'s `probes`), from the same tokens. */
+/**
+ * The pre-flight probe rows (`guard.preflight`'s `probes`), from the same tokens.
+ *
+ * `guard.preflight` matches `probe.id` against `tasks[].id` (and `dependsOn`) to
+ * recognize scripts that a task will create inside its declared scope; passing
+ * the positional `C1`/`C2` id here breaks that lookup and causes false reds.
+ */
 export function handoffPreflightProbesOf(
   probes: readonly SupervisedHandoffProbe[],
 ): { readonly id: string; readonly cmd: string; readonly args: readonly string[] }[] {
-  return handoffProbeDefsOf(probes).map(def => ({ id: def.id, cmd: def.spec.cmd, args: def.spec.args }))
+  return handoffProbeDefsOf(probes).map(def => ({ id: def.taskId, cmd: def.spec.cmd, args: def.spec.args }))
 }
 
 /** The pre-flight task rows: plan scope + dependencies, no titles needed. */

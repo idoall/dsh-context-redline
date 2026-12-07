@@ -494,4 +494,32 @@ describe('supervised handoff card — the recorded kind contract', () => {
     assert.equal(second.decision?.phase, 'launched')
     assert.equal(second.decision?.data?.runId, firstRunId)
   })
+
+  test('planned node probe scripts inside the task scope pass preflight; unowned missing scripts stay red', async () => {
+    const ops = await boot()
+    const plannedDetails = detailsOf({
+      tasks: [
+        { id: 'T1', title: '导出切片', acceptance: ['脚本存在'], scope: ['src', 'scripts/verify-new.mjs'] },
+      ],
+      probes: [{ taskId: 'T1', command: 'node scripts/verify-new.mjs' }],
+    })
+    const green = await act(ops, 'preflight', PAYLOAD, { details: plannedDetails, cardId: 'card-planned-ok' })
+    assert.equal(green.status, 'settled')
+    assert.equal(green.decision?.phase, 'preflight-ok')
+    const checks = (green.decision?.data?.checks ?? []) as { id: string; level: string; detail: string }[]
+    const probeCheck = checks.find(check => check.id === 'probes.commands')
+    assert.equal(probeCheck?.level, 'green')
+    assert.match(probeCheck?.detail ?? '', /由 T1 新建/)
+
+    const unownedDetails = detailsOf({
+      tasks: [
+        { id: 'T1', title: '导出切片', acceptance: ['脚本存在'], scope: ['src'] },
+      ],
+      probes: [{ taskId: 'T1', command: 'node scripts/missing-unowned.mjs' }],
+    })
+    const red = await act(ops, 'launch', PAYLOAD, { details: unownedDetails, cardId: 'card-planned-red' })
+    assert.equal(red.status, 'settled')
+    assert.equal(red.decision?.phase, 'preflight-failed')
+    assert.equal(ops.creates.length, 0, 'an unowned missing script must still block launch')
+  })
 })
