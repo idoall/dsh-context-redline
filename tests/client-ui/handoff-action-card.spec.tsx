@@ -105,14 +105,38 @@ afterEach(async () => {
   delete (globalThis as { fetch?: unknown }).fetch
 })
 
-/** Stub the host catalogue answer the card reads on mount. */
-function stubCatalog(models: unknown = CATALOG): void {
+/**
+ * Stub the two read-only answers this card asks for on mount:
+ * `carrier.models` (the catalogue) and `guard.supervisor` (whether this session
+ * already has a completed + merged run, which folds the card to one line).
+ */
+function stubCatalog(models: unknown = CATALOG, supervisor: unknown = null): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     assert.equal(String(input), REDLINE_CHANNEL_ROUTE)
     const body = JSON.parse(String(init?.body ?? '{}')) as { op?: string }
+    if (body.op === 'guard.supervisor') return Response.json({ ok: true, value: supervisor })
     assert.equal(body.op, 'carrier.models')
     return Response.json({ ok: true, value: models })
   }) as typeof fetch
+}
+
+/** A minimal completed + merged supervision run, as the dock reports it. */
+const MERGED_RUN = {
+  runId: '20261206-demo-run',
+  phase: 'completed',
+  status: 'completed',
+  goal: '已完成并合并',
+  parallel: 1,
+  enforcement: 'warn-only',
+  done: 2,
+  total: 2,
+  tasks: [
+    { id: 'T1', title: '导出切片', status: 'DONE' },
+    { id: 'T2', title: '门禁全绿', status: 'DONE' },
+  ],
+  pendingRequests: 0,
+  updatedAt: 1,
+  merged: { from: 'guard/20261206-demo-run', fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1 },
 }
 
 /** Mount the body and wait until the catalogue (when stubbed) has arrived. */
@@ -466,6 +490,46 @@ describe('supervised handoff card — actions and decisions', () => {
     assert.ok(launch !== undefined)
     await click(launch)
     assert.equal(localStorage.getItem(HANDOFF_PREFS_KEY), null)
+  })
+})
+
+describe('supervised handoff card — folded when the run is already merged', () => {
+  test('P1-9 a completed + merged run folds the launch card to one line, and Show restores it', async () => {
+    stubCatalog(CATALOG, MERGED_RUN)
+    const view = await render(frameProps())
+    await until(
+      () => text(view.container).includes('这张发车卡已收起'),
+      'the card never folded after reading the merged run',
+    )
+    const folded = text(view.container)
+    assert.match(folded, /20261206-demo-run → dev/)
+    assert.equal(queryAll(view.container, 'select').length, 0, 'a folded card shows no controls')
+    assert.equal(queryAll(view.container, 'input[type="checkbox"]').length, 0)
+    assert.equal(folded.includes('预检并创建'), false)
+
+    const show = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '展开')
+    assert.ok(show !== undefined)
+    await click(show)
+    assert.equal(queryAll(view.container, 'select').length > 0, true, 'Show restores the full card')
+    assert.match(text(view.container), /预检并创建/)
+  })
+
+  test('P1-9 a run that is completed but NOT merged never folds the card', async () => {
+    stubCatalog(CATALOG, { ...MERGED_RUN, merged: undefined })
+    const view = await render(frameProps())
+    await until(
+      () => queryAll<HTMLOptionElement>(view.container, 'option').length > 0,
+      'catalogue missing',
+    )
+    assert.equal(text(view.container).includes('这张发车卡已收起'), false)
+    assert.equal(queryAll(view.container, 'select').length > 0, true)
+  })
+
+  test('P1-10 the three switches stack one per row instead of sharing a line', () => {
+    const css = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'client', 'styles', 'handoffActionCard.css'), 'utf8')
+    const rule = /\.redline-handoff-switches\s*\{([^}]*)\}/.exec(css)
+    assert.ok(rule !== null, 'the switch row must own a CSS rule')
+    assert.match(rule[1], /flex-direction:\s*column/, 'the three switches are one per row')
   })
 })
 

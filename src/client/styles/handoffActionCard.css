@@ -34,14 +34,15 @@
 .redline-handoff-model-label { font-size: 12px; font-weight: 600; line-height: 1.4; }
 .redline-handoff-model-hint { font-size: 11px; line-height: 1.45; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
 .redline-handoff-model-controls { display: flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; }
-.redline-handoff-select { max-width: 240px; min-width: 0; height: 28px; padding: 0 6px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; }
-.redline-handoff-select-effort { max-width: 108px; }
+.redline-handoff-select { width: 200px; max-width: 240px; min-width: 0; height: 28px; padding: 0 6px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; }
+.redline-handoff-select-effort { width: 104px; max-width: 108px; }
 .redline-handoff-select:disabled { opacity: 0.56; }
 
-/* The three switches: one compact row each, hint kept to one line. */
-.redline-handoff-switches { display: flex; flex-wrap: wrap; gap: 6px 18px; }
-.redline-handoff-switch { display: inline-flex; align-items: flex-start; gap: 7px; min-width: 0; cursor: pointer; }
-.redline-handoff-checkbox { flex: 0 0 auto; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--dsw-alias-state-business-primary, currentColor); }
+/* 三个开关：一行一个（2026-12-07 用户要求：并排会让人以为是一件事），
+   复选框与首行文字做基线对齐，说明留在下一行。 */
+.redline-handoff-switches { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.redline-handoff-switch { display: flex; align-items: flex-start; gap: 8px; min-width: 0; cursor: pointer; }
+.redline-handoff-checkbox { flex: 0 0 auto; width: 15px; height: 15px; margin: 1px 0 0; accent-color: var(--dsw-alias-state-business-primary, currentColor); }
 .redline-handoff-switch-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .redline-handoff-switch-label { font-size: 12px; line-height: 1.4; }
 .redline-handoff-switch-hint { font-size: 11px; line-height: 1.4; color: var(--dsw-alias-label-tertiary); }
@@ -83,6 +84,12 @@
 .redline-handoff-probe-reset { padding: 0 4px; font: inherit; font-size: 11px; color: var(--dsw-alias-label-tertiary); background: transparent; border: none; cursor: pointer; }
 .redline-handoff-probe-reset:hover:not(:disabled) { color: var(--dsw-alias-label-secondary); text-decoration: underline; }
 .redline-handoff-probe-reset:disabled { cursor: not-allowed; opacity: 0.56; }
+
+/* 收起态：本会话已有「已完成并合并」的督导运行时，只留一行标题 + 一行事实。 */
+.redline-handoff-collapsed { gap: 6px; }
+.redline-handoff-collapsed-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.redline-handoff-collapsed-head > .redline-handoff-frame-summary { flex: 1 1 auto; min-width: 0; }
+.redline-handoff-collapsed-note { margin: 0; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 
 /* The launched receipt. */
 .redline-handoff-launched { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1); }
