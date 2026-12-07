@@ -24,20 +24,30 @@ import {
   type RedlineResult,
   type SupervisorStatusSummary,
 } from '../redlineChannel'
+import { handoffCollapsesForRun } from '../handoffCardCollapse'
 import { WorktreeMergeArea, WorktreeMissingNotice } from './contextView'
 
 const DOCK_POLL_MS = 3_000
 
 /**
  * Pure policy: whether the dock should auto-expand for a given supervisor snapshot.
- * Completed runs (merge confirmation ready) and blocked / missing-worktree runs demand
- * immediate attention; active/paused runs stay compact until the user clicks Expand.
+ *
+ * Blocked / missing-worktree runs and a finished run that still needs the human's
+ * merge confirmation demand immediate attention. A finished run that was ALREADY
+ * merged does not: reopening the session must not expand it again (2026-12-07 user
+ * request — otherwise the run card and a launch card compete for the same screen).
+ * Active/paused runs stay compact until the user clicks Expand.
  */
 export function shouldAutoExpandSupervisorDock(summary: SupervisorStatusSummary): boolean {
-  if (summary.status === 'completed' || summary.status === 'blocked') return true
   if (summary.worktreeMissing === true) return true
   if (summary.blockedReason !== undefined) return true
-  return summary.tasks.some(task => task.status === 'BLOCKED')
+  if (summary.tasks.some(task => task.status === 'BLOCKED')) return true
+  if (summary.status === 'blocked') return true
+  if (summary.status === 'completed') {
+    // One predicate for both the run dock and the launch card: merged ⇒ folded.
+    return !handoffCollapsesForRun(summary)
+  }
+  return false
 }
 
 export interface SupervisorDockDeps {
