@@ -608,7 +608,7 @@ describe('goal-supervisor evaluator', () => {
     const reviewResult = await reviewMilestone(
       routeCtx as never,
       agent,
-      configuredState,
+      { ...configuredState, enforcement: 'enforce' },
       [task()],
       1,
       new GuardStore('/nonexistent-milestone-root'),
@@ -819,7 +819,7 @@ describe('goal-supervisor evaluator', () => {
           }
         },
       }
-      const partial = await reviewMilestone(timeoutCtx as never, agent, state(), [task()], 2, store, { timeoutMs: 25 })
+      const partial = await reviewMilestone(timeoutCtx as never, agent, state({ enforcement: 'enforce' }), [task()], 2, store, { timeoutMs: 25 })
       assert.ok(partial !== null, 'a reviewer timeout must produce a diagnostic report, not null')
       assert.equal(partial.verdict, 'insufficient')
       assert.equal(reviewer3Attempts, 2, 'a timed-out reviewer gets one fresh retry')
@@ -855,7 +855,7 @@ describe('goal-supervisor evaluator', () => {
           }
         },
       }
-      const adjFail = await reviewMilestone(splitAdjTimeoutCtx as never, agent, state(), [task()], 3, store, { timeoutMs: 25 })
+      const adjFail = await reviewMilestone(splitAdjTimeoutCtx as never, agent, state({ enforcement: 'enforce' }), [task()], 3, store, { timeoutMs: 25 })
       assert.ok(adjFail !== null)
       assert.equal(adjFail.verdict, 'insufficient')
       assert.match(adjFail.adjudicator?.why ?? '', /裁决失败：调用超时（25ms）/)
@@ -1098,7 +1098,7 @@ describe('goal-supervisor evaluator', () => {
           }
         },
       }
-      const review = await reviewMilestone(ctx as never, agent, state(), [task()], 1, store, { timeoutMs: 200 })
+      const review = await reviewMilestone(ctx as never, agent, state({ enforcement: 'enforce' }), [task()], 1, store, { timeoutMs: 200 })
       assert.ok(review !== null)
       assert.equal(review.verdict, 'insufficient')
       const why = review.adjudicator?.why ?? ''
@@ -1179,7 +1179,7 @@ describe('goal-supervisor evaluator', () => {
           }
         },
       }
-      const review = await reviewMilestone(ctx as never, agent, state(), [task()], 1, store, { timeoutMs: 200 })
+      const review = await reviewMilestone(ctx as never, agent, state({ enforcement: 'enforce' }), [task()], 1, store, { timeoutMs: 200 })
       assert.ok(review !== null)
       assert.equal(systems.length, 4, '3 reviewers + 1 adjudicator')
       for (const reviewerSys of systems.slice(0, 3)) {
@@ -1187,6 +1187,66 @@ describe('goal-supervisor evaluator', () => {
         assert.match(reviewerSys, /手动 commit/, 'reviewer prompt must forbid blaming automatic commits as manual commits')
       }
       assert.match(systems[3], /插件督导自动完成/, 'adjudicator prompt must explain automatic plugin checkpoint commits')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('non-strict milestone runs 1 reviewer on pass and escalates to 3 reviewers + adjudicator on fail', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'guard-milestone-escalate-'))
+    try {
+      const store = new GuardStore(root)
+      let passCalls = 0
+      const passCtx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async () => ({
+              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 400 },
+              stream: () => (async function* () {
+                passCalls += 1
+                const body = JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] })
+                yield { type: 'text-delta', index: 0, text: body }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+              })(),
+            }),
+          }
+        },
+      }
+      const fastPass = await reviewMilestone(passCtx as never, agent, state({ enforcement: 'warn-only' }), [task()], 1, store, { timeoutMs: 200 })
+      assert.ok(fastPass !== null)
+      assert.equal(fastPass.verdict, 'pass')
+      assert.equal(passCalls, 1, 'non-strict green milestone settles with 1 reviewer call')
+      assert.equal(fastPass.reviewers.length, 1)
+
+      let escCalls = 0
+      const escCtx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async () => ({
+              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 400 },
+              stream: (options: { system?: string }) => (async function* () {
+                escCalls += 1
+                const sys = options.system ?? ''
+                const body = sys.includes('里程碑裁决者')
+                  ? JSON.stringify({ verdict: 'pass', why: '多数通过且探针全绿', defects: [] })
+                  : sys.includes('第 1 位')
+                    ? JSON.stringify({ verdict: 'fail', reasons: ['疑点'], defects: [{ kind: 'functional', detail: '疑点' }] })
+                    : JSON.stringify({ verdict: 'pass', reasons: ['复核通过'], defects: [] })
+                yield { type: 'text-delta', index: 0, text: body }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+              })(),
+            }),
+          }
+        },
+      }
+      const escalated = await reviewMilestone(escCtx as never, agent, state({ enforcement: 'warn-only' }), [task()], 2, store, { timeoutMs: 200 })
+      assert.ok(escalated !== null)
+      assert.equal(escalated.verdict, 'pass')
+      assert.equal(escalated.reviewers.length, 3, 'first-reviewer fail escalates to full 3-reviewer panel')
+      assert.equal(escCalls, 4, '1 initial fail + 2 escalated reviewers + 1 adjudicator')
+      assert.equal(escalated.adjudicator?.verdict, 'pass')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

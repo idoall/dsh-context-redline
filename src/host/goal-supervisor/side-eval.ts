@@ -866,7 +866,7 @@ export const SIDE_EVAL_TOTAL_TIMEOUT_MS = 45_000
 export const SIDE_EVAL_COOLDOWN_MS = 45_000
 
 /** Steps since the last evaluation that open a side-eval on their own. */
-export const SIDE_EVAL_TRIGGER_STEPS = 6
+export const SIDE_EVAL_TRIGGER_STEPS = 24
 
 /** Byte ceiling for message 2; message 1 is the frozen card and is never clipped. */
 export const SIDE_EVAL_MAX_INCREMENTAL_BYTES = 3 * 1024
@@ -1389,7 +1389,9 @@ export class SideEvalController {
    * Three in a row means the run is talking instead of working.
    */
   private driftDetected(snapshot: LiveActivitySnapshot): boolean {
-    return this.offCardWrites(snapshot) || this.discussionStreak(snapshot) >= SIDE_EVAL_DISCUSSION_DRIFT_STEPS
+    return this.offCardWrites(snapshot)
+      || this.discussionStreak(snapshot) >= SIDE_EVAL_DISCUSSION_DRIFT_STEPS
+      || snapshot.consecutiveToolErrors >= SIDE_EVAL_ERROR_THRESHOLD
   }
 
   /** Every recent write landed outside the paths the frozen card names. */

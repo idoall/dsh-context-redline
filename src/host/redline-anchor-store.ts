@@ -79,7 +79,7 @@ export interface AnchorSideEvalConfig {
 
 export const DEFAULT_ANCHOR_SIDE_EVAL: AnchorSideEvalConfig = Object.freeze({
   enabled: true,
-  everySteps: 6,
+  everySteps: 24,
   cooldownMs: 45_000,
   idleTimeoutMs: 20_000,
   totalTimeoutMs: 45_000,

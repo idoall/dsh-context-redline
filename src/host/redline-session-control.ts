@@ -18,6 +18,7 @@ import {
 } from './dsh-worktree'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { currentModelSelection, type RedlineModelAgent } from './redline-model-selection'
+import { warmupWorktree } from './worktree-warmup'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../shared/redline-carrier'
 import type { GuardTier } from '../shared/redline-guard-tier'
 
@@ -897,6 +898,8 @@ export function createRedlineSessionControl(
           }
           return { ok: false, state: 'unknown', cause: `worktree-create-failed:${message}` }
         }
+        // Deterministic zero-token warmup (project hook or offline deps); fail-open.
+        await warmupWorktree(created.path, created.repositoryRoot)
       }
       createdWorktree = created
       effectiveCwd = created.path

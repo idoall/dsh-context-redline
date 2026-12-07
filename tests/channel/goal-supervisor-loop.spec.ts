@@ -526,6 +526,7 @@ describe('goal-supervisor loop', () => {
     const runId = (await prepareGuardRun(cwd, {
       goal: 'g', acceptance: 'a', discipline: 'd',
       tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      enforcement: 'enforce',
       milestoneEvery: 1,
       scopes: { T1: ['a.ts'], T2: ['b.ts'] },
       probes: [
@@ -556,6 +557,7 @@ describe('goal-supervisor loop', () => {
     const runId = (await prepareGuardRun(cwd, {
       goal: 'g', acceptance: 'a', discipline: 'd',
       tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      enforcement: 'enforce',
       milestoneEvery: 1,
       scopes: { T1: ['a.ts'], T2: ['b.ts'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
@@ -855,6 +857,7 @@ describe('goal-supervisor loop', () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
       goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 文件存在',
+      enforcement: 'enforce',
       milestoneEvery: 1,
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
@@ -872,6 +875,7 @@ describe('goal-supervisor loop', () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
       goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      enforcement: 'enforce',
       milestoneEvery: 1,
       scopes: { T1: ['a.ts'], T2: ['b.ts'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
@@ -886,6 +890,7 @@ describe('goal-supervisor loop', () => {
     const cwd2 = await repo()
     const runId2 = (await prepareGuardRun(cwd2, {
       goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      enforcement: 'enforce',
       milestoneEvery: 1,
       scopes: { T1: ['a.ts'], T2: ['b.ts'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],

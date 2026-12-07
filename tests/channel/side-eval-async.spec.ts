@@ -3,6 +3,7 @@ import { describe, test } from 'vitest'
 import { scaledTimeout } from '../shared/test-budget'
 import {
   SIDE_EVAL_SYSTEM_PROMPT,
+  SIDE_EVAL_TRIGGER_STEPS,
   SideEvalController,
   sideEvalCardText,
 } from '../../src/host/goal-supervisor/side-eval'
@@ -62,7 +63,7 @@ function assistant(text: string): EventData {
 
 function feedSixSteps(controller: SideEvalController): void {
   controller.observe(turnStart())
-  for (let index = 0; index < 6; index += 1) controller.observe(stepStart(index + 1))
+  for (let index = 0; index < SIDE_EVAL_TRIGGER_STEPS; index += 1) controller.observe(stepStart(index + 1))
 }
 
 async function delay(ms: number): Promise<void> {
@@ -236,9 +237,9 @@ describe('side-eval async · trigger and non-blocking delivery', () => {
       totalTimeoutMs: 40,
     })
     controller.observe(turnStart())
-    for (let index = 0; index < 5; index += 1) controller.observe(stepStart(index + 1))
+    for (let index = 0; index < SIDE_EVAL_TRIGGER_STEPS - 1; index += 1) controller.observe(stepStart(index + 1))
     const startedAt = Date.now()
-    controller.observe(stepStart(6))
+    controller.observe(stepStart(SIDE_EVAL_TRIGGER_STEPS))
     const observeElapsed = Date.now() - startedAt
     assert.ok(observeElapsed < 500, `observe returned in ${observeElapsed}ms`)
     await settle(() => events.some(item => item.type === 'side_eval.skipped'))
@@ -293,7 +294,7 @@ describe('side-eval async · trigger sources', () => {
     h.controller.observe(stepStart(4))
     await settle(() => h.calls.length > 0)
     assert.equal(h.calls.length, 1, 'three finished discussion steps are a drift signal')
-    assert.ok(h.controller.snapshot().stepsSinceLastEval < 6, 'the step trigger alone would still be silent')
+    assert.ok(h.controller.snapshot().stepsSinceLastEval < SIDE_EVAL_TRIGGER_STEPS, 'the step trigger alone would still be silent')
   })
 
   test('writes concentrated outside the frozen card paths trigger a drift evaluation', async () => {
@@ -391,7 +392,7 @@ describe('side-eval async · negative paths', () => {
     const broken = harnessOf('not-json-at-all')
     broken.controller.observe(turnStart())
     assert.doesNotThrow(() => {
-      for (let index = 0; index < 6; index += 1) broken.controller.observe(stepStart(index + 1))
+      for (let index = 0; index < SIDE_EVAL_TRIGGER_STEPS; index += 1) broken.controller.observe(stepStart(index + 1))
     })
     await settle(() => broken.events.some(item => item.type === 'side_eval.skipped'))
     assert.ok(broken.events.some(item => item.type === 'side_eval.skipped'))
@@ -411,7 +412,7 @@ describe('side-eval async · negative paths', () => {
     assert.equal(h.calls.length, 1)
     feedSixSteps(h.controller)
     await delay(80)
-    assert.ok(h.controller.snapshot().stepsSinceLastEval >= 6, 'the trigger condition is met again')
+    assert.ok(h.controller.snapshot().stepsSinceLastEval >= SIDE_EVAL_TRIGGER_STEPS, 'the trigger condition is met again')
     assert.equal(h.calls.length, 1, 'the cooldown suppresses the second call')
   })
 
@@ -522,7 +523,7 @@ describe('side-eval · 阶段1 hard brake and low-noise watchdog (S1–S4)', () 
     const h = harnessOf(spinning)
     h.controller.observe(turnStart())
     h.controller.observe(explicitUser('先把范围扩到 docs/，暂时不要跑测试'))
-    for (let index = 0; index < 6; index += 1) h.controller.observe(stepStart(index + 1))
+    for (let index = 0; index < SIDE_EVAL_TRIGGER_STEPS; index += 1) h.controller.observe(stepStart(index + 1))
     await settle(() => h.calls.length > 0)
     assert.equal(h.calls.length, 1, 'the evaluator may still look')
     assert.equal(h.delivered.length, 0, 'but the new user instruction is not second-guessed')
@@ -564,6 +565,18 @@ describe('side-eval · 阶段1 hard brake and low-noise watchdog (S1–S4)', () 
     feedSixSteps(h.controller)
     await settle(() => h.delivered.length > 0)
     assert.equal(h.delivered.length, 1, 'injected nudges must not silence future legitimate nudges')
+  })
+
+  test('normal activity stays quiet below 24 steps and triggers at 24 steps', async () => {
+    assert.equal(SIDE_EVAL_TRIGGER_STEPS, 24)
+    const h = harnessOf(verdict({ status: 'on_track' }))
+    h.controller.observe(turnStart())
+    for (let index = 0; index < 23; index += 1) h.controller.observe(stepStart(index + 1))
+    await delay(50)
+    assert.equal(h.calls.length, 0, '23 healthy steps must not trigger an LLM side-eval')
+    h.controller.observe(stepStart(24))
+    await settle(() => h.events.some(item => item.type === 'side_eval.done'))
+    assert.equal(h.calls.length, 1, 'the 24th step opens one background verdict')
   })
 })
 
