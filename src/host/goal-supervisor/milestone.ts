@@ -519,17 +519,40 @@ export async function reviewMilestone(
   // Keep passing reviewer outcomes across route switches so 1 failing seat
   // does not discard 2 already-passing reviewers and re-run all 3 from scratch.
   const settledOutcomes: (CallOutcome | undefined)[] = [undefined, undefined, undefined]
+  const strictPanel = state.enforcement === 'enforce'
+  const runReviewer = async (
+    route: (typeof routes)[number],
+    reviewer: number,
+    hasAlternate: boolean,
+  ): Promise<CallOutcome> => {
+    const prior = settledOutcomes[reviewer]
+    if (prior?.ok === true) return prior
+    return await callModel(
+      llm, route, `${REVIEWER_SYSTEM}\n你是第 ${reviewer + 1} 位审阅者。`,
+      reviewerMessages, ['reasons', 'defects'], options, hasAlternate,
+    )
+  }
   for (let index = 0; index < routes.length; index += 1) {
     const route = routes[index]
     const hasAlternate = index + 1 < routes.length
-    const outcomes = await Promise.all([0, 1, 2].map(async (reviewer) => {
-      const prior = settledOutcomes[reviewer]
-      if (prior?.ok === true) return prior
-      return await callModel(
-        llm, route, `${REVIEWER_SYSTEM}\n你是第 ${reviewer + 1} 位审阅者。`,
-        reviewerMessages, ['reasons', 'defects'], options, hasAlternate,
-      )
-    }))
+    let outcomes: CallOutcome[]
+    if (strictPanel) {
+      outcomes = await Promise.all([0, 1, 2].map(reviewer => runReviewer(route, reviewer, hasAlternate)))
+    } else {
+      // Non-strict mode starts with 1 reviewer; a clean `pass` settles the batch
+      // immediately (saving 2 reviewer calls), while any `fail`, `insufficient`,
+      // or non-switchable error escalates to the full 3-reviewer panel.
+      const first = await runReviewer(route, 0, hasAlternate)
+      if (first.ok) settledOutcomes[0] = first
+      const firstSwitchable = !first.ok && hasAlternate && first.code !== undefined
+        && failureAction(first.code, route.provider, routes[index + 1].provider) === 'switch'
+      if (firstSwitchable || (first.ok && first.verdict.verdict === 'pass')) {
+        outcomes = [first]
+      } else {
+        const rest = await Promise.all([1, 2].map(reviewer => runReviewer(route, reviewer, hasAlternate)))
+        outcomes = [first, ...rest]
+      }
+    }
     outcomes.forEach((outcome, reviewer) => {
       if (outcome.ok) settledOutcomes[reviewer] = outcome
     })

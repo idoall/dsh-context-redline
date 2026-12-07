@@ -1076,6 +1076,7 @@ describe('A6 · 截断漏读与旁路超时（只降级，不拖死主线）', (
       deliver: (message: string) => { injected.push(message) },
       onEvent: (item: CapturedSideEvalEvent) => { events.push(item) },
       cooldownMs: 0,
+      triggerSteps: 6,
       idleTimeoutMs: 10_000,
       totalTimeoutMs: 40,
     })

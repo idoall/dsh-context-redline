@@ -304,7 +304,7 @@ describe('side-eval steer · L2 closing pull-back', () => {
     })
     const sessionEvent = fixture.handler('session/event')
     sessionEvent({ id: 'session' }, turnStart())
-    for (let step = 1; step <= 6; step += 1) sessionEvent({ id: 'session' }, stepStart(step))
+    for (let step = 1; step <= 24; step += 1) sessionEvent({ id: 'session' }, stepStart(step))
     await settle(() => fixture.injects.length > 0)
 
     assert.equal(fixture.injects.length, 1, 'exactly one nudge reaches the agent')
@@ -568,7 +568,7 @@ describe('side-eval steer · negatives', () => {
     const sessionEvent = fixture.handler('session/event')
     assert.doesNotThrow(() => {
       sessionEvent({ id: 'session' }, turnStart())
-      for (let step = 1; step <= 6; step += 1) sessionEvent({ id: 'session' }, stepStart(step))
+      for (let step = 1; step <= 24; step += 1) sessionEvent({ id: 'session' }, stepStart(step))
     })
     await fixture.attached.sideEval.flush()
     const ledger = await waitForEvent(fixture, 'side_eval.skipped')
@@ -577,4 +577,3 @@ describe('side-eval steer · negatives', () => {
     assert.equal(fixture.steers.length, 0, 'a delivery failure never turns into a steer')
   })
 })
-

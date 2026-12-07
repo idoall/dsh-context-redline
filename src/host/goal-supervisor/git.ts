@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { normalizeScopePath } from '../../shared/redline-scope'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
+import { warmupWorktree } from '../worktree-warmup'
 import { sanitizeRefSegment } from './run-id'
 
 export interface GitResult {
@@ -2061,4 +2062,7 @@ export async function createRunWorktree(
   }
   const add = await exec(cwd, ['worktree', 'add', '-b', branch, path, base])
   if (add.code !== 0) throw new Error(`git worktree add failed: ${add.stderr.trim()}`)
+  if (runner === undefined) {
+    await warmupWorktree(path, cwd)
+  }
 }

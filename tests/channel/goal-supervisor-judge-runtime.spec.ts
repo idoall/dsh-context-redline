@@ -154,6 +154,7 @@ describe('judge runtime · MAX_TOKENS downgrade reaches milestone and visual', (
         },
       }
       const review = await reviewMilestone(ctx as never, agent, state({
+        enforcement: 'enforce',
         evaluator: { provider: 'p', model: 'm', reasoningEffort: 'high' },
       }), [task()], 1, store, { timeoutMs: 200 })
       assert.ok(review !== null)
@@ -583,7 +584,7 @@ describe('judge runtime · milestone prompt segmentation', () => {
           }
         },
       }
-      const ledger = state({ evaluator: { provider: 'p', model: 'm' } })
+      const ledger = state({ enforcement: 'enforce', evaluator: { provider: 'p', model: 'm' } })
       await reviewMilestone(ctx as never, agent, ledger, [task()], 3, store, { timeoutMs: 200 })
       const reviewer = systems.find(item => item.includes('第 1 位')) ?? ''
       const adjudicator = systems.find(item => item.includes('里程碑裁决者')) ?? ''

@@ -555,7 +555,7 @@ async function until(predicate: () => boolean, timeoutMs = scaledTimeout(1_500))
 
 function feedTrigger(controller: SideEvalController): void {
   controller.observe(turnStart())
-  for (let index = 0; index < 6; index += 1) controller.observe(stepStart())
+  for (let index = 0; index < 24; index += 1) controller.observe(stepStart())
 }
 
 describe('side-eval runtime gates (阶段1 S1/S3)', () => {
