@@ -2,7 +2,7 @@
 
 ## [未发布 / Unreleased] — v4.0 自主长线护航升级 + v4.1 DSH 工作树与合并确认
 
-> 状态：**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
+> 状态：**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/archive/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/archive/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
 
 ### 兼容性 · DSH 0.2.3-alpha.4（本批）
 
@@ -99,15 +99,15 @@
 - **DEV-40 桥接型模型的裁决 JSON 被误判为不可解析**：`{…}` 前后夹人话或重复 JSON 时，旧实现取「首个 `{` 到末个 `}`」必然失败（实测 `deepseek-v4.1-flash` 5/6 次 `UNPARSEABLE`）。新增 `src/shared/redline-json.ts` 的 `firstJsonObject` / `findJsonObject`（括号配对扫描，可按 schema 谓词跳过无关对象），预检与 5 类判官（任务评估、进度评估、里程碑、旁路、视觉）统一改用该单一实现。
 - **DEV-41 只读工具循环之后的裁决调用错位且重复烧额度**：带工具的判官在转交无工具 `callJudge` 时可能以 `assistant`/`tool` 结尾，且第 0 步已失败后仍给主路由完整 2 次重试。现在统一补一条 `user` 收尾指令，并用 `firstRouteMaxAttempts` 让主路由严格只补 1 次，更快切到回退。
 - **DEV-42 并行批次下子会话护栏只认第一个活跃任务**：`checkTool` 与 `renderSubagentBoundary` 只取 `runningTasks(...).at(0)`，兄弟子会话被锁在同批任务的 scope 里。改为覆盖全部活跃任务的 scope 并集，台账与破坏性 git 禁令零削弱。
-- **DEV-31–DEV-38**（v4.1 交付后独立审查补记，详见 [docs/18 第 2.11 节](<docs/18-problem-register.md>)）：DSH 工作树链路的 8 类真实缺陷——首条消息标记写错仓库、复用检出不复位会话目录、合并按分支名而非锁定 SHA 合并、`git status` 失败被当成干净、历史 plugin 检出归属探测缺失与 preflight 自阻、L1 卡片徽标/状态/宿主目标错乱、跨仓软链逃逸（叶子与父目录）及 preflight 与 `anchor.start` 的真相分裂、合并弹窗在途请求跨会话污染。全部按 TDD 修复并有自动门禁。
-- **DEV-51–DEV-55**（MarketPilot 现货网格融合督导运行后补记，详见 [docs/18 第 2.14 节](<docs/18-problem-register.md>)）：督导自身的 5 处缺陷——视觉取证被预算裁剪伪造成 `unavailable` 导致 T4 连打回 6 轮、旁路窗口跨格保留旧截断读、后台子会话未结就重跑探针并 steer、子会话协作计数只看最近 80 条事件、里程碑材料缺 `notes.md` 字节数与 `review/` 清单。
+- **DEV-31–DEV-38**（v4.1 交付后独立审查补记，详见 [docs/18 第 2.11 节](<docs/archive/18-problem-register.md>)）：DSH 工作树链路的 8 类真实缺陷——首条消息标记写错仓库、复用检出不复位会话目录、合并按分支名而非锁定 SHA 合并、`git status` 失败被当成干净、历史 plugin 检出归属探测缺失与 preflight 自阻、L1 卡片徽标/状态/宿主目标错乱、跨仓软链逃逸（叶子与父目录）及 preflight 与 `anchor.start` 的真相分裂、合并弹窗在途请求跨会话污染。全部按 TDD 修复并有自动门禁。
+- **DEV-51–DEV-55**（MarketPilot 现货网格融合督导运行后补记，详见 [docs/18 第 2.14 节](<docs/archive/18-problem-register.md>)）：督导自身的 5 处缺陷——视觉取证被预算裁剪伪造成 `unavailable` 导致 T4 连打回 6 轮、旁路窗口跨格保留旧截断读、后台子会话未结就重跑探针并 steer、子会话协作计数只看最近 80 条事件、里程碑材料缺 `notes.md` 字节数与 `review/` 清单。
 - **DEV-51 视觉取证被自己标成不可用**：判官 8 KB 初始 payload 裁剪的第一阶就是 `dropVisual`，旧实现把已成功的 `result: "ok"` 改写成 `unavailable` 并丢掉 `artifact` 路径，而 `VISUAL_RULE` 规定 `unavailable` 绝不可 `pass`——越补证据越必被裁剪，T4 因此耗约 57 分钟。现在只压缩 `findings`，保留 `ok`、观察条数与可 `read_file_range` 补读的落盘路径。
 - **DEV-52 旁路窗口跨任务保留旧截断读**：`prune()` 同步按 `editWindowSteps` 过期 `truncated`，任务切换时 `resetTaskWindow()` 清空上一格的截断读、编辑与验证，不再把几格前的历史报成当前增量。
 - **DEV-53 后台子会话未结就重跑探针**：`turnStopping` 追踪 `subagent/catalog`、`send_message` 与「`Background subagent <name> finished`」唤醒；无完成声明且有活跃子会话时直接放行，不再白跑重探针并注入无效 `<supervisor_steer>`。
 - **DEV-54 子会话协作计数只看最近 80 条事件**：`subagents` 改为扫描全量事件并计入 `subagent_fork` / `send_message` 续接，判官不再误报 `subagent_calls: 0`。
 - **DEV-55 里程碑材料缺元信息**：每格 facts 增完成声明精确字节数、`review/<taskId>-review*` 文件与字节数，并对空 stdout 探针标注「仅退出码判定」。
 - **DEV-56 任务 scope 预检把「发车后才新建的目录」当成拼写错误**：旧判据只探 scope 顶层的**存在性**，而交接卡要求把证据写到运行中新建的 `evidence/<topic>/<task>/`，于是连续三张 skill 卡在「新建带规则对话」都被黄灯挡下，必须点「忽略黄灯，继续发车」；同时 `CHANGELOG.md/appendix` 这种父级是文件的不可写路径反而报绿。现在逐段比对最长已存在前缀：缺失前缀 = 发车后新建（绿，详情点名），父级是普通文件 = 不可写（黄，给修补文案），通配符处停止探测。
-- **DEV-58–DEV-60**（2026-12-03 里程碑误杀后补记，详见 [docs/18 第 2.14 节](<docs/18-problem-register.md>)）：里程碑「完成声明字节数」把插件预生成的模板头也计算在内，导致声明只有 3.4 KB 的合规任务被三位审阅者一致判超旧上限并拦停整轮；阻塞后锚点不报原因还提前指向下一条任务；里程碑阻塞下「继续运行」必被硬拒又没有人工放行出口。
+- **DEV-58–DEV-60**（2026-12-03 里程碑误杀后补记，详见 [docs/18 第 2.14 节](<docs/archive/18-problem-register.md>)）：里程碑「完成声明字节数」把插件预生成的模板头也计算在内，导致声明只有 3.4 KB 的合规任务被三位审阅者一致判超旧上限并拦停整轮；阻塞后锚点不报原因还提前指向下一条任务；里程碑阻塞下「继续运行」必被硬拒又没有人工放行出口。
 - **DEV-58 里程碑字节口径**：facts 改为只统计最新一段 `## 完成声明`（复用 `notesSnapshot` 的 SSOT），不再把约 660–700 B 的插件任务头算进完成声明字节数；缺声明段写「未找到」而不是拿全文充数。
 - **DEV-59 阻塞态锚点**：阻塞时不再把下一条 `TODO` 标成当前任务，并把 `阻塞原因` 放进高优先级段，主会话与用户都能看见为什么停。
 - **DEV-60 人工放行里程碑**：默认仍硬拒里程碑阻塞；前端改出「人工放行并继续」并要求二次确认，显式传 `overrideMilestone: true` 才清阻塞并落可审计 `run.resumed`。
@@ -191,12 +191,12 @@
 - **六个模块规模**：`redline-domain.ts` 766、`redline-draft-ops.ts` 192、`redline-anchor-ops.ts` 538、`redline-carrier-ops.ts` 982、`redline-guard-ops.ts` 1149、`redline-preflight-ops.ts` 1118（行）。
 - **纯搬移、零行为变化**：对外导出仍是原来的 8 个名字（`RedlineOpContext`、`RedlineOpHandler`、`PREFLIGHT_SLOW_ROUTE_MS`、`PREFLIGHT_PING_TOTAL_MS`、`PreflightLevel`、`PreflightCheck`、`PreflightReport`、`watchRedlineChannel`），原名原签名；`OPS` 25 个字面键 + `DIAGNOSTIC_OPS` 3 键 = **28 个有效键**，键与处理函数绑定逐一不变；`tests/` 零改动。
 - **依赖铁律**：5 个 op 模块零互相 import、零 import `./redline-channel`（同时检测 `from`、副作用 `import './x'` 与动态 `import()` 三形态，violations = 0），依赖只流向 `redline-domain.ts` 与外部/shared 模块。
-- **门禁**：`AGENTS.md` Required verification 全表 16 条逐条 exit 0，明细见 [docs/anti-drift-gates.md](<docs/anti-drift-gates.md>) 的 v4.4 追加节。
+- **门禁**：`AGENTS.md` Required verification 全表 16 条逐条 exit 0，明细见 [docs/anti-drift-gates.md](<docs/archive/anti-drift-gates.md>) 的 v4.4 追加节。
 - **合并补记（2026-12-02）**：上述 guard 分支（`80d81d7`）已经由用户以 `1c234d8`（`merge: v4.4 redline-channel 单文件零行为变化拆分（T1–T6）`）本地合入 `dev`；本节上面「未手动 commit」只描述 T1–T6 运行期间的状态。
 
 ### v4.5 补记 · 本地 dev（2026-12-02，督导机制五处缺陷修复）
 
-> 本节只记本轮增量，不改写上面的 v4.4 补记。修复提交 `1962c70` 只在本机 `dev`，**未推送、未打 tag、未发布、未安装、未改 profile、未重启生产 `dsh web`**；`package.json` 版本仍是 `0.10.0`。五处缺陷都是 v4.4 真实长程运行（`session-anchor-aaaaa4439582215e1cb6d09a`）中暴露的，登记为 [docs/18](<docs/18-problem-register.md>) §2.13 的 DEV-46–DEV-50。
+> 本节只记本轮增量，不改写上面的 v4.4 补记。修复提交 `1962c70` 只在本机 `dev`，**未推送、未打 tag、未发布、未安装、未改 profile、未重启生产 `dsh web`**；`package.json` 版本仍是 `0.10.0`。五处缺陷都是 v4.4 真实长程运行（`session-anchor-aaaaa4439582215e1cb6d09a`）中暴露的，登记为 [docs/18](<docs/archive/18-problem-register.md>) §2.13 的 DEV-46–DEV-50。
 
 #### v4.5 · 修复 / Fixed
 
@@ -254,7 +254,7 @@
 
 #### v4.9 · 修复 / Fixed
 
-- **回合进行中的写操作不再「点了才报错」**：`guard.supervisor` 与 `guard.continue` / `guard.rollback` / `guard.switch` 的回答现在带 `turnOpen`（`known === false` 时缺省，未知不写成 `false`）。卡片在回合开着时置灰「继续运行 / 回退 / 换执行 / 换评估」并显示「当前回合仍在执行 —— 继续、回退与换模型只能等这一轮结束后操作」；宿主拒绝 `redline/turn-open` 时，失败提示用同一句本地化文案替换英文原文 `the session has an open turn`。根因是摘要只带台账与 `agentLive`，卡片无从判断回合是否开着（真实现场：回退成功后 goal 被唤醒、第 9 轮已开跑，用户重点一次只拿到英文拒绝）。登记为 [docs/18](<docs/18-problem-register.md>) §2.15 的 DEV-62。
+- **回合进行中的写操作不再「点了才报错」**：`guard.supervisor` 与 `guard.continue` / `guard.rollback` / `guard.switch` 的回答现在带 `turnOpen`（`known === false` 时缺省，未知不写成 `false`）。卡片在回合开着时置灰「继续运行 / 回退 / 换执行 / 换评估」并显示「当前回合仍在执行 —— 继续、回退与换模型只能等这一轮结束后操作」；宿主拒绝 `redline/turn-open` 时，失败提示用同一句本地化文案替换英文原文 `the session has an open turn`。根因是摘要只带台账与 `agentLive`，卡片无从判断回合是否开着（真实现场：回退成功后 goal 被唤醒、第 9 轮已开跑，用户重点一次只拿到英文拒绝）。登记为 [docs/18](<docs/archive/18-problem-register.md>) §2.15 的 DEV-62。
 - **客户端解析**：`turnOpen` 进白名单，只接受 boolean；`"true"`、`1`、`null` 一律丢弃，老宿主缺这个键时保持缺省而不是 `false`。
 
 #### v4.9 · 验证 / Verification

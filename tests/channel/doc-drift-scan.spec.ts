@@ -69,23 +69,13 @@ function codes(result: RunResult): string[] {
   return report(result).problems.map(problem => problem.code)
 }
 
-const SPEC_23 = 'docs/23-dsh-worktree-and-merge-spec.md'
-const EXEC_24 = 'docs/24-dsh-worktree-and-merge-execution.md'
-
 async function fixture(options: {
-  readonly budget23?: number | null
-  readonly budget24?: number | null
   readonly readme?: string
   readonly guide?: string
 } = {}): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'doc-drift-'))
   roots.push(root)
   await mkdir(join(root, 'docs'), { recursive: true })
-  const budget = (value: number | null | undefined): string => (value === null
-    ? '# 规格\n\n没有预算段落。\n'
-    : `# 规格\n\n4. \`handoff-skill.ts\` 正文字符预算为**单一 ${value ?? 4200} 字符**，不得放宽。\n`)
-  await writeFile(join(root, SPEC_23), budget(options.budget23), 'utf8')
-  await writeFile(join(root, EXEC_24), budget(options.budget24), 'utf8')
   await writeFile(join(root, 'README.md'), options.readme ?? '# 产品\n\n- [用户指南](docs/12-user-guide.md)\n', 'utf8')
   await writeFile(join(root, 'docs', '12-user-guide.md'), options.guide ?? '# 指南\n\n正常流程。\n', 'utf8')
   return root
@@ -98,16 +88,16 @@ describe('doc-drift-scan · the current repository', () => {
     const output = report(result)
     assert.equal(output.ok, true)
     assert.deepEqual(output.problems, [])
-    assert.deepEqual(output.checks.budgets, { handoff: 4200 })
+    assert.deepEqual(output.checks.budgets, {})
 
     // Same constant, not a second list: the scan must report exactly the
-    // documents `check-docs.mjs` exports, including README and the two specs.
+    // documents `check-docs.mjs` exports.
     const exported = await execFileAsync(process.execPath, ['--input-type=module', '-e',
       `import { REQUIRED_DOCS } from ${JSON.stringify(pathToFileURL(CHECK_DOCS).href)}; process.stdout.write(JSON.stringify(REQUIRED_DOCS))`,
     ])
     const required = JSON.parse(exported.stdout) as string[]
     assert.deepEqual(output.requiredDocuments, required)
-    for (const path of ['README.md', SPEC_23, EXEC_24]) assert.ok(required.includes(path), path)
+    for (const path of ['README.md', 'docs/archive/README.md']) assert.ok(required.includes(path), path)
   })
 })
 
@@ -144,21 +134,6 @@ describe('doc-drift-scan · defects', () => {
     assert.equal(problem.line, 9, `expected the real file line, got ${problem.line}`)
   })
 
-  test('docs/23 and docs/24 disagreeing on the handoff budget is a drift', async () => {
-    const root = await fixture({ budget23: 4200, budget24: 4300 })
-    const result = await run(['--root', root, '--json'])
-    assert.equal(result.code, 1)
-    assert.ok(codes(result).includes('budget.inconsistent'), codes(result).join(','))
-    const problem = report(result).problems.find(item => item.code === 'budget.inconsistent')
-    assert.ok(problem?.message.includes('4200') && problem.message.includes('4300'), problem?.message ?? '')
-  })
-
-  test('a missing budget paragraph fails closed instead of inventing a number', async () => {
-    const root = await fixture({ budget23: null })
-    const result = await run(['--root', root, '--json'])
-    assert.equal(result.code, 1)
-    assert.ok(codes(result).includes('budget.missing'), codes(result).join(','))
-  })
 })
 
 describe('doc-drift-scan · usage and read-only behaviour', () => {

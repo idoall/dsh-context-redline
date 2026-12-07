@@ -1,6 +1,7 @@
 # v4.3 规格：三域文件拆分、权限闭环与防丢防漂移执行规范
 
-> 状态：**可执行设计规格（待实施）** · 基线提交：`dev @ 3d8911c` · 关联规范：[AGENTS.md](<../AGENTS.md>)、[docs/12-user-guide.md](<12-user-guide.md>)、[docs/13-context-migration.md](<13-context-migration.md>)、[docs/18-problem-register.md](<18-problem-register.md>)、[docs/23-dsh-worktree-and-merge-spec.md](<23-dsh-worktree-and-merge-spec.md>)。
+> [!NOTE]
+> **目录布局参考（非运行期约束，2026-12-08）**：本文保留作为「域 A（仓库内业务与持久化证据）/ 域 B（`${runDir}` 运行台账）/ 域 C（临时目录）」的文件目录划分参考。文中早期的 4 KB / 7600 字符 / 400 B 等人为小上限已作废，不再作为后续开发的约束。历史关联参考：[AGENTS.md](<../AGENTS.md>)、[docs/12-user-guide.md](<12-user-guide.md>)、[docs/13-context-migration.md](<13-context-migration.md>)、[docs/archive/18-problem-register.md](<archive/18-problem-register.md>)、[docs/archive/23-dsh-worktree-and-merge-spec.md](<archive/23-dsh-worktree-and-merge-spec.md>)。
 >
 > **人类已冻结裁决（2026-12-01）**：
 > 1. **基线**：`3d8911c`（14 文件：M9 矩阵验收、`redline/anchor-invalid` 与四条截断补强）已单独提交至本地 `dev`，本规格在其之上作为独立新批实施。

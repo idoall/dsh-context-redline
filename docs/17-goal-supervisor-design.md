@@ -1,6 +1,7 @@
 # 长任务督导（Goal Supervisor）设计稿 v3.1（历史稿）
 
-> **v4.0 覆盖声明（2026-11-29）**：本文是 v3.1 的**历史设计**。自 v4.0 起，运行时行为以 [自主长线护航升级规范](<21-autonomous-guard-upgrade-spec.md>)（`docs/21`）为唯一合同，实施清单与证据见 [执行手册](<22-autonomous-guard-upgrade-execution.md>)（`docs/22`）。下文保留原文与当时的理由，**不能当作当前产品合同**；每个被取代的设计都在对应小节标注「v4.0 已移除 / 已改写」，总表见 §0.2。
+> [!NOTE]
+> **参考文档声明（2026-12-08）**：本文仅作督导模块实现背景参考，**不作为运行期约束**。任何与代码或当前任务冻结目标卡冲突之处，一律以代码与冻结目标卡为准。历史上在 [docs/archive/21-autonomous-guard-upgrade-spec.md](<archive/21-autonomous-guard-upgrade-spec.md>)（执行记录见 [docs/archive/22-autonomous-guard-upgrade-execution.md](<archive/22-autonomous-guard-upgrade-execution.md>)）中引入的 2400 B 锚点硬上限、8 KB 判官压缩阶梯、3 步工具限制与旁路评估均已否决作废。
 
 > 状态：M1–M5 已实现并通过测试（未提交、未发布，见 §21「实现状态」）。本版在 v3 基础上补齐第二轮评审的 5 处实现细节、2 处加固与 2 项待确认；v2 原文保存在同目录的 `17-goal-supervisor-design.v2.md`。
 
@@ -676,7 +677,7 @@ B 内状态条：目标已创建 / 锚点已注入 / 守卫已挂载 / 首条消
 
 ## 22. v4.1 增量：DSH 原生工作树、延迟编排与完工人工合并（2026-11-29）
 
-> 本节是 v4.0 之后新增的一层。冻结合同是 [docs/23](<23-dsh-worktree-and-merge-spec.md>)，逐卡执行记录是 [docs/24](<24-dsh-worktree-and-merge-execution.md>)。第 5、19 节里「独立 worktree 固定建在 `.guard/worktrees/<runId>`」只在**兼容模式**下继续成立。本节只描述本地开发分支上的实现，不代表已发布或已通过生产验收。
+> 本节是 v4.0 之后新增的一层。冻结合同是 [docs/23](<archive/23-dsh-worktree-and-merge-spec.md>)，逐卡执行记录是 [docs/24](<archive/24-dsh-worktree-and-merge-execution.md>)。第 5、19 节里「独立 worktree 固定建在 `.guard/worktrees/<runId>`」只在**兼容模式**下继续成立。本节只描述本地开发分支上的实现，不代表已发布或已通过生产验收。
 
 ### 22.1 工作树生命周期
 
