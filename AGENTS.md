@@ -52,10 +52,10 @@ This section adds a working protocol on top of the hard constraints above. It re
 
 1. **Requirement table first (需求判定表).** Before code, turn the requirement into an observable expectation table: one row per requirement with its input/state and its expected outcome. The table is the oracle; a test may not derive its expected value from the implementation it is meant to catch.
 2. **Name the behavior cell (行为格).** State which exact row/cell the change implements and how it is observed. If no row covers it, add the row first; never widen the implementation because the table is silent.
-3. **One single source of truth (SSOT 单一真相源).** Every number, string, path, or rule the task depends on has exactly one authoritative location. A value in two places is one fact plus a copy: derive it or delete it. Documentation obeys the same rule — the character-budget numbers live in `docs/23` §2.2-4 and `docs/24`, and both must read the same.
+3. **One single source of truth (SSOT 单一真相源).** Every number, string, path, or rule the task depends on has exactly one authoritative location. A value in two places is one fact plus a copy: derive it or delete it. Documentation under `docs/` is reference material, never a runtime constraint; when a doc disagrees with code or the run's frozen goal card, code and the frozen goal card win.
 4. **Positive and negative cases plus mutation evidence (正反例 + 变异证据).** Every new rule needs a passing case, a failing case that would catch the mistake, and evidence that a deliberate mutation of the implementation turns that assertion red. An assertion that survives the mutation is decoration, not a guard.
 5. **Dual-perspective review (双视角审查).** Review the finished change twice: from the requirement (does the delivered behavior match the user's words?) and from the implementation (what does the code do that the requirement never asked for?). Attach the probe that proves the second pass.
-6. **Split threshold for orchestration files.** A business-orchestration file above 1500 lines is registered as a split candidate in `docs/18-problem-register.md` and scheduled as its own batch. Registration only: do not split business code in the batch that discovers the threshold, and never mix a split with a behavior change.
+6. **Split threshold for orchestration files.** A business-orchestration file above 1500 lines is registered as a split candidate in `docs/archive/18-problem-register.md` and scheduled as its own batch. Registration only: do not split business code in the batch that discovers the threshold, and never mix a split with a behavior change.
 
 Read-only inspection has no call budget: `grep`, symbol search, and `node scripts/symbol-index.mjs <file>` may be run as often as needed to locate the real definitions. The symbol index is a TypeScript compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, `2` on a usage error. It never writes to the file it reads.
 
@@ -89,21 +89,23 @@ dsh --profile web --dump-config
 
 ## Context Diagnostics V1 implementation handoff
 
-- Implemented (V1): the deterministic, side-effect-free context diagnostic, evidence location, per-item local trim/keep/dismiss/undo, wiring into the existing manifest/confirmation path, the UI card, and the bilingual docs. The frozen scope and non-goals live in [the diagnostics contract](docs/19-context-diagnostics-v1.md); the C00–C20 checklist and its TDD evidence log live in [the execution handoff](docs/20-context-diagnostics-execution.md).
+- Implemented (V1): the deterministic, side-effect-free context diagnostic, evidence location, per-item local trim/keep/dismiss/undo, wiring into the existing manifest/confirmation path, the UI card, and the bilingual docs. The frozen scope and non-goals live in [the diagnostics contract](docs/19-context-diagnostics-v1.md); the historical C00–C20 checklist is archived in [docs/archive/20-context-diagnostics-execution.md](docs/archive/20-context-diagnostics-execution.md).
 - Boundaries that must not drift: diagnostics reads are side-effect free and only an explicit human choice persists a plugin-local decision; an unaccepted suggestion never changes delivery; a repeated row is not proof of deletability; `unknown` is never 0; the final confirmed text remains the only delivery authority; `dismiss` only hides a finding. No source-surface writes, model tools, LLM/embedding calls, automatic trimming, seed, rollover, or profile changes are involved.
 - A one-time development authorization does not authorize production restarts, real-session confirmation, installation, or release. Local automation is finished; production visual/manual acceptance is still outstanding and must not be reported as passing.
 - Preserve pre-existing uncommitted changes, including the carrier-seed spike. Do not revive removed historical docs or use stale comments as current product contracts.
 
 ## Current documentation
 
+> Reference material only — never runtime execution constraints. During a supervised run, the frozen goal card and `tasks.json` are the sole authority.
+
 - `README.md` / `README.zh.md`: product overview, install, usage, limitations.
 - `docs/12-user-guide.md`: user workflow and troubleshooting.
 - `docs/13-context-migration.md`: source identity, migration, image omission, and final-byte rules.
 - `docs/14-system-prompt-and-injection.md`: platform-owned prompt/tool boundaries.
 - `docs/15-carrier-lifecycle.md`: durable operation, creation, recovery, result attribution, and return lifecycle.
-- `docs/16-goal-guard.md`: the observe-only goal guard — scope, frozen goal card, task ledger, evaluator contract, storage, limits, and the boundaries that keep 0.9.0 observational.
-- `docs/17-goal-supervisor-design.md`: the opt-in supervised run (0.10.0) — frozen card, run ledger, probes, evaluator, per-task commit and checkpoint tags, strict mode, scope change requests, rollback, milestones, mirror, the platform constraints, and the known deviations with their reasons.
-- `docs/18-problem-register.md`: cross-version defect register (symptom, root cause, fix commit, regression guard). It is reference material, not a current product contract.
-- `docs/19-context-diagnostics-v1.md`: the context-diagnostics V1 contract — scope, non-goals, deterministic signals, decision semantics, storage, and the UI/limits boundaries.
-- `docs/20-context-diagnostics-execution.md`: the C00–C20 execution checklist and its TDD evidence log for that contract.
+- `docs/16-goal-guard.md`: the observe-only goal guard (0.9.0).
+- `docs/17-goal-supervisor-design.md`: supervised run architecture reference (historical design notes; superseded limits do not apply).
+- `docs/19-context-diagnostics-v1.md`: the context-diagnostics V1 contract.
+- `docs/25-file-layout-and-anti-drift-spec.md`: three-domain file layout reference (Domain A / Domain B / Domain C).
+- `docs/archive/README.md`: index of archived historical specs, execution logs, and the defect register (never runtime constraints).
 - `UPSTREAM.md`: provenance and Apache-2.0 modification record.

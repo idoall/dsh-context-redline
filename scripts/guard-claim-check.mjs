@@ -230,7 +230,11 @@ function gateGapOf(ledger, task) {
 
 function splitRegistered(workspace, path) {
   try {
-    return readFileSync(join(workspace, 'docs', '18-problem-register.md'), 'utf8').includes(path)
+    const candidates = [
+      join(workspace, 'docs', 'archive', '18-problem-register.md'),
+      join(workspace, 'docs', '18-problem-register.md'),
+    ]
+    return candidates.some(candidate => existsSync(candidate) && readFileSync(candidate, 'utf8').includes(path))
   } catch {
     return false
   }

@@ -19,20 +19,16 @@ export const REQUIRED_DOCS = Object.freeze([
   'AGENTS.md', 'README.md', 'README.zh.md', 'CHANGELOG.md', 'NOTICE', 'UPSTREAM.md',
   'docs/12-user-guide.md', 'docs/13-context-migration.md',
   'docs/14-system-prompt-and-injection.md', 'docs/15-carrier-lifecycle.md',
-  // Observe-only goal guard (0.9.0): restored when the diagnostics line merged.
+  // Observe-only goal guard (0.9.0).
   'docs/16-goal-guard.md',
-  // Goal supervisor design (0.10).
+  // Goal supervisor design reference (not a runtime constraint).
   'docs/17-goal-supervisor-design.md',
-  // Cross-version defect register: reference material, not a product contract.
-  'docs/18-problem-register.md',
-  // Context diagnostics V1: frozen contract + execution checklist.
-  'docs/19-context-diagnostics-v1.md', 'docs/20-context-diagnostics-execution.md',
-  // v4.0 autonomous long-run guard: frozen spec + TDD execution handoff.
-  'docs/21-autonomous-guard-upgrade-spec.md', 'docs/22-autonomous-guard-upgrade-execution.md',
-  // v4.1 DSH worktree integration + human-confirmed merge: frozen spec + TDD execution handoff.
-  'docs/23-dsh-worktree-and-merge-spec.md', 'docs/24-dsh-worktree-and-merge-execution.md',
-  // v4.3 three-domain file layout + anti-drift closure: the spec G1–G4 are graded against.
+  // Context diagnostics V1 contract.
+  'docs/19-context-diagnostics-v1.md',
+  // Three-domain file layout reference.
   antiDriftSpec,
+  // Historical archive index (archived specs/logs are never runtime constraints).
+  'docs/archive/README.md',
 ])
 
 export const REMOVED_HISTORY = Object.freeze([

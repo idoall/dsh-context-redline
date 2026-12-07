@@ -232,7 +232,7 @@ L2 就是督导运行，也是唯一产品路径：新建带规则的对话恒�
 | 时机 | 命令 | 查什么 |
 |---|---|---|
 | 出卡前 | `node scripts/guard-card-lint.mjs --card <卡文件>`（或 `--tasks` / `--probes` / stdin） | 任务表 4 列、scope 必填且写域互斥、无顶层通配；探针不含 shell 语法且 `node` / `pnpm` 目标真实存在；四个字段各自不超过 `docs/13` 的每段字符上限；无禁用词；产品场景矩阵四类齐全 |
-| 宣布完成前 | `node scripts/guard-claim-check.mjs --run-dir <runDir> --task <ID>` | `notes.md` 有真实「## 完成声明」（模板占位或被 `## 阻塞` 压住都不算）；`review/<ID>-review-r*.md` 存在且非空；目标工作区 `git status` 只改该任务 scope（任务启动前就脏的文件按 `baselineDirty` 豁免，重命名两端都算改动）；改动文件超过 1500 行须已在 [问题登记](18-problem-register.md) 登记拆分；该任务关联的必选 `gates` 未全部通过会报 `gate.unmet` |
+| 宣布完成前 | `node scripts/guard-claim-check.mjs --run-dir <runDir> --task <ID>` | `notes.md` 有真实「## 完成声明」（模板占位或被 `## 阻塞` 压住都不算）；`review/<ID>-review-r*.md` 存在且非空；目标工作区 `git status` 只改该任务 scope（任务启动前就脏的文件按 `baselineDirty` 豁免，重命名两端都算改动）；改动文件超过 1500 行须已在 [问题登记](archive/18-problem-register.md) 登记拆分；该任务关联的必选 `gates` 未全部通过会报 `gate.unmet` |
 | 改文档后 | `node scripts/doc-drift-scan.mjs` | 失效相对链接、未闭环 `TODO` / `TBD` 占位、`docs/23` 与 `docs/24` 的 handoff 字符预算是否一致 |
 
 - 红灯先看 `--json` 输出的 `problems[].code`，逐条改；不要用「我检查过了」代替退出码。

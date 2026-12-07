@@ -20,9 +20,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { REQUIRED_DOCS } from './check-docs.mjs'
 
-const SPEC_23 = 'docs/23-dsh-worktree-and-merge-spec.md'
-const EXEC_24 = 'docs/24-dsh-worktree-and-merge-execution.md'
-const BUDGET = /单一\s*(\d+)\s*字符/g
+// Archived v4.1 budget checks (docs/23 & docs/24) were retired when those
+// historical specs moved to docs/archive/.
 const MARKDOWN_LINK = /\[[^\]]*\]\(([^)]+)\)/g
 /** Placeholder forms only: a bare `TODO` is the ledger's status enum. */
 const PLACEHOLDER = /\b(?:TBD|FIXME)\b|\bTODO\s*[:：(（]|待定|待补充|待填充/
@@ -106,13 +105,6 @@ function scanPlaceholders(path, text, problems) {
   return count
 }
 
-function budgetValues(root, path) {
-  if (!existsSync(resolve(root, path))) return { values: [], missing: true }
-  const text = readFileSync(resolve(root, path), 'utf8')
-  const values = [...text.matchAll(BUDGET)].map(match => Number(match[1]))
-  return { values: [...new Set(values)].sort((left, right) => left - right), missing: values.length === 0 }
-}
-
 function main() {
   const options = parseArgs(process.argv.slice(2))
   const problems = []
@@ -125,24 +117,6 @@ function main() {
     placeholders += scanPlaceholders(path, text, problems)
   }
 
-  const spec = budgetValues(options.root, SPEC_23)
-  const exec = budgetValues(options.root, EXEC_24)
-  let handoff = null
-  if (spec.missing || exec.missing) {
-    const which = [spec.missing ? SPEC_23 : null, exec.missing ? EXEC_24 : null].filter(Boolean).join('、')
-    problems.push({ code: 'budget.missing', message: `${which} 没有可解析的「单一 N 字符」handoff 预算` })
-  } else {
-    const all = [...new Set([...spec.values, ...exec.values])].sort((left, right) => left - right)
-    if (all.length > 1) {
-      problems.push({
-        code: 'budget.inconsistent',
-        message: `handoff 字符预算不一致：${SPEC_23} = ${spec.values.join('/')}，${EXEC_24} = ${exec.values.join('/')}`,
-      })
-    } else {
-      handoff = all[0] ?? null
-    }
-  }
-
   const ok = problems.length === 0
   const report = {
     ok,
@@ -151,14 +125,14 @@ function main() {
     checks: {
       links,
       placeholders,
-      budgets: handoff === null ? {} : { handoff },
+      budgets: {},
     },
     problems,
   }
   if (options.json) {
     process.stdout.write(`${JSON.stringify(report)}\n`)
   } else if (ok) {
-    console.log(`✅ 文档漂移扫描通过（${documents.length} 份文档、${links} 条本地链接、handoff 预算 ${handoff}）`)
+    console.log(`✅ 文档漂移扫描通过（${documents.length} 份文档、${links} 条本地链接）`)
   } else {
     console.log(`❌ 文档漂移扫描发现 ${problems.length} 个问题：`)
     for (const problem of problems) console.log(`  · [${problem.code}] ${problem.message}`)
