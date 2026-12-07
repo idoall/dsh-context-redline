@@ -49,12 +49,22 @@ describe('handoff model prefs', () => {
       evaluator: { provider: 'provider-a', model: 'model-a' },
       evaluatorEffort: 'high',
       evaluatorFallback: { provider: 'provider-b', model: 'model-b' },
+      evaluatorFallbackEffort: 'low',
+      executorFallback: { provider: 'provider-a', model: 'model-a' },
+      executorFallbackEffort: 'high',
+      visual: { provider: 'provider-a', model: 'model-a' },
+      visualEffort: 'low',
     })
     assert.equal(storage.bag[HANDOFF_PREFS_KEY]?.includes('provider-a'), true)
     assert.deepEqual(readModelPrefs(storage), {
       evaluator: { provider: 'provider-a', model: 'model-a' },
       evaluatorEffort: 'high',
       evaluatorFallback: { provider: 'provider-b', model: 'model-b' },
+      evaluatorFallbackEffort: 'low',
+      executorFallback: { provider: 'provider-a', model: 'model-a' },
+      executorFallbackEffort: 'high',
+      visual: { provider: 'provider-a', model: 'model-a' },
+      visualEffort: 'low',
     })
   })
 
@@ -67,11 +77,19 @@ describe('handoff model prefs', () => {
       evaluator: { provider: 'provider-a', model: 'gone' },
       evaluatorEffort: 'high',
       evaluatorFallback: { provider: 'provider-b', model: 'model-b' },
+      evaluatorFallbackEffort: 'low',
+      executorFallback: { provider: 'provider-a', model: 'gone-exec-fb' },
+      executorFallbackEffort: 'high',
+      visual: { provider: 'provider-a', model: 'gone-vis' },
+      visualEffort: 'low',
     }, models)
     // The effort belongs to the vanished model: keeping it would pair a level with
     // "follow the main session", which never advertised that level.
-    assert.deepEqual(resolved.prefs, { evaluatorFallback: { provider: 'provider-b', model: 'model-b' } })
-    assert.deepEqual(resolved.stale, ['provider-a/gone'])
+    assert.deepEqual(resolved.prefs, {
+      evaluatorFallback: { provider: 'provider-b', model: 'model-b' },
+      evaluatorFallbackEffort: 'low',
+    })
+    assert.deepEqual(resolved.stale, ['provider-a/gone', 'provider-a/gone-exec-fb', 'provider-a/gone-vis'])
   })
 
   test('a live memory is untouched', () => {

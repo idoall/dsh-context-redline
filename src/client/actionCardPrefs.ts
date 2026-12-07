@@ -30,8 +30,11 @@ export interface HandoffModelPrefs {
   readonly evaluator?: HandoffRoutePref
   readonly evaluatorEffort?: string
   readonly evaluatorFallback?: HandoffRoutePref
+  readonly evaluatorFallbackEffort?: string
   readonly executorFallback?: HandoffRoutePref
+  readonly executorFallbackEffort?: string
   readonly visual?: HandoffRoutePref
+  readonly visualEffort?: string
 }
 
 /** The minimal storage face (the real `localStorage`, or a test double). */
@@ -105,8 +108,11 @@ export function readModelPrefs(storage: PrefStorage | null): HandoffModelPrefs |
     ...(routeOf(bag.evaluator) === undefined ? {} : { evaluator: routeOf(bag.evaluator) }),
     ...(textOf(bag.evaluatorEffort) === undefined ? {} : { evaluatorEffort: textOf(bag.evaluatorEffort) }),
     ...(routeOf(bag.evaluatorFallback) === undefined ? {} : { evaluatorFallback: routeOf(bag.evaluatorFallback) }),
+    ...(textOf(bag.evaluatorFallbackEffort) === undefined ? {} : { evaluatorFallbackEffort: textOf(bag.evaluatorFallbackEffort) }),
     ...(routeOf(bag.executorFallback) === undefined ? {} : { executorFallback: routeOf(bag.executorFallback) }),
+    ...(textOf(bag.executorFallbackEffort) === undefined ? {} : { executorFallbackEffort: textOf(bag.executorFallbackEffort) }),
     ...(routeOf(bag.visual) === undefined ? {} : { visual: routeOf(bag.visual) }),
+    ...(textOf(bag.visualEffort) === undefined ? {} : { visualEffort: textOf(bag.visualEffort) }),
   }
   return Object.keys(prefs).length === 0 ? null : prefs
 }
@@ -118,8 +124,11 @@ export function writeModelPrefs(storage: PrefStorage | null, prefs: HandoffModel
     ...(prefs.evaluator === undefined ? {} : { evaluator: prefs.evaluator }),
     ...(textOf(prefs.evaluatorEffort) === undefined ? {} : { evaluatorEffort: textOf(prefs.evaluatorEffort) }),
     ...(prefs.evaluatorFallback === undefined ? {} : { evaluatorFallback: prefs.evaluatorFallback }),
+    ...(textOf(prefs.evaluatorFallbackEffort) === undefined ? {} : { evaluatorFallbackEffort: textOf(prefs.evaluatorFallbackEffort) }),
     ...(prefs.executorFallback === undefined ? {} : { executorFallback: prefs.executorFallback }),
+    ...(textOf(prefs.executorFallbackEffort) === undefined ? {} : { executorFallbackEffort: textOf(prefs.executorFallbackEffort) }),
     ...(prefs.visual === undefined ? {} : { visual: prefs.visual }),
+    ...(textOf(prefs.visualEffort) === undefined ? {} : { visualEffort: textOf(prefs.visualEffort) }),
   }
   try {
     if (Object.keys(clean).length === 0) {
@@ -170,8 +179,15 @@ export function resolvePrefsAgainstCatalog(
       ...(evaluator === undefined ? {} : { evaluator }),
       ...(prefs.evaluatorEffort === undefined || evaluator === undefined ? {} : { evaluatorEffort: prefs.evaluatorEffort }),
       ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
+      ...(prefs.evaluatorFallbackEffort === undefined || evaluatorFallback === undefined
+        ? {}
+        : { evaluatorFallbackEffort: prefs.evaluatorFallbackEffort }),
       ...(executorFallback === undefined ? {} : { executorFallback }),
+      ...(prefs.executorFallbackEffort === undefined || executorFallback === undefined
+        ? {}
+        : { executorFallbackEffort: prefs.executorFallbackEffort }),
       ...(visual === undefined ? {} : { visual }),
+      ...(prefs.visualEffort === undefined || visual === undefined ? {} : { visualEffort: prefs.visualEffort }),
     },
     stale,
   }

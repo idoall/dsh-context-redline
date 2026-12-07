@@ -52,7 +52,7 @@
 .redline-handoff-picker-chevron { flex: 0 0 auto; font-size: 10px; line-height: 1; color: var(--dsw-alias-label-tertiary); transition: transform 0.12s ease; }
 .redline-handoff-picker-chevron-open { transform: rotate(180deg); }
 
-.redline-handoff-picker-menu { position: absolute; top: calc(100% + 5px); right: 0; z-index: 40; display: flex; flex-direction: column; min-width: 232px; max-width: min(320px, 80vw); max-height: 280px; padding: 5px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 12px); box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.14)); overflow: hidden; }
+.redline-handoff-picker-menu { position: fixed; z-index: 1100; display: flex; flex-direction: column; min-width: 232px; max-width: min(320px, calc(100vw - 16px)); max-height: 280px; padding: 5px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 12px); box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.14)); overflow: hidden; }
 .redline-handoff-picker-menu-effort { min-width: 144px; max-width: 200px; }
 .redline-handoff-picker-search-wrap { flex: 0 0 auto; padding: 2px 2px 5px; }
 .redline-handoff-picker-search { box-sizing: border-box; width: 100%; height: 28px; padding: 0 9px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-module-platform); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm, 7px); outline: none; }
@@ -140,7 +140,6 @@
   .redline-handoff { padding: 14px 16px 16px; }
   .redline-handoff-collapsed { padding: 12px 16px; }
   .redline-handoff-facts { grid-template-columns: minmax(0, 1fr) auto; }
-  .redline-handoff-picker-menu { right: auto; left: 0; }
   .redline-handoff-task-row { grid-template-columns: 40px minmax(0, 1fr); }
   .redline-handoff-cell-scope { grid-column: 2; }
 }

@@ -23,9 +23,10 @@
  */
 
 import {
-  createElement as h, useCallback, useEffect, useId, useMemo, useRef, useState,
-  type ComponentType, type ReactNode,
+  createElement as h, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  type ComponentType, type CSSProperties, type ReactNode,
 } from 'react'
+import { createPortal } from 'react-dom'
 import {
   DISMISSED_PHASE,
   SUPERVISED_HANDOFF_ACTION,
@@ -189,7 +190,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [evalIndex, setEvalIndex] = useState(-1)
   const [evalEffort, setEvalEffort] = useState(recommendations?.evaluatorEffort ?? '')
   const [execFallbackIndex, setExecFallbackIndex] = useState(-1)
+  const [execFallbackEffort, setExecFallbackEffort] = useState('')
   const [evalFallbackIndex, setEvalFallbackIndex] = useState(-1)
+  const [evalFallbackEffort, setEvalFallbackEffort] = useState('')
   const [visualIndex, setVisualIndex] = useState(-1)
   const [visualEffort, setVisualEffort] = useState('')
   // Red line: strict is FALSE here, unconditionally. `recommendations.wantStrict`
@@ -242,11 +245,18 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       const list = carrierModelsOf((answer.value as { models?: unknown }).models)
       setModels(list)
       const resolved = resolvePrefsAgainstCatalog(readModelPrefs(browserStorageOf()), list)
-      setEvalIndex(indexOfRoute(list, resolved.prefs.evaluator))
+      const nextEvalIndex = indexOfRoute(list, resolved.prefs.evaluator)
+      const nextEvalFallbackIndex = indexOfRoute(list, resolved.prefs.evaluatorFallback)
+      const nextExecFallbackIndex = indexOfRoute(list, resolved.prefs.executorFallback)
+      const nextVisualIndex = indexOfRoute(list, resolved.prefs.visual)
+      setEvalIndex(nextEvalIndex)
       setEvalEffort(resolved.prefs.evaluatorEffort ?? recommendations?.evaluatorEffort ?? '')
-      setEvalFallbackIndex(indexOfRoute(list, resolved.prefs.evaluatorFallback))
-      setExecFallbackIndex(indexOfRoute(list, resolved.prefs.executorFallback))
-      setVisualIndex(indexOfRoute(list, resolved.prefs.visual))
+      setEvalFallbackIndex(nextEvalFallbackIndex)
+      setEvalFallbackEffort(resolveEffortForModel(list, nextEvalFallbackIndex, resolved.prefs.evaluatorFallbackEffort ?? '', ''))
+      setExecFallbackIndex(nextExecFallbackIndex)
+      setExecFallbackEffort(resolveEffortForModel(list, nextExecFallbackIndex, resolved.prefs.executorFallbackEffort ?? '', ''))
+      setVisualIndex(nextVisualIndex)
+      setVisualEffort(resolveEffortForModel(list, nextVisualIndex, resolved.prefs.visualEffort ?? '', ''))
       if (resolved.stale.length > 0) {
         setPrefsNotice(t('handoff.stalePref', { models: resolved.stale.join('、') }))
       }
@@ -299,8 +309,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const payloadOf = useCallback((): Record<string, unknown> => {
     const executor = routeOf(models, execIndex, execEffort)
     const evaluator = routeOf(models, evalIndex, evalEffort)
-    const executorFallback = routeOf(models, execFallbackIndex, '')
-    const evaluatorFallback = routeOf(models, evalFallbackIndex, '')
+    const executorFallback = routeOf(models, execFallbackIndex, execFallbackEffort)
+    const evaluatorFallback = routeOf(models, evalFallbackIndex, evalFallbackEffort)
     const visual = routeOf(models, visualIndex, visualEffort)
     return {
       // The three explicit switches: the host refuses a payload that omits one.
@@ -315,8 +325,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       ...(probesEdited ? { probes: editedProbes.map(probe => ({ taskId: probe.taskId, command: probe.command })) } : {}),
     }
   }, [
-    editedProbes, evalEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackIndex, execIndex,
-    models, probesEdited, strict, visualEffort, visualEnabled, visualIndex, worktree,
+    editedProbes, evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackEffort,
+    execFallbackIndex, execIndex, models, probesEdited, strict, visualEffort, visualEnabled, visualIndex, worktree,
   ])
 
   /** Remember the human's model picks after the host accepted the click. */
@@ -326,15 +336,24 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       return model === undefined ? undefined : { provider: model.provider, model: model.model }
     }
     const evaluator = routeAt(evalIndex)
+    const evaluatorFallback = routeAt(evalFallbackIndex)
+    const executorFallback = routeAt(execFallbackIndex)
+    const visual = routeAt(visualIndex)
     const prefs: HandoffModelPrefs = {
       ...(evaluator === undefined ? {} : { evaluator }),
       ...(evaluator === undefined || evalEffort === '' ? {} : { evaluatorEffort: evalEffort }),
-      ...(routeAt(evalFallbackIndex) === undefined ? {} : { evaluatorFallback: routeAt(evalFallbackIndex) }),
-      ...(routeAt(execFallbackIndex) === undefined ? {} : { executorFallback: routeAt(execFallbackIndex) }),
-      ...(routeAt(visualIndex) === undefined ? {} : { visual: routeAt(visualIndex) }),
+      ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
+      ...(evaluatorFallback === undefined || evalFallbackEffort === '' ? {} : { evaluatorFallbackEffort: evalFallbackEffort }),
+      ...(executorFallback === undefined ? {} : { executorFallback }),
+      ...(executorFallback === undefined || execFallbackEffort === '' ? {} : { executorFallbackEffort: execFallbackEffort }),
+      ...(visual === undefined ? {} : { visual }),
+      ...(visual === undefined || visualEffort === '' ? {} : { visualEffort }),
     }
     writeModelPrefs(browserStorageOf(), prefs)
-  }, [evalEffort, evalFallbackIndex, evalIndex, execFallbackIndex, models, visualIndex])
+  }, [
+    evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex,
+    execFallbackEffort, execFallbackIndex, models, visualEffort, visualIndex,
+  ])
 
   const launched = phase === 'launched'
   const dismissed = phase === DISMISSED_PHASE
@@ -447,6 +466,24 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       h(ModelPickerRow, {
         t,
         domPrefix,
+        idPrefix: 'eval',
+        label: t('handoff.evalModel'),
+        hint: evalHint,
+        models,
+        index: evalIndex,
+        disabled: controlsLocked,
+        onIndex: (next) => {
+          setEvalIndex(next)
+          setEvalEffort(resolveEffortForModel(models, next, evalEffort, evalSuggested))
+          markDirty()
+        },
+        effort: evalEffort,
+        efforts: effortOptions(evalIndex),
+        onEffort: (next) => { setEvalEffort(next); markDirty() },
+      }),
+      h(ModelPickerRow, {
+        t,
+        domPrefix,
         idPrefix: 'exec',
         label: t('handoff.execModel'),
         hint: execHint,
@@ -465,20 +502,20 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       h(ModelPickerRow, {
         t,
         domPrefix,
-        idPrefix: 'eval',
-        label: t('handoff.evalModel'),
-        hint: evalHint,
+        idPrefix: 'visual',
+        label: t('handoff.visualModel'),
+        hint: t('handoff.visualModelHint'),
         models,
-        index: evalIndex,
-        disabled: controlsLocked,
+        index: visualIndex,
+        disabled: controlsLocked || !visualEnabled,
         onIndex: (next) => {
-          setEvalIndex(next)
-          setEvalEffort(resolveEffortForModel(models, next, evalEffort, evalSuggested))
+          setVisualIndex(next)
+          setVisualEffort(resolveEffortForModel(models, next, visualEffort, ''))
           markDirty()
         },
-        effort: evalEffort,
-        efforts: effortOptions(evalIndex),
-        onEffort: (next) => { setEvalEffort(next); markDirty() },
+        effort: visualEffort,
+        efforts: effortOptions(visualIndex),
+        onEffort: (next) => { setVisualEffort(next); markDirty() },
       }),
       catalogFailed ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.catalogFailed')) : null,
       prefsNotice === null ? null : h('p', { className: 'redline-handoff-note', role: 'note' }, prefsNotice)),
@@ -593,48 +630,38 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       closed ? null : h(ModelPickerRow, {
         t,
         domPrefix,
-        idPrefix: 'exec-fallback',
-        label: t('handoff.execFallback'),
-        hint: t('handoff.fallbackHint'),
-        models,
-        index: execFallbackIndex,
-        disabled: controlsLocked,
-        onIndex: (next) => { setExecFallbackIndex(next); markDirty() },
-        effort: '',
-        efforts: [],
-        onEffort: () => undefined,
-      }),
-      closed ? null : h(ModelPickerRow, {
-        t,
-        domPrefix,
         idPrefix: 'eval-fallback',
         label: t('handoff.evalFallback'),
         hint: t('handoff.fallbackHint'),
         models,
         index: evalFallbackIndex,
         disabled: controlsLocked,
-        onIndex: (next) => { setEvalFallbackIndex(next); markDirty() },
-        effort: '',
-        efforts: [],
-        onEffort: () => undefined,
+        onIndex: (next) => {
+          setEvalFallbackIndex(next)
+          setEvalFallbackEffort(resolveEffortForModel(models, next, evalFallbackEffort, ''))
+          markDirty()
+        },
+        effort: evalFallbackEffort,
+        efforts: effortOptions(evalFallbackIndex),
+        onEffort: (next) => { setEvalFallbackEffort(next); markDirty() },
       }),
       closed ? null : h(ModelPickerRow, {
         t,
         domPrefix,
-        idPrefix: 'visual',
-        label: t('handoff.visualModel'),
-        hint: t('handoff.visualModelHint'),
+        idPrefix: 'exec-fallback',
+        label: t('handoff.execFallback'),
+        hint: t('handoff.fallbackHint'),
         models,
-        index: visualIndex,
+        index: execFallbackIndex,
         disabled: controlsLocked,
         onIndex: (next) => {
-          setVisualIndex(next)
-          setVisualEffort(resolveEffortForModel(models, next, visualEffort, ''))
+          setExecFallbackIndex(next)
+          setExecFallbackEffort(resolveEffortForModel(models, next, execFallbackEffort, ''))
           markDirty()
         },
-        effort: visualEffort,
-        efforts: effortOptions(visualIndex),
-        onEffort: (next) => { setVisualEffort(next); markDirty() },
+        effort: execFallbackEffort,
+        efforts: effortOptions(execFallbackIndex),
+        onEffort: (next) => { setExecFallbackEffort(next); markDirty() },
       }),
       recommendations?.notes === undefined
         ? null
@@ -735,14 +762,69 @@ function ModelPickerRow(options: ModelRowOptions): ReactNode {
   const [openMenu, setOpenMenu] = useState<'model' | 'effort' | null>(null)
   const [query, setQuery] = useState('')
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const effortTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const [menuStyle, setMenuStyle] = useState<CSSProperties>({ visibility: 'hidden' })
+
+  useEffect(() => {
+    if (disabled) setOpenMenu(null)
+  }, [disabled])
+
+  useLayoutEffect(() => {
+    if (openMenu === null) return undefined
+    const positionMenu = (): void => {
+      const trigger = openMenu === 'model' ? modelTriggerRef.current : effortTriggerRef.current
+      if (trigger === null) return
+      const rect = trigger.getBoundingClientRect()
+      const viewportWidth = window.innerWidth
+      const viewportHeight = window.innerHeight
+      const margin = 8
+      const minW = openMenu === 'model' ? 232 : 144
+      const maxW = openMenu === 'model'
+        ? Math.min(320, Math.max(160, viewportWidth - margin * 2))
+        : Math.min(200, Math.max(120, viewportWidth - margin * 2))
+      const width = Math.min(Math.max(minW, rect.width), maxW)
+      const left = Math.min(Math.max(margin, rect.right - width), Math.max(margin, viewportWidth - width - margin))
+      const spaceBelow = viewportHeight - rect.bottom - 12
+      const spaceAbove = rect.top - 12
+      if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+        setMenuStyle({
+          left,
+          width,
+          top: rect.bottom + 5,
+          maxHeight: Math.min(280, Math.max(120, spaceBelow)),
+        })
+      } else {
+        setMenuStyle({
+          left,
+          width,
+          bottom: viewportHeight - rect.top + 5,
+          maxHeight: Math.min(280, Math.max(120, spaceAbove)),
+        })
+      }
+    }
+    positionMenu()
+    const onScroll = (event: Event): void => {
+      const target = event.target as Node | null
+      if (target !== null && menuRef.current !== null && menuRef.current.contains(target)) return
+      positionMenu()
+    }
+    window.addEventListener('resize', positionMenu)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      window.removeEventListener('resize', positionMenu)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [openMenu])
 
   useEffect(() => {
     if (openMenu === null) return undefined
     const onPointerDown = (event: Event) => {
       const target = event.target as Node | null
-      if (rootRef.current !== null && target !== null && !rootRef.current.contains(target)) {
-        setOpenMenu(null)
-      }
+      if (target === null) return
+      if (rootRef.current?.contains(target) === true || menuRef.current?.contains(target) === true) return
+      setOpenMenu(null)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setOpenMenu(null)
@@ -765,6 +847,104 @@ function ModelPickerRow(options: ModelRowOptions): ReactNode {
   const effortDisplay = selectedEffort === undefined ? t('handoff.effortDefault') : selectedEffort.name
   const groups = useMemo(() => groupModels(models, query), [models, query])
   const showSearch = models.length > 6
+  const portalMenu = openMenu === null || typeof document === 'undefined'
+    ? null
+    : createPortal(
+      openMenu === 'model'
+        ? h('div', {
+          ref: menuRef,
+          className: 'redline-handoff-picker-menu',
+          style: menuStyle,
+          role: 'listbox',
+          'aria-label': label,
+          'data-redline-handoff-menu': idPrefix,
+          'data-redline-handoff-menu-kind': 'model',
+        },
+        showSearch
+          ? h('div', { className: 'redline-handoff-picker-search-wrap' },
+            h('input', {
+              type: 'search',
+              className: 'redline-handoff-picker-search',
+              value: query,
+              placeholder: t('handoff.searchModels'),
+              'aria-label': t('handoff.searchModels'),
+              onChange: (event: { target: { value: string } }) => { setQuery(event.target.value) },
+            }))
+          : null,
+        h('div', { className: 'redline-handoff-picker-list' },
+          query.trim() === ''
+            ? h('button', {
+              type: 'button',
+              role: 'option',
+              'aria-selected': index === -1,
+              'data-redline-handoff-option': '-1',
+              className: index === -1
+                ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+                : 'redline-handoff-picker-item',
+              onClick: () => { onIndex(-1); setOpenMenu(null) },
+            },
+            h('span', { className: 'redline-handoff-picker-item-text' }, t('handoff.followSession')),
+            index === -1 ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓') : null)
+            : null,
+          groups.length === 0 && query.trim() !== ''
+            ? h('div', { className: 'redline-handoff-picker-empty' }, t('handoff.noModelsMatch'))
+            : groups.map(group => h('div', { key: group.key },
+              h('div', { className: 'redline-handoff-picker-group' }, group.title),
+              group.items.map(entry => h('button', {
+                key: `${entry.model.provider}/${entry.model.model}`,
+                type: 'button',
+                role: 'option',
+                'aria-selected': index === entry.index,
+                'data-redline-handoff-option': String(entry.index),
+                className: index === entry.index
+                  ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+                  : 'redline-handoff-picker-item',
+                onClick: () => { onIndex(entry.index); setOpenMenu(null) },
+              },
+              h('span', { className: 'redline-handoff-picker-item-text' },
+                entry.model.modelName === '' ? entry.model.model : entry.model.modelName,
+                h('span', { className: 'redline-handoff-picker-item-sub' }, labelOf(entry.model))),
+              index === entry.index
+                ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓')
+                : null))))))
+        : h('div', {
+          ref: menuRef,
+          className: 'redline-handoff-picker-menu redline-handoff-picker-menu-effort',
+          style: menuStyle,
+          role: 'listbox',
+          'aria-label': `${label} · ${t('handoff.effort')}`,
+          'data-redline-handoff-menu': idPrefix,
+          'data-redline-handoff-menu-kind': 'effort',
+        },
+        h('div', { className: 'redline-handoff-picker-list' },
+          h('button', {
+            type: 'button',
+            role: 'option',
+            'aria-selected': effort === '',
+            'data-redline-handoff-effort-option': '',
+            className: effort === ''
+              ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+              : 'redline-handoff-picker-item',
+            onClick: () => { onEffort(''); setOpenMenu(null) },
+          },
+          h('span', { className: 'redline-handoff-picker-item-text' }, t('handoff.effortDefault')),
+          effort === '' ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓') : null),
+          efforts.map(level => h('button', {
+            key: level.id,
+            type: 'button',
+            role: 'option',
+            'aria-selected': effort === level.id,
+            'data-redline-handoff-effort-option': level.id,
+            className: effort === level.id
+              ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
+              : 'redline-handoff-picker-item',
+            onClick: () => { onEffort(level.id); setOpenMenu(null) },
+          },
+          h('span', { className: 'redline-handoff-picker-item-text' }, level.name),
+          effort === level.id
+            ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓')
+            : null)))),
+      document.body)
 
   return h('div', { className: 'redline-handoff-model' },
     h('div', { className: 'redline-handoff-model-meta' },
@@ -773,6 +953,7 @@ function ModelPickerRow(options: ModelRowOptions): ReactNode {
     h('div', { className: 'redline-handoff-model-controls', ref: rootRef },
       h('div', { className: 'redline-handoff-picker' },
         h('button', {
+          ref: modelTriggerRef,
           id: selectId,
           type: 'button',
           className: 'redline-handoff-picker-trigger',
@@ -793,61 +974,12 @@ function ModelPickerRow(options: ModelRowOptions): ReactNode {
             ? 'redline-handoff-picker-chevron redline-handoff-picker-chevron-open'
             : 'redline-handoff-picker-chevron',
           'aria-hidden': 'true',
-        }, '▾')),
-        openMenu === 'model'
-          ? h('div', { className: 'redline-handoff-picker-menu', role: 'listbox', 'aria-label': label },
-            showSearch
-              ? h('div', { className: 'redline-handoff-picker-search-wrap' },
-                h('input', {
-                  type: 'search',
-                  className: 'redline-handoff-picker-search',
-                  value: query,
-                  placeholder: t('handoff.searchModels'),
-                  'aria-label': t('handoff.searchModels'),
-                  onChange: (event: { target: { value: string } }) => { setQuery(event.target.value) },
-                }))
-              : null,
-            h('div', { className: 'redline-handoff-picker-list' },
-              query.trim() === ''
-                ? h('button', {
-                  type: 'button',
-                  role: 'option',
-                  'aria-selected': index === -1,
-                  'data-redline-handoff-option': '-1',
-                  className: index === -1
-                    ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
-                    : 'redline-handoff-picker-item',
-                  onClick: () => { onIndex(-1); setOpenMenu(null) },
-                },
-                h('span', { className: 'redline-handoff-picker-item-text' }, t('handoff.followSession')),
-                index === -1 ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓') : null)
-                : null,
-              groups.length === 0 && query.trim() !== ''
-                ? h('div', { className: 'redline-handoff-picker-empty' }, t('handoff.noModelsMatch'))
-                : groups.map(group => h('div', { key: group.key },
-                  h('div', { className: 'redline-handoff-picker-group' }, group.title),
-                  group.items.map(entry => h('button', {
-                    key: `${entry.model.provider}/${entry.model.model}`,
-                    type: 'button',
-                    role: 'option',
-                    'aria-selected': index === entry.index,
-                    'data-redline-handoff-option': String(entry.index),
-                    className: index === entry.index
-                      ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
-                      : 'redline-handoff-picker-item',
-                    onClick: () => { onIndex(entry.index); setOpenMenu(null) },
-                  },
-                  h('span', { className: 'redline-handoff-picker-item-text' },
-                    entry.model.modelName === '' ? entry.model.model : entry.model.modelName,
-                    h('span', { className: 'redline-handoff-picker-item-sub' }, labelOf(entry.model))),
-                  index === entry.index
-                    ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓')
-                    : null))))))
-          : null),
+        }, '▾'))),
       efforts.length === 0
         ? null
         : h('div', { className: 'redline-handoff-picker' },
           h('button', {
+            ref: effortTriggerRef,
             id: effortId,
             type: 'button',
             className: 'redline-handoff-picker-trigger redline-handoff-picker-trigger-effort',
@@ -865,42 +997,8 @@ function ModelPickerRow(options: ModelRowOptions): ReactNode {
               ? 'redline-handoff-picker-chevron redline-handoff-picker-chevron-open'
               : 'redline-handoff-picker-chevron',
             'aria-hidden': 'true',
-          }, '▾')),
-          openMenu === 'effort'
-            ? h('div', {
-              className: 'redline-handoff-picker-menu redline-handoff-picker-menu-effort',
-              role: 'listbox',
-              'aria-label': `${label} · ${t('handoff.effort')}`,
-            },
-            h('div', { className: 'redline-handoff-picker-list' },
-              h('button', {
-                type: 'button',
-                role: 'option',
-                'aria-selected': effort === '',
-                'data-redline-handoff-effort-option': '',
-                className: effort === ''
-                  ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
-                  : 'redline-handoff-picker-item',
-                onClick: () => { onEffort(''); setOpenMenu(null) },
-              },
-              h('span', { className: 'redline-handoff-picker-item-text' }, t('handoff.effortDefault')),
-              effort === '' ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓') : null),
-              efforts.map(level => h('button', {
-                key: level.id,
-                type: 'button',
-                role: 'option',
-                'aria-selected': effort === level.id,
-                'data-redline-handoff-effort-option': level.id,
-                className: effort === level.id
-                  ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
-                  : 'redline-handoff-picker-item',
-                onClick: () => { onEffort(level.id); setOpenMenu(null) },
-              },
-              h('span', { className: 'redline-handoff-picker-item-text' }, level.name),
-              effort === level.id
-                ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓')
-                : null))))
-            : null)))
+          }, '▾')))),
+    portalMenu)
 }
 
 interface SwitchRowOptions {

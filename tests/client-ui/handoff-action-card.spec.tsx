@@ -167,18 +167,18 @@ function effortTrigger(container: HTMLElement, pickerKey: string): HTMLButtonEle
 
 async function pickModel(container: HTMLElement, pickerKey: string, optionValue: string): Promise<void> {
   await click(modelTrigger(container, pickerKey))
-  const option = query<HTMLButtonElement>(container, `[data-redline-handoff-option="${optionValue}"]`)
+  const option = query<HTMLButtonElement>(document.body, `[data-redline-handoff-menu="${pickerKey}"] [data-redline-handoff-option="${optionValue}"]`)
   await click(option)
 }
 
 async function pickEffort(container: HTMLElement, pickerKey: string, effortId: string): Promise<void> {
   await click(effortTrigger(container, pickerKey))
-  const option = query<HTMLButtonElement>(container, `[data-redline-handoff-effort-option="${effortId}"]`)
+  const option = query<HTMLButtonElement>(document.body, `[data-redline-handoff-menu="${pickerKey}"] [data-redline-handoff-effort-option="${effortId}"]`)
   await click(option)
 }
 
 describe('supervised handoff card — collapsed body', () => {
-  test('C1 the default card shows the goal, the two counts, the two models and the three switches', async () => {
+  test('C1 the default card shows the goal, the two counts, the three models in priority order and the three switches', async () => {
     stubCatalog()
     const view = await render(frameProps())
     const body = text(view.container)
@@ -186,14 +186,21 @@ describe('supervised handoff card — collapsed body', () => {
     assert.match(body, /把导出功能做成一条可验证的端到端切片/)
     assert.match(body, /任务数/)
     assert.match(body, /探针数/)
-    assert.match(body, /执行模型/)
     assert.match(body, /监督 \/ 评估模型/)
+    assert.match(body, /执行模型/)
+    assert.match(body, /视觉取证模型/)
     assert.match(body, /严格模式/)
     assert.match(body, /独立 worktree/)
     assert.match(body, /视觉取证/)
     assert.match(body, /预检并创建/)
     assert.match(body, /暂不创建/)
     assert.match(body, /展开细看/)
+    // R1: main models are ordered evaluator -> executor -> visual.
+    const mainPickers = queryAll<HTMLButtonElement>(view.container, '.redline-handoff-models [data-redline-handoff-picker]')
+      .map(button => button.dataset.redlineHandoffPicker)
+    assert.deepEqual(mainPickers, ['eval', 'exec', 'visual'])
+    // R2: visual model picker is disabled while visual switch is unchecked.
+    assert.equal(modelTrigger(view.container, 'visual').disabled, true)
     // Collapsed means the heavy tables are NOT rendered yet.
     assert.equal(body.includes('任务表'), false)
     assert.equal(body.includes('高级模型'), false)
@@ -232,10 +239,13 @@ describe('supervised handoff card — collapsed body', () => {
     assert.match(body, /CSV 文件存在/)
     assert.equal(query<HTMLInputElement>(view.container, '.redline-handoff-probe-input').value, 'node --version')
     assert.match(body, /高级模型/)
-    assert.match(body, /执行回退模型/)
     assert.match(body, /评估回退模型/)
-    assert.match(body, /视觉取证模型/)
+    assert.match(body, /执行回退模型/)
     assert.match(body, /收起/)
+    // R3: advanced section contains evaluator fallback -> executor fallback only (visual moved to main area).
+    const detailPickers = queryAll<HTMLButtonElement>(view.container, '.redline-handoff-detail [data-redline-handoff-picker]')
+      .map(button => button.dataset.redlineHandoffPicker)
+    assert.deepEqual(detailPickers, ['eval-fallback', 'exec-fallback'])
   })
 })
 
@@ -281,11 +291,11 @@ describe('supervised handoff card — actions and decisions', () => {
     const view = await render(frameProps({}, calls))
     await click(modelTrigger(view.container, 'eval'))
     await until(
-      () => queryAll<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]').length === 1,
+      () => queryAll<HTMLButtonElement>(document.body, '[data-redline-handoff-menu="eval"] [data-redline-handoff-option="0"]').length === 1,
       'catalogue missing',
     )
     // Pick the first catalogue row as the evaluator and set effort via the effort pill, then launch.
-    await click(query<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]'))
+    await click(query<HTMLButtonElement>(document.body, '[data-redline-handoff-menu="eval"] [data-redline-handoff-option="0"]'))
     await pickEffort(view.container, 'eval', 'high')
     const launch = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '预检并创建')
     assert.ok(launch !== undefined)
@@ -462,10 +472,10 @@ describe('supervised handoff card — actions and decisions', () => {
     assert.match(text(view.container), /卡片建议等级：high/)
     await click(modelTrigger(view.container, 'exec'))
     await until(
-      () => queryAll<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]').length === 1,
+      () => queryAll<HTMLButtonElement>(document.body, '[data-redline-handoff-menu="exec"] [data-redline-handoff-option="0"]').length === 1,
       'catalogue missing',
     )
-    await click(query<HTMLButtonElement>(view.container, '[data-redline-handoff-option="0"]'))
+    await click(query<HTMLButtonElement>(document.body, '[data-redline-handoff-menu="exec"] [data-redline-handoff-option="0"]'))
     assert.equal(effortTrigger(view.container, 'exec').dataset.redlineHandoffValue, 'high')
   })
 
@@ -506,6 +516,83 @@ describe('supervised handoff card — actions and decisions', () => {
     assert.ok(launch !== undefined)
     await click(launch)
     assert.equal(localStorage.getItem(HANDOFF_PREFS_KEY), null)
+  })
+
+  test('R2 visual model picker is disabled when visual switch is off, enables when ticked, and closes open menu when unticked', async () => {
+    stubCatalog()
+    const calls: ActCall[] = []
+    const view = await render(frameProps({}, calls))
+    await until(() => modelTrigger(view.container, 'eval').disabled === false, 'eval trigger ready')
+    // Unchecked by default: disabled and clicking does not open a portal menu.
+    assert.equal(checkbox(view.container, 'visual').checked, false)
+    assert.equal(modelTrigger(view.container, 'visual').disabled, true)
+    await click(modelTrigger(view.container, 'visual'))
+    assert.equal(queryAll(document.body, '[data-redline-handoff-menu="visual"]').length, 0)
+
+    // Tick visual switch: picker becomes enabled, can select model and effort.
+    await click(checkbox(view.container, 'visual'))
+    assert.equal(modelTrigger(view.container, 'visual').disabled, false)
+    await pickModel(view.container, 'visual', '0')
+    await pickEffort(view.container, 'visual', 'high')
+    assert.equal(effortTrigger(view.container, 'visual').disabled, false)
+
+    // Open visual menu, then untick visual switch: menu closes and both triggers disable.
+    await click(modelTrigger(view.container, 'visual'))
+    assert.equal(queryAll(document.body, '[data-redline-handoff-menu="visual"]').length, 1)
+    await click(checkbox(view.container, 'visual'))
+    assert.equal(queryAll(document.body, '[data-redline-handoff-menu="visual"]').length, 0)
+    assert.equal(modelTrigger(view.container, 'visual').disabled, true)
+    assert.equal(effortTrigger(view.container, 'visual').disabled, true)
+
+    // Re-tick and launch: payload carries visual with effort.
+    await click(checkbox(view.container, 'visual'))
+    const launch = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '预检并创建')
+    assert.ok(launch !== undefined)
+    await click(launch)
+    assert.equal(calls[0]?.payload?.visualEnabled, true)
+    assert.deepEqual(calls[0]?.payload?.visual, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
+  })
+
+  test('R3 & R5 fallback models support reasoning effort in payload and restore from localStorage', async () => {
+    stubCatalog()
+    const calls: ActCall[] = []
+    const view = await render(frameProps({}, calls))
+    const expand = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '展开细看')
+    assert.ok(expand !== undefined)
+    await click(expand)
+    await pickModel(view.container, 'eval-fallback', '0')
+    await pickEffort(view.container, 'eval-fallback', 'high')
+    await pickModel(view.container, 'exec-fallback', '0')
+    await pickEffort(view.container, 'exec-fallback', 'low')
+
+    const launch = queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '预检并创建')
+    assert.ok(launch !== undefined)
+    await click(launch)
+    assert.deepEqual(calls[0]?.payload?.evaluatorFallback, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
+    assert.deepEqual(calls[0]?.payload?.executorFallback, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' })
+
+    // Second card restores both fallback models and their efforts from localStorage.
+    const second = await render(frameProps())
+    const expand2 = queryAll<HTMLButtonElement>(second.container, 'button').find(button => button.textContent === '展开细看')
+    assert.ok(expand2 !== undefined)
+    await click(expand2)
+    await until(() => modelTrigger(second.container, 'eval-fallback').dataset.redlineHandoffValue === '0', 'evalFallback restored')
+    assert.equal(effortTrigger(second.container, 'eval-fallback').dataset.redlineHandoffValue, 'high')
+    assert.equal(modelTrigger(second.container, 'exec-fallback').dataset.redlineHandoffValue, '0')
+    assert.equal(effortTrigger(second.container, 'exec-fallback').dataset.redlineHandoffValue, 'low')
+  })
+
+  test('R4 picker menus render in a document.body portal with fixed positioning so card overflow cannot clip them', async () => {
+    stubCatalog()
+    const view = await render(frameProps())
+    await click(modelTrigger(view.container, 'eval'))
+    const portalMenu = query<HTMLDivElement>(document.body, '[data-redline-handoff-menu="eval"]')
+    assert.equal(view.container.contains(portalMenu), false, 'menu must live outside the card container to avoid overflow clipping')
+    assert.equal(portalMenu.parentElement, document.body)
+    const css = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'client', 'styles', 'handoffActionCard.css'), 'utf8')
+    const menuRule = /\.redline-handoff-picker-menu\s*\{([^}]*)\}/.exec(css)
+    assert.ok(menuRule !== null)
+    assert.match(menuRule[1], /position:\s*fixed/)
   })
 })
 
