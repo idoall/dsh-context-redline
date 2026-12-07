@@ -551,6 +551,24 @@ describe('supervised handoff card — folded when the run is already merged', ()
     assert.match(rootRule[1], /padding:\s*16px\s+20px\s+20px/, 'custom body must supply inset padding inside DSH zero-padding card frame')
   })
 
+  test('P1-11 action buttons never wrap: no shrivel in a squeezed flex row, no line break in any locale', () => {
+    const css = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'client', 'styles', 'handoffActionCard.css'), 'utf8')
+    for (const name of ['primary', 'secondary', 'ghost']) {
+      const rule = new RegExp(`\\.redline-handoff-${name}\\s*\\{([^}]*)\\}`).exec(css)
+      assert.ok(rule !== null, `.redline-handoff-${name} must own a CSS rule`)
+      assert.match(
+        rule[1],
+        /white-space:\s*nowrap/,
+        `.redline-handoff-${name} must not break its label across lines (展开 / Expand must stay one line)`,
+      )
+      assert.match(
+        rule[1],
+        /flex:\s*0\s+0\s+auto/,
+        `.redline-handoff-${name} must not be shrunk to a sliver by the flex row that holds it`,
+      )
+    }
+  })
+
   test('automatic static preflight surfaces red lights on mount and shows a compact note when green', async () => {
     stubCatalog(CATALOG, null, [
       { id: 'probes.commands', level: 'red', title: '探针命令', detail: '探针脚本不存在', fix: '请改路径' },
