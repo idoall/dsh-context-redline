@@ -34,8 +34,9 @@ import {
   type SupervisedHandoffDetails,
 } from '../../shared/redline-action-card'
 import { browserStorageOf, readModelPrefs, resolvePrefsAgainstCatalog, writeModelPrefs, type HandoffModelPrefs, type HandoffRoutePref } from '../actionCardPrefs'
+import { handoffCollapsedLineOf, handoffCollapsesForRun } from '../handoffCardCollapse'
 import type { Translate } from '../i18n'
-import { carrierModelsOf, readCarrierModels, type CarrierModelOption } from '../redlineChannel'
+import { carrierModelsOf, readCarrierModels, readSupervisor, type CarrierModelOption, type SupervisorStatusSummary } from '../redlineChannel'
 import { openSessionVia, type ClientCtx } from '../services'
 
 /** What the frame hands a body (only the fields this card reads). */
@@ -169,7 +170,7 @@ function resolveEffortForModel(
 
 function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   // `sessionId` is consumed by the frame's own layout; the body does not need it.
-  const { act, decision, details, Folded, proposal, summary, t, ctx } = props as HandoffCardViewProps & { ctx?: ClientCtx }
+  const { act, decision, details, Folded, proposal, sessionId, summary, t, ctx } = props as HandoffCardViewProps & { ctx?: ClientCtx }
   const domPrefix = useId()
   const recommendations = details.recommendations
   const phase = decision?.phase
@@ -196,6 +197,10 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [prefsNotice, setPrefsNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** 本会话已有的督导运行（只读一次）；`undefined` = 还没读到。 */
+  const [priorRun, setPriorRun] = useState<SupervisorStatusSummary | null | undefined>(undefined)
+  /** 收起态只由「本会话已有已完成并合并的运行」自动打开，人点开后就归人。 */
+  const [collapsed, setCollapsed] = useState(false)
 
   useEffect(() => {
     setEditedProbes(details.probes.map(probe => ({ ...probe })))
@@ -240,6 +245,21 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       }
     })()
   }, [recommendations?.evaluatorEffort, t])
+
+  // 本会话是否已经有「已完成并合并」的督导运行：有则把这张卡收成一行，
+  // 免得和下方的督导运行状态卡同屏重复。读失败 = 当作没有（功能不被藏起来）。
+  const supervisorGeneration = useRef(0)
+  useEffect(() => {
+    supervisorGeneration.current += 1
+    const mine = supervisorGeneration.current
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    void (async () => {
+      const answer = await readSupervisor(sessionId)
+      if (supervisorGeneration.current !== mine || !answer.ok) return
+      setPriorRun(answer.value)
+      if (handoffCollapsesForRun(answer.value)) setCollapsed(true)
+    })()
+  }, [sessionId])
 
   const effortOptions = useCallback((index: number): readonly { id: string; name: string }[] => {
     return index < 0 ? [] : models.at(index)?.efforts ?? []
@@ -348,6 +368,26 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const evalHint = evalIndex < 0 && evalSuggested !== ''
     ? `${t('handoff.evalModelHint')} ${t('handoff.effortSuggested', { effort: evalSuggested })}`
     : t('handoff.evalModelHint')
+
+  // 本会话已有「已完成并合并」的督导运行：收成一行，只留标题、一行事实与「展开」。
+  const collapsedLine = handoffCollapsedLineOf(priorRun)
+  if (collapsed && !closed) {
+    return h('div', {
+      className: 'redline-handoff redline-handoff-collapsed',
+      'data-redline-handoff-collapsed': '1',
+    },
+    h('div', { className: 'redline-handoff-collapsed-head' },
+      h('div', { className: 'redline-handoff-frame-summary' }, summary as ReactNode),
+      h('button', {
+        type: 'button',
+        className: 'redline-handoff-secondary',
+        onClick: () => { setCollapsed(false) },
+      }, t('handoff.expandCard'))),
+    collapsedLine === null
+      ? null
+      : h('p', { className: 'redline-handoff-collapsed-note' },
+        t('handoff.collapsedMerged', { detail: collapsedLine })))
+  }
 
   return h('div', { className: 'redline-handoff', 'data-redline-handoff-phase': phase ?? 'new' },
     h('div', { className: 'redline-handoff-head' },
