@@ -84,6 +84,42 @@ describe('SupervisorDock (conversation.input.dock, R6-R12)', () => {
     })), true)
   })
 
+  test('P1-11 a completed run that was already merged stays folded on reopen', () => {
+    const merged = {
+      from: 'guard/20261206-demo-run',
+      fromSha: 'a'.repeat(40),
+      to: 'dev',
+      toSha: 'b'.repeat(40),
+      mergeSha: 'c'.repeat(40),
+      at: 1,
+    }
+    assert.equal(
+      shouldAutoExpandSupervisorDock(summaryOf({ status: 'completed', merged })),
+      false,
+      'merged runs must not re-expand every time the session is opened',
+    )
+    assert.equal(
+      shouldAutoExpandSupervisorDock(summaryOf({ status: 'completed', merged: { ...merged, to: 'main' } })),
+      false,
+      'the target branch is not hard-coded',
+    )
+    assert.equal(
+      shouldAutoExpandSupervisorDock(summaryOf({ status: 'completed', merged: { ...merged, to: '' } })),
+      true,
+      'a malformed merge record still expands so the human can act',
+    )
+    assert.equal(
+      shouldAutoExpandSupervisorDock(summaryOf({ status: 'blocked', merged })),
+      true,
+      'blocked outranks merged',
+    )
+    assert.equal(
+      shouldAutoExpandSupervisorDock(summaryOf({ status: 'completed', merged, worktreeMissing: true })),
+      true,
+      'a missing checkout always needs attention',
+    )
+  })
+
   test('R6 (negative): ordinary session (readSupervisor returns null) renders nothing', async () => {
     const Dock = makeSupervisorDock(kit, {
       readSupervisor: async () => ({ ok: true, value: null }),
