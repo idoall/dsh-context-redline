@@ -8,8 +8,8 @@
 2. stores edits and delete marks only in the plugin data directory;
 3. opens a zero-history ordinary root session in the same workspace with the exact confirmed text and per-session model configuration, or creates an independent anchored conversation (first task + frozen goal/acceptance/discipline runtime snapshot) with no migration and no return;
 4. returns the task-bound result verbatim to the source session;
-5. optionally audits one anchored conversation with an opt-in Goal Guard: a frozen goal card (goal/acceptance/discipline/task list hash) plus an independent evaluator call, presented as a status card. The 0.9.0 guard remains OBSERVE-ONLY — it records verdicts and correction suggestions and never blocks a tool, steers a session, or ends a turn;
-6. optionally supervises an anchored conversation (0.10.0, separate opt-in, never a default): the confirmed card freezes into a run directory whose `tasks.json` is the only source of truth, the plugin runs the task's deterministic probes itself, an independent evaluator judges the task, and a passing task is committed with exactly its declared paths and tagged `guard/<run-id>/<task>`. Strict mode is an explicit per-run choice and is off unless the human ticks it.
+5. freezes an opt-in goal card (goal/acceptance/discipline/task list hash) into an anchored conversation and shows it on a status card. The L1 guard is the frozen card in a prompt section plus one tool rule (no self-rewriting the goal): there is no independent evaluator, no per-step state block, no steering and no turn stopping;
+6. optionally supervises an anchored conversation (separate opt-in, never a default): the confirmed card freezes into a run directory whose `tasks.json` is the only source of truth, the plugin runs the task's probes itself and decides task acceptance deterministically (in-scope changes, non-empty evidence files, probe exit codes, smoke command, unchanged frozen-card hash), and a passing task is committed with exactly its declared paths and tagged `guard/<run-id>/<task>`. A strong model judges at milestone and final acceptance only, from the user's point of view, with unbounded read-only tools. Strict mode is an explicit per-run choice and is off unless the human ticks it.
 
 The source session log is append-only and is never rewritten or deleted. A deleted item means “do not migrate this item.”
 
@@ -26,11 +26,11 @@ The source session log is append-only and is never rewritten or deleted. A delet
 - Raw `agent.followup` does not deduplicate request IDs. Fixed IDs, durable ledgers, exact byte comparison, cold-read verification, and plugin locks are required.
 - Recovery has three outcomes: exists / absent / unknown. Retry only on definite absence.
 - System prompts and tool definitions are owned by the selected preset. Migrated prose must never pretend to modify those platform layers. The opt-in carrier runtime rule, the anchored conversation snapshot and the goal-guard status context are separate, user-reviewed runtime contexts (`systemPrompt.context`) for the carrier/anchored session only — never a preset section or tool definition.
-- The goal guard is per-session, opt-in and observe-only in 0.9.0: no tool guard, no steering, no turn stopping. The blocking path (tool denial, turn-stopping audit, attempt/steer caps, final audit) lives only in the supervisor (0.10.0) and only when the human ticks strict mode; it is never on by default and never applies to a plain anchored conversation.
+- The L1 guard is per-session, opt-in, and limited to a frozen card plus the goal-edit denial; it never steers a session or ends a turn. The blocking path (scope denial, probe/acceptance rejection, stall fuse, restart = paused) lives only in the supervisor and only for that run; it never applies to a plain anchored or L0 conversation.
 - A supervised run owns its own workspace writes: it commits and tags in the run's repository, and it may only commit paths the current task declared. Do not let a supervisor write outside that scope, and do not widen a scope without the human's approval.
 - A run's ledger (`tasks.json`) is the only source of truth; `state.jsonl` stays append-only and `TASKS.md` is a rendering. Never treat the rendered page as authority.
 - Probes are the plugin's own process executions, not model tool calls. A probe must stay deterministic and its command must come from the human-confirmed card.
-- The evaluator receives only the frozen goal card, the current task and a bounded candidate excerpt; it never receives the full session history, and an evaluator failure is `insufficient`, never `pass`.
+- The milestone/final acceptance judge receives only the frozen goal card, the batch material and its own read-only tool results; it never receives the full session history, a missing model or an unparseable reply is `insufficient`, never `pass`.
 
 ## Current media policy
 
@@ -103,8 +103,8 @@ dsh --profile web --dump-config
 - `docs/13-context-migration.md`: source identity, migration, image omission, and final-byte rules.
 - `docs/14-system-prompt-and-injection.md`: platform-owned prompt/tool boundaries.
 - `docs/15-carrier-lifecycle.md`: durable operation, creation, recovery, result attribution, and return lifecycle.
-- `docs/16-goal-guard.md`: the observe-only goal guard (0.9.0).
-- `docs/17-goal-supervisor-design.md`: supervised run architecture reference (historical design notes; superseded limits do not apply).
+- `docs/16-goal-guard.md`: anchored conversations and the L1 guard (frozen card section + goal-edit denial only; no evaluator, no per-step state block).
+- `docs/17-goal-supervisor-design.md`: current supervised-run reference (frozen card, navigation message, deterministic task acceptance, milestone/final acceptance, stall fuse, restart = paused). The v3.1 history lives in `docs/archive/17-goal-supervisor-design-history.md`.
 - `docs/19-context-diagnostics-v1.md`: the context-diagnostics V1 contract.
 - `docs/25-file-layout-and-anti-drift-spec.md`: three-domain file layout reference (Domain A / Domain B / Domain C).
 - `docs/archive/README.md`: index of archived historical specs, execution logs, and the defect register (never runtime constraints).

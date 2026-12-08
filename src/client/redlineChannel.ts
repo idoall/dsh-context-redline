@@ -402,7 +402,7 @@ export interface GuardPrepared {
 }
 
 /**
- * 状态卡新增的协议字段（U17）：护栏档位、结构化中断分类、一键建议动作、旁路轨迹。
+ * 状态卡新增的协议字段（U17）：护栏档位、结构化中断分类、一键建议动作。
  *
  * 词表以宿主 `status.ts` 为唯一来源；客户端这份字面量只用于**接受**判断——未知值被
  * 丢掉（界面不替宿主编造分类），缺字段则整块缺席（老宿主照旧渲染）。
@@ -418,22 +418,6 @@ export const SUPERVISOR_BLOCK_CATEGORIES = [
 
 export type SupervisorBlockCategory = (typeof SUPERVISOR_BLOCK_CATEGORIES)[number]
 
-/** 卡片只渲染最近 5 条；宿主已经按时间倒序给，这里再兜一层上限。 */
-export const SUPERVISOR_TRAJECTORY_LIMIT = 5
-const TRAJECTORY_TEXT_LIMIT = 200
-
-export type SupervisorTrajectoryKind = 'done' | 'nudge' | 'skipped'
-
-/** 一条 Side-Eval 护航轨迹（纯展示数据：有界字符串，没有嵌套对象）。 */
-export interface SupervisorTrajectoryEntry {
-  readonly at: number
-  readonly kind: SupervisorTrajectoryKind
-  readonly status?: string
-  readonly rule?: string
-  readonly finding?: string
-  readonly nudge?: string
-}
-
 export interface SupervisorStatusFields {
   /** 这一轮按哪一档准备；`undefined` = 未分级（旧台账），界面必须如实说“未分级”。 */
   readonly guardTier?: GuardTier
@@ -442,7 +426,6 @@ export interface SupervisorStatusFields {
   /** 稳定动作 id：界面据此绑按钮，不解析文案。 */
   readonly suggestedActionId?: string
   readonly goalBlockKind?: 'milestone' | 'unrunnable'
-  readonly trajectory?: readonly SupervisorTrajectoryEntry[]
 }
 
 export type SupervisorStatusSummary = SupervisorSummary & SupervisorStatusFields
@@ -453,7 +436,6 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'suggestedAction',
   'suggestedActionId',
   'goalBlockKind',
-  'trajectory',
   // W10 · DSH 工作树与完工合并（`docs/23` §4.6-2）。它们是**白名单**的一部分，
   // 所以既不会随 `rest` 原样透传，也不会被静默丢掉：下面逐字段重新证明后才回填。
   'worktreeMode',
@@ -496,50 +478,14 @@ function mergedRecordOf(raw: unknown): SupervisorSummary['merged'] {
   }
 }
 
+/** 摘要里一行短文案的上限（建议动作的原样透传）。 */
+const SUMMARY_TEXT_LIMIT = 200
+
 function boundedString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const flat = value.replace(/\s+/g, ' ').trim()
   if (flat === '') return undefined
-  return flat.length <= TRAJECTORY_TEXT_LIMIT ? flat : flat.slice(0, TRAJECTORY_TEXT_LIMIT) + '…'
-}
-
-/** 一条轨迹；`null` = 形状不完整，直接不渲染（不猜它的 kind 或时间）。 */
-function trajectoryEntryOf(raw: unknown): SupervisorTrajectoryEntry | null {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const bag = raw as Record<string, unknown>
-  const at = bag.at
-  if (typeof at !== 'number' || !Number.isFinite(at)) return null
-  const kind: SupervisorTrajectoryKind | null = bag.kind === 'done'
-    ? 'done'
-    : bag.kind === 'nudge'
-      ? 'nudge'
-      : bag.kind === 'skipped'
-        ? 'skipped'
-        : null
-  if (kind === null) return null
-  const status = boundedString(bag.status)
-  const rule = boundedString(bag.rule)
-  const finding = boundedString(bag.finding)
-  const nudge = boundedString(bag.nudge)
-  return {
-    at,
-    kind,
-    ...(status === undefined ? {} : { status }),
-    ...(rule === undefined ? {} : { rule }),
-    ...(finding === undefined ? {} : { finding }),
-    ...(nudge === undefined ? {} : { nudge }),
-  }
-}
-
-/** 轨迹数组：不是数组 = 这个字段缺省；坏条目逐条剔除。 */
-export function supervisorTrajectoryOf(raw: unknown): SupervisorTrajectoryEntry[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  const entries: SupervisorTrajectoryEntry[] = []
-  for (const item of raw) {
-    const entry = trajectoryEntryOf(item)
-    if (entry !== null) entries.push(entry)
-  }
-  return entries.slice(0, SUPERVISOR_TRAJECTORY_LIMIT)
+  return flat.length <= SUMMARY_TEXT_LIMIT ? flat : flat.slice(0, SUMMARY_TEXT_LIMIT) + '…'
 }
 
 /**
@@ -571,7 +517,6 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
   const goalBlockKind: 'milestone' | 'unrunnable' | undefined = bag.goalBlockKind === 'milestone'
     ? 'milestone'
     : bag.goalBlockKind === 'unrunnable' ? 'unrunnable' : undefined
-  const trajectory = supervisorTrajectoryOf(bag.trajectory)
   // W10 · 工作树与合并五件：逐字段重新证明，缺省就是"老宿主没有这个能力"，
   // 界面据此不画选项，而不是拿一个猜出来的值渲染。
   //
@@ -604,7 +549,6 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(suggestedAction === undefined ? {} : { suggestedAction }),
     ...(suggestedActionId === undefined ? {} : { suggestedActionId }),
     ...(goalBlockKind === undefined ? {} : { goalBlockKind }),
-    ...(trajectory === undefined ? {} : { trajectory }),
     ...(worktreeMode === undefined ? {} : { worktreeMode }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
     ...(worktreeMissing === undefined ? {} : { worktreeMissing }),

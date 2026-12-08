@@ -1,3 +1,16 @@
+/**
+ * The execution skill is the runtime rule a long-running session and its
+ * children load. This gate is written from the requirement — a short list of
+ * hard disciplines that keeps the goal and the disk evidence intact across
+ * turns — never from the prose it measures:
+ *
+ * - the main session plans and reviews, the children return conclusions with
+ *   evidence paths, and nothing is claimed as done before it is verified;
+ * - every retired self-imposed cap and bit of jargon is negative-asserted with
+ *   a matcher that first proves it recognizes the copy it forbids, so a
+ *   matcher cannot silently decay;
+ * - the registration shape and the injected-fiber robustness stay pinned.
+ */
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import {
@@ -9,20 +22,58 @@ import {
   registerExecutionSkill,
 } from '../../src/host/execution-skill'
 
-describe('context redline execution skill (anti-drift)', () => {
-  // One authoritative budget literal: every guard below reads this constant, so
-  // a budget change is a single edit instead of a hunt for stray copies.
-  const EXECUTION_SKILL_BUDGET = 6000
+const content = EXECUTION_SKILL_CONTENT
 
-  /** Slice the body between two anchors; a missing anchor yields an empty slice. */
-  const between = (from: string, to: string): string => {
-    const start = EXECUTION_SKILL_CONTENT.indexOf(from)
-    if (start < 0) return ''
-    const end = EXECUTION_SKILL_CONTENT.indexOf(to, start + from.length)
-    return end < 0 ? EXECUTION_SKILL_CONTENT.slice(start) : EXECUTION_SKILL_CONTENT.slice(start, end)
-  }
+/**
+ * A negative assertion is only a guard when its matcher catches the copy it
+ * forbids. Each call proves that first, then requires the body to be clean.
+ */
+function forbidden(rule: RegExp, sample: string, why: string): void {
+  assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize the retired copy: ${sample}`)
+  assert.ok(!rule.test(content), `${why}: ${String(rule)}`)
+}
 
-  test('the registration is a runtime skill named for execution-stage anti-drift', () => {
+/** The seven hard rules the body must carry, in this order. */
+const HARD_RULES: { id: string; label: string; markers: string[] }[] = [
+  {
+    id: '主会话只规划',
+    label: '**主会话只规划',
+    markers: ['派发子会话', '证据路径', '审查收口', '不把大段代码'],
+  },
+  {
+    id: '子会话只回结论',
+    label: '**子会话只回结论',
+    markers: ['磁盘证据路径', '行号', '退出码', '不贴大段日志'],
+  },
+  {
+    id: '严禁凑绿',
+    label: '**严禁凑绿',
+    markers: ['删有意义的断言', '|| true', '没验证的', '完成'],
+  },
+  {
+    id: '如实列缺口',
+    label: '**如实列',
+    markers: ['未解决问题', '未覆盖'],
+  },
+  {
+    id: '状态以磁盘为准',
+    label: '**状态以磁盘为准',
+    markers: ['tasks.json', '证据文件', '不信记忆'],
+  },
+  {
+    id: '用户视角验收',
+    label: '**验收从用户视角',
+    markers: ['用户视角', '产品经理', '不过就返工'],
+  },
+  {
+    id: '写域互斥',
+    label: '**写域互斥',
+    markers: ['不扩范围', '子会话不写台账'],
+  },
+]
+
+describe('context redline execution skill (slim hard rules)', () => {
+  test('the registration is a runtime skill named for execution-stage discipline', () => {
     const skill = executionSkillRegistration()
     assert.equal(skill.name, EXECUTION_SKILL_NAME)
     assert.equal(skill.name, 'context-redline-execution')
@@ -31,180 +82,147 @@ describe('context redline execution skill (anti-drift)', () => {
     assert.equal(skill.description, EXECUTION_SKILL_DESCRIPTION)
     assert.equal(skill.whenToUse, EXECUTION_SKILL_WHEN_TO_USE)
     assert.equal(skill.content, EXECUTION_SKILL_CONTENT)
+    assert.deepEqual(Object.keys(skill), ['name', 'description', 'whenToUse', 'source', 'content'])
     assert.ok(skill.description.length > 20, 'the description must say when the skill applies')
     assert.ok(!/[\u4e00-\u9fff]/.test(skill.description), 'the description stays English')
     assert.ok(!/[\u4e00-\u9fff]/.test(skill.whenToUse), 'the whenToUse stays English')
     assert.match(skill.description, /execution/i)
-    // The metadata is part of the contract: the body now carries M1–M10, so a
-    // description that still advertises M1–M9 has drifted from what it mounts.
-    assert.match(skill.description, /M1–M10/, 'the description must name the ten-clause grid')
-    assert.match(skill.whenToUse, /long|multi-step|drift/i)
-  })
-
-  test('the body carries all ten M-grid clauses in order', () => {
-    const headings = [
-      'M1 大文件索引与闭合切片',
-      'M2 有界写域',
-      'M3 固定 4 问未覆盖反查',
-      'M4 证据审查',
-      'M5 多级派发防失真',
-      'M6 磁盘真相',
-      'M7 大文件治理',
-      'M8 双视角审查',
-      'M9 矩阵验收',
-      'M10 机器快检与轮次仪表盘',
-    ]
-    headings.forEach((heading) => {
-      assert.ok(EXECUTION_SKILL_CONTENT.includes(heading), `missing ${heading}`)
-    })
-    for (let index = 1; index <= 10; index += 1) {
-      assert.ok(EXECUTION_SKILL_CONTENT.includes(`M${index}`), `missing M${index}`)
-    }
-    const positions = headings.map((heading) => EXECUTION_SKILL_CONTENT.indexOf(heading))
-    assert.deepEqual(
-      positions,
-      [...positions].sort((left, right) => left - right),
-      'M1–M10 must keep their grid order',
+    // The metadata is part of the contract: it must describe what the body now
+    // carries (hard rules), never the retired ten-clause grid.
+    assert.match(skill.description, /hard rules/i, 'the description must name the slim hard rules')
+    assert.ok(
+      !/M1\s*[–-]\s*M10/.test(skill.description),
+      'the description must not advertise the retired M1–M10 grid',
     )
+    assert.match(skill.whenToUse, /long|milestone|drift/i)
   })
 
-  test('the body carries every frozen anti-drift marker verbatim', () => {
-    const markers = [
-      'scripts/symbol-index.mjs',
-      '800 行',
-      '1500 行',
-      '1–3 个文件',
-      '400 行',
-      '不限制只读',
-      '4 问',
-      '第二处实现',
-      '幂等',
-      '兼容路径',
-      '6 项不可变 Brief',
-      '嵌套深度',
-      '上限 2',
-      '审查永不转包',
-      '磁盘',
-      '60%',
-      '新会话',
-      '先抽 SSOT',
-      '再拆薄路由',
-      '拆分',
-      '合同盲审',
-      '实现视角',
-      'systemPrompt.context',
-      '需求判定表',
-      '至少一正一反',
-      '变异证据',
-      '装饰',
-      '无需矩阵',
-      '纯文档',
-      'truncated',
-      '补读完',
-      '未补读',
-    ]
-    markers.forEach((marker) => {
-      assert.ok(EXECUTION_SKILL_CONTENT.includes(marker), `missing ${marker}`)
-    })
-
-    const briefItems = [
-      '禁止二次改写',
-      '输入 / 输出 / 正反例',
-      '真子集',
-      '兄弟互斥',
-      '禁止触碰清单',
-      '关联 SSOT',
-      '必跑机械探针',
-      '固定 4 问反查回报',
-    ]
-    briefItems.forEach((item) => {
-      assert.ok(EXECUTION_SKILL_CONTENT.includes(item), `missing ${item}`)
-    })
-  })
-
-  test('M9 makes the matrix an evidence contract, not an example-test slogan', () => {
-    const m9 = EXECUTION_SKILL_CONTENT.split('## M9 矩阵验收')[1]?.split('## ')[0] ?? ''
-    assert.ok(m9.length > 0, 'M9 must exist as its own clause')
-    for (const clause of [
-      '期望值不得从实现反推',
-      '至少一正一反',
-      '错误实现会变红',
-      '只写单条',
-      '例子测试不算验收',
-      '故意改坏实现',
-      '不变红的断言是装饰',
-      '门控',
-      '缺陷修复',
-    ]) {
-      assert.ok(m9.includes(clause), `M9 must carry ${clause}`)
+  test('the body carries the seven hard rules in order', () => {
+    assert.ok(content.includes('## 七条硬纪律'), 'the rules are one named, closed list')
+    let previous = -1
+    for (const rule of HARD_RULES) {
+      assert.ok(content.includes(rule.label), `missing hard rule ${rule.id}`)
+      for (const marker of rule.markers) {
+        assert.ok(content.includes(marker), `rule ${rule.id} lost its marker: ${marker}`)
+      }
+      const at = content.indexOf(rule.label)
+      assert.ok(at > previous, `hard rule ${rule.id} must keep its place in the list`)
+      previous = at
     }
-    // Mutation evidence is the negative half of the contract: the gate must let
-    // a pure-docs task opt out with a reason, and never for a behaviour change.
-    assert.match(m9, /变异证据/, 'mutation evidence is mandatory')
-    assert.match(m9, /无需矩阵/, 'the gate must allow a reasoned opt-out')
-    assert.match(m9, /行为变更[^。\n]{0,40}必须/, 'a behaviour change can never opt out')
   })
 
-  test('M10 runs the machine checks before a claim and fixes the four-line dashboard', () => {
-    const m10 = EXECUTION_SKILL_CONTENT.split('## M10 机器快检与轮次仪表盘')[1]?.split('\n## ')[0] ?? ''
-    assert.ok(m10.length > 0, 'M10 must exist as its own clause')
-    for (const marker of ['guard-claim-check.mjs', 'doc-drift-scan.mjs', '--run-dir', '--task', '退出码 0', '--json', '零写入', '必选门禁']) {
-      assert.ok(m10.includes(marker), `M10 must carry ${marker}`)
-    }
-    // The dashboard is exactly four named lines, in this order; a prose summary
-    // is not a dashboard.
-    const lines = ['本轮完成', '距目标差距', '当前卡点', '关键证据路径']
-    const positions = lines.map((label) => {
-      assert.ok(m10.includes(label), `the dashboard must carry ${label}`)
-      return m10.indexOf(label)
-    })
-    assert.deepEqual(positions, [...positions].sort((left, right) => left - right), 'the four lines keep their order')
-    assert.match(m10, /门禁矩阵/, 'the gap line is quantified by the gate matrix')
-    assert.match(m10, /无矩阵/, 'a run without gates says so instead of inventing a number')
-    assert.match(m10, /4 行/, 'the output is fixed at four lines')
-    // Negative: the old "prose summary" shortcut cannot come back.
-    const retired = /(?:四行|4 行)[^。\n]{0,20}(?:可省|可以省略|可选)/
-    assert.ok(retired.test('4 行可以省略'), 'the matcher must recognize the retired shortcut')
-    assert.ok(!retired.test(m10), 'the dashboard is mandatory, not optional')
+  test('the main session plans and reviews while children return conclusions plus evidence', () => {
+    // Rule 1: the main session does not do the dirty work in its own context.
+    assert.match(content, /主会话[^。\n]{0,20}(?:只做)?规划/, 'the main session plans')
+    assert.match(content, /派发子会话/, 'the main session dispatches sub-sessions')
+    assert.match(content, /不把大段代码和试错日志留在主会话/, 'big code blocks and trial logs stay out of the main session')
+    // Rule 2: a child answers with a conclusion and a path, not a log dump.
+    assert.match(content, /子会话只回结论/, 'the child returns a conclusion')
+    assert.match(content, /文件 \/ 行号 \/ 退出码|文件\/行号\/退出码/, 'the evidence path names file / line / exit code')
+    // Rule 3: green is verified, never manufactured.
+    assert.match(content, /不许删有意义的断言/, 'a meaningful assertion is never deleted to get green')
+    assert.match(content, /不许用 `?\|\| true`? 掩盖失败/, 'a failure is never masked with `|| true`')
+    assert.match(content, /不许把没验证的说成完成/, 'an unverified claim is never reported as done')
   })
 
-  test('a weakened matrix contract cannot come back', () => {
-    // Each matcher first proves it recognizes the copy it forbids, then the body
-    // is asserted clean. Without this, a future edit could keep every positive
-    // marker while adding an escape hatch ("behaviour changes may skip it") and
-    // stay green.
-    const retired: { rule: RegExp; sample: string }[] = [
-      { rule: /只跑一个例子测试即可/, sample: '只跑一个例子测试即可' },
-      { rule: /矩阵(?:验收)?(?:可以|可)?(?:省略|跳过|不做)/, sample: '矩阵验收可以省略' },
-      { rule: /行为变更[^。\n]{0,20}(?:可|可以|允许)[^。\n]{0,4}(?:不|免|跳过|省略)/, sample: '行为变更可以豁免矩阵' },
-      { rule: /不需要变异证据/, sample: '不需要变异证据' },
-      { rule: /期望值(?:可以|可)从实现反推/, sample: '期望值可以从实现反推' },
-      {
-        rule: /(?:读到|遇到)[^。\n]{0,20}(?:截断|truncated)[^。\n]{0,12}直接(?:修改|编辑|下结论)/,
-        sample: '读到 truncated 标记直接修改',
-      },
-    ]
-    for (const { rule, sample } of retired) {
-      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
-      assert.ok(!rule.test(EXECUTION_SKILL_CONTENT), `a weakened matrix contract is back: ${String(rule)}`)
+  test('the disk stays the source of truth and the user-perspective review gates a milestone', () => {
+    assert.match(content, /以 \`tasks\.json\` 与证据文件为准/, 'the ledger and evidence files are the truth')
+    assert.match(content, /不信记忆/, 'a compacted memory is never the acceptance authority')
+    assert.match(content, /里程碑与最终收口/, 'milestones and the final closure are the review points')
+    assert.match(content, /用户视角/, 'the review is user-perspective')
+    assert.match(content, /产品经理/, 'the review takes the product-manager view')
+    assert.match(content, /不过就返工/, 'a rejected milestone is reworked, not waived')
+    assert.match(content, /未解决/, 'open problems are listed honestly')
+    assert.match(content, /未覆盖/, 'uncovered points are listed honestly')
+  })
+
+  test('the body splits delivery into the three domains and keeps the ledger off-limits', () => {
+    assert.ok(content.includes('域 A'), 'domain A must be named')
+    assert.ok(content.includes('域 B'), 'domain B must be named')
+    assert.ok(content.includes('域 C'), 'domain C must be named')
+    for (const marker of ['src/', 'tests/', 'docs/<topic>/', 'evidence/<主题>/<任务ID>/', 'scope']) {
+      assert.ok(content.includes(marker), `domain A must name ${marker}`)
     }
+    for (const marker of ['${runDir}', '子会话不写台账']) {
+      assert.ok(content.includes(marker), `the ledger rule must name ${marker}`)
+    }
+    assert.match(content, /域 B[^\n]{0,40}\$\{runDir\}/, 'domain B is the ledger at the dynamic anchor')
+    assert.match(content, /域 C[^\n]{0,40}只读/, 'domain C is read-only')
+    assert.match(content, /写域互斥/, 'the write scopes are mutually exclusive')
+    assert.match(content, /不扩范围/, 'a task never widens its own scope')
   })
 
   test('the runtime-rule boundary is stated and never claimed as a platform edit', () => {
-    assert.ok(EXECUTION_SKILL_CONTENT.includes('运行时规则'), 'the skill names its own layer')
-    assert.ok(EXECUTION_SKILL_CONTENT.includes('不修改宿主系统提示词'), 'the host-prompt boundary stays')
-    assert.ok(EXECUTION_SKILL_CONTENT.includes('也不修改工具定义'), 'the tool-definition boundary stays')
-    assert.ok(EXECUTION_SKILL_CONTENT.includes('按需加载'), 'execution and child sessions load it on demand')
-    assert.ok(EXECUTION_SKILL_CONTENT.includes('执行会话'), 'the execution session is named')
+    assert.ok(content.includes('运行时规则'), 'the skill names its own layer')
+    assert.ok(content.includes('不修改宿主系统提示词'), 'the host-prompt boundary stays')
+    assert.ok(content.includes('也不修改工具定义'), 'the tool-definition boundary stays')
+    assert.ok(content.includes('systemPrompt.context'), 'the runtime layer is named precisely')
+    assert.ok(content.includes('按需加载'), 'execution and child sessions load it on demand')
+    assert.ok(content.includes('执行会话'), 'the execution session is named')
 
     const promises = [
       { rule: /(会|可以|将|能)(修改|改写)(?:宿主的?)?(系统提示词|工具定义)/, sample: '会修改宿主系统提示词' },
       { rule: /(会|可以|将|能)(修改|改写)(?:宿主的?)?(系统提示词|工具定义)/, sample: '可以改写工具定义' },
     ]
-    promises.forEach(({ rule, sample }) => {
+    for (const { rule, sample } of promises) {
       assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
-      assert.ok(!rule.test(EXECUTION_SKILL_CONTENT), `no platform-layer promise: ${String(rule)}`)
-    })
+      assert.ok(!rule.test(content), `no platform-layer promise: ${String(rule)}`)
+    }
+  })
+
+  test('the retired declaration ritual, caps and jargon stay deleted', () => {
+    const retired: { rule: RegExp; sample: string; why: string }[] = [
+      { rule: /完成声明/, sample: '## 完成声明', why: 'the hand-written declaration is retired product behaviour' },
+      {
+        rule: /guard-claim-check\.mjs/,
+        sample: 'node scripts/guard-claim-check.mjs --run-dir x --task T1',
+        why: 'the claim checker is no longer part of the rule set',
+      },
+      { rule: /≤\s*\d*\s*KB/, sample: 'summary.md（≤ 4 KB 索引/摘要）', why: 'a byte cap on a note is retired' },
+      { rule: /\b\d+(?:\.\d+)?\s*MB\b/, sample: '证据单文件硬上限 1.5 MB（判官 2 MB 上限）', why: 'an evidence byte ceiling is retired' },
+      { rule: /固定\s*4\s*问/, sample: '每格固定 4 问反查', why: 'the fixed questionnaire is retired' },
+      {
+        rule: /(?:每轮)?固定输出\s*4\s*行|4\s*行仪表盘/,
+        sample: '主会话每轮固定输出 4 行，4 行仪表盘',
+        why: 'the fixed dashboard line count is retired',
+      },
+      { rule: /6000/, sample: '本规程 6000 字符预算', why: 'the character budget is retired' },
+      {
+        rule: /不超过[^。\n]{0,10}字|字数上限/,
+        sample: '正文不超过 3200 字 / 字数上限 3200',
+        why: 'an artificial character cap is retired',
+      },
+      { rule: /档位/, sample: '默认实用档（warn-only）档位分层', why: 'the tier jargon is retired' },
+      { rule: /换气|呼吸/, sample: '每完成一个里程碑就换气、呼吸', why: 'the breathing metaphor is retired' },
+      { rule: /\d+\s*行/, sample: '超过 800 行先跑 symbol-index、1500 行拆分', why: 'line-count caps belong to no rule of this skill' },
+      { rule: /变异证据/, sample: '每个行为格都要给变异证据', why: 'the mutation-evidence demand is retired' },
+      { rule: /需求判定表/, sample: '先写需求判定表当 oracle', why: 'the oracle-table demand is retired' },
+      {
+        rule: /六项|6 项不可变 Brief/,
+        sample: '派发必须用 6 项不可变 Brief',
+        why: 'the six-item brief template is retired',
+      },
+    ]
+    for (const { rule, sample, why } of retired) {
+      forbidden(rule, sample, why)
+    }
+  })
+
+  test('a weakened discipline cannot come back', () => {
+    // Same discipline as the retired-copy guard above: each matcher first proves
+    // it recognizes the escape hatch, then the real body is asserted clean.
+    const weakened: { rule: RegExp; sample: string }[] = [
+      { rule: /可以(?:省略|跳过)审查/, sample: '里程碑可以省略审查' },
+      { rule: /只跑一个例子测试即可/, sample: '只跑一个例子测试即可' },
+      { rule: /(?:允许|可以|直接)把没验证的[^。\n]{0,8}说成完成/, sample: '允许把没验证的说成完成' },
+      { rule: /(可以|可以不用)(?:列出)?未解决/, sample: '可以不用列出未解决点' },
+      { rule: /凭记忆(?:判断|验收)/, sample: '凭记忆判断完成' },
+      { rule: /子会话(?:自己)?写台账/, sample: '让子会话自己写台账' },
+    ]
+    for (const { rule, sample } of weakened) {
+      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
+      assert.ok(!rule.test(content), `a weakened discipline is back: ${String(rule)}`)
+    }
   })
 
   test('the body names no concrete provider and sets no cap on read-only search', () => {
@@ -214,10 +232,10 @@ describe('context redline execution skill (anti-drift)', () => {
     ]
     namedProviders.forEach(({ rule, sample }) => {
       assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
-      assert.ok(!rule.test(EXECUTION_SKILL_CONTENT), `named provider must stay out: ${String(rule)}`)
+      assert.ok(!rule.test(content), `named provider must stay out: ${String(rule)}`)
     })
     assert.ok(
-      EXECUTION_SKILL_CONTENT.includes('对无工具 JSON 请求易返回空文本的 CLI 桥接型 provider'),
+      content.includes('对无工具 JSON 请求易返回空文本的 CLI 桥接型 provider'),
       'the provider criterion must be stated as a trait, not a name',
     )
 
@@ -227,136 +245,9 @@ describe('context redline execution skill (anti-drift)', () => {
     ]
     searchCaps.forEach(({ rule, sample }) => {
       assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
-      assert.ok(!rule.test(EXECUTION_SKILL_CONTENT), `read-only search stays uncapped: ${String(rule)}`)
+      assert.ok(!rule.test(content), `read-only search stays uncapped: ${String(rule)}`)
     })
-    assert.ok(EXECUTION_SKILL_CONTENT.includes('不限制次数'), 'read-only search is explicitly uncapped')
-  })
-
-  test('the body stays inside the 6000-character budget', () => {
-    const length = EXECUTION_SKILL_CONTENT.length
-    assert.ok(
-      length <= EXECUTION_SKILL_BUDGET,
-      `EXECUTION_SKILL_CONTENT is ${length} chars, over the ${EXECUTION_SKILL_BUDGET} budget by ${length - EXECUTION_SKILL_BUDGET}`,
-    )
-    assert.ok(length > 1200, `EXECUTION_SKILL_CONTENT is only ${length} chars; the nine clauses cannot be that thin`)
-  })
-
-  test('the body splits delivery into the three domains and names each write owner', () => {
-    const domainA = between('域 A', '域 B')
-    const domainB = between('域 B', '域 C')
-    const domainC = between('域 C', '子会话不写任何台账')
-    assert.ok(domainA.length > 0, 'domain A must be its own clause')
-    assert.ok(domainB.length > 0, 'domain B must be its own clause')
-    assert.ok(domainC.length > 0, 'domain C must be its own clause')
-
-    // 域 A: in-repo business and persistent evidence, inside scope, never
-    // ignored, kept by the merge.
-    for (const marker of ['src/', 'tests/', 'docs/<topic>/', 'evidence/<topic>/<taskId>/']) {
-      assert.ok(domainA.includes(marker), `domain A must name ${marker}`)
-    }
-    for (const marker of ['scope', '.gitignore', '合并']) {
-      assert.ok(domainA.includes(marker), `domain A must bind ${marker}`)
-    }
-
-    // 域 B: the supervision ledger — plugin and main session only, reached
-    // through the dynamic anchor, never merged with git.
-    for (const marker of ['${runDir}', '不随 git 合并', '动态锚点', 'plugin-data', 'legacy-docs', '主会话']) {
-      assert.ok(domainB.includes(marker), `domain B must state ${marker}`)
-    }
-
-    // 域 C: a cross-repo reference is absolute, read-only and outside this repo.
-    for (const marker of ['绝对路径', '只读', '不进本仓', 'scope']) {
-      assert.ok(domainC.includes(marker), `domain C must state ${marker}`)
-    }
-
-    // The ledger stays off-limits for a sub-session, whichever field it is.
-    const ledgerRule = EXECUTION_SKILL_CONTENT.slice(EXECUTION_SKILL_CONTENT.indexOf('子会话不写任何台账'))
-    for (const marker of ['tasks.json', 'state.jsonl', 'TASKS.md', 'run.json', 'notes.md', 'review/', 'requests/']) {
-      assert.ok(ledgerRule.includes(marker), `the ledger ban must name ${marker}`)
-    }
-    assert.ok(ledgerRule.includes('由主会话'), 'the ledger ban must hand the write back to the main session')
-  })
-
-  test('the body caps one evidence file at 1.5 MB and forbids raw over-limit handover', () => {
-    const body = EXECUTION_SKILL_CONTENT
-    assert.ok(body.includes('1.5 MB'), 'the single evidence file cap is 1.5 MB')
-    assert.ok(body.includes('2 MB'), 'the cap is justified by the judge 2 MB file limit')
-    assert.ok(body.includes('summary.md'), 'an over-limit file keeps a summary.md index')
-    assert.match(body, /≤\s*4\s*KB/, 'the summary stays at or below 4 KB')
-    assert.ok(body.includes('*.part1.txt'), 'the split names part1')
-    assert.ok(body.includes('*.part2.txt'), 'the split names part2')
-    assert.ok(body.includes('按模块拆分'), 'module-wise splitting is the alternative')
-    assert.ok(body.includes('判官'), 'the judge is the reason for the cap')
-  })
-
-  test('the body fixes the cold-start three-step recovery order', () => {
-    const recovery = EXECUTION_SKILL_CONTENT.slice(EXECUTION_SKILL_CONTENT.indexOf('固定三步'))
-    assert.ok(recovery.length > 0, 'the recovery clause must exist')
-    const steps = [
-      '${runDir}/tasks.json',
-      'docs/<topic>/index.md',
-      '${runDir}/tasks/<taskId>/notes.md',
-      'evidence/<topic>/<taskId>/summary.md',
-    ]
-    const positions = steps.map((step) => {
-      assert.ok(recovery.includes(step), `recovery step missing ${step}`)
-      return recovery.indexOf(step)
-    })
-    assert.deepEqual(
-      positions,
-      [...positions].sort((left, right) => left - right),
-      'recovery reads the ledger, then the topic index, then the task notes and evidence',
-    )
-    assert.ok(recovery.includes('按不存在继续'), 'an absent index is a recorded absence, not a stop')
-    assert.ok(recovery.includes('禁止凭记忆猜路径'), 'recovery forbids guessing paths from memory')
-  })
-
-  test('the body separates per-round review files from the plugin milestone files', () => {
-    const body = EXECUTION_SKILL_CONTENT
-    assert.ok(body.includes('review/<taskId>-review-r<n>.md'), 'the main session writes one review per round')
-    assert.ok(body.includes('round-<n>.md'), 'the plugin milestone files are named')
-    assert.ok(body.includes('requests/scope-<taskId>-<n>.json'), 'a scope change is requested by the main session')
-    assert.ok(body.includes('evidence/<topic>/final-regression/'), 'the closing scan lives in domain A')
-    assert.match(body, /不覆盖/, 'a later round never overwrites an earlier review')
-    assert.match(body, /单层/, 'review files stay flat, with no subdirectory')
-  })
-
-  test('retired layout shortcuts cannot come back (self-check then body clean)', () => {
-    // Same discipline as the matrix guard above: each matcher first proves it
-    // recognizes the copy it forbids, then the real body is asserted clean.
-    const retired: { rule: RegExp; sample: string }[] = [
-      {
-        rule: /(?:所有轮次|各轮|每轮)[^。\n]{0,8}(?:评审|审查)[^。\n]{0,10}(?:拼(?:成|进)?|合并(?:成|进)?|写(?:进|成|入)?)[^。\n]{0,8}同一(?:个)?文件/,
-        sample: '把所有轮次评审拼成同一文件',
-      },
-      {
-        rule: /子会话[^。\n]{0,10}(?:直接|自行|自己)[^。\n]{0,8}(?:写|创建|新增|落盘)[^。\n]{0,12}requests\//,
-        sample: '子会话直接写 requests/scope-T1-1.json',
-      },
-      {
-        rule: /(?:超过?|>|超)\s*2\s*MB[^。\n]{0,12}(?:直接|原样)[^。\n]{0,6}(?:交给|递给|给)[^。\n]{0,4}判官/,
-        sample: '超 2 MB 单个日志直接给判官',
-      },
-      {
-        rule: /(?:硬编码|写死)[^。\n]{0,10}docs\/guard/,
-        sample: '硬编码 docs/guard/<runId> 作为台账路径',
-      },
-      {
-        rule: /docs\/guard\/<runId>[^。\n]{0,10}(?:作为|当作|为准|即可|就行)/,
-        sample: 'docs/guard/<runId> 作为台账目录',
-      },
-    ]
-    for (const { rule, sample } of retired) {
-      assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
-      assert.ok(!rule.test(EXECUTION_SKILL_CONTENT), `a retired layout shortcut is back: ${String(rule)}`)
-    }
-
-    // ⑤ The budget itself is a guard: the new clauses may not buy green by
-    // blowing the character budget.
-    assert.ok(
-      EXECUTION_SKILL_CONTENT.length <= EXECUTION_SKILL_BUDGET,
-      `EXECUTION_SKILL_CONTENT is ${EXECUTION_SKILL_CONTENT.length} chars, over the ${EXECUTION_SKILL_BUDGET} budget`,
-    )
+    assert.ok(content.includes('不限制次数'), 'read-only search is explicitly uncapped')
   })
 
   test('registers through an injected skills fiber and degrades silently', () => {
@@ -440,19 +331,5 @@ describe('context redline execution skill (anti-drift)', () => {
     }
     assert.doesNotThrow(() => registerExecutionSkill(duplicateCtx as never))
     assert.doesNotThrow(() => registerExecutionSkill(duplicateCtx as never))
-  })
-
-  test('M8/M9 anchor execution on user end-to-end needs and full state/cross-layer matrices', () => {
-    for (const marker of [
-      '用户端到端需求',
-      '严禁为了过测试而测试',
-      '全状态 × UI/行为矩阵',
-      '跨层参数端到端追踪',
-      '契约字面一致',
-      '同屏多实例隔离',
-      '写入 → 修改 → 清空',
-    ]) {
-      assert.ok(EXECUTION_SKILL_CONTENT.includes(marker), `missing anti-drift matrix marker: ${marker}`)
-    }
   })
 })

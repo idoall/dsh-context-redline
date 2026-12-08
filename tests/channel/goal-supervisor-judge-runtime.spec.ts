@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'vitest'
-import { evaluateProgress, evaluateTask } from '../../src/host/goal-supervisor/evaluator'
+import { judgeWithTools } from '../../src/host/goal-supervisor/evaluator'
 import { materialOf, reviewMilestone } from '../../src/host/goal-supervisor/milestone'
 import { runVisualWitness } from '../../src/host/goal-supervisor/visual'
 import {
@@ -35,7 +35,6 @@ function state(overrides: Partial<GuardState> = {}): GuardState {
 }
 
 const agent = { model: { current: () => ({ provider: 'p', model: 'm' }) } }
-const candidate = { summary: 'done', tools: [], writePaths: ['src/a.ts'], subagents: 0 }
 
 function page(overrides: Record<string, unknown> = {}) {
   return JSON.stringify({
@@ -64,56 +63,69 @@ function now(): number { return Date.now() }
 
 describe('judge runtime · idle budget switches the fallback fast', () => {
   test('a stream that stops emitting chunks is abandoned at idleTimeoutMs, not at the whole-call wall', async () => {
-    const startedAt = now()
-    const ctx = llmOf((model, signal) => (async function* () {
-      if (model === 'primary') {
-        yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
-        await new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-        })
-        return
-      }
-      const body = page()
-      yield { type: 'text-delta', index: 0, text: body }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
-    })())
-    const ledger = state({
-      evaluator: { provider: 'p', model: 'primary' },
-      evaluatorFallback: { provider: 'p2', model: 'fallback' },
-    })
-    const result = await evaluateTask(ctx as never, agent, ledger, task(), candidate as never, {
-      idleTimeoutMs: 30, totalTimeoutMs: 5_000,
-    } as never)
-    const elapsed = now() - startedAt
-    assert.equal(result.verdict, 'pass', `the fallback answered: ${result.reason ?? ''}`)
-    assert.equal(result.model, 'p2/fallback')
-    assert.deepEqual(result.fallbacks, [{ from: 'p/primary', to: 'p2/fallback', code: 'TIMEOUT' }])
-    assert.ok(elapsed < 200, `an idle stream must be abandoned in ~idleTimeoutMs, took ${elapsed}ms`)
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-idle-'))
+    try {
+      const store = new GuardStore(root)
+      const startedAt = now()
+      const ctx = llmOf((model, signal) => (async function* () {
+        if (model === 'primary') {
+          yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
+          await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          })
+          return
+        }
+        const body = page()
+        yield { type: 'text-delta', index: 0, text: body }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+      })())
+      const ledger = state({
+        evaluator: { provider: 'p', model: 'primary' },
+        evaluatorFallback: { provider: 'p2', model: 'fallback' },
+      })
+      const review = await reviewMilestone(ctx as never, agent, ledger, [task()], 1, store, {
+        idleTimeoutMs: 30, totalTimeoutMs: 5_000,
+      })
+      const elapsed = now() - startedAt
+      assert.ok(review !== null)
+      assert.equal(review.verdict, 'pass', `the fallback answered: ${JSON.stringify(review.reviewers)}`)
+      assert.equal(review.model, 'p2/fallback')
+      assert.deepEqual(review.fallbacks, [{ from: 'p/primary', to: 'p2/fallback', code: 'TIMEOUT' }])
+      assert.ok(elapsed < 200, `an idle stream must be abandoned in ~idleTimeoutMs, took ${elapsed}ms`)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   test('a stream that keeps emitting tokens is not killed by the total budget', async () => {
-    const body = page()
-    const ctx = llmOf((_model, signal) => (async function* () {
-      for (let index = 0; index < 8; index += 1) {
-        // A real adapter surfaces the abort through the stream signal; without
-        // that, the old single hard wall could only cut the call between chunks.
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, 60)
-          signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
-        })
-        yield { type: 'reasoning-delta', index: 0, text: `step ${index}` }
-      }
-      yield { type: 'text-delta', index: 0, text: body }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
-    })())
-    const startedAt = now()
-    const result = await evaluateTask(ctx as never, agent, state(), task(), candidate as never, {
-      idleTimeoutMs: 300, totalTimeoutMs: 2_000, timeoutMs: 300,
-    } as never)
-    const elapsed = now() - startedAt
-    assert.equal(result.verdict, 'pass', `a dripping stream must finish: ${result.reason ?? ''}`)
-    assert.ok(elapsed >= 400, `the fixture really streamed past the old hard wall (${elapsed}ms)`)
-    assert.ok(elapsed < 2_000, `the call stayed inside totalTimeoutMs (${elapsed}ms)`)
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-drip-'))
+    try {
+      const store = new GuardStore(root)
+      const body = page()
+      const ctx = llmOf((_model, signal) => (async function* () {
+        for (let index = 0; index < 8; index += 1) {
+          // A real adapter surfaces the abort through the stream signal; without
+          // that, the old single hard wall could only cut the call between chunks.
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 60)
+            signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+          })
+          yield { type: 'reasoning-delta', index: 0, text: `step ${index}` }
+        }
+        yield { type: 'text-delta', index: 0, text: body }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+      })())
+      const startedAt = now()
+      const review = await reviewMilestone(ctx as never, agent, state(), [task()], 1, store, {
+        idleTimeoutMs: 300, totalTimeoutMs: 2_000, timeoutMs: 300,
+      })
+      const elapsed = now() - startedAt
+      assert.equal(review?.verdict, 'pass', `a dripping stream must finish: ${JSON.stringify(review?.reviewers)}`)
+      assert.ok(elapsed >= 400, `the fixture really streamed past the old hard wall (${elapsed}ms)`)
+      assert.ok(elapsed < 2_000, `the call stayed inside totalTimeoutMs (${elapsed}ms)`)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })
 
@@ -122,46 +134,41 @@ describe('judge runtime · MAX_TOKENS downgrade reaches milestone and visual', (
     const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-'))
     try {
       const store = new GuardStore(root)
-      const efforts: (string | undefined)[] = []
-      let calls = 0
+      const byProvider: string[] = []
       const ctx = {
         get(name: string) {
           if (name !== 'llm') return undefined
           return {
-            prepareCall: async (
-              _config: Record<string, unknown>,
-              _signal?: AbortSignal,
-              configure?: (controls: Record<string, unknown>, info: Record<string, unknown>) => Record<string, unknown>,
-            ) => {
-              const controls = configure?.({}, { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }) ?? {}
-              efforts.push(controls.reasoningEffort as string | undefined)
-              calls += 1
-              const attempt = calls
-              return {
-                config: { provider: 'p', model: 'm', temperature: 0 },
-                stream: () => (async function* () {
-                  if (attempt <= 3) {
-                    yield { type: 'finish', reason: { kind: 'max-tokens' } }
-                    return
-                  }
-                  const body = JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] })
-                  yield { type: 'text-delta', index: 0, text: body }
-                  yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
-                })(),
-              }
-            },
+            prepareCall: async (config: Record<string, unknown>) => ({
+              config: { provider: String(config.provider), model: String(config.model), temperature: 0 },
+              stream: (options: { signal?: AbortSignal }) => (async function* () {
+                const provider = String(config.provider)
+                byProvider.push(provider)
+                // The primary route can only ever truncate; the configured
+                // fallback answers. v2 does NOT auto-lower the effort on the same
+                // route — a truncated judge is replaced by the next route.
+                if (provider === 'p') {
+                  yield { type: 'finish', reason: { kind: 'max-tokens' } }
+                  return
+                }
+                void options
+                const body = JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] })
+                yield { type: 'text-delta', index: 0, text: body }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+              })(),
+            }),
           }
         },
       }
       const review = await reviewMilestone(ctx as never, agent, state({
-        enforcement: 'enforce',
         evaluator: { provider: 'p', model: 'm', reasoningEffort: 'high' },
+        evaluatorFallback: { provider: 'p2', model: 'm2' },
       }), [task()], 1, store, { timeoutMs: 200 })
       assert.ok(review !== null)
-      assert.equal(review.verdict, 'pass', `the downgraded attempt answered: ${JSON.stringify(review.reviewers)}`)
-      assert.deepEqual(efforts, ['high', 'high', 'high', 'low', 'low', 'low'], 'each reviewer drops to the lowest effort after a truncation')
+      assert.equal(review.verdict, 'pass', `the fallback route answered: ${JSON.stringify(review.reviewers)}`)
+      assert.deepEqual(byProvider, ['p', 'p2'], 'a truncated reviewer is re-asked on the fallback route, once')
       assert.deepEqual(review.fallbacks, [{
-        from: 'p/m (high)', to: 'p/m (auto-lower-effort)', code: 'MAX_TOKENS',
+        from: 'p/m (high)', to: 'p2/m2', code: 'MAX_TOKENS',
       }])
     } finally {
       await rm(root, { recursive: true, force: true })
@@ -226,36 +233,54 @@ describe('judge runtime · MAX_TOKENS downgrade reaches milestone and visual', (
 describe('judge runtime · negative cases', () => {
   test('AUTH is definitive: one request, no retry and no route switch', async () => {
     const models: string[] = []
-    const ctx = llmOf((model) => {
-      models.push(model)
-      return (async function* () {
-        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH', message: 'bad key' } } }
-      })()
+    const result = await judgeWithTools<{ verdict: string }>({
+      prepareCall: async (config: Record<string, unknown>) => ({
+        config: { provider: String(config.provider), model: String(config.model) },
+        stream: () => (async function* () {
+          models.push(String(config.model))
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH', message: 'bad key' } } }
+        })(),
+      }),
+      routes: [{ provider: 'p', model: 'primary' }],
+      system: 'system',
+      messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'x' }] }],
+      decode: () => null,
+      unparseableMessage: '不可解析',
+      idleTimeoutMs: 5_000,
+      totalTimeoutMs: 10_000,
     })
-    const ledger = state({
-      evaluator: { provider: 'p', model: 'primary' },
-      evaluatorFallback: { provider: 'p2', model: 'fallback' },
-    })
-    const result = await evaluateTask(ctx as never, agent, ledger, task(), candidate as never)
-    assert.equal(result.verdict, 'insufficient')
+    assert.equal(result.ok, false)
+    assert.equal(result.ok === false ? result.code : undefined, 'AUTH')
     assert.deepEqual(models, ['primary'], 'a definitive failure is neither retried nor switched')
-    assert.equal(result.fallbacks, undefined)
   })
 
-  test('a timeout with no fallback and no explicit effort retries the same route exactly once', async () => {
+  test('a wedged route is abandoned at the idle budget, exactly once', async () => {
     const started: string[] = []
-    const ctx = llmOf((model, signal) => {
-      started.push(model)
-      return (async function* () {
-        await new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
-        })
-      })()
+    const startedAt = now()
+    const result = await judgeWithTools<{ verdict: string }>({
+      prepareCall: async (config: Record<string, unknown>) => ({
+        config: { provider: String(config.provider), model: String(config.model) },
+        stream: () => {
+          started.push(String(config.model))
+          return (async function* () {
+            await new Promise(() => {})
+          })()
+        },
+      }),
+      routes: [{ provider: 'p', model: 'm' }],
+      system: 'system',
+      messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'x' }] }],
+      decode: () => null,
+      unparseableMessage: '不可解析',
+      idleTimeoutMs: 20,
+      totalTimeoutMs: 10_000,
     })
-    const result = await evaluateTask(ctx as never, agent, state(), task(), candidate as never, { timeoutMs: 20 })
-    assert.deepEqual(started, ['m', 'm'], 'one retry, not an unbounded loop')
-    assert.equal(result.unavailable, true)
-    assert.match(result.reason ?? '', /20ms×2/)
+    const elapsed = now() - startedAt
+    assert.equal(result.ok, false)
+    assert.equal(result.ok === false ? result.code : undefined, 'TIMEOUT')
+    assert.match(result.ok === false ? result.failure : '', /20ms/)
+    assert.deepEqual(started, ['m'], 'one route, one request: v2 does not re-drive the same wedged route')
+    assert.ok(elapsed < 300, `the call must not wait for the stream to cooperate (${elapsed}ms)`)
   })
 })
 describe('judge runtime · kernel timers', () => {
@@ -356,89 +381,6 @@ describe('judge runtime · prefix-cache messages', () => {
     assert.ok(seen.every(message => message.role === 'user'))
   })
 
-  test('evaluateTask sends three prefix-cache messages by default, keeping the legacy single string behind prefixCache=false', async () => {
-    // v4.0 main-session ruling (U07): §4.7.3 segmentation is the DEFAULT for the
-    // task evaluator — the four pinned assertions that used to read the whole
-    // payload from `messages[0]` now assert the three segments instead. The
-    // `prefixCache` switch is kept for compatibility: `false` restores the
-    // legacy single string.
-    const captures: string[][] = []
-    const ctx = {
-      get(name: string) {
-        if (name !== 'llm') return undefined
-        return {
-          prepareCall: async () => ({
-            config: { provider: 'p', model: 'm' },
-            stream: (options: { messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
-              captures.push((options.messages ?? []).map(message => message.content?.[0]?.text ?? ''))
-              const body = page()
-              return (async function* () {
-                yield { type: 'text-delta', index: 0, text: body }
-                yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
-              })()
-            },
-          }),
-        }
-      },
-    }
-    const first = {
-      summary: 'done', tools: [], writePaths: ['src/a.ts'], subagents: 0,
-      probes: [{ id: 'P1', weight: 'light' as const, spec: 'command: grep -q multiply src/math.ts', result: 'pass' as const }],
-      diffExcerpt: '+export function multiply(a: number, b: number) { return a * b }',
-      notesExcerpt: '## 完成声明\n已新增 multiply',
-    }
-    await evaluateTask(ctx as never, agent, state(), task(), first as never)
-    assert.equal(captures[0]?.length, 3, 'the default is the segmented layout (contract §4.7.3)')
-
-    await evaluateTask(ctx as never, agent, state(), task(), first as never, { prefixCache: true })
-    await evaluateTask(ctx as never, agent, state(), task(), {
-      ...first, diffExcerpt: '+export function divide(a: number, b: number) { return a / b }',
-    } as never, { prefixCache: true })
-    const segmented = captures[1] ?? []
-    assert.equal(segmented.length, 3, 'contract §4.7.3: static / semi-static / dynamic')
-    assert.equal((captures[0] ?? []).length, segmented.length, 'the explicit switch and the default agree')
-    assert.equal(segmented[0], captures[2]?.[0], 'the frozen-card prefix is byte-identical across audits')
-    const flattened = segmented.join('\n')
-    assert.match(flattened, /grep -q multiply src\/math\.ts/, 'the probe spec still reaches the judge')
-    assert.match(flattened, /export function multiply/, 'the diff excerpt still reaches the judge')
-    assert.match(flattened, /已新增 multiply/, 'the completion declaration still reaches the judge')
-    assert.match(flattened, /hash-1/, 'the frozen goal hash still reaches the judge')
-
-    await evaluateTask(ctx as never, agent, state(), task(), first as never, { prefixCache: false })
-    assert.equal(captures[3]?.length, 1, 'prefixCache=false keeps the legacy single-string layout')
-  })
-
-  test('the progress judge also inherits the idle budget and prefixes', async () => {
-    const captures: string[][] = []
-    const ctx = {
-      get(name: string) {
-        if (name !== 'llm') return undefined
-        return {
-          prepareCall: async () => ({
-            config: { provider: 'p', model: 'm' },
-            stream: (options: { messages?: readonly { content?: readonly { text?: string }[] }[] }) => (async function* () {
-              captures.push((options.messages ?? []).map(message => message.content?.[0]?.text ?? ''))
-              const body = JSON.stringify({ verdict: 'advancing', reason: 'narrowed' })
-              yield { type: 'text-delta', index: 0, text: body }
-              yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
-            })(),
-          }),
-        }
-      },
-    }
-    const attempts = [{
-      index: 1, at: 1, signature: 'sig-1', probeVector: { P1: 'pass' as const },
-      evalVerdict: 'insufficient' as const, reason: 'need sha256', missing: ['sha256'], evidenceIds: [],
-    }]
-    const result = await evaluateProgress(ctx as never, agent, state(), task(), attempts, { prefixCache: true })
-    assert.equal(result.verdict, 'advancing')
-    assert.equal(captures[0]?.length, 3)
-    assert.equal(captures[0]?.[0], JSON.stringify({
-      progress_version: 'goal-supervisor/progress/v1',
-      task: { id: 'T1', title: '落盘', scope: ['src/**'], acceptance: ['文件存在'] },
-    }), 'the task segment is the stable prefix of every progress call')
-    assert.match(captures[0]?.join('\n') ?? '', /need sha256/)
-  })
 })
 
 describe('judge runtime · chain decision table', () => {
@@ -559,55 +501,14 @@ describe('judge runtime · milestone prompt segmentation', () => {
     }
   })
 
-  test('reviewer and adjudicator prompts separate an excerpt cut from a missing notes.md', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-alone-'))
-    try {
-      const store = new GuardStore(root)
-      const systems: string[] = []
-      const ctx = {
-        get(name: string) {
-          if (name !== 'llm') return undefined
-          return {
-            prepareCall: async () => ({
-              config: { provider: 'p', model: 'm' },
-              stream: (options: { system?: string }) => (async function* () {
-                const system = options.system ?? ''
-                systems.push(system)
-                const seat = Number(/第 (\d+) 位/.exec(system)?.[1] ?? 0)
-                const payload = system.includes('里程碑裁决者')
-                  ? JSON.stringify({ verdict: 'pass', why: '探针通过' })
-                  : JSON.stringify({ verdict: seat === 1 ? 'pass' : 'fail', reasons: ['审阅理由'], defects: [] })
-                yield { type: 'text-delta', index: 0, text: payload }
-                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-              })(),
-            }),
-          }
-        },
-      }
-      const ledger = state({ enforcement: 'enforce', evaluator: { provider: 'p', model: 'm' } })
-      await reviewMilestone(ctx as never, agent, ledger, [task()], 3, store, { timeoutMs: 200 })
-      const reviewer = systems.find(item => item.includes('第 1 位')) ?? ''
-      const adjudicator = systems.find(item => item.includes('里程碑裁决者')) ?? ''
-      for (const [label, system] of [['reviewer', reviewer], ['adjudicator', adjudicator]] as const) {
-        assert.ok(system !== '', `${label} prompt was captured`)
-        assert.match(system, /notes 节选中的省略号\/截断由系统按预算产生/, `${label}: the excerpt is system-produced`)
-        assert.match(system, /不代表磁盘上的 notes\.md 残缺/, `${label}: an excerpt is not a missing file`)
-        assert.match(system, /不得因「完成声明字节数」或节选被截断判 fail\/insufficient/, `${label}: byte caps and excerpt cuts are not fail reasons`)
-        assert.match(system, /判据是探针结果与证据/, `${label}: probes and evidence are the criteria`)
-      }
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
-  })
-
-  test('materialOf includes exact notes.md byte size, per-task review files, and empty-stdout probe annotation', async () => {
+  test('materialOf reports the FULL notes.md byte size, per-task review files, and the empty-stdout annotation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-meta-'))
     try {
       const store = new GuardStore(root)
       await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
       await mkdir(join(root, 'review'), { recursive: true })
-      const notesText = '## 完成声明\nT1 完成，已验证。\n'
-      const declBytes = Buffer.byteLength(notesText.trimEnd(), 'utf8')
+      const notesText = '# T1\n\n实际工作记录。\n'
+      const notesBytes = Buffer.byteLength(notesText, 'utf8')
       await writeFile(store.notesPath('T1'), notesText, 'utf8')
       const reviewText = '# T1 review r1\npass\n'
       const reviewBytes = Buffer.byteLength(reviewText, 'utf8')
@@ -628,77 +529,42 @@ describe('judge runtime · milestone prompt segmentation', () => {
         }],
       }
       const mat = await materialOf(store, [t1])
-      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(declBytes)} B`), '必须报告完成声明段精确字节数')
+      assert.match(mat.facts, new RegExp(`notes\\.md：${String(notesBytes)} B`), '必须报告 notes.md 的完整字节数')
+      assert.match(mat.facts, /全文随 MATERIAL 一起给出/, 'the facts promise the whole file, not an excerpt')
       assert.match(mat.facts, new RegExp(`review/T1-review-r1\\.md \\(${String(reviewBytes)} B\\)`), '必须列出本任务评审文件与字节数')
       assert.ok(!mat.facts.includes('T2-review-r1.md'), '不能混入其他任务的评审文件')
       assert.match(mat.facts, /无 stdout，仅退出码判定/, '空输出探针必须标注仅退出码判定')
+      assert.ok(mat.notes.includes(notesText), 'the notes block is handed over verbatim, not excerpted')
     } finally {
       await rm(root, { recursive: true, force: true })
     }
   })
 
-  test('materialOf counts only the latest ## 完成声明 section, never the plugin-generated header', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-decl-only-'))
-    try {
-      const store = new GuardStore(root)
-      await mkdir(join(root, 'tasks', 'T1'), { recursive: true })
-      await mkdir(join(root, 'tasks', 'T2'), { recursive: true })
-      await mkdir(join(root, 'tasks', 'T3'), { recursive: true })
-
-      // B1-1: plugin header (~700 B) + declaration (~3500 B) => the full file is
-      // much larger than the declaration section alone.
-      const header = `# T1 · 任务头\n\n- 状态：TODO\n- 验收：${'验收条目。'.repeat(50)}\n\n`
-      const decl = `## 完成声明\n\n${'已核验通过。'.repeat(190)}`
-      const full1 = `${header}${decl}\n`
-      const full1Bytes = Buffer.byteLength(full1, 'utf8')
-      const decl1Bytes = Buffer.byteLength(decl, 'utf8')
-      assert.ok(full1Bytes > decl1Bytes + 500, 'the plugin header is much larger than the declaration')
-      await writeFile(store.notesPath('T1'), full1, 'utf8')
-
-      // B1-2: two declarations appended -> only the latest one is measured.
-      const latestDecl = '## 完成声明\n\nr2 最终复核通过。'
-      const full2 = `${header}## 完成声明\n\nr1 初版被退回。${'细节'.repeat(100)}\n\n${latestDecl}\n`
-      const decl2Bytes = Buffer.byteLength(latestDecl, 'utf8')
-      await writeFile(store.notesPath('T2'), full2, 'utf8')
-
-      // B1-3 (negative): header only, no ## 完成声明 heading.
-      await writeFile(store.notesPath('T3'), header, 'utf8')
-
-      const t1 = { ...task(), id: 'T1' }
-      const t2 = { ...task(), id: 'T2' }
-      const t3 = { ...task(), id: 'T3' }
-      const mat = await materialOf(store, [t1, t2, t3])
-      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl1Bytes)} B（仅供参考，无硬上限）`), 'B1-1: 只计完成声明段字节数')
-      assert.ok(!mat.facts.includes(`完成声明字节数：${String(full1Bytes)} B`), 'B1-1: 不得把插件头部计入完成声明字节数')
-      assert.match(mat.facts, new RegExp(`完成声明字节数：${String(decl2Bytes)} B（仅供参考，无硬上限）`), 'B1-2: 多段声明只计最新一段')
-      assert.match(mat.facts, /完成声明字节数：（未找到「## 完成声明」段）/, 'B1-3: 缺失声明段时不得把头部字节冒充为声明')
-      assert.ok(!mat.facts.includes('上限 4096 B'), 'the facts no longer advertise a 4 KB hard ceiling')
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
-  })
-
-  test('a batch whose facts alone are ~33 KB still gives every task its declaration tail', async () => {
+  test('a large batch still hands every task its COMPLETE notes.md (no byte cap, no per-task quota)', async () => {
     const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-window-'))
     try {
       const store = new GuardStore(root)
       const ids = ['T1', 'T2', 'T3'] as const
+      const bodies = new Map<string, string>()
       for (const id of ids) {
         await mkdir(join(root, 'tasks', id), { recursive: true })
-        // ~8 KB notes: the middle marker is what the old 1,600-character
-        // declaration window dropped; the tail marker is the claim itself.
+        // ~2.6 KB of body around a middle marker plus a tail marker: both used to
+        // be dropped by the per-task byte quota this v2 removed.
         const body = `${'验'.repeat(1300)}中段标记-${id}${'验'.repeat(1300)}\n尾部标记-${id}`
-        await writeFile(store.notesPath(id), `# ${id} · 任务\n\n## 完成声明\n\n${body}\n`, 'utf8')
+        const text = `# ${id} · 任务\n\n${body}\n`
+        bodies.set(id, text)
+        await writeFile(store.notesPath(id), text, 'utf8')
       }
-      // ~11 KB of acceptance per task: facts alone exceed the old 24 KB ceiling.
+      // ~11 KB of acceptance per task: the facts alone exceed every old ceiling.
       const acceptance = '验收条目。'.repeat(750)
       const tasks = ids.map(id => ({ ...task(), id, acceptance: [acceptance] }))
       const mat = await materialOf(store, tasks)
       for (const id of ids) {
-        assert.ok(mat.notes.includes(`## ${id}`), `${id}: every task keeps a notes block`)
-        assert.ok(mat.notes.includes(`中段标记-${id}`), `${id}: the declaration body survives the 8,000-character window`)
-        assert.ok(mat.notes.includes(`尾部标记-${id}`), `${id}: the declaration tail is visible`)
+        assert.ok(mat.notes.includes(bodies.get(id) as string), `${id}: the WHOLE notes.md is present, byte for byte`)
+        assert.ok(mat.notes.includes(`中段标记-${id}`), `${id}: the middle of the file survives`)
+        assert.ok(mat.notes.includes(`尾部标记-${id}`), `${id}: the tail survives`)
       }
+      assert.ok(!mat.notes.includes('…'), 'notes are never clipped')
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -797,8 +663,8 @@ describe('goal-supervisor milestone severity (阶段1 M1–M5)', () => {
 
   const processPayload = JSON.stringify({
     verdict: 'fail',
-    reasons: ['完成声明格式不规范'],
-    defects: [{ kind: 'process', detail: '完成声明缺少小节标题' }],
+    reasons: ['审阅记录格式不规范'],
+    defects: [{ kind: 'process', detail: '审阅记录缺少小节标题' }],
   })
   const functionalPayload = JSON.stringify({
     verdict: 'fail',
@@ -853,8 +719,8 @@ describe('goal-supervisor milestone severity (阶段1 M1–M5)', () => {
                 if (system.includes('里程碑裁决者')) {
                   payload = JSON.stringify({
                     verdict: 'fail',
-                    why: '完成声明的格式需要整理',
-                    defects: [{ kind: 'process', detail: '完成声明格式需要整理' }],
+                    why: '审阅记录的格式需要整理',
+                    defects: [{ kind: 'process', detail: '审阅记录格式需要整理' }],
                   })
                 } else {
                   reviewerSeat += 1
@@ -898,5 +764,65 @@ describe('goal-supervisor milestone severity (阶段1 M1–M5)', () => {
     const { review } = await reviewWith(payload, state(), [task()])
     assert.equal(review.blocking, true, 'security words are never downgraded by the reviewer label')
     assert.equal(review.severity, 'blocking')
+  })
+})
+
+describe('milestone acceptance · a degraded judge is never a pass', () => {
+  /** One reviewer/adjudicator LLM that records the tool array it was handed. */
+  function recordingLlm(reply: string, seen: (readonly unknown[] | undefined)[]) {
+    return {
+      prepareCall: async (config: Record<string, unknown>) => ({
+        config: { provider: String(config.provider), model: String(config.model), temperature: 0 },
+        stream: (options: { tools?: readonly unknown[] }) => {
+          seen.push(options.tools)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: reply }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+          })()
+        },
+      }),
+    }
+  }
+
+  test('without a checkout the read tools are dropped, and an unparseable reply stays insufficient', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'judge-degrade-'))
+    try {
+      const store = new GuardStore(root)
+      const seen: (readonly unknown[] | undefined)[] = []
+      const ctx = { get: (name: string) => (name === 'llm' ? recordingLlm('not json at all', seen) : undefined) }
+      // No `cwd` ⇒ `readToolsForJudge` is never called and `tools` is undefined.
+      const review = await reviewMilestone(ctx as never, agent, state({
+        enforcement: 'enforce',
+        evaluator: { provider: 'p', model: 'm' },
+      }), [task()], 1, store, { timeoutMs: 200 })
+
+      assert.ok(review !== null)
+      assert.equal(review.verdict, 'insufficient', 'a degraded judge that cannot parse is not a pass')
+      assert.equal(review.severity, 'insufficient')
+      assert.ok(seen.every(tools => (tools ?? []).length === 0), 'no tools are offered without a checkout')
+      const report = await readFile(join(root, 'review', 'round-1.md'), 'utf8')
+      assert.match(report, /不可解析/, 'the report names the unparseable reply')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('with a checkout the judge is offered the four read-only tools', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'judge-tools-'))
+    try {
+      const store = new GuardStore(root)
+      const seen: (readonly unknown[] | undefined)[] = []
+      const body = JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] })
+      const ctx = { get: (name: string) => (name === 'llm' ? recordingLlm(body, seen) : undefined) }
+      const review = await reviewMilestone(ctx as never, agent, state({
+        evaluator: { provider: 'p', model: 'm' },
+      }), [task()], 1, store, { timeoutMs: 200, cwd: root })
+
+      assert.equal(review?.verdict, 'pass')
+      const offered = seen[0] ?? []
+      assert.equal(offered.length, 4, 'read_file_range / search_in_scope / read_probe_log / read_git_diff')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

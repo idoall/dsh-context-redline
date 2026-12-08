@@ -4,7 +4,7 @@
  * L2 督导主会话的护栏只挂在主会话自己的 `agentCtx` 上，而真正动手改文件的
  * 往往是它派出的子会话。没有这一层时，一个子会话可以：
  *
- *   - `write('docs/guard/<run>/tasks/T1/notes.md')` 代写「## 完成声明」；
+ *   - `write('docs/guard/<run>/tasks/T1/notes.md')` 代写主会话的笔记；
  *   - `bash('git commit -m x')` 绕过每任务检查点自己提交；
  *   - 在 `enforce` 运行里写任意越界文件，直到整任务跑完才被事后 `BLOCKED`。
  *
@@ -25,7 +25,6 @@
 
 import { lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
-import { clipBytes } from './anchor'
 import { pathInScope } from './git'
 import { runningTasks } from './loop'
 import { isExistingSpecPath } from './scope'
@@ -41,14 +40,12 @@ export const SUBAGENT_ANCHOR_STATE = 'redline:subagent-boundary'
 export const SUBAGENT_ANCHOR_ORDER = 940
 export const SUBAGENT_CONTEXT_OPEN = '<subagent_boundary>'
 export const SUBAGENT_CONTEXT_CLOSE = '</subagent_boundary>'
-/** 边界声明的硬字节预算（docs/21 §4.4：≤400 B）。 */
-export const SUBAGENT_CONTEXT_BUDGET_BYTES = 400
 /** 谱系追踪的最大跳数（含最远祖先）。 */
 export const MAX_ANCESTOR_HOPS = 5
 
-/** 台账物理禁写。子会话没有 notes.md 例外——完成声明只能由主会话写。 */
+/** 台账物理禁写。子会话没有 notes.md 例外——笔记只能由主会话写。 */
 export const SUBAGENT_DENIAL_LEDGER
-  = 'guard: 子会话禁止写督导台账（docs/guard/**、.guard/** 或插件运行目录）；笔记与「## 完成声明」只能由主会话写。'
+  = 'guard: 子会话禁止写督导台账（docs/guard/**、.guard/** 或插件运行目录）；笔记只能由主会话写。'
 /** 破坏性 git 写命令物理禁执行：检查点与标签由督导自己维护。 */
 export const SUBAGENT_DENIAL_GIT
   = 'guard: 子会话禁止执行破坏性 git 写命令（commit/push/tag/reset --hard/checkout --/clean/rebase/merge）；提交与打标签由督导负责。'
@@ -516,10 +513,11 @@ export function renderSubagentBoundary(state: GuardState, info: SupervisedAncest
   const lines = [
     `子会话：${taskId} | run ${info.runId} | 主线 ${info.mainSessionId}`,
     `可改：${scope}${enforcement}`,
-    `禁写台账：${info.runLabel}、docs/guard/**、.guard/**（含完成声明）`,
+    `禁写台账：${info.runLabel}、docs/guard/**、.guard/**（含 notes.md）`,
     '禁 git 写：commit/push/tag/reset --hard/checkout --/clean/rebase/merge；扩范围报主线写 requests/',
   ]
-  return clipBytes(SUBAGENT_CONTEXT_OPEN + '\n' + lines.join('\n') + '\n' + SUBAGENT_CONTEXT_CLOSE, SUBAGENT_CONTEXT_BUDGET_BYTES)
+  // No byte budget: a briefing that loses a rule is a worse guard than a long one.
+  return SUBAGENT_CONTEXT_OPEN + '\n' + lines.join('\n') + '\n' + SUBAGENT_CONTEXT_CLOSE
 }
 
 export interface SubagentGuardHandle {

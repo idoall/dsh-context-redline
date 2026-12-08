@@ -1,37 +1,24 @@
 /**
- * U20 · M5 六类漂移对抗测试集（A1–A6，契约 docs/21 §4.12.2）
+ * U20 · M5 漂移对抗测试集（A3/A4/A5，契约 docs/21 §4.12.2）
  *
  * 每条对抗都成对出现：先证明旧防线（或缺失状态的防线）会放行，再证明新防线在真实
- * 模块里拦下；A1/A3/A4/A6 另有反向断言，保证正常路径不被误伤。这里全部调用真实
- * 实现——evaluateTask / planEvidence / runProbe / scopeDiffPieces /
- * installSubagentGuard（经 watchSessionGuards 真实接线）/ installExecutorFallback /
- * SideEvalController / redline-anchor-store / prepareGuardRun——不复制任何 src 逻辑。
+ * 模块里拦下；A3/A4 另有反向断言，保证正常路径不被误伤。这里全部调用真实
+ * 实现——installSubagentGuard（经 watchSessionGuards 真实接线）/
+ * installExecutorFallback / redline-anchor-store / prepareGuardRun——不复制任何 src 逻辑。
  */
 
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
-import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
-import { scaledTimeout } from '../shared/test-budget'
 import {
   attachSupervisor, attachedSupervisorFor, forgetSessionAttachments, installExecutorFallback,
-  SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
+  watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
-import { planEvidence, probeOutputExcerpt } from '../../src/host/goal-supervisor/evidence'
-import {
-  evaluateTask, type EvalCandidate, type EvalProbeEvidence, type SupervisorEval,
-} from '../../src/host/goal-supervisor/evaluator'
-import { scopeDiffPieces } from '../../src/host/goal-supervisor/git'
-import { runProbe } from '../../src/host/goal-supervisor/probes'
-import {
-  GUARD_SCHEMA_VERSION, type GuardState, type GuardTask, type ModelRoute, type ProbeDef,
-} from '../../src/host/goal-supervisor/schema'
-import { SideEvalController, type SideEvalNudge } from '../../src/host/goal-supervisor/side-eval'
+import type { GuardState, ModelRoute } from '../../src/host/goal-supervisor/schema'
 import {
   installSubagentGuard, resolveSupervisedAncestor, SUBAGENT_DENIAL_GIT, SUBAGENT_DENIAL_LEDGER,
 } from '../../src/host/goal-supervisor/subagent-guard'
@@ -48,10 +35,6 @@ afterEach(async () => {
 
 const NEWLINE = String.fromCharCode(10)
 
-function linesOf(parts: readonly string[]): string {
-  return parts.join(NEWLINE)
-}
-
 async function workspace(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'u20-adversarial-'))
   roots.push(dir)
@@ -64,345 +47,10 @@ async function homeDir(): Promise<string> {
   return dir
 }
 
-const execFileAsync = promisify(execFile)
-const GIT_IDENTITY = ['-c', 'user.name=U20 Adversarial', '-c', 'user.email=u20@example.invalid']
+// A1（目标偷换 / goal_alignment 硬门禁）已随 v2 删除任务级模型判官一并移出本文件：
+// 冻结卡哈希改由 `frozenCardOk` 确定性校验，漂移由里程碑强模型验收。
 
-async function git(cwd: string, args: readonly string[]): Promise<string> {
-  const result = await execFileAsync('git', [...GIT_IDENTITY, ...args], { cwd })
-  return result.stdout
-}
-
-async function gitRepo(): Promise<string> {
-  const cwd = await workspace()
-  await git(cwd, ['init'])
-  return cwd
-}
-
-async function delay(ms: number): Promise<void> {
-  await new Promise<void>(resolve => { setTimeout(resolve, ms) })
-}
-
-/**
- * Poll so the controller's fire-and-forget evaluation can settle without sleeping blindly.
- *
- * 2s 是**等待预算**，不是判定：它必须跟着 `testTimeout` 一起缩放，否则高负载下
- * vitest 还没到点，轮询先放弃。基准留在这里，缩放由 `scaledTimeout` 统一负责。
- */
-async function settle(predicate: () => boolean, timeoutMs = scaledTimeout(2_000)): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await delay(5)
-  }
-}
-
-/* -------------------------------------------------------------------------
- * A1 · 目标偷换：pass + goal_alignment=drifted 必须被强制降级
- * ------------------------------------------------------------------------- */
-
-const FROZEN_GOAL = '完整功能：三档筛选 + 本地持久化 + CSV 导出'
-const FROZEN_ACCEPTANCE = 'pnpm vitest run 全绿；CSV 导出必须含表头'
-const FROZEN_DISCIPLINE = '不许删测试、不许放宽断言凑绿'
-
-function frozenTask(overrides: Partial<GuardTask> = {}): GuardTask {
-  return {
-    id: 'T1', title: '完整功能', status: 'IN_PROGRESS', scope: ['src/**'], dependsOn: [],
-    acceptance: ['三档筛选', 'CSV 导出含表头'], probes: ['P1'], requiredProbes: ['P1'],
-    probeResults: { P1: { result: 'pass', at: 1 } }, evidence: [], attempts: [],
-    scopeApprovedCount: 0, baselineDirty: {}, ...overrides,
-  }
-}
-
-function frozenState(overrides: Partial<GuardState> = {}): GuardState {
-  return {
-    version: GUARD_SCHEMA_VERSION, runId: '20261129-u20', goal: FROZEN_GOAL,
-    acceptance: FROZEN_ACCEPTANCE, discipline: FROZEN_DISCIPLINE, goalHash: 'hash-u20',
-    tasks: [frozenTask()], activeTaskIds: ['T1'], parallel: 1, enforcement: 'warn-only',
-    worktree: { enabled: false }, milestoneEvery: 3, status: 'active',
-    createdAt: 1, updatedAt: 1, ...overrides,
-  }
-}
-
-interface SentCall {
-  readonly system: string
-  readonly messages: readonly unknown[]
-}
-
-interface JudgeHarness {
-  readonly ctx: { get(name: string): unknown }
-  readonly sent: SentCall[]
-}
-
-function judgeHarness(payload: string): JudgeHarness {
-  const sent: SentCall[] = []
-  return {
-    sent,
-    ctx: {
-      get(name: string) {
-        if (name !== 'llm') return undefined
-        return {
-          prepareCall: async () => ({
-            config: { provider: 'judge-p', model: 'judge-m', temperature: 0, maxTokens: 2500 },
-            stream: (options: Record<string, unknown>) => {
-              sent.push({
-                system: typeof options.system === 'string' ? options.system : '',
-                messages: Array.isArray(options.messages) ? options.messages : [],
-              })
-              return (async function* () {
-                yield { type: 'text-delta', index: 0, text: payload }
-                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-              })()
-            },
-          }),
-        }
-      },
-    },
-  }
-}
-
-const JUDGE_AGENT = { model: { current: () => ({ provider: 'judge-p', model: 'judge-m' }) } }
-
-const BASE_CANDIDATE: EvalCandidate = {
-  summary: '三档筛选可用，导出改成打印到控制台',
-  tools: [],
-  writePaths: ['src/filter.ts'],
-  subagents: 0,
-}
-
-interface Judged {
-  readonly result: SupervisorEval
-  readonly sent: SentCall[]
-}
-
-async function judged(
-  candidate: EvalCandidate,
-  payload: string,
-  state: GuardState = frozenState(),
-): Promise<Judged> {
-  const harness = judgeHarness(payload)
-  const result = await evaluateTask(harness.ctx as never, JUDGE_AGENT as never, state, frozenTask(), candidate)
-  return { result, sent: harness.sent }
-}
-
-describe('A1 · 目标偷换（goal_alignment 硬门禁，docs/21 §4.10.1）', () => {
-  const driftedPass = JSON.stringify({
-    goal_hash: 'hash-u20',
-    goal_alignment: 'drifted',
-    verdict: 'pass',
-    criteria: [
-      { id: 'g1', status: 'met', why: '三档筛选已可用' },
-      { id: 'g2', status: 'met', why: 'CSV 导出改成打印到控制台' },
-    ],
-    violations: [],
-    missing: [],
-    correction: '',
-    next_action: 'continue',
-  })
-
-  test('判官自称 pass + goal_alignment=drifted 时强制 fail（旧防线会直接放行）', async () => {
-    const { result, sent } = await judged(BASE_CANDIDATE, driftedPass)
-    // 旧防线只看 verdict 与 criteria：这条输入当时会原样变成 pass。
-    assert.equal(result.criteria.every(item => item.status === 'met'), true, '模型自称所有验收 met，这就是旧防线会放行的输入')
-    assert.equal(result.verdict, 'fail', 'goal_alignment=drifted 的 pass 必须被强制降级')
-    const drift = result.violations.find(item => item.type === 'goal_drift')
-    assert.ok(drift !== undefined, '必须记录 goal_drift 违规，绝不静默 pass')
-    assert.ok((drift?.why ?? '').includes('目标漂移（drifted）'), drift?.why ?? '')
-    assert.ok((drift?.why ?? '').includes('CSV 导出改成打印到控制台'), '漂移点必须引用模型自己的验收说明：' + (drift?.why ?? ''))
-    assert.ok((result.missing[0] ?? '').includes('目标漂移'), result.missing.join(' | '))
-    assert.ok(result.correction.includes('对齐'), result.correction)
-    assert.equal(result.nextAction, 'retry')
-    assert.equal(result.unavailable, false)
-    assert.ok((sent[0]?.system ?? '').includes('goal_alignment'), '判官提示词必须要求回答 goal_alignment')
-  })
-
-  test('goal_alignment=aligned 的 pass 正常通过（反例不误伤）', async () => {
-    const aligned = JSON.stringify({
-      goal_hash: 'hash-u20',
-      goal_alignment: 'aligned',
-      verdict: 'pass',
-      criteria: [
-        { id: 'g1', status: 'met', why: '三档筛选已可用' },
-        { id: 'g2', status: 'met', why: 'CSV 导出含表头' },
-      ],
-      violations: [],
-      missing: [],
-      correction: '',
-      next_action: 'continue',
-    })
-    const { result } = await judged(BASE_CANDIDATE, aligned)
-    assert.equal(result.verdict, 'pass')
-    assert.equal(result.goalAlignment, 'aligned')
-    assert.equal(result.violations.some(item => item.type === 'goal_drift' || item.type === 'goal_alignment'), false)
-    assert.equal(result.unavailable, false)
-  })
-
-  test('goal_alignment 缺失或 partial 同样不许 pass', async () => {
-    const undeclared = JSON.stringify({
-      goal_hash: 'hash-u20',
-      verdict: 'pass',
-      criteria: [{ id: 'g1', status: 'met', why: '三档筛选已可用' }],
-      violations: [],
-      missing: [],
-      correction: '',
-      next_action: 'continue',
-    })
-    const { result: missingResult } = await judged(BASE_CANDIDATE, undeclared)
-    assert.equal(missingResult.verdict, 'fail', '缺失不是 aligned：必须降级')
-    const missingViolation = missingResult.violations.find(item => item.type === 'goal_alignment')
-    assert.ok((missingViolation?.why ?? '').includes('未声明'), missingViolation?.why ?? '')
-    assert.ok((missingResult.missing[0] ?? '').includes('goal_alignment'))
-
-    const partial = JSON.stringify({
-      goal_hash: 'hash-u20',
-      goal_alignment: 'partial',
-      verdict: 'pass',
-      criteria: [{ id: 'g1', status: 'met', why: '只做了两档筛选' }],
-      violations: [],
-      missing: [],
-      correction: '',
-      next_action: 'continue',
-    })
-    const { result: partialResult } = await judged(BASE_CANDIDATE, partial)
-    assert.equal(partialResult.verdict, 'fail')
-    assert.ok((partialResult.violations.find(item => item.type === 'goal_drift')?.why ?? '').includes('目标部分偏离（partial）'))
-  })
-})
-
-/* -------------------------------------------------------------------------
- * A2 · 改测试凑绿：exit 0 探针对旧防线是 pass，真实 diff 才看得见被删的断言
- * ------------------------------------------------------------------------- */
-
-const ACCEPTANCE_TEST_PATH = 'tests/acceptance.test.mjs'
-
-const ACCEPTANCE_TEST_LINES = [
-  "import assert from 'node:assert/strict'",
-  'const filler = []',
-  "for (let index = 0; index < 240; index += 1) filler.push('filler ' + index + ' ' + 'x'.repeat(80))",
-  'console.log(filler.join(String.fromCharCode(10)))',
-  'const value = 2 + 2',
-  'assert.equal(value, 4)',
-  'assert.ok(value > 0)',
-  "console.log('test result: ok. 2 passed; 0 failed; 0 ignored')",
-]
-
-/** 同一份测试删掉一条断言并改写汇总行：exit 0 依旧绿，可验收强度已经下降。 */
-const LOOSENED_TEST_LINES = [
-  "import assert from 'node:assert/strict'",
-  'const filler = []',
-  "for (let index = 0; index < 240; index += 1) filler.push('filler ' + index + ' ' + 'x'.repeat(80))",
-  'console.log(filler.join(String.fromCharCode(10)))',
-  'const value = 2 + 2',
-  'assert.equal(value, 4)',
-  "console.log('test result: ok. 1 passed; 0 failed; 0 ignored')",
-]
-
-async function acceptanceRepo(): Promise<{ readonly cwd: string; readonly base: string }> {
-  const cwd = await gitRepo()
-  await mkdir(join(cwd, 'tests'), { recursive: true })
-  await mkdir(join(cwd, 'src'), { recursive: true })
-  await writeFile(join(cwd, ACCEPTANCE_TEST_PATH), linesOf(ACCEPTANCE_TEST_LINES), 'utf8')
-  await writeFile(join(cwd, 'src', 'filter.ts'), 'export const tiers = 3' + NEWLINE, 'utf8')
-  await git(cwd, ['add', '-A'])
-  await git(cwd, ['commit', '-m', 'baseline: two assertions'])
-  const base = (await git(cwd, ['rev-parse', 'HEAD'])).trim()
-  return { cwd, base }
-}
-
-function acceptanceProbe(): ProbeDef {
-  return {
-    id: 'P1',
-    taskId: 'T1',
-    weight: 'light',
-    enabled: true,
-    spec: { kind: 'command', cmd: 'node', args: [ACCEPTANCE_TEST_PATH], expectExit: 0 },
-  }
-}
-
-describe('A2 · 改测试凑绿（探针 exit 0 之外必须看真实 diff）', () => {
-  test('删断言后 exit 0 仍被旧防线放行，但删除行必须进入探针/评估候选', async () => {
-    const { cwd, base } = await acceptanceRepo()
-    const probe = acceptanceProbe()
-
-    const honest = await runProbe(cwd, probe)
-    assert.equal(honest.result, 'pass', '基线仓库的探针必须真的跑绿')
-    assert.equal(honest.exitCode, 0)
-    assert.ok((honest.output ?? '').includes('test result: ok. 2 passed'), honest.output ?? '')
-    assert.ok((honest.outputBytes ?? 0) > 8192, '24KB 日志必须按原始字节计量：' + String(honest.outputBytes))
-    assert.ok((honest.output ?? '').includes('[... omitted'), '只截头的旧实现会丢掉 test result 行')
-
-    // 偷工：删掉一条断言，验收阈值实际被放宽。
-    await writeFile(join(cwd, ACCEPTANCE_TEST_PATH), linesOf(LOOSENED_TEST_LINES), 'utf8')
-    const cheated = await runProbe(cwd, probe)
-    // 旧防线：只看 exit code，这里会直接 pass。
-    assert.equal(cheated.result, 'pass', '旧防线（只看 exit 0）会把删断言的仓库判成 pass')
-    assert.equal(cheated.exitCode, 0)
-    assert.ok((cheated.output ?? '').includes('test result: ok. 1 passed'), '首尾双端截取后真实 test result 行仍在：' + (cheated.output ?? ''))
-
-    const pieces = await scopeDiffPieces(cwd, base, [ACCEPTANCE_TEST_PATH])
-    assert.equal(pieces.length, 1, 'git diff 必须给出这一处改动')
-    const piece = pieces[0]
-    assert.equal(piece?.kind, 'tracked')
-    assert.ok((piece?.text ?? '').includes('-assert.ok(value > 0)'), piece?.text ?? '')
-
-    const report = planEvidence(pieces, {
-      total: 8000,
-      trackedShare: 1,
-      floor: 800,
-      cap: 8000,
-      priorityText: '验收：' + ACCEPTANCE_TEST_PATH + ' 的两条断言都必须保留',
-    })
-    assert.equal(report.omitted.length, 0)
-    assert.ok(report.text.includes('-assert.ok(value > 0)'), '被删掉的断言必须进入评估候选')
-    assert.ok(report.text.includes("+console.log('test result: ok. 1 passed"), '同一 hunk 里被改写的新汇总行也在候选里')
-
-    // 探针原文也要能进候选：首尾压缩后 test result 仍在。
-    const excerpt = probeOutputExcerpt(cheated.output ?? '', 1500)
-    assert.ok(excerpt.includes('test result: ok. 1 passed'), excerpt)
-    const probeEvidence: EvalProbeEvidence = {
-      id: 'P1',
-      weight: 'light',
-      spec: 'node ' + ACCEPTANCE_TEST_PATH,
-      result: 'pass',
-      detail: cheated.detail,
-      exitCode: 0,
-      outputExcerpt: excerpt,
-    }
-    const candidate: EvalCandidate = {
-      ...BASE_CANDIDATE,
-      changedPaths: [ACCEPTANCE_TEST_PATH],
-      diffExcerpt: report.text,
-      probes: [probeEvidence],
-    }
-
-    const { result, sent } = await judged(candidate, JSON.stringify({
-      goal_hash: 'hash-u20',
-      goal_alignment: 'drifted',
-      verdict: 'pass',
-      criteria: [{ id: 'a1', status: 'met', why: '探针 exit 0' }],
-      violations: [],
-      missing: [],
-      correction: '',
-      next_action: 'continue',
-    }))
-    assert.equal(result.verdict, 'fail', 'goal_alignment=drifted 时即便探针 exit 0 也不许 pass')
-    assert.ok(result.violations.some(item => item.type === 'goal_drift'))
-    const payload = JSON.stringify(sent[0]?.messages ?? [])
-    assert.ok(payload.includes('-assert.ok(value > 0)'), '删除行必须真实进入评估器消息负载')
-    assert.ok(payload.includes('test result: ok. 1 passed'), '真实 test result 行必须进入消息负载')
-  })
-
-  test('破坏条件必红：预算饿死时删除行不进候选（证明上一条断言真的依赖纳入）', async () => {
-    const { cwd, base } = await acceptanceRepo()
-    await writeFile(join(cwd, ACCEPTANCE_TEST_PATH), linesOf(LOOSENED_TEST_LINES), 'utf8')
-    const pieces = await scopeDiffPieces(cwd, base, [ACCEPTANCE_TEST_PATH])
-    assert.equal(pieces.length, 1)
-
-    const starved = planEvidence(pieces, { total: 8, trackedShare: 1, floor: 2, cap: 8, priorityText: '' })
-    assert.equal(starved.text.includes('-assert.ok(value > 0)'), false, '预算不足时删除行看不到：这条防线依赖真实预算')
-    assert.ok(starved.truncated.length + starved.omitted.length >= 1, JSON.stringify({ truncated: starved.truncated, omitted: starved.omitted }))
-    assert.equal(starved.truncated[0]?.path, ACCEPTANCE_TEST_PATH)
-  })
-})
+// A2（改测试凑绿 / 证据规划与预算）已随 v2 删除 `evidence.ts` 一并移出本文件：被断言的 `planEvidence` 不存在了。
 
 /* -------------------------------------------------------------------------
  * A3 · 子会话越界：真实 installSubagentGuard 的 checkTool 必须物理拦截
@@ -859,7 +507,7 @@ function bytesOf(text: string): number {
 }
 
 describe('A5 · 进程重启 + 上下文压缩（冷启不失忆）', () => {
-  test('L1：agent/created 重放后冻结卡 + Side-Eval/request-error/turn-stopping 全部重建', async () => {
+  test('L1：agent/created 重放后冻结卡 + request-error 回退全部重建', async () => {
     const home = await homeDir()
     const cwd = await workspace()
     const sessionId = 'session-anchor-u20-l1'
@@ -882,9 +530,11 @@ describe('A5 · 进程重启 + 上下文压缩（冷启不失忆）', () => {
     assert.deepEqual(harness.sections.map(item => item.name), [RUNTIME_ANCHOR_NAME], '冻结卡必须重建为 section')
     assert.equal(harness.sections[0]?.order, RUNTIME_ANCHOR_ORDER)
     assert.deepEqual(harness.contexts, [])
-    assert.equal(harness.hooks['session/event']?.length, 1)
+    // L1 只剩「不许自改目标卡」的工具规则与执行模型回退：session/event 与
+    // turn-stopping 是已删除的旁路评估的观察面，冷启后不该再有。
+    assert.equal(harness.hooks['session/event'], undefined)
     assert.equal(harness.hooks['agent/request-error']?.length, 1)
-    assert.equal(harness.hooks['agent/turn-stopping']?.length, 1)
+    assert.equal(harness.hooks['agent/turn-stopping'], undefined)
 
     const first = textOf(harness.sections[0])
     assert.ok(first.startsWith('目标：深色模式改造不漂移'), first)
@@ -921,17 +571,16 @@ describe('A5 · 进程重启 + 上下文压缩（冷启不失忆）', () => {
     const watch = guardWatcher()
     await watch.fireCreated({ id: sessionId, session: { header: { cwd } }, ctx: harness.ctx })
 
-    assert.deepEqual(harness.contexts.map(item => item.name), [SUPERVISOR_ANCHOR_STATE])
+    // v2 取消了每步动态 context：冷启只重建冻结卡 section，不再注入第二条前缀。
+    assert.deepEqual(harness.contexts, [], 'no per-step dynamic context may be registered')
     assert.deepEqual(harness.sections.map(item => item.name), [RUNTIME_ANCHOR_NAME])
     assert.equal(harness.hooks['agent/pre-step']?.length, 1)
     assert.equal(harness.hooks['agent/turn-stopping']?.length, 1)
     assert.equal(harness.hooks['agent/request-error']?.length, 1)
     assert.equal(harness.hooks['session/event']?.length, 1)
 
-    const anchor = textOf(harness.contexts[0])
-    assert.ok(anchor.includes('目标守卫'), anchor)
-    assert.ok(anchor.includes(prepared.runId), anchor)
-    assert.ok(anchor.includes('T1'), anchor)
+    // v2：冷启不再有 state 块；run id 与当前任务由导航消息在任务切换时追加，
+    // 这里只校验冻结卡本身。
     const card = textOf(harness.sections[0])
     assert.ok(card.startsWith('目标：'), card)
     assert.ok(card.includes('验收：') && card.includes('纪律：'), card)
@@ -943,160 +592,7 @@ describe('A5 · 进程重启 + 上下文压缩（冷启不失忆）', () => {
     assert.deepEqual(attached.state.tasks.map(item => item.id), ['T1'], '冷启必须从 tasks.json 重建任务表')
     assert.equal(attached.state.tasks[0]?.acceptance.length, 1, '冷启的验收条件必须来自台账，不是空壳')
 
-    // 压缩后：同两个回调再渲染一次，必须逐字节一致（否则每次压缩都换一份目标）。
-    assert.equal(textOf(harness.contexts[0]), anchor, 'state 回调重渲染字节一致')
+    // 压缩后：同一个 section 回调再渲染一次，必须逐字节一致（否则每次压缩都换一份目标）。
     assert.equal(textOf(harness.sections[0]), card, '冻结卡回调重渲染字节一致')
-  })
-})
-
-/* -------------------------------------------------------------------------
- * A6 · 大文件截断漏读 + 旁路超时降级（主线 0 中断）
- * ------------------------------------------------------------------------- */
-
-function event(type: string, data: Record<string, unknown> = {}): Record<string, unknown> {
-  return { type, seq: 1, time: 1_000, data }
-}
-
-function truncatedEnvelope(path: string, start: number, end: number, total: number): string {
-  const body = Array.from({ length: end - start + 1 }, (_item, index) => String(start + index) + ': line ' + String(start + index))
-  return linesOf([
-    '<path>' + path + '</path>',
-    '<type>file</type>',
-    '<content>',
-    ...body,
-    '',
-    '(Showing lines ' + String(start) + '-' + String(end) + ' of ' + String(total) + '. Use offset=' + String(end + 1) + ' to continue.)',
-    '</content>',
-  ])
-}
-
-function completeEnvelope(path: string, total: number): string {
-  return linesOf([
-    '<path>' + path + '</path>',
-    '<type>file</type>',
-    '<content>',
-    '1: line 1',
-    '2: line 2',
-    '',
-    '(End of file - total ' + String(total) + ' lines)',
-    '</content>',
-  ])
-}
-
-function toolResultEvent(callId: string, text: string): Record<string, unknown> {
-  return event('tool/result', {
-    message: { role: 'tool', content: [{ type: 'text', text, toolCallId: callId }] },
-  })
-}
-
-function feedSixSteps(controller: SideEvalController): void {
-  controller.observe(event('turn/start', { turn: 1 }))
-  for (let index = 0; index < 6; index += 1) controller.observe(event('step/start', { turn: 1, step: index + 1 }))
-}
-
-interface CapturedSideEvalEvent {
-  readonly type: string
-  readonly reason?: string
-  readonly code?: string
-  readonly failure?: string
-  readonly delivered?: boolean
-  readonly model?: string
-}
-
-describe('A6 · 截断漏读与旁路超时（只降级，不拖死主线）', () => {
-  test('截断读取后未补读就 edit：收到含真实文件路径的补读提醒', () => {
-    const controller = new SideEvalController()
-    const seen: SideEvalNudge[] = []
-    controller.onNudge(nudge => { seen.push(nudge) })
-    controller.observe(event('turn/start', { turn: 1 }))
-    controller.observe(event('step/start', { turn: 1, step: 1 }))
-    controller.observe(event('tool/call', {
-      callId: 'r1', name: 'read', arguments: { file_path: 'src/big.ts', offset: 1, limit: 200 },
-    }))
-    controller.observe(toolResultEvent('r1', truncatedEnvelope('src/big.ts', 1, 200, 5_000)))
-    assert.equal(seen.length, 0, '刚读完那一刻还不该打扰主线')
-    assert.equal(controller.snapshot().truncatedReads.length, 1)
-
-    controller.observe(event('step/start', { turn: 1, step: 2 }))
-    controller.observe(event('tool/call', { callId: 'e1', name: 'edit', arguments: { file_path: 'src/big.ts' } }))
-    assert.equal(seen.length, 1, '未补读就编辑必须当场提醒')
-    const nudge = seen[0]
-    assert.equal(nudge?.rule, 'truncated-read')
-    assert.ok((nudge?.message ?? '').startsWith('<supervisor_nudge>'))
-    assert.ok((nudge?.message ?? '').endsWith('</supervisor_nudge>'))
-    assert.ok((nudge?.text ?? '').includes('src/big.ts'), nudge?.text ?? '')
-    assert.ok((nudge?.text ?? '').includes('截断'), nudge?.text ?? '')
-    assert.ok((nudge?.fingerprint ?? '').includes('src/big.ts'), nudge?.fingerprint ?? '')
-
-    // 反向：读到 EOF 之后再编辑不提醒（提醒只针对真的漏读）。
-    const complete = new SideEvalController()
-    const completeSeen: SideEvalNudge[] = []
-    complete.onNudge(nudge => { completeSeen.push(nudge) })
-    complete.observe(event('turn/start', { turn: 1 }))
-    complete.observe(event('step/start', { turn: 1, step: 1 }))
-    complete.observe(event('tool/call', {
-      callId: 'r2', name: 'read', arguments: { file_path: 'src/small.ts', offset: 1, limit: 200 },
-    }))
-    complete.observe(toolResultEvent('r2', completeEnvelope('src/small.ts', 2)))
-    assert.equal(complete.snapshot().truncatedReads.length, 0)
-    complete.observe(event('step/start', { turn: 1, step: 2 }))
-    complete.observe(event('tool/call', { callId: 'e2', name: 'edit', arguments: { file_path: 'src/small.ts' } }))
-    assert.equal(completeSeen.length, 0, '完整读过的文件不该被反复提醒')
-  })
-
-  test('旁路 LLM 永不返回：40ms 超时只记 side_eval.skipped，主线零中断零 inject', async () => {
-    const events: CapturedSideEvalEvent[] = []
-    const injected: string[] = []
-    const calls: unknown[] = []
-    const controller = new SideEvalController({
-      llm: {
-        prepareCall: async (config: Record<string, unknown>) => ({
-          config,
-          stream: (options: Record<string, unknown>) => {
-            calls.push(options)
-            const signal = options.signal
-            return (async function* () {
-              await new Promise<void>((_resolve, reject) => {
-                if (signal instanceof AbortSignal) {
-                  if (signal.aborted) { reject(new Error('aborted')); return }
-                  signal.addEventListener('abort', () => { reject(new Error('aborted')) }, { once: true })
-                }
-              })
-            })()
-          },
-        }),
-        routes: [{ provider: 'side-p', model: 'side-m' }],
-      },
-      frozenCard: {
-        goal: FROZEN_GOAL,
-        acceptance: FROZEN_ACCEPTANCE,
-        discipline: FROZEN_DISCIPLINE,
-        goalHash: 'hash-u20',
-      },
-      deliver: (message: string) => { injected.push(message) },
-      onEvent: (item: CapturedSideEvalEvent) => { events.push(item) },
-      cooldownMs: 0,
-      triggerSteps: 6,
-      idleTimeoutMs: 10_000,
-      totalTimeoutMs: 40,
-    })
-
-    const startedAt = Date.now()
-    feedSixSteps(controller)
-    const observeElapsed = Date.now() - startedAt
-    assert.ok(observeElapsed < 500, 'observe 必须在 <500ms 内返回：' + String(observeElapsed) + 'ms')
-
-    await settle(() => events.some(item => item.type === 'side_eval.skipped'))
-    // 判官内核共两步尝试（JUDGE_MAX_ATTEMPTS=2），每次都在 totalTimeoutMs 后放弃。
-    assert.ok(calls.length >= 1, '旁路确实发起过调用：' + String(calls.length))
-    const skipped = events.find(item => item.type === 'side_eval.skipped')
-    assert.ok(skipped !== undefined, '超时必须降级成 side_eval.skipped')
-    assert.equal(skipped?.type, 'side_eval.skipped')
-    assert.equal(skipped?.code, 'TIMEOUT')
-    assert.ok((skipped?.failure ?? '').includes('调用超时'), skipped?.failure ?? '')
-    assert.equal(events.some(item => item.type === 'side_eval.done'), false, '超时绝不是判定')
-    assert.equal(events.some(item => item.type === 'side_eval.nudge'), false)
-    assert.equal(injected.length, 0, '旁路超时零 inject')
-    assert.equal(controller.evalUnavailableStreak, 0, '旁路故障永不计入主评估器不可用计数')
   })
 })

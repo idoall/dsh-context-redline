@@ -1656,7 +1656,7 @@ describe('N2 · 零半挂 / 幂等 / 冷启', () => {
 
     // ① L2：挂载真的发生在检出里，且动态状态块被装到 L2 会话上。
     assert.ok(attachedSupervisorFor(l2, rig.runId) !== undefined, 'the L2 run must be restored in its checkout')
-    assert.ok(parentAgent.contexts.length >= 1, 'the L2 mount must install its dynamic state block')
+    assert.ok(parentAgent.sections.length >= 1, 'the L2 mount must install the frozen card section')
     assert.ok(parentAgent.guards.length >= 1, 'the L2 mount must install its tool guard')
 
     // ② L1：规则卡按卡片记录的检出恢复（而不是按 header 的源仓）。

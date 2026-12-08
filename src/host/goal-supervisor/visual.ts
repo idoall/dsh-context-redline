@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { resolveEvaluatorRoutes, routeLabel } from './evaluator'
 import { failureAction, failureLabel } from './failure-policy'
+import {
+  committedPathsSince, hasGit, hasRef, ignoredScopeSnapshot, inGuardDir, normalizeScopePath,
+  pathInScope, sortIgnoredScopeByRecency, staticPrefix, untrackedPaths,
+} from './git'
 import { callJudgeRoute } from './judge-runtime'
 import { findJsonObject } from '../../shared/redline-json'
 import type { GuardState, GuardTask, ModelRoute } from './schema'
@@ -118,6 +122,19 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
 }
+
+/**
+ * True for a path this witness can actually hand to a vision model.
+ *
+ * Exported because the CALLER must decide which paths are worth collecting with
+ * exactly the same rule: a candidate list built from a different regex would
+ * quietly starve the witness (`paths` filtered to `.png` here, `.jpg` there) and
+ * the task would read as "no screenshot" while the screenshot sits on disk.
+ */
+export function isScreenshotPath(path: string): boolean {
+  return IMAGE_EXT.test(path)
+}
+
 /**
  * The adapter normalizes to its own budget (2048²/1 MiB for this profile), so a
  * typical 1080p PNG above 1 MiB is still usable: reading it whole is fine, and
@@ -157,7 +174,7 @@ async function pickImages(deps: VisualDeps): Promise<readonly PickedImage[]> {
   const picked: PickedImage[] = []
   for (const path of deps.paths) {
     if (picked.length >= MAX_IMAGES) break
-    if (!IMAGE_EXT.test(path)) continue
+    if (!isScreenshotPath(path)) continue
     const mediaType = (MEDIA_TYPES as Readonly<Record<string, string | undefined>>)[extname(path).toLowerCase()]
     if (mediaType === undefined) continue
     const absolute = join(deps.cwd, path)
@@ -234,6 +251,132 @@ async function writeArtifact(
   } catch {
     return undefined
   }
+}
+
+/** One task's screenshot candidate list is built from these facts alone. */
+export interface VisualCandidateInput {
+  readonly cwd: string
+  readonly task: GuardTask
+  /** Workspace-relative ledger dir to exclude; `''` when the ledger is outside the checkout. */
+  readonly guardDir: string
+  readonly runId: string
+}
+
+/**
+ * Path-like tokens the acceptance text names, e.g. `docs/uat/home.png 无错位`.
+ *
+ * A screenshot that was committed BEFORE the task's `baseCommit` is invisible to
+ * `committedPathsSince`, so an acceptance line that points at it is the only way
+ * the witness ever sees it. A token that does not exist on disk is harmless:
+ * `pickImages` drops an unreadable path instead of failing the audit.
+ */
+const ACCEPTANCE_IMAGE_TOKEN = /[^\s，,。；;、：:（）()【】[\]<>"'`|]+\.(?:png|jpe?g|webp)/i
+
+/**
+ * Every file under the scope's static roots, workspace-relative and sorted.
+ *
+ * Deliberately unbounded: this is the non-git replacement for `git status`, and
+ * an arbitrary file ceiling here would silently hide the screenshot a run is
+ * being judged on. Symlinks are never followed, so the walk cannot leave the
+ * checkout.
+ */
+async function walkScope(cwd: string, scope: readonly string[]): Promise<readonly string[]> {
+  if (scope.length === 0) return []
+  const visited = new Set<string>()
+  const found = new Set<string>()
+  const walk = async (rel: string): Promise<void> => {
+    const absolute = rel === '' ? cwd : join(cwd, rel)
+    if (visited.has(absolute)) return
+    visited.add(absolute)
+    let info: Awaited<ReturnType<typeof lstat>>
+    try {
+      info = await lstat(absolute)
+    } catch {
+      return
+    }
+    if (info.isSymbolicLink()) return
+    if (info.isFile()) {
+      if (rel !== '') found.add(rel)
+      return
+    }
+    if (!info.isDirectory()) return
+    let names: string[]
+    try {
+      names = (await readdir(absolute)).sort()
+    } catch {
+      return
+    }
+    for (const name of names) await walk(rel === '' ? name : `${rel}/${name}`)
+  }
+  for (const glob of scope) {
+    const prefix = staticPrefix(normalizeScopePath(glob))
+    await walk(prefix === '.' ? '' : prefix)
+  }
+  return [...found].sort()
+}
+
+/**
+ * Candidate screenshots for one task's witness audit.
+ *
+ * The witness can only judge what it is shown, so this is the ONE place that
+ * decides which files count as a screenshot worth showing. Every source is
+ * deduped and filtered to the task's own `scope` with `pathInScope`:
+ *
+ *   1. a git checkout with a `baseCommit`: the paths its commits/tags produced,
+ *      plus untracked files while the task has no checkpoint tag yet;
+ *   2. any checkout: gitignored in-scope artifacts, newest first — a screenshot
+ *      directory is usually ignored, so `git status` alone would miss it;
+ *   3. the acceptance text's own image paths, so an already-committed screenshot
+ *      is never missed because it predates `baseCommit`.
+ *
+ * A task without a `baseCommit` (a non-git workspace) falls back to walking the
+ * declared scope on disk: the run must not lose its visual gate just because the
+ * checkout is not a repository.
+ */
+export async function visualImagePathsOf(input: VisualCandidateInput): Promise<readonly string[]> {
+  const { task, cwd, guardDir } = input
+  const found = new Set<string>()
+  const add = (path: string): void => {
+    if (typeof path !== 'string') return
+    const normalized = normalizeScopePath(path)
+    if (normalized === '' || normalized === '.' || normalized.startsWith('/')) return
+    if (normalized.startsWith('..')) return
+    // The ledger's own files are never the task's evidence, whatever layout it
+    // lives in (`''` means it is outside the checkout and cannot collide).
+    if (inGuardDir(normalized, guardDir)) return
+    if (!isScreenshotPath(normalized)) return
+    if (!pathInScope(normalized, task.scope)) return
+    found.add(normalized)
+  }
+  const git = await hasGit(cwd)
+  if (git && task.baseCommit !== undefined) {
+    const headRef = task.checkpointRef !== undefined && await hasRef(cwd, task.checkpointRef)
+      ? task.checkpointRef
+      : undefined
+    // Same authorship rule the deterministic audit uses: a sibling task's plugin
+    // commit is not this task's work, so it cannot become this task's evidence.
+    for (const path of await committedPathsSince(cwd, task.baseCommit, guardDir, {
+      runId: input.runId, taskId: task.id,
+    })) add(path)
+    if (headRef === undefined) {
+      for (const path of await untrackedPaths(cwd, task.scope)) add(path)
+    }
+  } else {
+    for (const path of await walkScope(cwd, task.scope)) add(path)
+  }
+  if (git) {
+    for (const file of sortIgnoredScopeByRecency(await ignoredScopeSnapshot(cwd, task.scope, guardDir))) {
+      add(file.path)
+    }
+  }
+  for (const line of task.acceptance) {
+    // A fresh global regex per line: a shared `g` regex would carry `lastIndex`
+    // from one acceptance line to the next and silently skip matches.
+    for (const match of line.matchAll(new RegExp(ACCEPTANCE_IMAGE_TOKEN.source, 'gi'))) add(match[0])
+  }
+  // Sorted, so the witness request (and the hashes it reports) is byte-stable for
+  // the same tree instead of following git's arbitrary enumeration order.
+  return [...found].sort()
 }
 
 /**

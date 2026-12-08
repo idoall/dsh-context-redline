@@ -1618,7 +1618,7 @@ describe('N4 · 全量向后兼容（docs/23 §1.3-4、§2.2）', () => {
     assert.equal('worktreePath' in summary, false)
     assert.deepEqual(
       Object.keys(summary).sort(),
-      ['done', 'enforcement', 'goal', 'parallel', 'pendingRequests', 'phase', 'runId', 'status', 'tasks', 'total', 'trajectory', 'updatedAt'],
+      ['done', 'enforcement', 'goal', 'parallel', 'pendingRequests', 'phase', 'runId', 'status', 'tasks', 'total', 'updatedAt'],
       'the legacy summary key set must not grow',
     )
 

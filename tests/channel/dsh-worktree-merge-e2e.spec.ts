@@ -1228,7 +1228,7 @@ async function quiet(): Promise<void> {
 }
 
 describe('C1 · L1 规则会话工作树冷启（docs/24 §4 row 6）', () => {
-  test('L1 卡落在 created.path（含 branch/repositoryRoot）→ 重启后卡与 Side-Eval 自动挂到该检出；目录被删后零挂载 + 一条 warn', async () => {
+  test('L1 卡落在 created.path（含 branch/repositoryRoot）→ 重启后冻结卡与 request-error 兜底自动挂到该检出；目录被删后零挂载 + 一条 warn', async () => {
     const ops = await boot()
     const preview = value(await ops.call({ op: 'anchor.plan', sessionId: ops.sessionId, ...CARD }))
     const started = value(await ops.call({
@@ -1276,12 +1276,14 @@ describe('C1 · L1 规则会话工作树冷启（docs/24 §4 row 6）', () => {
     assert.equal(attached.anchor.cwd, checkout, 'the restored card must point at the checkout')
     assert.equal(attached.anchor.worktreeBranch, branch)
     assert.equal(attached.anchor.repositoryRoot, ops.cwd)
-    // Side-Eval comes with it: the frozen anchor section and the three audit hooks.
+    // The frozen card comes back, and so does the executor fallback listener.
+    // v2 deleted the Side-Eval controller and its turn-stopping pull-back, so an
+    // L1 mount is exactly the card plus `agent/request-error`.
     assert.deepEqual(agent.sections.map(item => item.name), [RUNTIME_ANCHOR_NAME])
     assert.match(textOf(agent.sections[0]), /^目标：/)
-    assert.equal(agent.hooks['session/event']?.length ?? 0, 1, 'Side-Eval observes session events')
     assert.equal(agent.hooks['agent/request-error']?.length ?? 0, 1)
-    assert.equal(agent.hooks['agent/turn-stopping']?.length ?? 0, 1)
+    assert.equal(agent.hooks['session/event'], undefined, 'no Side-Eval event listener')
+    assert.equal(agent.hooks['agent/turn-stopping'], undefined, 'no turn-stopping pull-back')
     assert.equal(agent.contexts.length, 0, 'an L1 session gets a section, never a second copy as a context')
     assert.deepEqual(watcher.warns, [])
 

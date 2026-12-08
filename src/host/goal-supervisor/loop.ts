@@ -1,6 +1,15 @@
 /**
- * One turn-stopping audit: run probes, decide whether to evaluate, and when a
- * task passes, commit its scope, tag a checkpoint and advance the ledger.
+ * One turn-stopping audit: run the declared probes and decide task acceptance.
+ *
+ * Task-level acceptance is DETERMINISTIC (v2): the plugin checks four things and
+ * nothing else —
+ *   ① every changed path stays inside the task's declared `scope`;
+ *   ② every acceptance item that names an evidence file has one, non-empty;
+ *   ③ every configured probe was run by the plugin and exited 0;
+ *   ④ the frozen goal card hash is unchanged.
+ * There is no per-task model call: a strong model judges at MILESTONE / final
+ * acceptance only, where it can read the diff, the evidence files and the
+ * screenshots itself.
  *
  * The loop is deliberately sequential unless the run declared parallelism; the
  * parallel path is only safe because every task's write scope is pairwise
@@ -10,29 +19,25 @@
  *   - the ledger is written BEFORE the commit and rolled back to IN_PROGRESS
  *     when the commit or the checkpoint tag fails, so a `DONE` row always has a
  *     matching commit and tag behind it;
- *   - the evaluation offset only advances when the evaluator actually ran, so a
- *     completion declaration can never be silently consumed by a turn that did
- *     not look at it.
+ *   - the stall fuse only fires on a REAL loop: three consecutive audits in
+ *     which both the `git diff` hash and the probe results are byte-identical.
+ *     Any single round with a real change resets it.
  */
 
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { Attempt, EvidenceRef, GuardEvent, GuardState, GuardTask, ProbeDef, ProbeResult, ProbeSpec, RollbackResidueEntry } from './schema'
+import type { Attempt, EvidenceRef, GuardEvent, GuardState, GuardTask, ProbeDef, ProbeResult, RollbackResidueEntry } from './schema'
 import { orderedByCompletion } from './schema'
-import { evaluateProgress, evaluateTask, type EvalCandidate, type EvalProbeEvidence } from './evaluator'
-import { runVisualWitness } from './visual'
-import { checkpointRefOf } from './create'
+import { checkpointRefOf, guardHashOf } from './create'
 import {
   changedPaths, changedPathsSince, commitPaths, committedPathsSince, hasGit, hasRef, headBlob, headCommit,
-  ignoredScopeExcerpt, ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
-  scopeDiffPieces, scopeDiffStat, scopesOverlap, sortIgnoredScopeByRecency, tagCheckpoint, untrackedPaths,
+  ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
+  scopesOverlap, tagCheckpoint,
 } from './git'
-import { mergeCandidatePaths, notesExcerptOf, notesSnapshot, planEvidence, probeOutputExcerpt, type DeclarationState } from './evidence'
 import { isNetworkUse, PROBE_CONCURRENCY, runCommand as runProbeCommand, runProbe, runWithConcurrency, type ProbeOutcome } from './probes'
 import { applyAutoTestScope, decideAutoTestScope, processScopeRequests, writeAutoTestScopeAudit } from './scope'
-import { acceptanceNeedsVisualEvidence, buildClaimPayload } from './run-location'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
@@ -40,59 +45,15 @@ import { goalBudgetLow, goalRounds, nextGoalRounds } from './budget'
 
 /** A task that cannot make progress after this many attempts needs a human. */
 export const ATTEMPT_LIMIT = 50
-/** Identical failed approaches tolerated twice before the task blocks. */
-export const EXEMPTION_LIMIT = 2
-/** Consecutive identical failures that trigger the light progress evaluation. */
-export const STREAK_LIMIT = 3
 /**
- * How many times the progress judge may answer `unverifiable` (it cannot tell
- * spinning from "the evidence never arrived"). Each answer buys one more cycle;
- * after this many the task blocks with a reason that names the blindness.
- */
-export const UNVERIFIABLE_LIMIT = 1
-/** Consecutive evaluator outages (`unavailable`) tolerated before blocking the task. */
-export const EVAL_UNAVAILABLE_LIMIT = 3
-
-/**
- * The fix the block card must name for one evaluator outage.
+ * The real-stall fuse: consecutive audits in which the `git diff` hash AND the
+ * probe results are BOTH byte-identical.
  *
- * The card used to answer every outage with "check the model configuration,
- * network or output format", which is not actionable when the real cause is a
- * judge whose one-shot JSON call exceeds the per-attempt budget: the operator
- * needs to lower the effort, configure a fallback, or pick a faster model — and
- * then press continue. Kept pure so the copy is testable without a live audit.
+ * This replaces the old attempt/progress/idle kills, which fired on slow work.
+ * It can only fire on a genuine loop: any single round that changes a byte or
+ * flips a probe result resets the streak to zero.
  */
-export function evaluatorBlockHint(reason: string): { readonly suffix: string; readonly next: string } {
-  if (reason.includes('MAX_TOKENS')) {
-    return {
-      suffix: '；把评估等级降到 High（或配置评估回退）后可继续',
-      next: '评估器的推理吃满了输出预算：把「独立评估模型」的等级降到 High，或配置评估回退后点「继续运行」',
-    }
-  }
-  if (reason.includes('超时') || reason.includes('TIMEOUT')) {
-    return {
-      suffix: '；降低评估等级、配置评估回退或换更快的评估模型后可继续',
-      next: '评估调用超时：降低评估等级、配置评估回退或换更快的评估模型后点「继续运行」',
-    }
-  }
-  if (reason.includes('EMPTY_RESPONSE')) {
-    return {
-      suffix: '；换一个评估模型后可继续',
-      next: '该模型对一次性 JSON 评估返回空文本：换一个评估模型后点「继续运行」',
-    }
-  }
-  return { suffix: '', next: '检查模型配置、网络或输出格式后点「继续运行」重试' }
-}
-/**
- * Consecutive audits with nothing to do before the task blocks.
- *
- * A task whose required probes already pass, whose scope fingerprint has not
- * moved and which declared no new `## 完成声明` is spinning: re-probing it on
- * every turn is how a 256-round goal budget burned in half an hour with zero
- * work done. The streak is reset by ANY real progress, so a task that is being
- * written or debugged never reaches it.
- */
-export const IDLE_STALL_LIMIT = 5
+export const STALL_LIMIT = 3
 const MIRROR_RETRY_MS = 60_000
 
 export interface LoopAgent {
@@ -216,397 +177,6 @@ export function currentTask(state: GuardState): GuardTask | undefined {
 
 function goalsOf(ctx: LoopDeps['ctx']): GoalsFace | undefined {
   return ctx.get('goals') as GoalsFace | undefined
-}
-
-/** Bounded candidate for the evaluator: recent assistant text and tool names only. */
-/** The arguments of one tool call, however the provider serialized them. */
-function toolArguments(data: Record<string, unknown>): Record<string, unknown> {
-  if (typeof data.arguments === 'string') {
-    try {
-      const parsed: unknown = JSON.parse(data.arguments)
-      return parsed !== null && typeof parsed === 'object' ? parsed as Record<string, unknown> : {}
-    } catch {
-      return {}
-    }
-  }
-  return data.arguments !== null && typeof data.arguments === 'object'
-    ? data.arguments as Record<string, unknown>
-    : {}
-}
-
-/**
- * The path a replayed Antigravity activity writes, when it writes one.
- *
- * The `antigravity` provider exposes the external CLI's tool activity as a
- * single `agy_tool` call whose payload is `{ run, step, tool, input }`; without
- * unwrapping it the evaluator saw no `main_write_paths` at all for such a
- * session even though the CLI had written files.
- */
-function agyWritePath(args: Record<string, unknown>): string | undefined {
-  const tool = typeof args.tool === 'string' ? args.tool : ''
-  if (!/write|edit|patch|create|replace/i.test(tool)) return undefined
-  const input = args.input
-  if (input === null || typeof input !== 'object') return undefined
-  for (const key of ['Path', 'path', 'file_path', 'FilePath', 'TargetFile']) {
-    const value = (input as Record<string, unknown>)[key]
-    if (typeof value === 'string' && value !== '') return value
-  }
-  return undefined
-}
-
-/**
- * Characters of the assistant summary the evaluator reads.
- *
- * Contract §4.9 caps the evaluator's INITIAL payload at 5–8 KB, and the newest
- * reply is the only part of the summary that states what the task just did.
- * The budget is sized so that reply survives verbatim while older rounds fill
- * whatever is left.
- */
-const CANDIDATE_SUMMARY_BUDGET = 1_200
-const SUMMARY_SEPARATOR = '\n\n---\n\n'
-
-/** Code points in `text`, so a slice never splits a surrogate pair. */
-function codePointsOf(text: string): string[] {
-  return Array.from(text)
-}
-
-function omittedMark(chars: number): string {
-  return `[... 省略前 ${chars} 字 ...]\n`
-}
-
-/**
- * Recent assistant prose, newest reply first in the budget.
- *
- * The old `slice(-3).join('\n').slice(0, 4000)` spent the budget from the
- * OLDEST reply forward, so two long replies cut the newest one off entirely —
- * the one turn that states what the task just finished. The newest reply now
- * takes the budget first (its tail, when it is longer than the budget leaves
- * room), and older replies fill what is left.
- */
-export function assistantSummaryOf(replies: readonly string[], budget: number = CANDIDATE_SUMMARY_BUDGET): string {
-  const kept: string[] = []
-  let remaining = budget
-  for (let index = replies.length - 1; index >= 0; index -= 1) {
-    const reply = replies[index] ?? ''
-    if (reply === '') continue
-    const separator = kept.length === 0 ? 0 : SUMMARY_SEPARATOR.length
-    const room = remaining - separator
-    if (room <= 0) break
-    const chars = codePointsOf(reply)
-    if (chars.length <= room) {
-      kept.push(reply)
-      remaining -= separator + chars.length
-      continue
-    }
-    // Longer than the space left: keep its TAIL (the conclusion is there) and
-    // say how much was cut. The marker counts against the same budget.
-    let keep = Math.max(1, room - 28)
-    let body = `${omittedMark(chars.length - keep)}${chars.slice(chars.length - keep).join('')}`
-    while (codePointsOf(body).length > room && keep > 1) {
-      keep -= Math.max(1, codePointsOf(body).length - room)
-      body = `${omittedMark(chars.length - keep)}${chars.slice(chars.length - keep).join('')}`
-    }
-    kept.push(body)
-    break
-  }
-  return kept.reverse().join(SUMMARY_SEPARATOR)
-}
-
-const SUBAGENT_COLLAB_TOOLS = new Set(['subagent', 'subagent_fork', 'send_message'])
-
-export async function candidateOf(
-  ctx: LoopDeps['ctx'],
-  sessionId: string,
-  options: { readonly sinceMs?: number } = {},
-): Promise<EvalCandidate> {
-  const query = ctx.get('sessionQuery') as { readSession?(id: string): Promise<{ readonly events: readonly unknown[] }> } | undefined
-  if (typeof query?.readSession !== 'function') return { summary: '', tools: [], writePaths: [], subagents: 0 }
-  let allEvents: readonly unknown[] = []
-  try { allEvents = (await query.readSession(sessionId)).events } catch { return { summary: '', tools: [], writePaths: [], subagents: 0 } }
-  const events = allEvents.slice(-80)
-  const assistant: string[] = []
-  const tools: string[] = []
-  const writePaths: string[] = []
-  let subagents = 0
-  for (const raw of allEvents) {
-    if (raw === null || typeof raw !== 'object') continue
-    const event = raw as Record<string, unknown>
-    if (event.type !== 'tool/call') continue
-    if (options.sinceMs !== undefined && typeof event.time === 'number' && event.time < options.sinceMs) continue
-    const data = event.data !== null && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
-    const name = typeof data.name === 'string' ? data.name : ''
-    if (SUBAGENT_COLLAB_TOOLS.has(name)) subagents += 1
-  }
-  for (const raw of events) {
-    if (raw === null || typeof raw !== 'object') continue
-    const event = raw as Record<string, unknown>
-    const data = event.data !== null && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
-    if (event.type === 'assistant/message') {
-      const message = data.message !== null && typeof data.message === 'object' ? data.message as Record<string, unknown> : {}
-      const content = Array.isArray(message.content) ? message.content : []
-      const text = content.flatMap(block => block !== null && typeof block === 'object' && (block as { type?: unknown }).type === 'text'
-        ? [(block as { text?: unknown }).text].filter((item): item is string => typeof item === 'string')
-        : []).join('\n')
-      if (text !== '') assistant.push(text)
-    }
-    if (event.type === 'tool/call') {
-      const name = typeof data.name === 'string' ? data.name : ''
-      if (name !== '') {
-        tools.push(name)
-        if (name === 'write' || name === 'edit') {
-          const args = toolArguments(data)
-          if (typeof args.file_path === 'string') writePaths.push(args.file_path.slice(0, 240))
-        } else if (name === 'agy_tool') {
-          const path = agyWritePath(toolArguments(data))
-          if (path !== undefined) writePaths.push(path.slice(0, 240))
-        }
-      }
-    }
-  }
-  return {
-    summary: assistantSummaryOf(assistant),
-    tools: tools.slice(-20),
-    writePaths: writePaths.slice(-10),
-    subagents,
-  }
-}
-
-function describeProbeSpec(spec: ProbeSpec): string {
-  switch (spec.kind) {
-    case 'file_exists': return `file_exists: ${spec.path}`
-    case 'file_contains': return `file_contains: ${spec.path} /${spec.pattern}/${spec.flags ?? ''}`
-    case 'grep': return `grep: /${spec.pattern}/ in ${spec.paths.join(', ')}`
-    case 'number_gte': return spec.source.type === 'file'
-      ? `number_gte(${spec.threshold}): file ${spec.source.path}`
-      : `number_gte(${spec.threshold}): ${spec.source.cmd} ${spec.source.args.join(' ')}`
-    case 'command': return `command: ${spec.cmd}${spec.args.length === 0 ? '' : ` ${spec.args.join(' ')}`}`
-    case 'scan': return `scan(${spec.scanKind})${spec.paths === undefined ? '' : `: ${spec.paths.join(', ')}`}`
-  }
-}
-
-/**
- * Probe evidence plus the deterministic output record.
- *
- * `EvalProbeEvidence` is the contract the judge's prompt describes; the extra
- * fields ride along in the same JSON object (`deterministic_evidence.probes`),
- * so the evaluator can compare two runs of the same probe without a second
- * field in the payload.
- */
-interface ProbeEvidenceWithOutput extends EvalProbeEvidence {
-  readonly exitCode?: number
-  readonly durationMs?: number
-  readonly sha256?: string
-  readonly outputBytes?: number
-  readonly outputExcerpt?: string
-}
-
-/** Total bytes of in-scope diff evidence the evaluator receives (contract §4.9 budget). */
-const DIFF_EXCERPT_BUDGET = 4_000
-/** Share of that budget reserved for tracked diffs; untracked files take the rest. */
-const EVIDENCE_TRACKED_SHARE = 0.7
-/** Every included file gets at least this much; otherwise one large file can still vanish. */
-const EVIDENCE_FLOOR = 600
-/** No single file may take more than this, or one large file becomes the whole excerpt. */
-const EVIDENCE_CAP = 2_400
-/** Gitignored in-scope artifacts (screenshots, logs) get their own, smaller budget. */
-const IGNORED_EXCERPT_BUDGET = 1_200
-/** Bytes of the notes excerpt the judge reads (the latest declaration, not the history). */
-const NOTES_EXCERPT_BYTES = 6_000
-/** Bytes of one probe payload the judge reads (its tail carries the verdict). */
-const PROBE_EXCERPT_BUDGET = 600
-/** Longest path label a candidate list may carry; the tail is what identifies it. */
-const CANDIDATE_PATH_LIMIT = 160
-
-/**
- * A path label short enough to keep the bounded lists bounded.
- *
- * Generated-artefact prefixes can be arbitrarily long; the file name at the
- * tail is what identifies the artefact, so the middle is what goes.
- */
-function candidatePathOf(path: string): string {
-  if (path.length <= CANDIDATE_PATH_LIMIT) return path
-  const tail = path.slice(-40)
-  return `${path.slice(0, CANDIDATE_PATH_LIMIT - 41)}…${tail}`
-}
-
-/**
- * Deterministic probe evidence for the evaluator.
- *
- * Every probe is described by its spec, its verdict AND the shape of its own
- * output. `outputExcerpt` carries the first and last bytes of the payload (a
- * 12 KB test log's `test result:` line is the whole point), while
- * `outputBytes`/`exitCode`/`durationMs`/`sha256` stay present even when stdout
- * is empty: an empty `task.evidence` must never be the reason a judge cannot
- * tell whether the probe ran.
- */
-export function probeEvidenceOf(
-  probes: readonly ProbeDef[],
-  outcomes: Readonly<Record<string, ProbeOutcome | undefined>>,
-  durations: Readonly<Record<string, number>> = {},
-): ProbeEvidenceWithOutput[] {
-  return probes.map((probe) => {
-    const outcome = outcomes[probe.id]
-    const output = outcome?.output ?? ''
-    const outputExcerpt = output === '' ? '' : probeOutputExcerpt(output, PROBE_EXCERPT_BUDGET)
-    return {
-      id: probe.id,
-      weight: probe.weight,
-      spec: describeProbeSpec(probe.spec).slice(0, 200),
-      result: outcome?.result ?? 'unknown',
-      ...(outcome?.detail === undefined || outcome.detail === '' ? {} : { detail: outcome.detail.slice(0, 300) }),
-      // Raw size BEFORE clipping: a 30 KB transcript must not read as 8 KB.
-      outputBytes: outcome?.outputBytes ?? Buffer.byteLength(output, 'utf8'),
-      ...(outcome?.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
-      ...(Object.hasOwn(durations, probe.id) ? { durationMs: durations[probe.id] } : {}),
-      ...(outcome?.sha256 === undefined ? {} : { sha256: outcome.sha256 }),
-      ...(outputExcerpt === '' ? {} : { outputExcerpt }),
-    }
-  })
-}
-
-/**
- * Assemble the bounded candidate + deterministic evidence the evaluator reads.
- *
- * Without probe definitions, in-scope diff and `notes.md`, the evaluator only
- * sees `{ C1: 'pass' }` and the last three assistant replies, forcing it to
- * answer `insufficient` even when the workspace satisfies every criterion.
- */
-async function buildEvalCandidate(
-  deps: LoopDeps,
-  state: GuardState,
-  guardDir: string,
-  task: GuardTask,
-  probes: readonly ProbeDef[],
-  outcomes: Readonly<Record<string, ProbeOutcome | undefined>>,
-  durations: Readonly<Record<string, number>>,
-  cache?: AuditCache,
-): Promise<{
-  readonly candidate: EvalCandidate
-  readonly imagePaths: readonly string[]
-}> {
-  const [base, rawChanged, ignored] = await Promise.all([
-    candidateOf(deps.ctx, deps.agent.id),
-    taskPaths(deps, state, guardDir, task, cache),
-    cachedIgnoredScope(deps.cwd, task.scope, guardDir, cache),
-  ])
-  const probeEvidence = probeEvidenceOf(probes, outcomes, durations)
-  const changed = rawChanged
-    .filter(path => pathInScope(path, task.scope))
-    .sort()
-  const ignoredRecent = sortIgnoredScopeByRecency(ignored)
-  // Git-visible work first, ignored artifacts after it. Sorting both pools
-  // together put `tmp/**` ahead of `x9-sim/**` and the 30-entry cap cut every
-  // tracked change — the acceptance evidence — off the list the judge reads.
-  // Path labels are clipped so a bounded list cannot spend the payload budget on
-  // a generated artefact's directory prefix (see `candidatePathOf`).
-  const listedPaths = mergeCandidatePaths(changed, ignoredRecent.map(file => file.path), 30)
-    .map(candidatePathOf)
-  // Untracked files come from git, not from the text excerpt: a binary (a
-  // screenshot) has no excerpt and no `git diff --stat` row, so deriving the
-  // list from `pieces` erased it from every deterministic surface at once.
-  const priorityText = [task.title, ...task.acceptance, ...task.scope].join('\n')
-  const [untracked, pieces, ignoredExcerpt, newestImages] = await Promise.all([
-    untrackedPaths(deps.cwd, changed),
-    scopeDiffPieces(deps.cwd, task.baseCommit, changed),
-    ignoredScopeExcerpt(deps.cwd, ignored, IGNORED_EXCERPT_BUDGET),
-    newestFirst(deps.cwd, imagesIn(changed)),
-  ])
-  // Per-file pieces first: the budget is decided per file (floor + rank + cap),
-  // not by clipping one concatenated blob from the front. The old shape let a
-  // 10 KB README diff hide `config.rs` for six consecutive evaluations.
-  const plan = planEvidence(pieces, {
-    total: DIFF_EXCERPT_BUDGET,
-    trackedShare: EVIDENCE_TRACKED_SHARE,
-    floor: EVIDENCE_FLOOR,
-    cap: EVIDENCE_CAP,
-    priorityText,
-  })
-  const diffStat = await scopeDiffStat(deps.cwd, task.baseCommit, changed, untracked)
-  const diffExcerpt = [plan.text, ignoredExcerpt].filter(part => part !== '').join('\n\n')
-  let notesExcerpt = ''
-  if (cache?.notesText !== undefined) {
-    if (cache.notesText !== '') {
-      notesExcerpt = notesExcerptOf(cache.notesText, { budget: NOTES_EXCERPT_BYTES }).text
-    }
-  } else {
-    try {
-      // The declaration sits at the END of notes.md; an over-budget excerpt gives
-      // up its head, never its claim (contract §4.8 / §4.9).
-      notesExcerpt = notesExcerptOf(await readFile(deps.store.notesPath(task.id), 'utf8'), {
-        budget: NOTES_EXCERPT_BYTES,
-      }).text
-    } catch { /* notes may be absent */ }
-  }
-  return {
-    candidate: {
-      ...base,
-      probes: probeEvidence,
-      changedPaths: listedPaths,
-      ...(ignoredRecent.length === 0
-        ? {}
-        : { ignoredScopePaths: ignoredRecent.slice(0, 30).map(file => `${candidatePathOf(file.path)} (${file.size} B)`) }),
-      ...(diffExcerpt === '' ? {} : { diffExcerpt }),
-      ...(diffStat === '' ? {} : { diffStat }),
-      ...(plan.omitted.length === 0 ? {} : { diffOmitted: plan.omitted }),
-      ...(plan.truncated.length === 0 ? {} : { diffTruncated: plan.truncated }),
-      ...(notesExcerpt === '' ? {} : { notesExcerpt }),
-    },
-    // The witness needs real paths (no size suffix, no 30-entry cap). Git-visible
-    // changes come first: an ignored, untouched screenshot directory must not
-    // crowd out the screenshot this task just rendered — but within each set the
-    // newest file wins, or a directory with more than `MAX_IMAGES` screenshots
-    // would keep handing the witness the alphabetically first ones.
-    imagePaths: imageCandidates(newestImages, ignoredRecent),
-  }
-}
-
-/**
- * Newest-first order for git-visible candidates.
- *
- * `git status` lists a changed set in path order, which says nothing about when
- * a screenshot was rendered: the witness's five-image budget must go to the
- * newest files, exactly like the gitignored set already does.
- */
-async function newestFirst(cwd: string, paths: readonly string[]): Promise<readonly string[]> {
-  const stamped = await Promise.all(paths.map(async (path) => {
-    try {
-      return { path, mtimeMs: (await stat(join(cwd, path))).mtimeMs }
-    } catch {
-      return { path, mtimeMs: 0 }
-    }
-  }))
-  return stamped
-    .sort((left, right) => right.mtimeMs - left.mtimeMs || left.path.localeCompare(right.path))
-    .map(entry => entry.path)
-}
-
-/**
- * Ordered witness candidates: git-visible changes first, then gitignored files
- * newest-first. Exported so the ordering is pinned without a git fixture.
- */
-export function imageCandidates(
-  changed: readonly string[],
-  ignoredRecent: readonly { readonly path: string }[],
-): readonly string[] {
-  return [...new Set([
-    ...imagesIn(changed),
-    ...imagesIn(ignoredRecent.map(file => file.path)),
-  ])]
-}
-
-/**
- * True when this task's acceptance says a human/model must look at a picture.
- *
- * The words and the negation rules live in `run-location.ts` so the launch
- * pre-flight and this audit cannot drift into two different tables.
- */
-export function needsVisualEvidence(task: GuardTask): boolean {
-  return acceptanceNeedsVisualEvidence(task.acceptance)
-}
-
-/** Image paths among the changed files, in the order the audit collected them. */
-function imagesIn(paths: readonly string[]): readonly string[] {
-  return paths.filter(path => /\.(png|jpe?g|webp)$/i.test(path))
 }
 
 /** Content hash of one workspace file; `'deleted'` when it cannot be read. */
@@ -807,7 +377,7 @@ async function recordProbeEvidence(
   }
 }
 
-/** Fingerprint of the current task's changed files, used to decide whether to re-evaluate. */
+/** Fingerprint of the current task's changed files, used to decide whether to re-probe. */
 async function scopeFingerprint(
   deps: LoopDeps,
   state: GuardState,
@@ -826,96 +396,14 @@ async function scopeFingerprint(
   return digest(parts.join('\n'))
 }
 
-async function completionOffset(
-  store: GuardStore,
-  task: GuardTask,
-): Promise<{
-  readonly declared: boolean
-  readonly notesExtended: boolean
-  readonly offset: number
-  readonly notesHash: string
-  readonly declarationHash: string
-  /** The latest `## 完成声明` section itself, for the bounded claim. */
-  readonly declaration: string | null
-  /** Whether that latest section is a real claim (docs/17 §23.1). */
-  readonly declarationState: DeclarationState
-  /** The whole file: the claim stores its byte size, never its content. */
-  readonly notesText: string
-}> {
-  try {
-    const text = await readFile(store.notesPath(task.id), 'utf8')
-    const snapshot = notesSnapshot(text)
-    // Content-addressed when the ledger carries hashes: a session that inserts
-    // evidence at the top of notes.md moves every offset, which used to re-read
-    // audited text or miss the new declaration. The offset fallback keeps
-    // ledgers written by the previous build readable.
-    const declared = task.lastEvalDeclarationHash === undefined
-      ? /##\s*完成声明/.test(text.slice(task.lastEvalOffset ?? 0))
-      : snapshot.declarationHash !== '' && snapshot.declarationHash !== task.lastEvalDeclarationHash
-    const notesExtended = task.lastEvalNotesHash === undefined
-      ? text.slice(task.lastEvalOffset ?? 0).trim().length > 0
-      : snapshot.notesHash !== task.lastEvalNotesHash
-    return {
-      declared, notesExtended, offset: text.length,
-      notesHash: snapshot.notesHash, declarationHash: snapshot.declarationHash,
-      declaration: snapshot.declaration, declarationState: snapshot.declarationState, notesText: text,
-    }
-  } catch {
-    return {
-      declared: false, notesExtended: false, offset: task.lastEvalOffset ?? 0,
-      notesHash: '', declarationHash: '', declaration: null, declarationState: 'none', notesText: '',
-    }
-  }
-}
-
-/**
- * Persist the bounded structured claim for the latest declaration.
- *
- * A 31 KB `notes.md` is a log, not a claim: the ledger needs the last claim, the
- * hash that identifies it and the paths/evidence it names, and nothing else. The
- * claim is derived state — the audit keeps going even when it cannot be written.
- */
-async function recordClaim(
-  deps: LoopDeps,
-  state: GuardState,
-  task: GuardTask,
-  completion: { readonly declared: boolean; readonly declarationHash: string; readonly notesText: string },
-  guardDir: string,
-  cache?: AuditCache,
-): Promise<void> {
-  if (!completion.declared || completion.declarationHash === '' || completion.notesText === '') return
-  const changed = (await taskPaths(deps, state, guardDir, task, cache))
-    .filter(path => pathInScope(path, task.scope))
-  const pointers = [
-    ...task.probes,
-    ...task.evidence.map(item => item.path.split('/').at(-1) ?? item.path),
-  ]
-  const claim = buildClaimPayload({
-    taskId: task.id,
-    notesText: completion.notesText,
-    changedPaths: changed,
-    evidencePointers: pointers,
-    updatedAt: Date.now(),
-  })
-  if (claim === null) return
-  await deps.store.writeClaim(task.id, claim)
-}
-
 function probeVector(task: GuardTask, results: Readonly<Record<string, ProbeResult>>): Record<string, ProbeResult> {
   const vector: Record<string, ProbeResult> = {}
   for (const id of task.probes) vector[id] = results[id] ?? 'unknown'
+  // The project-level smoke command is a required check too: without it here, a
+  // stalled run whose ONLY change was the smoke verdict kept the same probe hash
+  // and was declared "not moving" even though the tree had just started building.
+  if (Object.hasOwn(results, 'smoke')) vector.smoke = results.smoke
   return vector
-}
-
-function failedDetails(task: GuardTask, outcomes: Readonly<Record<string, { result: ProbeResult; detail: string } | undefined>>): string {
-  return task.probes
-    .filter(id => outcomes[id]?.result !== 'pass')
-    .map(id => `${id}:${outcomes[id]?.detail ?? 'not run'}`)
-    .join('|')
-}
-
-function signatureOf(paths: readonly string[], tools: readonly string[], failed: string): string {
-  return digest(JSON.stringify({ paths: [...paths].sort(), tools: [...tools].sort(), failed }))
 }
 
 function updateTask(state: GuardState, id: string, patch: Partial<GuardTask>): GuardTask[] {
@@ -1132,6 +620,141 @@ async function markRunCompleted(deps: LoopDeps): Promise<void> {
   })).catch(() => undefined)
 }
 
+/**
+ * Has the PERIODIC milestone review for `round` already run, and is that record
+ * still CURRENT?
+ *
+ * The answer comes from `state.jsonl` in append order — never from the report
+ * file on disk. The report is written BEFORE the verdict event and before the
+ * blocked ledger, so a crash in between left `review/round-<n>.md` behind for
+ * three different realities: the review failed, the reviewed work was rolled
+ * back, or the run simply died. "The file exists" cannot tell them apart, and a
+ * `blocking: true` event must never answer `true` (that marked a failed run
+ * `completed`), so the file is not evidence at all. It is also the one record a
+ * human rollback cannot retract.
+ *
+ * Two append-only facts invalidate every earlier verdict, which is why the scan
+ * keeps a running flag instead of returning on the first match:
+ *   - `task.done`: a new completion changes the batch that was reviewed;
+ *   - `task.reopened`: the reviewed work was rolled back and its repair has not
+ *     been reviewed yet.
+ *
+ * A review event counts only when it is not the FINAL acceptance: `round-final-1`
+ * and periodic `round-1` carry the same `round` number (the completed count), so
+ * without this exclusion a closing gate could silence a periodic review.
+ *
+ * A `blocking: true` verdict answers `false` — the run stopped on it and the
+ * repair still has to be reviewed. A missing or unreadable ledger answers
+ * `false`: an absent record is never a pass. `true` only ever skips a duplicate
+ * review, which is the safe direction: a review repeated is noise, a review
+ * skipped is an unreviewed completion.
+ */
+async function milestoneReviewRecorded(deps: LoopDeps, round: number): Promise<boolean> {
+  let text: string
+  try {
+    text = await readFile(deps.store.eventsPath, 'utf8')
+  } catch {
+    return false
+  }
+  let passed = false
+  for (const line of text.split('\n')) {
+    if (line === '') continue
+    let event: unknown
+    try {
+      event = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (event === null || typeof event !== 'object') continue
+    const row = event as {
+      readonly type?: unknown
+      readonly round?: unknown
+      readonly path?: unknown
+      readonly blocking?: unknown
+      readonly final?: unknown
+    }
+    if (row.type === 'task.done' || row.type === 'task.reopened') {
+      passed = false
+      continue
+    }
+    if (row.type !== 'review.milestone') continue
+    // The closing acceptance is not the periodic review of its round number.
+    if (row.final === true) continue
+    if (typeof row.path === 'string' && row.path.includes('round-final-')) continue
+    if (row.round !== round) continue
+    passed = row.blocking !== true
+  }
+  return passed
+}
+
+/**
+ * Close the run: the acceptance gate first, `status: 'completed'` second.
+ *
+ * Every path that ends a supervised run funnels through here so the ledger can
+ * never say "completed" while a review is still running, and never says it at
+ * all when that review failed. The completion write happens ONLY after the gate
+ * lets the run through; a `null` means the ledger vanished and nothing is done.
+ *
+ * `periodicReviewed` tells this gate that the caller has ALREADY run the
+ * periodic review for this exact completed count (`finishTask` does, right
+ * before calling here). The resume paths (`settle`, `auditTask`) did not, so a
+ * run interrupted between "last task DONE" and "milestone reviewed" must run
+ * that review now or it would be completed without ever being reviewed.
+ */
+async function finalizeCompletion(
+  deps: LoopDeps,
+  current: GuardState,
+  options: { readonly periodicReviewed?: boolean } = {},
+): Promise<GuardState | null> {
+  const every = Math.max(1, current.milestoneEvery)
+  const completedNow = current.tasks.filter(item => item.status === 'DONE').length
+  if (completedNow > 0 && completedNow % every !== 0) {
+    // A run ending on a PARTIAL batch has never had its last batch reviewed.
+    const closing = await maybeMilestoneReview(deps, current, { final: true })
+    if (closing === null) return null
+    if (closing.status === 'blocked') return closing
+  } else if (completedNow > 0 && options.periodicReviewed !== true) {
+    // The run ends exactly ON a milestone. `finishTask` already ran that review;
+    // every other caller (a resumed run whose ledger is suddenly all DONE) has
+    // not, and its report (if any) is the only proof it ever ran.
+    const round = completedNow / every
+    if (!(await milestoneReviewRecorded(deps, round))) {
+      const reviewed = await maybeMilestoneReview(deps, current)
+      if (reviewed === null) return null
+      if (reviewed.status === 'blocked') return reviewed
+    }
+  }
+  // The review can take minutes. A human rollback (or an external completion)
+  // that lands meanwhile must win: the check and the write are therefore ONE
+  // locked read-modify-write. A separate read followed by a persist left a
+  // window in which a rollback reverted a task while this path still wrote
+  // `completed` over it.
+  const saved = await deps.store.mutate((latest) => {
+    if (latest.status !== 'active') return latest
+    if (latest.tasks.length === 0) return latest
+    if (!latest.tasks.every(task => task.status === 'DONE')) return latest
+    return {
+      ...latest,
+      status: 'completed',
+      activeTaskIds: [],
+      goalBlocked: undefined,
+      goalBlockKind: undefined,
+      updatedAt: Date.now(),
+    }
+  })
+  if (saved === null) return null
+  // Only a ledger that this call actually completed may close the run: when the
+  // concurrent rollback won the lock, `mutate` answers the untouched ledger and
+  // neither side effect may run.
+  if (saved.status !== 'completed') return saved
+  // `run.json.phase` must not stay `running` forever once the ledger is done:
+  // the card and the cold start both read the phase, and a completed run that
+  // still claims to be running is a state nobody can reconcile.
+  await markRunCompleted(deps)
+  completeGoal(deps)
+  return saved
+}
+
 /** Mark the host goal complete; a missing or failing goal service never fails the ledger. */
 function completeGoal(deps: LoopDeps): void {
   const goals = goalsOf(deps.ctx)
@@ -1156,17 +779,18 @@ function blockGoal(deps: LoopDeps, reason: string): void {
 /**
  * Roll the host goal's round budget forward while the run is making progress.
  *
- * Only a RUN WITH NO IDLE TASK earns an extension: `idleStreak > 0` means the
- * last audit found nothing to do, so growing the budget would just pay for more
- * spinning. A promise with a full budget and an idle task is left alone — the
- * idle limiter blocks that task instead.
+ * Only a RUN WITH NO STALLED TASK earns an extension: a non-zero `stall.streak`
+ * means the last audits saw the same diff and the same probe results, so growing
+ * the budget would just pay for more spinning. A run at the stall limit is paused
+ * by the audit itself.
  *
  * Best effort: a host without `edit` keeps its original cap, and the ledger is
  * the authority either way.
  */
 async function extendGoalBudget(deps: LoopDeps, state: GuardState): Promise<void> {
   if (state.status !== 'active') return
-  if (state.tasks.some(task => (task.idleStreak ?? 0) > 0)) return
+  // The surviving stall signal: a task whose diff and probes stopped moving.
+  if (state.tasks.some(task => (task.stall?.streak ?? 0) > 0)) return
   const goals = goalsOf(deps.ctx)
   if (goals?.get === undefined || goals.edit === undefined) return
   let view: GoalViewFace | undefined
@@ -1233,6 +857,22 @@ async function finishTask(
   changed: readonly string[],
   allDone: boolean,
 ): Promise<GuardState | null> {
+  /**
+   * Closing acceptance: a run that ends on a PARTIAL milestone has never had its
+   * last batch reviewed (`completed % milestoneEvery !== 0`), so the final
+   * delivery is gated by one more full-panel review of exactly that batch. It
+   * reuses `maybeMilestoneReview`'s blocking rule — a `fail` stops the run, an
+   * `insufficient` is recorded and does not.
+   *
+   * The completion write lives INSIDE `finalizeCompletion`, after the gate:
+   * `doneState` (already on disk at this point) deliberately stays `active`.
+   *
+   * `periodicReviewed: true` because BOTH branches below call
+   * `maybeMilestoneReview` immediately before closing: the closing gate must not
+   * pay for (or re-block on) the same milestone round twice.
+   */
+  const closeOut = async (current: GuardState): Promise<GuardState | null> =>
+    await finalizeCompletion(deps, current, { periodicReviewed: true })
   const guardDir = guardDirOf(deps)
   // Stage only what is DIRTY right now. `changed` also names work the task (or a
   // subagent) already committed; a path that no longer exists in the worktree or
@@ -1260,11 +900,7 @@ async function finishTask(
     const reviewedNoGit = await maybeMilestoneReview(deps, doneState)
     if (reviewedNoGit === null) return null
     if (reviewedNoGit.status === 'blocked') return reviewedNoGit
-    if (allDone) {
-      await markRunCompleted(deps)
-      completeGoal(deps)
-      return reviewedNoGit
-    }
+    if (allDone) return await closeOut(reviewedNoGit)
     return reviewedNoGit
   }
   if (task.checkpointRef !== undefined && await hasRef(deps.cwd, task.checkpointRef)) {
@@ -1317,11 +953,7 @@ async function finishTask(
   const reviewed = await maybeMilestoneReview(deps, settledSaved)
   if (reviewed === null) return null
   if (reviewed.status === 'blocked') return reviewed
-  if (allDone) {
-    await markRunCompleted(deps)
-    completeGoal(deps)
-    return reviewed
-  }
+  if (allDone) return await closeOut(reviewed)
   return reviewed
 }
 
@@ -1329,18 +961,32 @@ async function finishTask(
  * Every `milestoneEvery` completed tasks, three reviewers plus one adjudicator
  * look at the batch. A `fail` stops the run for a human; `insufficient` is
  * recorded and the run keeps going (nothing is marked done by a review).
+ *
+ * `final` is the closing acceptance at the end of a run whose last batch never
+ * formed a full milestone: same panel, same blocking rule, numbered by the
+ * completed count and written to a distinguishable `review/round-final-<n>.md`.
  */
-async function maybeMilestoneReview(deps: LoopDeps, state: GuardState): Promise<GuardState | null> {
+async function maybeMilestoneReview(
+  deps: LoopDeps,
+  state: GuardState,
+  options: { readonly final?: boolean } = {},
+): Promise<GuardState | null> {
   const every = Math.max(1, state.milestoneEvery)
   const doneTasks = state.tasks.filter(task => task.status === 'DONE')
   const completed = doneTasks.length
-  if (completed === 0 || completed % every !== 0) return state
-  const round = completed / every
+  const final = options.final === true
+  if (completed === 0) return state
+  if (!final && completed % every !== 0) return state
+  const round = final ? completed : completed / every
   // Completion order, shared with the rollback path: a duplicated `doneOrder` id
   // ranks by its LAST occurrence and every task appears exactly once, so the batch
   // can neither review the same task twice nor drop a genuinely completed one.
-  const batch = orderedByCompletion(state, doneTasks).slice(-every)
-  const review = await reviewMilestone(deps.ctx, deps.agent, state, batch, round, deps.store, { cwd: deps.cwd })
+  const batch = orderedByCompletion(state, doneTasks).slice(-Math.min(every, completed))
+  const review = await reviewMilestone(deps.ctx, deps.agent, state, batch, round, deps.store, {
+    cwd: deps.cwd,
+    guardDir: guardDirOf(deps),
+    ...(final ? { final: true } : {}),
+  })
   if (review !== null) {
     for (const fallback of review.fallbacks ?? []) {
       await deps.store.appendEvents([{
@@ -1348,11 +994,33 @@ async function maybeMilestoneReview(deps: LoopDeps, state: GuardState): Promise<
         from: fallback.from, to: fallback.to, code: fallback.code,
       }])
     }
+    // The witness ran for this batch, so its observation must reach `state.jsonl`
+    // as a first-class event: the status card counts `visual.witness` rows, and
+    // without this the configuration stayed an inert toggle (witness ran, count
+    // stayed 0). `insufficient`-grade outcomes are recorded too — a missing
+    // witness is evidence about the batch, not an absence of one.
+    const witnesses = review.visualWitnesses ?? []
+    if (witnesses.length > 0) {
+      await deps.store.appendEvents(witnesses.map((entry): GuardEvent => ({
+        type: 'visual.witness',
+        at: Date.now(),
+        taskId: entry.taskId,
+        model: entry.witness.model ?? '',
+        images: entry.witness.images,
+        result: entry.witness.result,
+        findings: entry.witness.result === 'ok' ? entry.witness.findings.length : 0,
+        ...(entry.witness.result === 'unavailable' ? { reason: entry.witness.reason } : {}),
+        ...(entry.witness.result === 'ok' && entry.witness.artifact !== undefined
+          ? { artifact: entry.witness.artifact }
+          : {}),
+      })))
+    }
   }
   if (review === null) {
     // No evaluator model: record the skip with its cause instead of pretending it passed.
     await deps.store.appendEvents([{
       type: 'review.milestone', at: Date.now(), round, verdict: 'insufficient', reason: '审阅模型不可用',
+      ...(final ? { final: true } : {}),
     }])
     return state
   }
@@ -1364,19 +1032,23 @@ async function maybeMilestoneReview(deps: LoopDeps, state: GuardState): Promise<
     path: review.path,
     severity: review.severity,
     blocking: review.blocking,
+    // The closing gate is not the periodic review of the same number.
+    ...(final ? { final: true } : {}),
     ...(review.reason === undefined ? {} : { reason: review.reason }),
   }])
   await syncMirror(
     deps,
     state,
-    `里程碑 ${round}：${review.verdict}${review.severity === 'advisory' ? '（非阻断告警）' : ''}（${review.path}）`,
+    `${final ? '最终验收' : `里程碑 ${round}`}：${review.verdict}${review.severity === 'advisory' ? '（非阻断告警）' : ''}（${review.path}）`,
   )
   // Only a BLOCKING outcome may stop the run. When every required probe in the
   // batch passed and the reviewers only cited process/format issues, the report
   // is kept for a human but the tasks and the completion merge stay unlocked
   // (docs/17 §23.3 M1).
   if (!review.blocking) return state
-  const reason = `里程碑审阅未通过（第 ${round} 轮）：见 ${review.path}`
+  const reason = final
+    ? `最终验收未通过（${String(completed)} 个任务已完成）：见 ${review.path}`
+    : `里程碑审阅未通过（第 ${round} 轮）：见 ${review.path}`
   const blocked: GuardState = {
     ...state,
     status: 'blocked',
@@ -1454,22 +1126,12 @@ function stuckReason(state: GuardState): string {
 async function settle(deps: LoopDeps, state: GuardState): Promise<GuardState | null> {
   if (state.status !== 'active') return state
   if (state.tasks.length > 0 && state.tasks.every(task => task.status === 'DONE')) {
-    const done: GuardState = {
-      ...state,
-      status: 'completed',
-      activeTaskIds: [],
-      goalBlocked: undefined,
-      goalBlockKind: undefined,
-      updatedAt: Date.now(),
-    }
-    const doneSaved = await persist(deps, done)
+    // A ledger that is already all-DONE but still `active` is a run whose last
+    // `finishTask` was interrupted; the same closing gate must run before this
+    // path may write `completed` either.
+    const doneSaved = await finalizeCompletion(deps, state)
     if (doneSaved === null) return null
-    // `run.json.phase` must not stay `running` forever once the ledger is done:
-    // the card and the cold start both read the phase, and a completed run that
-    // still claims to be running is a state nobody can reconcile.
-    await markRunCompleted(deps)
     await syncMirror(deps, doneSaved, '全部任务完成')
-    completeGoal(deps)
     return doneSaved
   }
   const runnable = state.activeTaskIds.some(id => state.tasks.some(task => task.id === id))
@@ -1521,27 +1183,6 @@ export async function auditTurn(deps: LoopDeps): Promise<GuardState | null> {
     if (audited === null) return null
     state = audited
   }
-  // If a sequential run finished multiple tasks inside one long turn and wrote
-  // `## 完成声明` for the next ready task too, drain those declared tasks in
-  // order instead of stranding them until later turns.
-  if (limit === 1) {
-    const maxExtra = state.tasks.length
-    for (let step = 0; step < maxExtra; step += 1) {
-      const latest = await deps.store.readState()
-      if (latest === null) return null
-      if (latest.status !== 'active') { state = latest; break }
-      const next = selectBatch(latest, 1).at(0)
-      if (next === undefined || batch.some(item => item.id === next.id && latest.tasks.find(t => t.id === next.id)?.status !== 'TODO')) break
-      const claimed = await completionOffset(deps.store, next)
-      if (!claimed.declared) break
-      const beforeStatus = next.status
-      const audited = await auditTask(deps, next.id, [next.id])
-      if (audited === null) return null
-      state = audited
-      const afterStatus = state.tasks.find(item => item.id === next.id)?.status
-      if (afterStatus !== 'DONE' || beforeStatus === 'DONE') break
-    }
-  }
   return await finishTurn(deps, state)
 }
 
@@ -1550,92 +1191,6 @@ export interface ProgressDecision {
   /** `null` means "keep going"; otherwise the task blocks with this reason. */
   readonly blockedReason: string | null
   readonly blockedNext: string
-}
-
-/**
- * Shared three-strike logic for every kind of failed turn: identical signatures
- * trigger one lightweight progress evaluation, `advancing` buys two exemptions,
- * and the third identical signature after both exemptions blocks the task.
- *
- * Both the probe-failure and the evaluator-failure branches call this, so an
- * evaluator outage cannot silently burn the whole attempt budget.
- */
-async function progressDecision(
-  deps: LoopDeps,
-  state: GuardState,
-  task: GuardTask,
-  signature: string,
-  baseAttempt: Attempt,
-  events: GuardEvent[],
-): Promise<ProgressDecision> {
-  // Count the trailing run of identical signatures, but stop at the last
-  // exemption: an `advancing` verdict buys a fresh streak, not a free pass.
-  let streak = 1
-  for (const item of [...task.attempts].reverse()) {
-    if (item.signature !== signature) break
-    // `advancing` and `unverifiable` both end the current run: one because the
-    // approach changed, the other because the judge could not read the evidence
-    // and gets one more cycle to look.
-    if (item.progressEval?.verdict === 'advancing' || item.progressEval?.verdict === 'unverifiable') break
-    streak += 1
-  }
-  const exemptions = task.attempts.filter(item => item.signature === signature && item.progressEval?.verdict === 'advancing').length
-  let attempt: Attempt = baseAttempt
-  let blockedReason: string | null = null
-  let blockedNext = '换一种思路，或在界面上补充新方法'
-  if (streak < STREAK_LIMIT) return { attempt, blockedReason, blockedNext }
-  if (exemptions >= EXEMPTION_LIMIT) {
-    return {
-      attempt,
-      blockedReason: `同一做法已被轻量评估豁免 ${EXEMPTION_LIMIT} 次仍无进展`,
-      blockedNext,
-    }
-  }
-  const progress = await evaluateProgress(deps.ctx, deps.agent, state, task, [...task.attempts, baseAttempt])
-  // A switched progress judge is a ledger fact too: the verdict below must never
-  // look as if the primary model produced it.
-  for (const fallback of progress.fallbacks ?? []) {
-    events.push({
-      type: 'eval.fallback', at: Date.now(), role: 'progress',
-      from: fallback.from, to: fallback.to, code: fallback.code,
-    })
-  }
-  if (progress.verdict === 'unknown') {
-    // The evaluator itself is unavailable (no model, timeout, unparseable
-    // answer). That is exactly the case this budget exists for: without this
-    // branch, an outage would repeat the same failure fifty times.
-    events.push({ type: 'progress.eval', at: Date.now(), taskId: task.id, verdict: 'unknown', signature, exemptionCount: exemptions })
-    return {
-      attempt,
-      blockedReason: `同一失败重复 ${STREAK_LIMIT} 次且进展评估不可用：${progress.reason}`,
-      blockedNext: '检查模型配置 / 网络后重试，或换个思路',
-    }
-  }
-  if (progress.verdict === 'advancing') {
-    attempt = { ...baseAttempt, progressEval: { verdict: 'advancing', reason: progress.reason, at: Date.now() } }
-    events.push({ type: 'progress.eval', at: Date.now(), taskId: task.id, verdict: 'advancing', signature, exemptionCount: exemptions + 1 })
-  } else if (progress.verdict === 'spinning') {
-    events.push({ type: 'progress.eval', at: Date.now(), taskId: task.id, verdict: 'spinning', signature, exemptionCount: exemptions })
-    blockedReason = `进展评估确认同一思路打转：${progress.reason}`
-  } else if (progress.verdict === 'unverifiable') {
-    // "I cannot tell" is not "you are spinning". Buy one more cycle, then stop
-    // with a reason that names the blindness instead of blaming the session.
-    const previous = task.attempts.filter(item => item.progressEval?.verdict === 'unverifiable').length
-    events.push({ type: 'progress.eval', at: Date.now(), taskId: task.id, verdict: 'unverifiable', signature, exemptionCount: exemptions })
-    if (previous >= UNVERIFIABLE_LIMIT) {
-      blockedReason = `进展评估已连续 ${previous + 1} 次无法判断（${progress.reason}），已给过一次补证据的机会`
-      blockedNext = '把缺失的证据补进 notes.md 或探针，或换一个评估模型/降低推理等级'
-    } else {
-      attempt = { ...baseAttempt, progressEval: { verdict: 'unverifiable', reason: progress.reason, at: Date.now() } }
-    }
-  } else {
-    // `scope_blocked` is the only verdict left, but spelling it out keeps the
-    // compiler from assuming the branch after `unknown` cannot exist.
-    events.push({ type: 'progress.eval', at: Date.now(), taskId: task.id, verdict: 'scope_blocked', signature, exemptionCount: exemptions })
-    blockedReason = `卡点在当前 scope 外：${progress.reason}`
-    blockedNext = '提交范围变更请求（ScopeChangeRequest），或由用户批准扩范围'
-  }
-  return { attempt, blockedReason, blockedNext }
 }
 
 /** Why a resume was refused, machine-readable so callers never parse prose. */
@@ -1759,10 +1314,13 @@ export async function resumeBlockedRun(
               ...task,
               status: 'IN_PROGRESS' as const,
               blocked: undefined,
-              evalUnavailableStreak: undefined,
-              idleStreak: undefined,
+              // The stall fuse counts CONSECUTIVE unchanged rounds. A human
+              // "继续" is a fresh decision, so the streak has to start over:
+              // keeping it re-blocked the run on the very next unchanged round
+              // with the same 原地打转 reason the human had just cleared.
+              stall: undefined,
             }
-            : { ...task, evalUnavailableStreak: undefined, idleStreak: undefined }
+            : task
         )),
         updatedAt: at,
       },
@@ -1803,13 +1361,167 @@ async function blockTask(
       status: 'BLOCKED',
       ...(attempts === undefined ? {} : { attempts }),
       blocked: blockedTask(reason, next),
-      idleStreak: undefined,
     }),
     activeTaskIds: state.activeTaskIds.filter(id => id !== task.id),
     updatedAt: Date.now(),
   }
   events.push({ type: 'task.blocked', at: Date.now(), taskId: task.id, reason })
   return await persist(deps, blocked, events, mergeOptions)
+}
+
+/**
+ * The path-shaped tokens of one acceptance item.
+ *
+ * Only a path-shaped token counts: "导出按钮旁显示成功文案" is judged by a probe,
+ * while `evidence/export/report.json` is a file this task promised to produce.
+ *
+ * ALL of an item's paths are returned. The old single-token reader stopped at
+ * the first hit, so `修改 src/a.ts，证据落盘到 evidence/t1/report.json` checked
+ * only `src/a.ts` and accepted the task with the promised evidence file missing.
+ *
+ * A clause that promises a file is GONE ("删除 src/old.ts", "remove tools/x.sh")
+ * is not evidence: the whole point of that acceptance item is that the path no
+ * longer exists, so requiring it to be non-empty rejected correct work. Clauses
+ * are split on Chinese and ASCII punctuation and on the connectors 并/且, so a
+ * removal clause cannot swallow an evidence clause next to it.
+ */
+const ACCEPTANCE_REMOVAL = /(?<![不别勿未])(?:删除|移除|删掉|删去|清除)|不存在|\bremove(?:d|s|ing)?\b(?![-\w])|\bdelet(?:e|ed|es|ing)\b(?![-\w])/iu
+
+export function acceptancePathsOf(item: string): string[] {
+  const paths: string[] = []
+  for (const clause of item.split(/[，,；;。！!？?\n]|[并且]/u)) {
+    if (ACCEPTANCE_REMOVAL.test(clause)) continue
+    for (const raw of clause.split(/[\s（()）、，,；;。:：「」"']+/u)) {
+      const token = raw.trim().replace(/[)）,，.。;；:：]+$/u, '')
+      if (token === '' || !token.includes('/')) continue
+      if (!/^[\w.@%+-]+(?:\/[\w.@%+-]+)+\.[A-Za-z0-9]{1,8}$/u.test(token)) continue
+      if (!paths.includes(token)) paths.push(token)
+    }
+  }
+  return paths
+}
+
+/** The item's first path token; kept for callers that only need one. */
+export function acceptancePathOf(item: string): string | undefined {
+  return acceptancePathsOf(item)[0]
+}
+
+/** `size > 0` for an existing file; `false` for a directory, a missing path or an empty file. */
+async function nonEmptyFile(path: string): Promise<boolean> {
+  try {
+    const info = await stat(path)
+    return info.isFile() && info.size > 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Check ④: the frozen goal card hash still describes THIS ledger.
+ *
+ * `create.ts` owns the one hash function (`guardHashOf`), and the raw task table
+ * it folded in is stored on the ledger as `taskTable`, so a hand-edited goal,
+ * acceptance or discipline line is detected instead of silently becoming the new
+ * "frozen" card. A ledger written before `taskTable` existed has no frozen seed
+ * to compare against; it is not treated as tampered with.
+ */
+export function frozenCardOk(state: GuardState): boolean {
+  if (state.taskTable === undefined) return true
+  return guardHashOf({
+    goal: state.goal,
+    acceptance: state.acceptance,
+    discipline: state.discipline,
+    tasks: state.taskTable,
+  }) === state.goalHash
+}
+
+export interface TaskAcceptance {
+  readonly passed: boolean
+  /** The first failed check, in the fixed order scope → probes → evidence → card. */
+  readonly reason: string
+  /** Concrete items still open (probe ids, acceptance files, or the card hash). */
+  readonly missing: readonly string[]
+  /** Changed paths outside the declared scope; the accept path needs them. */
+  readonly outsideScope: readonly string[]
+}
+
+/**
+ * The five deterministic task-level checks, in one place.
+ *
+ * ① the changed set stays inside the declared scope (computed by the caller:
+ *    sibling/upcoming/rollback exclusions live there), ② every acceptance item
+ *    that names a file has one that is non-empty, ③ every configured probe ran
+ *    and exited 0, ④ the frozen goal-card hash still matches, ⑤ the project-level
+ *    smoke command (when the card declares one) passed in THIS audit.
+ */
+export async function taskAcceptanceOf(input: {
+  readonly cwd: string
+  /** The run directory: an acceptance item may also name a file inside it. */
+  readonly runRoot: string
+  readonly state: GuardState
+  readonly task: GuardTask
+  readonly probes: readonly ProbeDef[]
+  readonly results: Readonly<Record<string, ProbeResult>>
+  readonly outsideScope: readonly string[]
+}): Promise<TaskAcceptance> {
+  const { cwd, runRoot, state, task, probes, results, outsideScope } = input
+  if (!frozenCardOk(state)) {
+    return {
+      passed: false,
+      reason: '冻结目标卡哈希已变',
+      missing: [state.goalHash],
+      outsideScope,
+    }
+  }
+  if (outsideScope.length > 0) {
+    return {
+      passed: false,
+      reason: `有 ${String(outsideScope.length)} 个改动不在本任务 scope 内`,
+      missing: outsideScope.slice(0, 8),
+      outsideScope,
+    }
+  }
+  const enabled = probes.filter(probe => probe.enabled)
+  const failedProbes = enabled.filter(probe => results[probe.id] !== 'pass').map(probe => probe.id)
+  if (failedProbes.length > 0) {
+    return {
+      passed: false,
+      reason: '探针未全部通过',
+      missing: failedProbes,
+      outsideScope,
+    }
+  }
+  // A declared smoke command is a required check, not a nicety: `results.smoke`
+  // is written only by an audit that actually ran it, so a missing key means the
+  // command never ran and silence must never read as a pass.
+  if (state.smokeCommand !== undefined && results.smoke !== 'pass') {
+    return {
+      passed: false,
+      reason: '冒烟命令未通过',
+      missing: ['smoke'],
+      outsideScope,
+    }
+  }
+  const missingFiles: string[] = []
+  for (const item of task.acceptance) {
+    for (const declared of acceptancePathsOf(item)) {
+      const candidates = declared.startsWith('/') ? [declared] : [join(cwd, declared), join(runRoot, declared)]
+      let ok = false
+      for (const candidate of candidates) {
+        if (await nonEmptyFile(candidate)) { ok = true; break }
+      }
+      if (!ok && !missingFiles.includes(declared)) missingFiles.push(declared)
+    }
+  }
+  if (missingFiles.length > 0) {
+    return {
+      passed: false,
+      reason: '验收项对应的证据文件缺失或为空',
+      missing: missingFiles,
+      outsideScope,
+    }
+  }
+  return { passed: true, reason: '确定性检查全部通过', missing: [], outsideScope }
 }
 
 /**
@@ -1826,15 +1538,14 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     ? currentTask(initial)
     : initial.tasks.find(item => item.id === taskId)
   if (task === undefined) {
-    // No runnable task: only a run whose every task is DONE is complete. A run
-    // with only BLOCKED tasks is stuck, not finished, and `settle` will stop it.
-    if (!initial.tasks.every(item => item.status === 'DONE')) return await settle(deps, initial)
-    const done: GuardState = { ...initial, status: 'completed', activeTaskIds: [], updatedAt: Date.now() }
-    const saved = await persist(deps, done)
-    if (saved === null) return null
-    await markRunCompleted(deps)
-    completeGoal(deps)
-    return saved
+    // No runnable task: only a run with at least one task and every task DONE is
+    // complete. An EMPTY table is stuck, not finished (`settle` names it
+    //「任务表为空」), a run with only BLOCKED tasks is stuck too, and neither may
+    // be written as `completed`.
+    if (initial.tasks.length === 0 || !initial.tasks.every(item => item.status === 'DONE')) {
+      return await settle(deps, initial)
+    }
+    return await finalizeCompletion(deps, initial)
   }
 
   const starting = !initial.activeTaskIds.includes(task.id) && task.status !== 'IN_PROGRESS'
@@ -1845,8 +1556,8 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // would restore that stale code.
   const head = starting && task.baseCommit === undefined ? await headCommit(deps.cwd) : null
   const base: GuardTask = starting
-    ? { ...task, status: 'IN_PROGRESS', idleStreak: undefined, declarationIssue: undefined, ...(head === null ? {} : { baseCommit: head }) }
-    : { ...task, status: 'IN_PROGRESS', declarationIssue: undefined }
+    ? { ...task, status: 'IN_PROGRESS', ...(head === null ? {} : { baseCommit: head }) }
+    : { ...task, status: 'IN_PROGRESS' }
   const events: GuardEvent[] = []
   let state: GuardState = {
     ...initial,
@@ -1859,25 +1570,10 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   }
   const cache: AuditCache = {}
   const mergeOptions = { base: initial, auditedTaskId: task.id }
-  const completion = await completionOffset(deps.store, task)
-  // 0 ms pre-gate (docs/17 §23.1): the latest `## 完成声明` must be a REAL claim
-  // before a single probe runs. A template placeholder or a declaration buried
-  // under a later `## 阻塞` used to pass the hash check, reach DONE, commit, and
-  // only explode in the milestone review — after the task was already "done".
-  if (completion.declared && completion.declarationState !== 'real') {
-    const issue = completion.declarationState === 'template' ? 'template' : 'blocked'
-    events.push({ type: 'declaration.invalid', at: Date.now(), taskId: task.id, reason: issue })
-    const gated: GuardState = {
-      ...state,
-      tasks: updateTask(state, task.id, { status: 'IN_PROGRESS', declarationIssue: issue }),
-      updatedAt: Date.now(),
-    }
-    return await persist(deps, gated, events, mergeOptions)
-  }
   const probeFile = await deps.store.readProbeFile(task.id)
   const probes = probeFile?.probes ?? []
   const light = probes.filter(probe => probe.enabled && probe.weight === 'light')
-  // Measured per probe, not per batch: `durationMs` is what tells a judge that
+  // Measured per probe, not per batch: `durationMs` is what tells a reviewer that
   // a silent probe actually ran. Bounded concurrency keeps independent probes fast.
   const probeDurations: Record<string, number> = {}
   const lightOutcomes: Record<string, ProbeOutcome> = {}
@@ -1911,47 +1607,35 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     })
   }
 
-  cache.notesText = completion.notesText
-  // Derived state, written before the (possibly model-backed) evaluation so a
-  // judge outage can never make the claim disappear. A failure here must not
-  // fail the audit: the ledger remains the only source of truth.
-  await recordClaim(deps, state, task, completion, guardDir, cache).catch(() => undefined)
-  // After an `insufficient` or `fail` evaluation, adding evidence directly to
-  // `notes.md` (without repeating "## 完成声明" or touching code) is a real
-  // retry and should re-evaluate instead of idling on probes alone.
-  const lastEvalVerdict = task.attempts.at(-1)?.evalVerdict
-  const notesRetried = (lastEvalVerdict === 'insufficient' || lastEvalVerdict === 'fail') && completion.notesExtended
   // A session that stopped solely to submit a scope-widening request has not
-  // edited any in-scope file yet and has not claimed completion. Once the
-  // adjudicator auto-approves that request, persist the widened scope and
-  // return immediately instead of running heavy probes + evaluator on an empty
-  // workspace and burning an attempt.
-  if (scopeOutcome.approved.length > 0 && !completion.declared && !notesRetried) {
+  // edited any in-scope file yet. Once the request is auto-approved there is
+  // nothing to accept, so persist the widened scope and return instead of
+  // running heavy probes on an empty workspace.
+  if (scopeOutcome.approved.length > 0) {
     const approvedTask = state.tasks.find(item => item.id === task.id) ?? base
     const scopedChanged = (await taskPaths(deps, state, guardDir, approvedTask, cache))
       .filter(path => pathInScope(path, approvedTask.scope))
     if (scopedChanged.length === 0) {
       const resumed: GuardState = {
         ...state,
-        tasks: updateTask(state, task.id, { status: 'IN_PROGRESS', idleStreak: undefined }),
+        tasks: updateTask(state, task.id, { status: 'IN_PROGRESS' }),
         updatedAt: Date.now(),
       }
       return await persist(deps, resumed, events, mergeOptions)
     }
   }
+
   const lightAllPass = light.every(probe => outcomes[probe.id]?.result === 'pass')
-  // Whether a task has light probes or not, once required probes already pass
-  // and the scope fingerprint has not moved (nor was a completion/retry
-  // declared), re-running heavy probes on an idle turn is pure wasted latency.
+  // Heavy probes are re-run whenever a required probe has not passed yet or the
+  // scope fingerprint moved; on an unchanged, already-passing workspace they
+  // would only repeat the same verdict.
   const priorRequiredPass = task.requiredProbes.every(id => task.probeResults[id]?.result === 'pass')
   const taskForFingerprint = state.tasks.find(item => item.id === task.id) ?? base
   const earlyFingerprint = (light.length === 0 || (lightAllPass && priorRequiredPass))
     ? await scopeFingerprint(deps, state, guardDir, taskForFingerprint, cache)
     : undefined
   const scopeMoved = earlyFingerprint !== undefined && earlyFingerprint !== task.lastEvalScopeHash
-  const runHeavy = (light.length === 0 || lightAllPass)
-    ? (!priorRequiredPass || scopeMoved || completion.declared || notesRetried)
-    : (completion.declared || notesRetried)
+  const runHeavy = !priorRequiredPass || scopeMoved
   if (runHeavy) {
     const heavyProbes = probes.filter(item => item.enabled && item.weight === 'heavy')
     const heavyMeasured = await runWithConcurrency(heavyProbes, PROBE_CONCURRENCY, async (probe) => {
@@ -1978,9 +1662,9 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
       : undefined
     results[probe.id] = outcomes[probe.id]?.result ?? prior ?? 'unknown'
   }
-  const allRequiredPass = task.requiredProbes.every(id => results[id] === 'pass')
 
-  // Evidence for failed or heavy probes only; the list is bounded per task.
+  // Evidence for failed or heavy probes only; light passing probes leave no file
+  // on purpose (a green light probe's exit code is the whole record).
   const evidenceRefs: EvidenceRef[] = []
   for (const probe of probes) {
     const outcome = outcomes[probe.id]
@@ -1989,9 +1673,28 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     const ref = await recordProbeEvidence(deps, task.id, probe.id, outcome, at)
     if (ref !== undefined) evidenceRefs.push(ref)
   }
-
-  // Point every probe verdict at the evidence file it produced, so the card and
-  // the evaluator can both trace a verdict back to an artifact.
+  // Check ⑤: the project-level smoke command the human confirmed on the card.
+  //
+  // It runs here like any other probe and is recorded the same way, because a
+  // green unit suite proves a claim about code, not that the product starts. A
+  // run whose smoke command fails is NOT done, however green its probes are.
+  let smokeRun: { readonly result: ProbeResult; readonly at: number } | undefined
+  // A red light probe already rejects this task, and `taskAcceptanceOf` reports
+  // that before it looks at the smoke key. Running the full smoke command on top
+  // spends up to its whole timeout (120 s by default) to learn nothing new.
+  const probesPassGreen = probes.every(probe => !probe.enabled || results[probe.id] === 'pass')
+  if (state.smokeCommand !== undefined && probesPassGreen) {
+    const smokeAt = Date.now()
+    const smoke = await runSmoke(deps.cwd, state.smokeCommand)
+    const smokeResult: ProbeResult = smoke.ok ? 'pass' : 'fail'
+    results.smoke = smokeResult
+    smokeRun = { result: smokeResult, at: smokeAt }
+    events.push({
+      type: 'probe.run', at: smokeAt, taskId: task.id, probeId: 'smoke', weight: 'heavy', result: smokeResult,
+    })
+    const ref = await recordProbeEvidence(deps, task.id, 'smoke', { result: smokeResult, detail: smoke.detail }, smokeAt)
+    if (ref !== undefined) evidenceRefs.push(ref)
+  }
   const evidenceByProbe = new Map<string, string>()
   for (const ref of evidenceRefs) if (ref.probeId !== undefined) evidenceByProbe.set(ref.probeId, ref.id)
   const probeResults: Record<string, { result: ProbeResult; at: number; evidenceId?: string }> = {}
@@ -1999,18 +1702,25 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     const hadPrior = Object.hasOwn(task.probeResults, probe.id)
     const prior = task.probeResults[probe.id]
     if (outcomes[probe.id] === undefined && hadPrior) {
-      // Not re-run this turn: keep the recorded verdict AND its timestamp, so the
-      // ledger never claims a probe ran when it did not.
       probeResults[probe.id] = prior
       continue
     }
     const evidenceId = evidenceByProbe.get(probe.id)
     probeResults[probe.id] = { result: results[probe.id] ?? 'unknown', at, ...(evidenceId === undefined ? {} : { evidenceId }) }
   }
-
-  // Merge onto the CURRENT row: `state` already carries what `processScopeRequests`
-  // approved (scope, scopeApprovedCount), and spreading the pre-scope snapshot
-  // here used to erase an approval the same turn had just written.
+  if (smokeRun !== undefined) {
+    const evidenceId = evidenceByProbe.get('smoke')
+    probeResults.smoke = {
+      result: smokeRun.result,
+      at: smokeRun.at,
+      ...(evidenceId === undefined ? {} : { evidenceId }),
+    }
+  } else if (Object.hasOwn(task.probeResults, 'smoke')) {
+    // The smoke gate was skipped because a light probe failed. Keep its last
+    // known verdict on the ledger for display, but `results.smoke` stays unset
+    // so this audit can never read "passed" off a run it did not perform.
+    probeResults.smoke = task.probeResults.smoke
+  }
   const scopedTask = state.tasks.find(item => item.id === task.id) ?? base
   state = {
     ...state,
@@ -2027,15 +1737,6 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   const siblingScopes = state.tasks
     .filter(item => item.id !== task.id && batchIds.includes(item.id))
     .map(item => item.scope)
-  // A task that has not started yet still DECLARED its files. An agent that
-  // prepares the next task's file in the worktree is not writing out of scope —
-  // that path is the next task's business, and its own audit will judge it.
-  // Deliberately NOT excused:
-  //   - a DONE task's scope (touching finished work is a real violation);
-  //   - a task a rollback put back to TODO (`reopenedAt` set);
-  //   - a path COMMITTED into `baseCommit..HEAD` for a future task: letting this
-  //     task tag above that commit would move the future task's `baseCommit`
-  //     past its own file and break its audit and rollback.
   const upcomingScopes = state.tasks
     .filter(item => item.id !== task.id
       && item.status === 'TODO'
@@ -2048,368 +1749,183 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     && !siblingScopes.some(scope => pathInScope(path, scope))
     && (committedInRange.has(path) || !upcomingScopes.some(scope => pathInScope(path, scope)))
 
-  if (allRequiredPass) {
-    const scopeHash = earlyFingerprint ?? await scopeFingerprint(deps, state, guardDir, liveTask, cache)
-    const shouldEvaluate = scopeHash !== task.lastEvalScopeHash || completion.declared || notesRetried
-    // Closure of the 0 ms gate for the OTHER real path (P1 review): the main
-    // session changed only code and never touched `notes.md`, so the skeleton's
-    // template hash still matches `lastEvalDeclarationHash` and `declared` is
-    // false. The task must still not reach DONE/commit on a template placeholder
-    // — the evaluator run itself is what used to turn that into "done".
-    if (shouldEvaluate && completion.declarationState !== 'real' && completion.declarationState !== 'none') {
-      const issue = completion.declarationState
-      events.push({ type: 'declaration.invalid', at: Date.now(), taskId: task.id, reason: issue })
-      const gated: GuardState = {
-        ...state,
-        tasks: updateTask(state, task.id, {
-          status: 'IN_PROGRESS',
-          declarationIssue: issue,
-          lastEvalAt: Date.now(),
-        }),
-        updatedAt: Date.now(),
-      }
-      return await persist(deps, gated, events, mergeOptions)
-    }
-    // The project smoke command is a deterministic gate: skip it on idle turns
-    // only when smoke ALREADY passed for this exact unchanged scope.
-    const priorSmokePass = Object.hasOwn(task.probeResults, 'smoke') && task.probeResults.smoke.result === 'pass'
-    const shouldRunSmoke = state.smokeCommand !== undefined && (shouldEvaluate || !priorSmokePass)
-    if (shouldRunSmoke && state.smokeCommand !== undefined) {
-      const smoke = await runSmoke(deps.cwd, state.smokeCommand)
-      if (!smoke.ok) {
-        events.push({ type: 'probe.run', at: Date.now(), taskId: task.id, probeId: 'smoke', weight: 'heavy', result: 'fail' })
-        const signature = digest(`smoke:${smoke.detail}`)
-        const baseAttempt: Attempt = {
-          index: nextAttemptIndex(task), at: Date.now(), signature,
-          failureFingerprint: digest(smoke.detail),
-          probeVector: probeVector(task, { ...results, smoke: 'fail' }), evidenceIds: [],
-        }
-        // The same three-strike rule as a probe failure: a permanently broken
-        // smoke command must reach a human after three identical outputs, not
-        // after fifty silent attempts.
-        const decision = await progressDecision(deps, state, liveTask, signature, baseAttempt, events)
-        const attempts = [...task.attempts, decision.attempt].slice(-20)
-        const failed: GuardState = {
-          ...state,
-          tasks: updateTask(state, task.id, {
-            attempts, idleStreak: undefined,
-            probeResults: { ...probeResults, smoke: { result: 'fail', at: Date.now() } },
-          }),
-          updatedAt: Date.now(),
-        }
-        const reason = decision.blockedReason
-          ?? (nextAttemptIndex(task) >= ATTEMPT_LIMIT ? `冒烟命令连续失败，已达 ${ATTEMPT_LIMIT} 次上限` : null)
-        if (reason !== null) {
-          return await blockTask(deps, failed, liveTask, reason, decision.blockedReason === null ? '检查项目是否能编译/自测' : decision.blockedNext, events, attempts, mergeOptions)
-        }
-        return await persist(deps, failed, events, mergeOptions)
-      }
-      probeResults.smoke = { result: 'pass', at: Date.now() }
-      state = {
-        ...state,
-        tasks: updateTask(state, task.id, { probeResults }),
-      }
-    }
-    if (shouldEvaluate) {
-      const { candidate, imagePaths } = await buildEvalCandidate(deps, state, guardDir, liveTask, probes, outcomes, probeDurations, cache)
-      // Visual evidence is observation only: the witness never decides anything.
-      // It only runs when this task actually claims visual acceptance or touched
-      // a screenshot — a run-level toggle must not turn a pure refactor into a
-      // task that can never pass. The requirement only exists when the run
-      // enabled the witness: with the toggle off there is no witness to miss.
-      const visualRequired = state.visual?.enabled === true && needsVisualEvidence(liveTask)
-      const witness = visualRequired || imagePaths.length > 0
-        ? await runVisualWitness({
-          ctx: deps.ctx,
-          cwd: deps.cwd,
-          store: deps.store,
-          state,
-          task: liveTask,
-          paths: imagePaths,
-          agent: deps.agent,
-        })
-        : undefined
-      if (witness !== undefined) {
-        events.push({
-          type: 'visual.witness', at: Date.now(), taskId: task.id,
-          model: witness.model ?? '',
-          images: witness.images,
-          result: witness.result,
-          findings: witness.result === 'ok' ? witness.findings.length : 0,
-          ...(witness.result === 'unavailable' ? { reason: witness.reason } : {}),
-          ...(witness.result === 'ok' && witness.artifact !== undefined ? { artifact: witness.artifact } : {}),
-        })
-      }
-      const raw = await evaluateTask(
-        deps.ctx,
-        deps.agent,
-        state,
-        liveTask,
-        witness === undefined ? candidate : { ...candidate, visualWitness: witness },
-        { workspaceRoot: deps.cwd, evidenceRoot: deps.store.root },
-      )
-      // A visual acceptance criterion with no usable witness evidence must never
-      // read as a pass, whatever the model said: the plugin owns this rule.
-      const evaluated = visualRequired && raw.verdict === 'pass' && (witness === undefined || witness.result === 'unavailable')
-        ? {
-          ...raw,
-          verdict: 'insufficient' as const,
-          reason: `视觉验收缺少可用取证（${witness === undefined ? '未运行视觉取证' : witness.reason}），不能判通过`,
-          correction: '补一张能证明验收条目的截图（或用视觉取证模型重新取证）后再评估。',
-          nextAction: 'retry' as const,
-        }
-        : raw
-      // A switched judge is a ledger fact: the verdict below must never look as
-      // if the primary model produced it.
-      for (const fallback of evaluated.fallbacks ?? []) {
-        events.push({ type: 'eval.fallback', at: Date.now(), role: 'evaluator', from: fallback.from, to: fallback.to, code: fallback.code })
-      }
-      if (evaluated.unavailable === true) {
-        const streak = (task.evalUnavailableStreak ?? 0) + 1
-        const reason = evaluated.reason ?? evaluated.missing.at(0) ?? '评估器不可用'
-        events.push({
-          type: 'eval.unavailable', at: Date.now(), taskId: task.id, reason,
-          model: evaluated.model, latencyMs: evaluated.latencyMs, streak,
-        })
-        // Outages never consume an attempt and never advance `lastEvalScopeHash`
-        // or `lastEvalOffset`, so the next turn retries cleanly on the same state.
-        const retrying: GuardState = {
-          ...state,
-          tasks: updateTask(state, task.id, {
-            evalUnavailableStreak: streak,
-            lastEvalScopeHash: task.lastEvalScopeHash,
-            lastEvalOffset: task.lastEvalOffset,
-          }),
-          updatedAt: Date.now(),
-        }
-        if (streak >= EVAL_UNAVAILABLE_LIMIT) {
-          // Every outage carries the switch that actually fixes it: a budget
-          // problem (MAX_TOKENS) needs a lower effort, a slow judge needs a
-          // cheaper / different route, an empty reply needs another model.
-          const hint = evaluatorBlockHint(reason)
-          return await blockTask(
-            deps, retrying, liveTask,
-            `评估器连续 ${EVAL_UNAVAILABLE_LIMIT} 次不可用：${reason}${evaluated.model === '' ? '' : `（模型 ${evaluated.model}）`}${hint.suffix}`,
-            hint.next,
-            events,
-          )
-        }
-        return await persist(deps, retrying, events)
-      }
+  const diffHash = earlyFingerprint ?? await scopeFingerprint(deps, state, guardDir, liveTask, cache)
+  const committedInRange = liveTask.baseCommit === undefined
+    ? new Set<string>()
+    : new Set(await committedPathsSince(deps.cwd, liveTask.baseCommit, guardDir, { runId: deps.runId, taskId: task.id }))
+  const changedAll = await taskPaths(deps, state, guardDir, liveTask, cache)
+  const changedInScope = changedAll.filter(path => pathInScope(path, liveTask.scope))
+  const outside = changedAll.filter(withSiblingsExcluded(committedInRange))
+
+  // ── deterministic task acceptance ───────────────────────────────────────
+  let acceptance = await taskAcceptanceOf({
+    cwd: deps.cwd,
+    runRoot: deps.store.root,
+    state,
+    task: liveTask,
+    probes,
+    results,
+    outsideScope: outside,
+  })
+  // G2: one narrow, auditable automatic adaptation for EXISTING unit tests, and
+  // only when every probe already passes. It widens the task's scope by the
+  // test files it actually touched, then re-runs the same four checks.
+  let changed = changedInScope
+  if (!acceptance.passed && acceptance.outsideScope.length > 0 && state.enforcement === 'enforce') {
+    events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: [...outside], enforcement: state.enforcement })
+    const probesAllPass = probes.every(probe => !probe.enabled || results[probe.id] === 'pass')
+      && (state.smokeCommand === undefined
+        || (Object.hasOwn(probeResults, 'smoke') && probeResults.smoke.result === 'pass'))
+    const auto = await decideAutoTestScope({
+      cwd: deps.cwd,
+      task: liveTask,
+      tasks: state.tasks,
+      paths: outside,
+      ...(liveTask.baseCommit === undefined ? {} : { baseCommit: liveTask.baseCommit }),
+      probesAllPass,
+    })
+    if (auto.ok) {
+      const request = await writeAutoTestScopeAudit(deps.store, task.id, auto)
       events.push({
-        type: 'eval.done', at: Date.now(), taskId: task.id, verdict: evaluated.verdict,
-        model: evaluated.model, latencyMs: evaluated.latencyMs,
-        ...(evaluated.reason === undefined ? {} : { reason: evaluated.reason }),
+        type: 'scope.auto_approved',
+        at: Date.now(),
+        requestId: request.id,
+        taskId: task.id,
+        paths: [...auto.paths],
+        rule: 'tests-existing',
       })
-      if (evaluated.goalHashMismatch === true) {
-        const cleared: GuardState = {
-          ...state,
-          tasks: updateTask(state, task.id, { evalUnavailableStreak: undefined, lastEvalAt: Date.now() }),
-          updatedAt: Date.now(),
-        }
-        return await blockTask(
-          deps, cleared, liveTask,
-          evaluated.reason ?? '目标 hash 不匹配',
-          '目标卡被改过或评估器看错了目标；停下来等用户确认',
-          events,
-        )
-      }
-      if (evaluated.verdict === 'pass') {
-        const changedAll = await taskPaths(deps, state, guardDir, liveTask, cache)
-        const committedInRange = liveTask.baseCommit === undefined
-          ? new Set<string>()
-          : new Set(await committedPathsSince(deps.cwd, liveTask.baseCommit, guardDir, { runId: deps.runId, taskId: task.id }))
-        let changed = changedAll.filter(path => pathInScope(path, liveTask.scope))
-        const outside = changedAll.filter(withSiblingsExcluded(committedInRange))
-        if (outside.length > 0) {
-          events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: outside, enforcement: state.enforcement })
-          if (state.enforcement === 'enforce') {
-            // G2: one narrow, auditable automatic adaptation for EXISTING unit
-            // tests. Every probe must already pass, and one src/config/doc/new
-            // path still falls back to the historical hard block.
-            const probesAllPass = probes.every(probe => !probe.enabled || results[probe.id] === 'pass')
-              && (state.smokeCommand === undefined
-                || (Object.hasOwn(probeResults, 'smoke') && probeResults.smoke.result === 'pass'))
-            const auto = await decideAutoTestScope({
-              cwd: deps.cwd,
-              task: liveTask,
-              tasks: state.tasks,
-              paths: outside,
-              ...(liveTask.baseCommit === undefined ? {} : { baseCommit: liveTask.baseCommit }),
-              probesAllPass,
-            })
-            if (!auto.ok) {
-              return await blockTask(
-                deps, state, liveTask, 'scope 外改动',
-                '回退或把范围变更交给用户批准', events, undefined, mergeOptions,
-              )
-            }
-            const request = await writeAutoTestScopeAudit(deps.store, task.id, auto)
-            events.push({
-              type: 'scope.auto_approved',
-              at: Date.now(),
-              requestId: request.id,
-              taskId: task.id,
-              paths: [...auto.paths],
-              rule: 'tests-existing',
-            })
-            state = applyAutoTestScope(state, task.id, auto)
-            // The auto-approved files are now part of this task's scope, so the
-            // task's own commit must carry them; otherwise the checkpoint would
-            // claim a pass while leaving the adaptation uncommitted.
-            changed = [...new Set([...changed, ...auto.paths])]
-          }
-        }
-        const allDone = state.tasks.every(item => item.id === task.id || item.status === 'DONE')
-        // A workspace that is not a repository has no commit and no tag. Writing
-        // the ref name into the ledger there would be a fiction the rollback path
-        // then chases (`checkpoint ... does not exist`), so it stays undefined.
-        const gitRepo = await cachedHasGit(deps.cwd, cache)
-        const checkpointRef = checkpointRefOf(deps.runId, task.id)
-        // A tag that already exists (a rolled-back retry, or a hand-made tag)
-        // cannot be re-created; refs are unique. Stop and let a human decide
-        // instead of writing DONE over a checkpoint that is not ours.
-        if (gitRepo && await hasRef(deps.cwd, checkpointRef)) {
-          return await blockTask(
-            deps, state, liveTask,
-            `检查点 tag ${checkpointRef} 已存在`,
-            '确认后删除旧 tag，或把任务改成新的 id 再重试',
-            events,
-          )
-        }
-        const doneState: GuardState = {
-          ...state,
-          tasks: updateTask(state, task.id, {
-            status: 'DONE',
-            ...(gitRepo ? { checkpointRef } : {}),
-            // The task's work is committed again, so nothing it left in the
-            // worktree still needs to be excluded from a sibling's audit.
-            rollbackResidue: undefined,
-            evalUnavailableStreak: undefined,
-            idleStreak: undefined,
-            declarationIssue: undefined,
-            lastEval: undefined,
-            lastEvalScopeHash: scopeHash, lastEvalAt: Date.now(),
-            lastEvalOffset: completion.offset,
-            lastEvalNotesHash: completion.notesHash, lastEvalDeclarationHash: completion.declarationHash,
-          }),
-          activeTaskIds: state.activeTaskIds.filter(id => id !== task.id),
-          // Completion order, not table order: a parallel batch finishes out of
-          // order and the milestone review must see the tasks that just landed.
-          doneOrder: [...(state.doneOrder ?? []).filter(id => id !== task.id), task.id],
-          status: allDone ? 'completed' : 'active',
-          updatedAt: Date.now(),
-        }
-        // On a failed commit the evaluation hash must NOT advance: the task still
-        // has to re-evaluate (and retry the commit) once the transient failure is
-        // gone, even when it declared no completion note.
-        const rollbackState: GuardState = {
-          ...state,
-          tasks: updateTask(state, task.id, {
-            status: 'IN_PROGRESS', lastEvalAt: Date.now(), evalUnavailableStreak: undefined, idleStreak: undefined,
-          }),
-          status: 'active',
-          updatedAt: Date.now(),
-        }
-        events.push({ type: 'task.done', at: Date.now(), taskId: task.id, checkpointRef: gitRepo ? checkpointRef : '' })
-        const persisted = await persist(deps, doneState, events, mergeOptions)
-        // The ledger vanished between this audit's read and its write: do NOT
-        // commit, tag or complete a task the ledger no longer knows about.
-        if (persisted === null) return null
-        // If a human concurrently rolled back this task mid-audit, honor the rollback and skip commit/tag.
-        if (persisted.tasks.find(item => item.id === task.id)?.status !== 'DONE') return persisted
-        return await finishTask(deps, persisted, rollbackState, { ...liveTask, checkpointRef }, changed, allDone)
-      }
-      // State-based signature: omit model phrasing (`correction`) and verdict
-      // wobble (`fail` vs `insufficient`), so an unchanged workspace oscillating
-      // between non-pass verdicts converges through `progressDecision` instead
-      // of resetting the streak forever.
-      const vector = probeVector(task, results)
-      const signature = digest(JSON.stringify({ kind: 'eval-not-pass', scopeHash, probeVector: vector }))
-      const failureDetail = evaluated.reason ?? evaluated.correction
-      const baseAttempt: Attempt = {
-        index: nextAttemptIndex(task), at: Date.now(), signature,
-        ...(failureDetail === '' ? {} : { failureFingerprint: digest(failureDetail) }),
-        reason: failureDetail.slice(0, 300),
-        missing: evaluated.missing.slice(0, 5).map(item => item.slice(0, 120)),
-        probeVector: vector, evalVerdict: evaluated.verdict, evidenceIds: [],
-      }
-      const decision = await progressDecision(deps, state, liveTask, signature, baseAttempt, events)
-      const attempts = [...task.attempts, decision.attempt].slice(-20)
-      const failed: GuardState = {
-        ...state,
-        tasks: updateTask(state, task.id, {
-          attempts, evalUnavailableStreak: undefined, idleStreak: undefined,
-          lastEvalAt: Date.now(), lastEvalScopeHash: scopeHash,
-          lastEvalOffset: completion.offset,
-          lastEvalNotesHash: completion.notesHash, lastEvalDeclarationHash: completion.declarationHash,
-          // The next turn's anchor shows this verbatim. Without it the session
-          // that must fix the gap never learns what the judge was missing, and
-          // it can only guess by rewriting prose the judge does not read.
-          lastEval: {
-            verdict: evaluated.verdict,
-            ...(evaluated.reason === undefined || evaluated.reason === '' ? {} : { reason: evaluated.reason }),
-            missing: evaluated.missing.slice(0, 10),
-            correction: evaluated.correction.slice(0, 300),
-            at: Date.now(),
-            model: evaluated.model,
-          },
-        }),
-        updatedAt: Date.now(),
-      }
-      if (decision.blockedReason !== null) {
-        return await blockTask(deps, failed, liveTask, decision.blockedReason, decision.blockedNext, events, attempts)
-      }
-      if (nextAttemptIndex(task) >= ATTEMPT_LIMIT) {
-        return await blockTask(deps, failed, liveTask, `单任务尝试达到 ${ATTEMPT_LIMIT} 次上限`, '检查目标与验收是否可执行，或由用户补充新方法', events, attempts)
-      }
-      return await persist(deps, failed, events)
+      state = applyAutoTestScope(state, task.id, auto)
+      // The auto-approved files are now part of this task's scope, so the commit
+      // must carry them; otherwise the checkpoint claims a pass while leaving the
+      // adaptation uncommitted.
+      changed = [...new Set([...changed, ...auto.paths])]
+      acceptance = await taskAcceptanceOf({
+        cwd: deps.cwd,
+        runRoot: deps.store.root,
+        state,
+        task: state.tasks.find(item => item.id === task.id) ?? liveTask,
+        probes,
+        results,
+        outsideScope: [],
+      })
     }
-    // No new scope change and no new declaration: keep the offset untouched so a
-    // completion note written before the probes passed is still seen later.
-    //
-    // This is also the exact definition of an idle turn, so it is counted. The
-    // streak only survives while NOTHING moves; every real action elsewhere in
-    // this function resets it. At the limit the task blocks with the one
-    // instruction that can unblock it, instead of re-probing forever.
-    const idleStreak = (task.idleStreak ?? 0) + 1
-    if (idleStreak >= IDLE_STALL_LIMIT) {
-      const reason = `探针已通过，但连续 ${idleStreak} 轮无代码改动且未新增「## 完成声明」`
-      const next = `审查产物后在 ${runLabelOf(deps)}/tasks/${task.id}/notes.md 追加「## 完成声明」（该文件是督导允许主会话写入的例外），然后继续运行`
-      return await blockTask(deps, state, liveTask, reason, next, events)
-    }
-    const stalled: GuardState = {
-      ...state,
-      tasks: updateTask(state, task.id, { idleStreak }),
-      updatedAt: Date.now(),
-    }
-    return await persist(deps, stalled, events)
+  } else if (!acceptance.passed && acceptance.outsideScope.length > 0 && state.enforcement !== 'enforce') {
+    events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: [...outside], enforcement: state.enforcement })
   }
 
-  const signature = signatureOf(
-    await taskPaths(deps, state, guardDir, liveTask, cache),
-    (await candidateOf(deps.ctx, deps.agent.id)).tools,
-    failedDetails(task, outcomes),
-  )
-  const baseAttempt: Attempt = {
-    index: nextAttemptIndex(task), at: Date.now(), signature,
-    probeVector: probeVector(task, results), evidenceIds: [],
+  if (acceptance.passed) {
+    const allDone = state.tasks.every(item => item.id === task.id || item.status === 'DONE')
+    // A workspace that is not a repository has no commit and no tag. Writing the
+    // ref name into the ledger there would be a fiction the rollback path then
+    // chases, so it stays undefined.
+    const gitRepo = await cachedHasGit(deps.cwd, cache)
+    const checkpointRef = checkpointRefOf(deps.runId, task.id)
+    if (gitRepo && await hasRef(deps.cwd, checkpointRef)) {
+      // `mergeOptions` is mandatory here: this block lands after seconds of
+      // probes, so its write must reconcile this audit's snapshot with the
+      // ledger it finds under the lock — a human rollback/unblock, a scope
+      // widening or a sibling's checkpoint that arrived meanwhile — instead of
+      // writing the snapshot back over them.
+      return await blockTask(
+        deps, state, liveTask,
+        `检查点 tag ${checkpointRef} 已存在`,
+        '确认后删除旧 tag，或把任务改成新的 id 再重试',
+        events,
+        undefined,
+        mergeOptions,
+      )
+    }
+    events.push({ type: 'acceptance.passed', at: Date.now(), taskId: task.id, reason: acceptance.reason, missing: [] })
+    const doneState: GuardState = {
+      ...state,
+      tasks: updateTask(state, task.id, {
+        status: 'DONE',
+        ...(gitRepo ? { checkpointRef } : {}),
+        // The task's work is committed again, so nothing it left in the worktree
+        // still needs to be excluded from a sibling's audit.
+        rollbackResidue: undefined,
+        stall: undefined,
+        lastAcceptance: { passed: true, reason: acceptance.reason, missing: [], at: Date.now() },
+        lastEvalScopeHash: diffHash,
+        lastEvalAt: Date.now(),
+      }),
+      activeTaskIds: state.activeTaskIds.filter(id => id !== task.id),
+      // Completion order, not table order: a parallel batch finishes out of order
+      // and the milestone review must see the tasks that just landed.
+      doneOrder: [...(state.doneOrder ?? []).filter(id => id !== task.id), task.id],
+      // NOT `completed` even when this is the last task: the closing acceptance
+      // in `finishTask` runs after this write, so a `completed` here would put
+      // the verdict on disk before the gate that is supposed to produce it.
+      status: 'active',
+      updatedAt: Date.now(),
+    }
+    const rollbackState: GuardState = {
+      ...state,
+      tasks: updateTask(state, task.id, { status: 'IN_PROGRESS', lastEvalAt: Date.now() }),
+      status: 'active',
+      updatedAt: Date.now(),
+    }
+    events.push({ type: 'task.done', at: Date.now(), taskId: task.id, checkpointRef: gitRepo ? checkpointRef : '' })
+    const persisted = await persist(deps, doneState, events, mergeOptions)
+    // The ledger vanished between this audit's read and its write: do NOT
+    // commit, tag or complete a task the ledger no longer knows about.
+    if (persisted === null) return null
+    // If a human concurrently rolled back this task mid-audit, honor the rollback
+    // and skip commit/tag.
+    if (persisted.tasks.find(item => item.id === task.id)?.status !== 'DONE') return persisted
+    return await finishTask(deps, persisted, rollbackState, { ...liveTask, checkpointRef }, changed, allDone)
   }
-  const decision = await progressDecision(deps, state, liveTask, signature, baseAttempt, events)
-  let blockedReason = decision.blockedReason
-  let blockedNext = decision.blockedNext
-  if (blockedReason === null && nextAttemptIndex(task) >= ATTEMPT_LIMIT) {
-    blockedReason = `单任务尝试达到 ${ATTEMPT_LIMIT} 次上限`
-    blockedNext = '检查目标与验收是否可执行，或由用户补充新方法'
+
+  // ── rejected: record what is missing, and only pause on a REAL loop ─────
+  const probeHash = digest(JSON.stringify(probeVector(liveTask, results)))
+  const previous = task.stall
+  const streak = previous !== undefined && previous.diffHash === diffHash && previous.probeHash === probeHash
+    ? previous.streak + 1
+    : 0
+  const attempt: Attempt = {
+    index: nextAttemptIndex(task),
+    at: Date.now(),
+    signature: digest(JSON.stringify({ reason: acceptance.reason, missing: acceptance.missing })),
+    probeVector: probeVector(liveTask, results),
+    evidenceIds: [],
   }
-  const attempts = [...task.attempts, decision.attempt].slice(-20)
-  if (blockedReason !== null) {
-    return await blockTask(deps, state, liveTask, blockedReason, blockedNext, events, attempts)
-  }
-  const waiting: GuardState = {
+  const attempts = [...task.attempts, attempt].slice(-20)
+  events.push({
+    type: 'acceptance.rejected', at: Date.now(), taskId: task.id,
+    reason: acceptance.reason, missing: acceptance.missing,
+  })
+  const rejected: GuardState = {
     ...state,
-    tasks: updateTask(state, task.id, { ...liveTask, attempts, idleStreak: undefined, lastEvalOffset: task.lastEvalOffset }),
+    tasks: updateTask(state, task.id, {
+      status: 'IN_PROGRESS',
+      attempts,
+      lastEvalAt: Date.now(),
+      lastEvalScopeHash: diffHash,
+      lastAcceptance: { passed: false, reason: acceptance.reason, missing: acceptance.missing, at: Date.now() },
+      stall: { diffHash, probeHash, streak, at: Date.now() },
+    }),
     updatedAt: Date.now(),
   }
-  return await persist(deps, waiting, events)
+  if (streak >= STALL_LIMIT) {
+    events.push({ type: 'stall.paused', at: Date.now(), diffHash, probeHash, streak })
+    return await blockTask(
+      deps,
+      rejected,
+      liveTask,
+      `连续 ${String(STALL_LIMIT)} 轮 git diff 哈希与探针结果完全未变（${acceptance.reason}）：判定为原地打转`,
+      '换一种做法改真实代码或补证据；若确实卡住，把阻塞原因写进任务记录后停下等人工',
+      events,
+      undefined,
+      mergeOptions,
+    )
+  }
+  if (nextAttemptIndex(task) >= ATTEMPT_LIMIT) {
+    return await blockTask(
+      deps, rejected, liveTask,
+      `单任务尝试达到 ${String(ATTEMPT_LIMIT)} 次上限`,
+      '检查目标与验收是否可执行，或由用户补充新方法',
+      events, attempts, mergeOptions,
+    )
+  }
+  return await persist(deps, rejected, events, mergeOptions)
 }

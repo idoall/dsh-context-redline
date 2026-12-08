@@ -181,47 +181,34 @@ export interface GuardTask {
   readonly lastEvalAt?: number
   /** Hash of the scope file set at the last evaluation. */
   readonly lastEvalScopeHash?: string
-  /** JS string offset of notes.md at the last evaluation, for new-completion detection. */
-  readonly lastEvalOffset?: number
-  /** Hash of the whole notes.md at the last evaluation; position-independent retry detection. */
-  readonly lastEvalNotesHash?: string
-  /** Hash of the `## 完成声明` section at the last evaluation; '' when there was none. */
-  readonly lastEvalDeclarationHash?: string
   /**
-   * The last real (not `unavailable`) verdict that did not pass, bounded for the
-   * ledger. The next turn's anchor shows it, so the running session learns what
-   * the judge was missing instead of re-writing prose for six turns.
+   * The last deterministic task-level acceptance that did not pass.
+   *
+   * Task-level acceptance is four deterministic checks (scope, acceptance
+   * evidence files, probe exit codes, frozen card hash) — not a model verdict.
+   * The reason is kept so the next navigation message can say exactly what is
+   * still missing instead of re-deriving it from probe logs.
    */
-  readonly lastEval?: {
-    readonly verdict: Verdict
-    readonly reason?: string
+  readonly lastAcceptance?: {
+    readonly passed: boolean
+    readonly reason: string
     readonly missing: readonly string[]
-    readonly correction: string
     readonly at: number
-    readonly model: string
   }
-  /** Consecutive evaluator outages (`unavailable`); cleared on any real verdict or rollback. */
-  readonly evalUnavailableStreak?: number
   /**
-   * Consecutive audits that found nothing to do: every required probe already
-   * passes, the scope fingerprint has not moved and no new `## 完成声明`
-   * appeared. ANY real progress resets it to zero.
+   * The real-stall fuse: consecutive audits whose `git diff` hash AND probe
+   * results are BOTH byte-identical to the previous audit.
    *
-   * This is what keeps an idle turn from silently burning the host goal's whole
-   * round budget: `auditTask` counts the streak and blocks the task at
-   * `IDLE_STALL_LIMIT`, naming the missing declaration instead of re-probing
-   * forever.
+   * A single round with any real change resets it to zero, so ordinary work
+   * never trips it. At {@link STALL_LIMIT} the run pauses and reports the
+   * blocker instead of spinning host rounds forever.
    */
-  readonly idleStreak?: number
-  /**
-   * Why the latest `## 完成声明` cannot be accepted yet (docs/17 §23.1).
-   *
-   * A template placeholder or a declaration overridden by a later `## 阻塞`
-   * section stops the audit BEFORE probes/evaluation, so a half-written notes
-   * file can never reach DONE and only fail later in a milestone review. The
-   * field is cleared by the next audit that sees a real declaration.
-   */
-  readonly declarationIssue?: 'template' | 'blocked'
+  readonly stall?: {
+    readonly diffHash: string
+    readonly probeHash: string
+    readonly streak: number
+    readonly at: number
+  }
 }
 
 export interface SmokeCommand {
@@ -270,6 +257,15 @@ export interface GuardState {
   /** The frozen discipline text, kept verbatim. */
   readonly discipline: string
   readonly goalHash: string
+  /**
+   * The raw task-table text `goalHash` was folded from, stored once at creation.
+   *
+   * Check ④ (the frozen card hash is unchanged) needs it: `guardHashOf` hashes
+   * goal + acceptance + discipline + this text, so without the seed the plugin
+   * could neither re-verify the card nor tell a hand-edited goal from the frozen
+   * one. Absent on ledgers written before the field existed.
+   */
+  readonly taskTable?: string
   readonly tasks: readonly GuardTask[]
   /**
    * Optional run-level product-scenario acceptance gates.
@@ -536,13 +532,26 @@ export interface ScopeChangeRequest {
 export type GuardEvent =
   | { readonly type: 'run.created'; readonly at: number; readonly runId: string; readonly goalHash: string }
   | { readonly type: 'setup.failed'; readonly at: number; readonly step: string; readonly message: string }
-  | { readonly type: 'anchor.truncated'; readonly at: number; readonly side: 'head' | 'tail'; readonly originalBytes: number; readonly keptBytes: number }
   | { readonly type: 'task.started'; readonly at: number; readonly taskId: string; readonly baseCommit?: string }
-  | { readonly type: 'declaration.invalid'; readonly at: number; readonly taskId: string; readonly reason: 'template' | 'blocked' }
   | { readonly type: 'probe.run'; readonly at: number; readonly taskId: string; readonly probeId: string; readonly weight: 'light' | 'heavy'; readonly result: ProbeResult; readonly sha256?: string }
-  | { readonly type: 'eval.done'; readonly at: number; readonly taskId: string; readonly verdict: Verdict; readonly model: string; readonly latencyMs: number; readonly reason?: string }
-  | { readonly type: 'eval.unavailable'; readonly at: number; readonly taskId: string; readonly reason: string; readonly model: string; readonly latencyMs: number; readonly streak: number }
-  | { readonly type: 'progress.eval'; readonly at: number; readonly taskId: string; readonly verdict: ProgressEvalVerdict; readonly signature: string; readonly exemptionCount: number }
+  /**
+   * One deterministic task-level acceptance verdict.
+   *
+   * `reason` names the failed check (scope / evidence / probe / frozen card);
+   * `missing` lists the concrete acceptance items or probe ids still open. No
+   * model is involved at this level.
+   */
+  | { readonly type: 'acceptance.passed' | 'acceptance.rejected'; readonly at: number; readonly taskId: string; readonly reason: string; readonly missing: readonly string[] }
+  /**
+   * The real-stall fuse fired: `STALL_LIMIT` consecutive audits with an
+   * unchanged `git diff` hash AND unchanged probe results.
+   */
+  | { readonly type: 'stall.paused'; readonly at: number; readonly diffHash: string; readonly probeHash: string; readonly streak: number }
+  /**
+   * A navigation message was appended to the END of the session: only on a task
+   * switch or an acceptance rejection, never per step.
+   */
+  | { readonly type: 'navigation.appended'; readonly at: number; readonly taskId?: string; readonly reason: 'switch' | 'rejected'; readonly message: string }
   | { readonly type: 'scope.violation'; readonly at: number; readonly taskId: string; readonly paths: readonly string[]; readonly enforcement: EnforcementMode }
   | { readonly type: 'scope.request' | 'scope.approved' | 'scope.rejected'; readonly at: number; readonly requestId: string; readonly taskId: string; readonly paths: readonly string[]; readonly by?: 'adjudicator' | 'human' }
   | {
@@ -559,6 +568,8 @@ export type GuardEvent =
   | { readonly type: 'task.blocked'; readonly at: number; readonly taskId: string; readonly reason: string }
   | { readonly type: 'task.unblocked'; readonly at: number; readonly taskId: string; readonly note: string }
   | { readonly type: 'run.resumed'; readonly at: number; readonly reason: string }
+  /** A restart does not auto-continue: the run waits for an explicit human continue. */
+  | { readonly type: 'run.paused'; readonly at: number; readonly reason: string }
   | {
     readonly type: 'goal.extended'
     readonly at: number
@@ -570,7 +581,13 @@ export type GuardEvent =
   | { readonly type: 'executor.switched'; readonly at: number; readonly from: string; readonly to: string; readonly reason: string }
   | { readonly type: 'evaluator.switched'; readonly at: number; readonly from: string; readonly to: string; readonly reason: string }
   | { readonly type: 'visual.witness'; readonly at: number; readonly taskId: string; readonly model: string; readonly images: readonly { readonly path: string; readonly sha256: string }[]; readonly result: 'ok' | 'unavailable'; readonly findings: number; readonly reason?: string; readonly artifact?: string }
-  | { readonly type: 'review.milestone'; readonly at: number; readonly round: number; readonly verdict: Verdict; readonly path?: string; readonly reason?: string; readonly severity?: 'pass' | 'advisory' | 'blocking' | 'insufficient'; readonly blocking?: boolean }
+  /**
+   * `final` marks the closing acceptance review, whose `round` is the COMPLETED
+   * TASK COUNT and therefore collides with the periodic round of the same number
+   * (see `maybeMilestoneReview`). The two records must stay distinguishable, so a
+   * reader can never mistake the closing gate for the periodic one.
+   */
+  | { readonly type: 'review.milestone'; readonly at: number; readonly round: number; readonly verdict: Verdict; readonly path?: string; readonly reason?: string; readonly severity?: 'pass' | 'advisory' | 'blocking' | 'insufficient'; readonly blocking?: boolean; readonly final?: boolean }
   | { readonly type: 'run.blocked'; readonly at: number; readonly reason: string }
   | { readonly type: 'task.reopened'; readonly at: number; readonly taskId: string; readonly reason: string }
   | {

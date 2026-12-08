@@ -16,26 +16,22 @@
  * process.
  */
 
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { GuardState, GuardTask, ModelRoute, RunMeta } from './schema'
+import type { GuardState, ModelRoute, RunMeta } from './schema'
 import { failureAction } from './failure-policy'
 import { judgeRouteLabel } from './judge-runtime'
-import { resolveEvaluatorRoutes } from './evaluator'
-import { SideEvalController } from './side-eval'
-import type { LiveActivitySnapshot, SideEvalEvent, SideEvalFrozenCard, SideEvalLlm, SideEvalTaskCard } from './side-eval'
-import { clipBytes, renderAnchorDetailed, renderAnchorParts } from './anchor'
+import { frozenCardText, renderNavigation } from './anchor'
 import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL } from './budget'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
-import { changedPaths, hashPath, pathInScope } from './git'
+import { pathInScope } from './git'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { auditTurn, runningTasks } from './loop'
 import { detectMirror, type MirrorConfig } from './mirror'
 import { GuardStore, SerialLock } from './store'
 import { guardDirRelOf, locateRunRoot, runDirLabel, scanRuns, type StorageMode } from './run-location'
-import { notesSnapshot } from './evidence'
 import { rememberSupervisorRun } from './status'
 import { destructiveGitProgramDenial, installSubagentGuard, resolveSupervisedAncestor } from './subagent-guard'
 import { effectiveCwdOf } from '../effective-cwd'
@@ -43,25 +39,9 @@ import { isPtcPreset } from '../redline-domain'
 import { AnchorStoreError, createRedlineAnchorStore } from '../redline-anchor-store'
 import type { AnchorRecord, RedlineAnchorStore } from '../redline-anchor-store'
 
-/**
- * The one dynamic state block: current task, scope, acceptance, the rules that
- * must not bend and the stop conditions.
- *
- * The historical composition registered the SAME text twice
- * (`…-head` at order 90 and `…-tail` at order 900), so every step carried two
- * identical `<system-reminder>` blocks and two independent truncation events
- * for zero extra information.
- */
-export const SUPERVISOR_ANCHOR_STATE = 'redline:goal-supervisor-state'
-/** Rendered late, so the state block sits next to the newest turn. */
-export const SUPERVISOR_ANCHOR_STATE_ORDER = 900
-
 /** The appended navigation message a host goal round carries. */
 export const SUPERVISOR_ROUND_OVERRIDE_OPEN = '<supervisor_round_override>'
 export const SUPERVISOR_ROUND_OVERRIDE_CLOSE = '</supervisor_round_override>'
-/** Byte budget for that appended message; it rides every driven round. */
-export const ROUND_OVERRIDE_BUDGET_BYTES = 1200
-
 /**
  * The only hard tool rule an L1 rule conversation keeps (docs/21 §4.1).
  *
@@ -94,6 +74,23 @@ const SHELL_TOOLS = new Set(['bash', 'run_code', 'shell', 'exec', 'terminal'])
 function isShellTool(name: string): boolean {
   return SHELL_TOOLS.has(name) || /^terminal(?:_|$)/.test(name)
 }
+
+/**
+ * Tools that stop the run to ask a human a question.
+ *
+ * A supervised run must make a decision from the evidence it has: a question
+ * tool ends the turn, the host round driver asks again, and the run spins
+ * between "I need input" and "no input arrived". Blocking them is the point of
+ * the rule, so it applies in every enforcement mode.
+ */
+const QUESTION_TOOLS: ReadonlySet<string> = new Set([
+  'ask_user_question',
+  'elicitation',
+  'request_user_input',
+])
+
+/** The one refusal a question tool gets: keep working, or record the blocker. */
+export const QUESTION_DENIAL = 'guard: 督导运行中不允许调用提问工具。请基于现有证据和合理假设继续推进；若确实阻塞，将阻塞原因写入任务记录（运行目录下的 tasks/<任务ID>/notes.md）并停下，等待人工介入。'
 
 /**
  * A destructive git write command found in a PTC program's source text.
@@ -274,14 +271,6 @@ export interface AttachedSupervisor {
   readonly checkTool: (exec: Record<string, unknown>) => string | undefined
   /** The exact live agent object this attachment belongs to. */
   readonly agent: SupervisorAgentFace
-  /**
-   * This session's bypass observer (M2).
-   *
-   * One controller per attached session: it owns the live activity window, the
-   * deterministic nudges and the asynchronous verdict, and it is the object
-   * `agent/disposed` disposes.
-   */
-  readonly sideEval: SideEvalController
   /** Release the attachment: abort any in-flight bypass call and drop listeners. */
   readonly detach: () => void
 }
@@ -392,15 +381,6 @@ async function storeForRun(
 
 function systemPromptOf(agentCtx: SupervisorDeps['agentCtx']): SystemPromptFace | undefined {
   return agentCtx.get?.('systemPrompt')
-}
-
-/**
- * The frozen goal card a run was created with. The ledger stores exactly the
- * three fields the card was composed from, so a cold start can re-declare the
- * same text the original session saw.
- */
-export function frozenCardText(state: GuardState): string {
-  return `目标：${state.goal}\n\n验收：${state.acceptance}\n\n纪律：${state.discipline}`
 }
 
 /**
@@ -571,31 +551,6 @@ function realPathOrNull(cwd: string, absolute: string): string | null {
 }
 
 /**
- * True when the current sequential task has written a fresh `## 完成声明` past
- * `lastEvalOffset` that has not been audited yet.
- */
-function pendingCompletionTaskSync(store: GuardStore, state: GuardState): GuardTask | undefined {
-  if (state.status !== 'active' || state.parallel !== 1) return undefined
-  const task = runningTasks(state).at(0)
-  if (task === undefined || task.status === 'DONE' || task.status === 'BLOCKED') return undefined
-  try {
-    const text = readFileSync(store.notesPath(task.id), 'utf8')
-    if (task.lastEvalDeclarationHash === undefined) {
-      // Ledger from the previous build: keep the offset rule rather than
-      // pretending a hash exists.
-      const tail = text.slice(task.lastEvalOffset ?? 0)
-      return /##\s*完成声明/.test(tail) ? task : undefined
-    }
-    const snapshot = notesSnapshot(text)
-    return snapshot.declarationHash !== '' && snapshot.declarationHash !== task.lastEvalDeclarationHash
-      ? task
-      : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
  * True when this run must not take another model step: a run-level red line
  * (`goalBlocked`, a `blocked` status), a blocked current task, or a batch where
  * every task that is not DONE is BLOCKED.
@@ -644,53 +599,22 @@ function rejectsStep(decision: unknown): boolean {
 }
 
 /**
- * The appended navigation message for one host goal round.
+ * The one message a driven host goal round carries.
  *
- * `goal-round-driver` reserves the `<goal_round>` message it queued and re-checks
- * it with `isDeepStrictEqual(content, attempt.content)` after `next()` resolves
- * (`validReservation`). Rewriting that message makes the step be rejected and
- * the goal blocked (`prompt-rejected`), so the supervisor leaves it
- * byte-identical and appends this message instead: the generic round
- * instruction ("call update_goal(complete)") contradicts the run's own
- * completion protocol, and only the run knows which task is in front.
+ * Byte-identical on every round: it corrects the host's generic
+ * `<goal_round>` instruction ("call update_goal(complete)"), which contradicts
+ * the run's protocol. The per-task state is NOT repeated here — a navigation
+ * message is appended only when the active task switches or an acceptance is
+ * rejected, so this text never changes and the prompt prefix stays reusable.
  */
-export function supervisorRoundOverrideText(state: GuardState, runLabel: string): string {
-  const tasks = runningTasks(state)
-  const sole = tasks.length === 1 ? tasks[0] : undefined
-  const current = sole !== undefined
-    ? [
-      `当前任务：${sole.id} | ${sole.title}`,
-      ...(sole.acceptance.length === 0 ? [] : [`本任务验收：${sole.acceptance.join('；')}`]),
-      ...(sole.scope.length === 0 ? [] : [`本任务 scope：${sole.scope.join('、')}`]),
-    ]
-    : tasks.length > 1
-      ? [
-        `并行在途 ${tasks.length} 条：${tasks.map(task => task.id).join('、')}`,
-        ...tasks.map(task => `- ${task.id} 验收：${task.acceptance.join('；')}`),
-      ]
-      : ['当前任务：（无在途任务，等待督导收口）']
-  const doneTasks = state.tasks.filter(task => task.status === 'DONE')
-  const open = state.tasks.filter(task => task.status !== 'DONE')
-  const done = doneTasks.length
-  const remaining = open.length === 0
-    ? `剩余验收：无（${done}/${state.tasks.length} 已完成）`
-    : `剩余验收：${done}/${state.tasks.length} 已完成；未完成 ${open.slice(0, 8).map(task => task.id).join('、')}${open.length > 8 ? ' 等' : ''}`
-  const timelineSync = done === 0
-    ? []
-    : open.length === 0
-      ? ['若启用了时间线，请用 timeline_tasks 将全部已完成项标为 done。']
-      : [`若启用了时间线，请先用 timeline_tasks 将已完成项（${doneTasks.slice(0, 8).map(task => task.id).join('、')}${doneTasks.length > 8 ? ' 等' : ''}）标为 done、当前项标为 active。`]
+export function supervisorRoundOverrideText(): string {
   const lines = [
-    '本会话由 Goal Supervisor 托管：上面通用的 <goal_round> 只是宿主 goal 的续轮提示，其中「自行调用 update_goal(complete) 即可结束」的指引不适用于本会话，请不要执行。',
-    ...current,
-    remaining,
-    ...timelineSync,
-    `完成后只做一件事：在 ${runLabel}/tasks/<本任务ID>/notes.md 追加「## 完成声明」，然后立刻结束本回合——不要调用 update_goal(complete)，也不要同回合派发下一个任务；探针、评估与锚点切换由督导负责。`,
+    '本会话由 Goal Supervisor 托管：上面通用的 <goal_round> 只是宿主 goal 的续轮提示，其中「自行调用 update_goal(complete) 即可结束」不适用于本会话，请不要执行。',
+    '只做当前任务：改本任务 scope 内的真实代码、把证据落到 evidence 目录、让插件自己跑的探针退出 0。',
+    '任务是否通过由插件确定性核对（scope / 证据文件 / 探针退出码 / 冒烟命令（如有）/ 冻结卡哈希）；不要在 notes.md 里写任何“已完工”声明段落。',
+    '不要中途提问；确实阻塞就把原因写进本任务 notes.md 后停下。',
   ]
-  const wrapperBytes = Buffer.byteLength(SUPERVISOR_ROUND_OVERRIDE_OPEN, 'utf8')
-    + Buffer.byteLength(SUPERVISOR_ROUND_OVERRIDE_CLOSE, 'utf8') + 2
-  const body = clipBytes(lines.join('\n'), ROUND_OVERRIDE_BUDGET_BYTES - wrapperBytes)
-  return `${SUPERVISOR_ROUND_OVERRIDE_OPEN}\n${body}\n${SUPERVISOR_ROUND_OVERRIDE_CLOSE}`
+  return `${SUPERVISOR_ROUND_OVERRIDE_OPEN}\n${lines.join('\n')}\n${SUPERVISOR_ROUND_OVERRIDE_CLOSE}`
 }
 
 /** `undefined` when the write is allowed inside the run directory. */
@@ -925,319 +849,6 @@ export function installExecutorFallback(
   return typeof off === 'function' ? off as () => void : () => undefined
 }
 
-/** Per-turn steer ceiling (docs/21 §4.3.4): a steer loop is a hang, not help. */
-export const SUPERVISOR_STEER_LIMIT = 2
-/** Hard budget for the L1 closing bypass call; a timeout lets the turn end. */
-export const L1_CLOSE_EVAL_TIMEOUT_MS = 25_000
-/** Characters of real probe output one steer carries per failing probe. */
-const STEER_PROBE_TAIL_CHARS = 200
-/** How many failing probes one steer names (contract §4.3.4: at most three). */
-const STEER_PROBE_LIMIT = 3
-/** Wrapping tag, so a steered turn is recognizable in the transcript. */
-export const SUPERVISOR_STEER_OPEN = '<supervisor_steer>'
-export const SUPERVISOR_STEER_CLOSE = '</supervisor_steer>'
-
-/**
- * The per-turn steer budget.
- *
- * The host's `agent/turn-stopping` payload carries the turn number, so a new
- * turn resets the budget without a second listener: two steers per turn is the
- * contract's ceiling, after which the turn is allowed to end. A payload without
- * a turn (a bare test composition, or an older host) never resets, which makes
- * the budget strictly more conservative rather than less.
- */
-class SteerBudget {
-  private turn: number | undefined
-  private used = 0
-  private readonly limit: number
-
-  constructor(limit: number) {
-    this.limit = limit
-  }
-
-  /** Reset on a new turn; `true` when another steer is still allowed. */
-  allow(turn: number | undefined): boolean {
-    if (turn !== undefined && turn !== this.turn) {
-      this.turn = turn
-      this.used = 0
-    }
-    return this.used < this.limit
-  }
-
-  spend(): void {
-    this.used += 1
-  }
-}
-
-/** The `turn` an `agent/turn-stopping` payload carries (docs/22 §7.1). */
-function turnOf(payload: unknown): number | undefined {
-  if (payload === null || typeof payload !== 'object') return undefined
-  const turn = (payload as { readonly turn?: unknown }).turn
-  return typeof turn === 'number' && Number.isFinite(turn) ? turn : undefined
-}
-
-function steerText(body: readonly string[]): string {
-  return [SUPERVISOR_STEER_OPEN, ...body, SUPERVISOR_STEER_CLOSE].join('\n')
-}
-
-/**
- * One steered user message.
- *
- * `false` when the agent has no `steer` (a bare test composition) or the host
- * throws: a failed steer must never become an error in the turn it was trying
- * to save.
- */
-function steerMessage(agent: SupervisorAgentFace, text: string): boolean {
-  if (typeof agent.steer !== 'function') return false
-  try {
-    agent.steer(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
-    return true
-  } catch {
-    return false
-  }
-}
-
-
-/** Declared probe ids of one task that are not passing right now (fail/unknown). */
-function failingProbeIds(task: GuardTask): string[] {
-  const declared = [...new Set([...task.probes, ...Object.keys(task.probeResults)])]
-  return declared.filter(id => task.probeResults[id]?.result !== 'pass')
-}
-
-/** Last `max` characters of a text, CRs removed and edges trimmed. */
-function tailChars(text: string, max: number): string {
-  const flattened = text.replace(/\r/g, '').trim()
-  return flattened.length <= max ? flattened : flattened.slice(flattened.length - max).trim()
-}
-
-/**
- * The real tail of one probe's recorded output.
- *
- * The ledger keeps only the verdict; the bytes live in the evidence file the
- * audit wrote (`tasks/<id>/evidence/<probe>-<at>.log`, head+tail with an explicit
- * omission marker). Reading its tail is what lets the steer quote
- * `test result: FAILED` instead of a generic "probe failed".
- */
-function probeEvidenceTail(store: GuardStore, task: GuardTask, probeId: string): string | undefined {
-  let latest: GuardTask['evidence'][number] | undefined
-  for (const ref of task.evidence) {
-    if (ref.probeId !== probeId) continue
-    if (latest === undefined || ref.at >= latest.at) latest = ref
-  }
-  if (latest === undefined) return undefined
-  try {
-    const tail = tailChars(readFileSync(join(store.root, latest.path), 'utf8'), STEER_PROBE_TAIL_CHARS)
-    if (tail !== '') return tail
-  } catch {
-    /* an unreadable evidence file falls back to the recorded summary */
-  }
-  return latest.summary === undefined || latest.summary === ''
-    ? undefined
-    : tailChars(latest.summary, STEER_PROBE_TAIL_CHARS)
-}
-
-/** Body of the L2 "probes still fail" steer, or `undefined` when all pass. */
-function probeSteerBody(store: GuardStore, task: GuardTask): string[] | undefined {
-  const failing = failingProbeIds(task)
-  if (failing.length === 0) return undefined
-  const lines = failing.slice(0, STEER_PROBE_LIMIT).map((probeId) => {
-    // `Object.hasOwn` rather than a truthiness test: the ledger type is a plain
-    // Record, so TS believes every key exists while a probe may never have run.
-    const row: GuardTask['probeResults'][string] | undefined = Object.hasOwn(task.probeResults, probeId)
-      ? task.probeResults[probeId]
-      : undefined
-    const result = row === undefined ? 'unknown' : row.result
-    const tail = probeEvidenceTail(store, task, probeId)
-    return `- ${probeId}（${result}）${tail === undefined ? '' : `：${tail}`}`
-  })
-  return [
-    `任务 ${task.id} 的探针未通过（${failing.length} 条${failing.length > STEER_PROBE_LIMIT ? '，只列前 3 条' : ''}）：`,
-    ...lines,
-    '请立刻在本回合继续修复上面的失败点；探针由督导执行，不要自己跑命令，修完直接结束本回合。',
-  ]
-}
-
-/** Body of the L2 "probes pass, completion claim missing" steer. */
-function claimSteerBody(task: GuardTask, runLabel: string): string[] {
-  return [
-    `任务 ${task.id} 的探针已全部通过、本任务 scope 已有改动，但还没有新的「## 完成声明」。`,
-    `现在只做一件事：在 ${runLabel}/tasks/${task.id}/notes.md 追加「## 完成声明」，然后立刻结束本回合。`,
-    '探针、评估与锚点切换由督导负责；不要调用 update_goal(complete)，也不要在本回合派发下一个任务。',
-  ]
-}
-
-/**
- * True when the task's notes already carry a REAL `## 完成声明`.
- *
- * `notesSnapshot().declarationState` is the same rule the 0 ms pre-gate uses, so
- * this steer and the audit can never disagree about what counts as written.
- *
- * A pending (un-audited) claim never reaches this check: the caller returns
- * earlier when `pendingCompletionTaskSync` reported one, because that is the
- * audit's business. So "written" here means a claim the audit already consumed —
- * re-nagging for it would be noise, and its `lastEval` gap is what the host round
- * navigation carries.
- */
-function declarationWritten(store: GuardStore, task: GuardTask): boolean {
-  try {
-    const snapshot = notesSnapshot(readFileSync(store.notesPath(task.id), 'utf8'))
-    // ONE rule, shared with `auditTask`'s gate: only `real` counts as written.
-    // A changed-but-still-template declaration and a declaration buried under a
-    // `## 阻塞` section both keep the steer alive instead of pretending the claim
-    // exists (P1 review: the old hash+marker test could disagree with the gate).
-    return snapshot.declarationState === 'real'
-  } catch {
-    // An unreadable notes file is not a missing declaration: telling the model
-    // to write one it cannot write is noise, and the audit reports the failure.
-    return true
-  }
-}
-
-/**
- * True when the task's own scope really moved since the run was created.
- *
- * Pre-existing dirty paths (`baselineDirty`, captured once at creation) are
- * excluded: a workspace that was already dirty would otherwise look like every
- * task produced work, and the "write your completion claim" steer would fire on
- * an idle turn — exactly the noise §4.3.4 exists to remove.
- */
-async function scopeMoved(cwd: string, guardDir: string, state: GuardState, task: GuardTask): Promise<boolean> {
-  let changed: readonly string[]
-  try {
-    changed = await changedPaths(cwd, guardDir)
-  } catch {
-    return false
-  }
-  for (const path of changed) {
-    if (!pathInScope(path, task.scope)) continue
-    const recorded = Object.hasOwn(task.baselineDirty, path)
-      ? task.baselineDirty[path]
-      : state.baselineDirty !== undefined && Object.hasOwn(state.baselineDirty, path)
-        ? state.baselineDirty[path]
-        : undefined
-    if (recorded !== undefined && recorded === await hashPath(cwd, path)) continue
-    return true
-  }
-  return false
-}
-
-/** The mounted `llm` service face this module consumes (structural, no import). */
-interface SupervisorLlmFace {
-  prepareCall?(
-    config: Record<string, unknown>,
-    signal?: AbortSignal,
-    configure?: (controls: Record<string, unknown>, model: Record<string, unknown>) => Record<string, unknown>,
-  ): Promise<{ readonly config: Record<string, unknown>; stream(options: Record<string, unknown>): AsyncIterable<unknown> }>
-}
-
-/** The bypass model surface: the mounted service plus the run's evaluator routes. */
-function sideEvalLlmOf(
-  ctx: SupervisorDeps['ctx'],
-  state: GuardState,
-  agent: SupervisorAgentFace,
-): SideEvalLlm | undefined {
-  const service = ctx as unknown as { get?(name: string): unknown }
-  if (typeof service.get !== 'function') return undefined
-  const llm = service.get('llm') as SupervisorLlmFace | undefined
-  if (typeof llm?.prepareCall !== 'function') return undefined
-  const routes = resolveEvaluatorRoutes(state, agent)
-  if (routes.length === 0) return undefined
-  return { prepareCall: llm.prepareCall.bind(llm), routes }
-}
-
-/** Default L1 completion-claim scan over the tail of the latest assistant text. */
-const L1_COMPLETION_CLAIM = /(?:已完成|全部完成|已经完成|完成声明|收尾|结束本回合|搞定|完工|完成全部|done|finished|complete)/i
-
-/** True when a verdict asks for more work and is confident enough to steer. */
-function steersOnVerdict(verdict: { readonly status: string; readonly confidence: string }): boolean {
-  if (verdict.confidence === 'low') return false
-  return verdict.status === 'missing_verification' || verdict.status === 'drifting'
-}
-
-export interface L1TurnStoppingDeps {
-  /** The session's own ctx, where `agent/turn-stopping` is dispatched. */
-  readonly agentCtx: { on?(name: string, handler: (...args: unknown[]) => unknown): unknown }
-  /** The live agent; only `steer` is used, and it must exist to have an effect. */
-  readonly agent: SupervisorAgentFace
-  /** The bypass controller the caller built from the L1 anchor card. */
-  readonly controller: SideEvalController
-  /** Where a timed-out closing evaluation is recorded (the caller's store sink). */
-  readonly onEvent?: (event: SideEvalEvent) => void
-  /** Hard ceiling for one closing evaluation; a timeout lets the turn end. */
-  readonly timeoutMs?: number
-  /** Defaults to {@link L1_COMPLETION_CLAIM} over the latest assistant text. */
-  readonly claimsCompletion?: (snapshot: LiveActivitySnapshot) => boolean
-  /** Per-turn steer ceiling; defaults to {@link SUPERVISOR_STEER_LIMIT}. */
-  readonly steerLimit?: number
-  readonly now?: () => number
-}
-
-/**
- * Install the L1 closing pull-back (docs/21 §4.3.4).
- *
- * L1 has no ledger and no probes, so its only in-turn signal is the bypass
- * verdict: when the turn is stopping right after the main line claimed the work
- * is done, one fast bypass call asks whether that claim misses verification. A
- * `drifting` / `missing_verification` verdict with non-low confidence steers the
- * SAME turn back to work instead of ending it and waiting for a host round.
- *
- * Fail-open is the whole contract: a missing claim, a zero-step window, an
- * out-of-budget turn, a timed-out call or a throwing `steer` all mean "let the
- * turn end" — never a throw, never a second call, never a blocked turn.
- *
- * Returns the unsubscribe function the caller should keep for `agent/disposed`.
- */
-export function installL1TurnStopping(deps: L1TurnStoppingDeps): () => void {
-  if (typeof deps.agentCtx.on !== 'function') return () => undefined
-  const budget = new SteerBudget(deps.steerLimit ?? SUPERVISOR_STEER_LIMIT)
-  const timeoutMs = deps.timeoutMs ?? L1_CLOSE_EVAL_TIMEOUT_MS
-  const now = deps.now ?? Date.now
-  const claimsCompletion = deps.claimsCompletion
-    ?? ((snapshot: LiveActivitySnapshot): boolean => L1_COMPLETION_CLAIM.test(snapshot.lastAssistantSummary))
-  const listener = async (payload: unknown): Promise<void> => {
-    const turn = turnOf(payload)
-    try {
-      if (typeof deps.agent.steer !== 'function') return
-      if (!budget.allow(turn)) return
-      const snapshot = deps.controller.snapshot()
-      // Nothing happened since the last evaluation: there is nothing to judge.
-      if (snapshot.stepsSinceLastEval <= 0) return
-      if (!claimsCompletion(snapshot)) return
-      const outcome = await withTimeout(deps.controller.evaluate('manual'), timeoutMs)
-        .catch(() => undefined)
-      if (outcome === undefined) {
-        // Cancel the timed-out background eval so it does not keep running or
-        // inject a stale nudge after the turn has already ended.
-        deps.controller.abortInFlight()
-        // The bypass missed its budget: record the skip and let the turn end.
-        try {
-          deps.onEvent?.({
-            type: 'side_eval.skipped',
-            at: now(),
-            trigger: 'manual',
-            step: snapshot.step,
-            turn: snapshot.turn,
-            reason: 'steer-timeout',
-            latencyMs: timeoutMs,
-          })
-        } catch {
-          /* the sink is advisory: a broken ledger never keeps a turn open */
-        }
-        return
-      }
-      if (!outcome.ok) return
-      if (!steersOnVerdict(outcome.verdict)) return
-      const nudge = outcome.nudge?.text ?? outcome.verdict.nudge
-      if (nudge.trim() === '') return
-      if (steerMessage(deps.agent, steerText([nudge]))) budget.spend()
-    } catch {
-      /* fail-open: a broken bypass must never keep a finished turn open */
-    }
-  }
-  const off = deps.agentCtx.on('agent/turn-stopping', listener)
-  return typeof off === 'function' ? off as () => void : () => undefined
-}
-
 /**
  * Cold start: re-declare one L1 rule card on a reopened session (docs/21 §4.2.1).
  *
@@ -1315,13 +926,6 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
   existing?.detach()
 
   let anchor = deps.anchor
-  const config = anchor.sideEvalConfig
-  const frozenCard: SideEvalFrozenCard = {
-    goal: anchor.goal,
-    acceptance: anchor.acceptance,
-    discipline: anchor.discipline,
-    goalHash: anchor.goalHash,
-  }
   // A callback, not a string: a rebuilt prompt gets the same bytes from the same
   // card, and an executor switch never changes the frozen text.
   const cardText = (): string => anchorCardText(anchor)
@@ -1349,31 +953,6 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
       required: true,
     }))
   }
-
-  // One route owner: the card's explicit judge route, else the session's own
-  // model (the same resolution L2 uses, so the two tiers cannot drift).
-  const routes = resolveEvaluatorRoutes(
-    { evaluator: config.evaluator, evaluatorFallback: config.evaluatorFallback },
-    deps.agent,
-  )
-  const llm = config.enabled ? sideEvalLlmOfRoutes(deps.ctx, routes) : undefined
-  const controller = new SideEvalController({
-    ...(llm === undefined ? {} : { llm }),
-    frozenCard,
-    // Same non-waking delivery as L2: the nudge arrives when the running tool
-    // step ends, never in the middle of one.
-    deliver: (message: string) => {
-      if (typeof deps.agent.inject !== 'function') return
-      deps.agent.inject(createUserMessage({ content: [{ type: 'text', text: message }], source: { kind: 'user' } }))
-    },
-    // L1 has no ledger to append to; the caller may pass a sink, otherwise the
-    // observation is dropped (fail-open, exactly like a skipped L2 audit line).
-    ...(deps.onEvent === undefined ? {} : { onEvent: deps.onEvent }),
-    cooldownMs: config.cooldownMs,
-    triggerSteps: config.everySteps,
-    idleTimeoutMs: config.idleTimeoutMs,
-    totalTimeoutMs: config.totalTimeoutMs,
-  })
 
   let store: RedlineAnchorStore | undefined
   try {
@@ -1434,22 +1013,6 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
     )
     if (dispose !== undefined) offs.push(dispose)
   }
-  // A card whose owner turned Side-Eval off still restores its frozen rules and its
-  // executor fallback, but it observes nothing: no window, no nudge, no pull-back.
-  if (config.enabled && typeof deps.agentCtx.on === 'function') {
-    // The host emits `session/event` with TWO positional arguments; wiring the
-    // method directly is the exact signature the controller already declares.
-    const off = deps.agentCtx.on('session/event', (session: unknown, event: unknown) => controller.handleSessionEvent(session, event))
-    if (typeof off === 'function') offs.push(off as () => void)
-  }
-  if (config.enabled) {
-    offs.push(installL1TurnStopping({
-      agentCtx: deps.agentCtx,
-      agent: deps.agent,
-      controller,
-      ...(deps.onEvent === undefined ? {} : { onEvent: deps.onEvent }),
-    }))
-  }
   offs.push(installExecutorFallback(deps.agentCtx, deps.agent, {
     fallback: () => anchor.executorFallback,
     // A restarted card keeps the route the previous process switched to.
@@ -1477,7 +1040,6 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
     // Flip this FIRST: even a host whose `tools.guard` returned no disposer must
     // stop denying the moment the session is released.
     detached = true
-    controller.dispose()
     for (const off of offs.splice(0)) {
       try { off() } catch { /* a host disposer that throws must not break disposal */ }
     }
@@ -1485,7 +1047,6 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
     if (ATTACHED_L1.get(deps.agent.id) === attached) ATTACHED_L1.delete(deps.agent.id)
   }
   const attached: AttachedL1 = {
-    controller,
     get anchor(): AnchorRecord { return anchor },
     surface,
     agent: deps.agent,
@@ -1495,26 +1056,13 @@ function mountL1Attachment(deps: L1AttachDeps & { readonly registerCard: boolean
   return attached
 }
 
-/** The mounted `llm` face for an L1 bypass judge, or `undefined` when unavailable. */
-function sideEvalLlmOfRoutes(
-  ctx: SupervisorDeps['ctx'],
-  routes: ReturnType<typeof resolveEvaluatorRoutes>,
-): SideEvalLlm | undefined {
-  const service = ctx as unknown as { get?(name: string): unknown }
-  if (typeof service.get !== 'function' || routes.length === 0) return undefined
-  const llm = service.get('llm') as SupervisorLlmFace | undefined
-  if (typeof llm?.prepareCall !== 'function') return undefined
-  return { prepareCall: llm.prepareCall.bind(llm), routes }
-}
-
-
-/** The frozen L1 card text: byte-identical to `composeAnchor` on the same draft. */
+/** The frozen L1 card text: the one renderer, so L1 and L2 cannot drift apart. */
 export function anchorCardText(anchor: {
   readonly goal: string
   readonly acceptance: string
   readonly discipline: string
 }): string {
-  return `目标：${anchor.goal}\n\n验收：${anchor.acceptance}\n\n纪律：${anchor.discipline}`
+  return frozenCardText(anchor)
 }
 
 function disposerOf(value: unknown): (() => void) | undefined {
@@ -1528,12 +1076,9 @@ export interface L1AttachDeps {
   readonly anchor: AnchorRecord
   /** The session's effective directory (kept for parity with the L2 attach). */
   readonly cwd: string
-  /** Where the three `side_eval.*` observations go; dropped by default. */
-  readonly onEvent?: (event: SideEvalEvent) => void
 }
 
 export interface AttachedL1 {
-  readonly controller: SideEvalController
   /** The card as it stands now: an automatic switch updates `activeExecutor`. */
   readonly anchor: AnchorRecord
   /** Which prompt surface received the frozen card, if any. */
@@ -1594,66 +1139,20 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   let live = initial
   const anchorOptions = { cwd: deps.cwd, runDir: runLabel }
   /**
-   * The frozen prefix is captured ONCE and served byte-for-byte on every step.
+   * The frozen card lives in the PROMPT, not in a per-step runtime context.
    *
-   * A prompt cache is a prefix cache, so a single changed byte in the frozen
-   * goal card costs the whole cached prefix. Recomputing it from `live` each
-   * step would also let a hand-edited ledger silently rewrite bytes the model
-   * already saw. It is recomputed only on the one legitimate transition: the
-   * run finishing (rules must disappear) or a rollback reopening it.
+   * A section is written once and rebuilt after compaction, so its bytes are
+   * identical for the whole run and a provider's prefix cache can reuse them.
+   * It is declared here AND on a cold start through the same function, so a
+   * restart cannot produce a second, slightly different card.
    */
-  let anchorPrefix = renderAnchorParts(initial, anchorOptions).prefix
-
   const systemPrompt = systemPromptOf(deps.agentCtx)
-  const anchorsAvailable = typeof systemPrompt?.context === 'function'
-  // Deduplicate `anchor.truncated` across process restarts / re-attaches: only
-  // append a new event when the run has not yet recorded truncation, or when
-  // the truncated byte shape actually changed.
-  let lastRecordedTruncation = await store.readLastAnchorTruncation()
-  /**
-   * The ONE dynamic block: rebuilt from the live ledger on every step, so a
-   * task switch, a new judged gap and a scope change are visible immediately.
-   */
-  const stateText = (): string => {
-    const rendered = renderAnchorDetailed(live, { ...anchorOptions, frozenPrefix: anchorPrefix })
-    const sameAsLast = lastRecordedTruncation !== null
-      && lastRecordedTruncation.originalBytes === rendered.originalBytes
-      && lastRecordedTruncation.keptBytes === rendered.keptBytes
-    if (rendered.truncated && !sameAsLast) {
-      lastRecordedTruncation = { originalBytes: rendered.originalBytes, keptBytes: rendered.keptBytes }
-      void store.appendEvents([{
-        type: 'anchor.truncated',
-        at: Date.now(),
-        // The merged block has no side. The event union still spells the field
-        // `head | tail` (schema.ts is another card's write domain), so the single
-        // block is recorded under the historical `head` spelling.
-        side: 'head',
-        originalBytes: rendered.originalBytes,
-        keptBytes: rendered.keptBytes,
-      }]).catch(() => undefined)
-    }
-    return rendered.text
-  }
-  let anchorDispose: (() => void) | undefined
-  if (systemPrompt?.context === undefined) {
-    // An anchor-less session still gets the audit; record the degraded mount.
-    await store.appendEvents([{ type: 'setup.failed', at: Date.now(), step: 'anchors', message: 'systemPrompt.context is unavailable' }])
-  } else {
-    const contribution = systemPrompt.context({
-      name: SUPERVISOR_ANCHOR_STATE,
-      order: SUPERVISOR_ANCHOR_STATE_ORDER,
-      text: stateText,
-      interpolate: false,
-      required: true,
-    })
-    // A handoff (or any release) must remove the anchor from the OLD session, or
-    // it keeps re-sending supervisor rules after it no longer owns the run.
-    anchorDispose = typeof contribution === 'function'
-      ? contribution as () => void
-      : contribution !== null && typeof contribution === 'object'
-        && typeof (contribution as { dispose?: unknown }).dispose === 'function'
-        ? () => { (contribution as { dispose(): void }).dispose() }
-        : undefined
+  const anchorsAvailable = typeof systemPrompt?.section === 'function'
+  restoreFrozenCard(deps.agentCtx, initial)
+  if (!anchorsAvailable) {
+    // A host without a section face gets the audit but no frozen card; record
+    // the degraded mount instead of silently dropping the acceptance criteria.
+    await store.appendEvents([{ type: 'setup.failed', at: Date.now(), step: 'anchors', message: 'systemPrompt.section is unavailable' }])
   }
 
   const meta = await store.readMeta()
@@ -1701,38 +1200,68 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     runId: deps.runId,
   })
 
-  const taskSwitchHook: { reset?: () => void } = {}
   const activeSubagents = new Set<string>()
   const pendingSendMessages = new Map<string, string>()
-  /** Abort the side-eval call in flight the moment the run finishes. */
-  const sideEvalAbort: { current?: () => void } = {}
   const activeTaskKey = (state: GuardState): string => runningTasks(state).map(task => task.id).join(',')
   const applyLiveState = (next: GuardState | null, observedPhase?: RunMeta['phase']): void => {
     if (next === null) return
-    // Finishing and reopening are the only legitimate prefix changes: the
-    // frozen card itself must never move while the run is in the same phase.
-    if ((next.status === 'completed') !== (live.status === 'completed')) {
-      anchorPrefix = renderAnchorParts(next, anchorOptions).prefix
-    }
     const switched = activeTaskKey(next) !== activeTaskKey(live)
     live = next
-    if (next.status === 'completed') sideEvalAbort.current?.()
     runPhase = nextRunPhase(runPhase, next.status, observedPhase)
     if (switched) {
       activeSubagents.clear()
       pendingSendMessages.clear()
-      taskSwitchHook.reset?.()
     }
   }
 
+  /**
+   * Append ONE navigation message to the end of the session.
+   *
+   * Two triggers only — a task switch and an acceptance rejection — because the
+   * whole point of v2 is that nothing is re-sent while the model is simply
+   * working. `inject` (not `steer`) never interrupts a running tool step and
+   * never wakes a session on its own.
+   */
+  const navigate = (reason: 'switch' | 'rejected'): void => {
+    if (typeof deps.agent.inject !== 'function') return
+    const message = renderNavigation(live, reason, anchorOptions)
+    try {
+      deps.agent.inject(createUserMessage({ content: [{ type: 'text', text: message }], source: { kind: 'user' } }))
+    } catch {
+      return
+    }
+    const taskId = runningTasks(live).at(0)?.id
+    void store.appendEvents([{
+      type: 'navigation.appended',
+      at: Date.now(),
+      ...(taskId === undefined ? {} : { taskId }),
+      reason,
+      message,
+    }]).catch(() => undefined)
+  }
+
   const auditLock = new SerialLock()
-  // Track when `agent/pre-step` already audited a completion declaration and
-  // advanced to a brand-new task in the same turn, so the closing
-  // `agent/turn-stopping` does not immediately run failing heavy probes on
-  // that untouched next task.
-  let preStepAdvancedTo: string | null = null
+  /** True when an audit just rejected one of these tasks (a fresh verdict). */
+  const rejectedSince = (before: GuardState, after: GuardState): boolean => after.tasks.some((task) => {
+    const prior = before.tasks.find(item => item.id === task.id)
+    const last = task.lastAcceptance
+    if (last === undefined || last.passed) return false
+    // `at` alone is not enough: two audits in the same millisecond produce the
+    // same timestamp, and the model was then never told about the second one.
+    if (prior === undefined) return true
+    const priorLast = prior.lastAcceptance
+    if (priorLast === undefined) return true
+    return priorLast.at !== last.at
+      || priorLast.reason !== last.reason
+      // Compared by attempt INDEX, not by window length: `attempts` is capped at
+      // the last 20 (`slice(-20)`), so once a task has 20 attempts both windows
+      // have the same length forever and a newer rejection went unseen.
+      || task.attempts.at(-1)?.index !== prior.attempts.at(-1)?.index
+  })
+
   const handler = async (): Promise<void> => {
     await auditLock.run(async () => {
+      const before = live
       const next = await auditTurn({
         ctx: deps.ctx,
         agent: deps.agent,
@@ -1744,7 +1273,18 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         guardDir,
         runLabel,
       })
+      const switched = next !== null && activeTaskKey(next) !== activeTaskKey(before)
+      const rejected = next !== null && !switched && rejectedSince(before, next)
       applyLiveState(next)
+      // The only two moments a navigation message is appended: a task switch and
+      // an acceptance rejection. Everything else stays quiet on purpose.
+      // A finished or blocked run has nothing to navigate to: "no task in flight,
+      // wait for the supervisor to close out" is exactly the misleading message
+      // that woke a session whose work was already over (or stopped).
+      if (next !== null && next.status === 'active') {
+        if (switched && runningTasks(next).length > 0) navigate('switch')
+        else if (rejected) navigate('rejected')
+      }
     })
   }
 
@@ -1757,58 +1297,6 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     applyLiveState(next, currentMeta?.phase)
   }
 
-  // ── M2 bypass wiring (U13) ────────────────────────────────────────────────
-  //
-  // One controller per attached L2 session. The frozen card's three fields are
-  // immutable for the life of a run, so they are read once; the CURRENT task is
-  // resolved lazily through a getter, which lets a task switch reach the next
-  // bypass call without rebuilding the controller (and keeps message 1 of the
-  // judge prompt prefix-cacheable between task switches).
-  const sideEvalCard: SideEvalFrozenCard = {
-    goal: initial.goal,
-    acceptance: initial.acceptance,
-    discipline: initial.discipline,
-    goalHash: initial.goalHash,
-    enforcement: initial.enforcement,
-    get task(): SideEvalTaskCard | undefined {
-      const task = runningTasks(live).at(0)
-      return task === undefined
-        ? undefined
-        : { id: task.id, acceptance: task.acceptance, scope: task.scope }
-    },
-  }
-  const baseSideEvalLlm = sideEvalLlmOf(deps.ctx, initial, deps.agent)
-  const sideEvalLlm: SideEvalLlm | undefined = baseSideEvalLlm === undefined
-    ? undefined
-    : {
-      prepareCall: baseSideEvalLlm.prepareCall,
-      // Read routes dynamically from `live` so mid-run `guard.switch` updates side-eval too.
-      get routes() {
-        return resolveEvaluatorRoutes(live, deps.agent)
-      },
-    }
-  const sideEval = new SideEvalController({
-    ...(sideEvalLlm === undefined ? {} : { llm: sideEvalLlm }),
-    frozenCard: sideEvalCard,
-    // The bypass NEVER wakes the session: `inject` is delivered to `next-step`
-    // with `wakeup=false`, so the nudge arrives when the running tool step ends.
-    // A throwing host is left to the controller, which records it as a
-    // `deliver-failed` skip instead of mistaking it for a delivered nudge; a
-    // composition with no `inject` face is simply a no-op.
-    deliver: (message: string) => {
-      if (typeof deps.agent.inject !== 'function') return
-      deps.agent.inject(createUserMessage({ content: [{ type: 'text', text: message }], source: { kind: 'user' } }))
-    },
-    // Fail-open: a broken ledger write must never interrupt the host's bus.
-    onEvent: (event: SideEvalEvent) => {
-      void store.appendEvents([event]).catch(() => undefined)
-    },
-    // A finished run is an ordinary conversation again: no evaluation and no
-    // process nudge may land on the human's next request (docs/17 §23.2 S1).
-    completed: () => live.status === 'completed' || runPhase === 'completed',
-  })
-  sideEvalAbort.current = () => { sideEval.abortInFlight() }
-  taskSwitchHook.reset = () => { sideEval.resetTaskWindow() }
   const trackSubagentEvent = (raw: unknown): void => {
     if (raw === null || typeof raw !== 'object') return
     const record = raw as Record<string, unknown>
@@ -1897,74 +1385,23 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     detached = true
     activeSubagents.clear()
     pendingSendMessages.clear()
-    sideEval.dispose()
-    try { anchorDispose?.() } catch { /* a host disposer that throws must not break detach */ }
     for (const dispose of l2Disposers.splice(0)) {
       try { dispose() } catch { /* disposer error must not break detach */ }
     }
   }
 
-  const steerBudget = new SteerBudget(SUPERVISOR_STEER_LIMIT)
   /**
-   * The L2 closing pull-back (docs/21 §4.3.4).
+   * Audit on every turn stop.
    *
-   * Runs AFTER the audit and only on the ledger the audit just wrote: the
-   * probe verdicts are therefore this turn's real ones, not last turn's. Every
-   * condition is answered from that ledger (or from `git status` for the scope
-   * movement), and a `claimed` completion note means the audit already owns the
-   * turn — probes, evaluation and the anchor switch all run there, so steering
-   * would only race them.
+   * The audit is deterministic (probes + scope + evidence + frozen card), so
+   * there is no claim to wait for and no steer to race. A background subagent
+   * still running means the main session is yielding to its wakeup: auditing now
+   * would run heavy probes on empty work.
    */
-  const l2Steer = async (claimed: string | undefined, turn: number | undefined): Promise<void> => {
-    if (typeof deps.agent.steer !== 'function') return
-    if (live.status !== 'active' || live.parallel !== 1) return
-    const task = runningTasks(live).at(0)
-    if (task === undefined || task.status !== 'IN_PROGRESS') return
-    if (!steerBudget.allow(turn)) return
-    if (claimed !== undefined) return
-    // (a) A failing probe: name the real tail so the same turn keeps fixing it.
-    const probeBody = probeSteerBody(store, task)
-    if (probeBody !== undefined) {
-      if (steerMessage(deps.agent, steerText(probeBody))) steerBudget.spend()
-      return
-    }
-    // (b) Probes pass (the branch above proved it), the task's scope really
-    // moved and no declaration exists yet: this is the idle loop that used to
-    // burn host rounds until `IDLE_STALL_LIMIT` blocked the task.
-    if (task.probes.length === 0 && Object.keys(task.probeResults).length === 0) return
-    if (!await scopeMoved(deps.cwd, guardDir, live, task)) return
-    if (declarationWritten(store, task)) return
-    if (steerMessage(deps.agent, steerText(claimSteerBody(task, runLabel)))) steerBudget.spend()
-  }
-  /** Audit first (unchanged semantics), then the best-effort pull-back. */
-  const turnStopping = async (payload: unknown): Promise<void> => {
+  const turnStopping = async (): Promise<void> => {
     if (detached) return
-    let claimed: string | undefined
-    try {
-      claimed = pendingCompletionTaskSync(store, live)?.id
-    } catch {
-      claimed = undefined
-    }
-    // When a background subagent is still running and no completion claim was
-    // written, the main session is yielding to wait for the subagent's wakeup:
-    // running heavy probes and steering now burns an attempt on empty work.
-    if (claimed === undefined && activeSubagents.size > 0) return
-    // When `agent/pre-step` just completed the previous task and advanced to
-    // a new task in this same turn, and the model merely emitted its closing
-    // text without touching the new task yet, skip the premature failing audit.
-    const focusNow = runningTasks(live).at(0)?.id
-    if (claimed === undefined && preStepAdvancedTo !== null && focusNow === preStepAdvancedTo) {
-      preStepAdvancedTo = null
-      return
-    }
-    preStepAdvancedTo = null
-    if (claimed !== undefined) activeSubagents.clear()
+    if (activeSubagents.size > 0) return
     await handler()
-    try {
-      await l2Steer(claimed, turnOf(payload))
-    } catch {
-      /* a failed steer must never turn a finished turn into an error */
-    }
   }
 
   // Historical path spelling, kept for the case-insensitive APFS alias check. A
@@ -1983,6 +1420,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     // which immediately re-engages every rule below.
     if (live.status === 'completed') return undefined
     const name = typeof exec.name === 'string' ? exec.name : ''
+    if (QUESTION_TOOLS.has(name)) return QUESTION_DENIAL
     const args = argsOf(exec.arguments)
     if (name === 'create_goal') {
       return 'guard: 这次运行已经有督导目标；不要另建 goal。'
@@ -1998,7 +1436,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         const paths = focus.map(id => `${runLabel}/tasks/${id}/notes.md`).join('、')
         const count = `${pending.length}/${live.tasks.length}`
         const where = focus.length === 0 ? '' : `（当前：${focus.join('、')}）`
-        return `guard: 还有 ${count} 个任务未通过${where}，不能标记目标完成。请审查产物后在 ${paths} 追加「## 完成声明」（该文件是督导允许主会话写入的例外），然后直接结束本回合，由督导跑探针并切换锚点；不要调用 update_goal(complete)。`
+        return `guard: 还有 ${count} 个任务未通过${where}，不能标记目标完成。继续做完当前任务（探针退出 0、证据落盘），由插件自己判定是否通过；不要调用 update_goal(complete)。记录写在 ${paths}。`
       }
       if (args.action === 'edit') return 'guard: 目标变更必须由用户确认。'
       // `pause` disarms the host goal just like `blocked`: a model-initiated
@@ -2013,12 +1451,6 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         return `guard: 只有督导循环可以判定阻塞；请把卡点写进 ${paths}（督导允许主会话写入的例外），然后继续尝试。`
       }
       return undefined
-    }
-    if (name === 'subagent' || name === 'subagent_fork') {
-      const claimed = pendingCompletionTaskSync(store, live)
-      if (claimed !== undefined) {
-        return `guard: 当前任务（${claimed.id}）已写入「## 完成声明」，请先结束本回合让督导完成探针与评估并切换锚点，再派发下一个任务。`
-      }
     }
     // DSH 0.2.3-alpha.4 PTC (Code Mode): `run_code` is the only directly
     // callable entry, and every nested `tools.*` call comes back through this
@@ -2073,35 +1505,23 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   if (typeof deps.agentCtx.on === 'function') {
     // The host emits `session/event` with TWO positional arguments; wiring the
     // controller method directly keeps that signature without an adapter.
-    registerDisposer(deps.agentCtx.on('session/event', (session: unknown, event: unknown) => {
+    registerDisposer(deps.agentCtx.on('session/event', (_session: unknown, event: unknown) => {
       if (detached) return
-      if (event !== null && typeof event === 'object' && (event as { type?: unknown }).type === 'tool/call') {
-        preStepAdvancedTo = null
-      }
       trackSubagentEvent(event)
-      sideEval.handleSessionEvent(session, event)
     }))
-    registerDisposer(deps.agentCtx.on('agent/turn-stopping', (payload: unknown) => turnStopping(payload)))
+    registerDisposer(deps.agentCtx.on('agent/turn-stopping', () => turnStopping()))
     registerDisposer(deps.agentCtx.on('agent/pre-step', async (payload: unknown, next: unknown) => {
       if (detached) return typeof next === 'function' ? await (next as () => unknown)() : undefined
       // A blocked run must not burn a model round on a step the audit refuses
       // anyway: a milestone rejection, a human red line, a dead batch.
       if (stepRejected(live)) return { kind: 'reject' }
-      const pendingClaim = pendingCompletionTaskSync(store, live)
-      if (pendingClaim !== undefined) {
-        await handler()
-        const afterTask = runningTasks(live).at(0)
-        if (afterTask !== undefined && afterTask.id !== pendingClaim.id && afterTask.status === 'TODO') {
-          preStepAdvancedTo = afterTask.id
-        }
-      }
       const incoming = stepMessages(payload)
       const base = typeof next === 'function' ? await (next as () => unknown)() : undefined
       // A finished run is an ordinary conversation again: no navigation.
       if (live.status === 'completed' || rejectsStep(base)) return base
       if (goalRoundCount(incoming) === 0) return base
       const override = createUserMessage({
-        content: [{ type: 'text', text: supervisorRoundOverrideText(live, runLabel) }],
+        content: [{ type: 'text', text: supervisorRoundOverrideText() }],
         source: { kind: 'user' },
       })
       const outbound = enteredMessages(base) ?? incoming
@@ -2155,7 +1575,6 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     refresh,
     checkTool,
     agent: deps.agent,
-    sideEval,
     detach,
   }
   ATTACHED.set(key, attached)
@@ -2190,39 +1609,40 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
   // A completed goal is not "already armed": only `create` replaces it, which is
   // exactly what a rollback back into a finished run needs.
   if (existing !== undefined && existing.phase !== 'complete') {
-    // On a cold start the host `GoalService` sets the goal it finds on
-    // `agent/created` to `activation: 'disarmed'`. Reporting "already armed" then
-    // left the ledger healthy while the round driver saw `activation !== 'armed'`
-    // and never drove another turn. A `paused` goal stays paused: that is the
-    // human's own pause, and only an explicit rollback may resume it.
-    //
     // An exhausted `round-limit` block is different: it was not a human decision
-    // and `resume` refuses it, so the cap is raised first. Otherwise reopening
-    // this session after a long run leaves a ledger that says "active" with a
-    // goal that can never drive another turn.
-    const needsResume = (existing.phase === 'active' && existing.activation === 'disarmed')
-      || (existing.phase === 'blocked' && goalExhausted(existing))
-    if (needsResume) {
-      if (goalExhausted(existing)) {
-        try {
-          if (!await extendAndResume(goals, deps.agent, existing)) {
-            await recordGoalFailure(store, 'goal round budget exhausted and the host cannot raise it')
-            return false
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : 'goal resume failed'
-          await recordGoalFailure(store, message)
+    // and `resume` refuses it at the cap, so `extendAndResume` raises the cap
+    // with `edit` and then resumes with the revision `edit` returned. A refusal
+    // there is a real failure and is recorded as setup-failed — without that,
+    // reopening this session after a long run leaves a ledger that says "active"
+    // with a goal that can never drive another turn.
+    //
+    // RESTART = PAUSED (v2). A goal the host disarmed on `agent/created` is
+    // exactly the "this process was restarted" signal, and resuming it there
+    // meant a crash at 03:00 silently continued the run without a human. Such a
+    // restart records `run.paused` and returns above; its `run.json.phase` must
+    // NOT be flipped back to 'running' by `markGoalReady`.
+    const disarmed = existing.phase === 'active' && existing.activation === 'disarmed'
+    if (disarmed) {
+      await store.appendEvents([{
+        type: 'run.paused',
+        at: Date.now(),
+        reason: '会话恢复/进程重启后不自动续跑：等待用户点击「继续运行」或明确指令',
+      }])
+      // The goal step itself is satisfied (the goal already exists on this host),
+      // but the run is paused: record that without claiming it is running.
+      await markGoalArmed(store)
+      return true
+    }
+    if (existing.phase === 'blocked' && goalExhausted(existing)) {
+      try {
+        if (!await extendAndResume(goals, deps.agent, existing)) {
+          await recordGoalFailure(store, 'goal round budget exhausted and the host cannot raise it')
           return false
         }
-      } else {
-        if (goals.resume === undefined) return false
-        try {
-          await goals.resume(deps.agent, { id: existing.id, revision: existing.revision })
-        } catch (error) {
-          const message = error instanceof Error ? error.message : 'goal resume failed'
-          await recordGoalFailure(store, message)
-          return false
-        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'goal resume failed'
+        await recordGoalFailure(store, message)
+        return false
       }
     }
     await markGoalReady(store)
@@ -2246,6 +1666,22 @@ async function markGoalReady(store: GuardStore): Promise<void> {
   await store.updateMeta(current => ({
     ...current,
     phase: 'running',
+    setup: { ...current.setup, goal: true, failedStep: undefined, errorMessage: undefined },
+    updatedAt: Date.now(),
+  }))
+}
+
+/**
+ * Record that the goal step found its goal, WITHOUT changing `run.json.phase`.
+ *
+ * A restart leaves the run paused. `markGoalReady` writes `phase: 'running'`,
+ * which made the card and the cold start believe a run that recorded
+ * `run.paused` was still driving turns — the exact state inconsistency the
+ * restart rule exists to prevent.
+ */
+async function markGoalArmed(store: GuardStore): Promise<void> {
+  await store.updateMeta(current => ({
+    ...current,
     setup: { ...current.setup, goal: true, failedStep: undefined, errorMessage: undefined },
     updatedAt: Date.now(),
   }))
@@ -2460,7 +1896,9 @@ export function watchSessionGuards(ctx: SupervisorWatcherContext): void {
       // A cold start must rebuild the rendered page from the ledger: the run may
       // have been changed by another process or interrupted mid-write.
       await attached.store.refreshRendered()
-      restoreFrozenCard(face.ctx as SupervisorDeps['agentCtx'], attached.state)
+      // The frozen card was already declared by `attachSupervisor` above with the
+      // same function and bytes; a second `section()` call here registered the
+      // same card twice in every prompt (measured: sections = [name, name]).
       // `GoalService` also listens on `agent/created` and DISARMS the goal it
       // sees there. Listeners run in registration order, so arming inside this
       // one loses whenever the goal service registered later. Defer past the

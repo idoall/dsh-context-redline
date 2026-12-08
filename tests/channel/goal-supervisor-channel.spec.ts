@@ -316,11 +316,16 @@ describe('guard.prepare', () => {
       assert.ok(String(prepared.runId).length > 0)
       assert.ok(Array.isArray(prepared.files))
       const tasks = JSON.parse(readFileSync(join(String(prepared.root), 'tasks.json'), 'utf8')) as {
+        taskTable?: string
         tasks: { id: string, scope: string[], lastEvalOffset?: number }[]
       }
       assert.deepEqual(tasks.tasks.map(task => task.id), ['T1'])
       assert.deepEqual(tasks.tasks[0]?.scope, ['src/**'])
-      assert.equal(typeof tasks.tasks[0]?.lastEvalOffset, 'number', 'the skeleton is excluded from the offset')
+      // v2: no completion offset is tracked, and the raw task-table text the goal
+      // hash was folded from is stored on the ledger (check ④ needs the seed).
+      assert.equal(tasks.tasks[0]?.lastEvalOffset, undefined)
+      assert.equal(typeof tasks.taskTable, 'string')
+      assert.ok((tasks.taskTable ?? '').includes('T1'))
       const meta = JSON.parse(readFileSync(join(String(prepared.root), 'run.json'), 'utf8')) as RunMeta
       assert.equal(meta.phase, 'ready')
     } finally {
@@ -870,16 +875,17 @@ describe('guard.continue', () => {
       const raw = JSON.parse(readFileSync(tasksPath, 'utf8')) as {
         tasks: Record<string, unknown>[]
       } & Record<string, unknown>
-      // What an evaluator outage leaves behind: a BLOCKED row, a streak, a run-level block.
+      // What the v2 stall fuse leaves behind: a BLOCKED row, the fuse state, a
+      // run-level block. (v1's evaluator-outage streak no longer exists.)
       writeFileSync(tasksPath, JSON.stringify({
         ...raw,
         status: 'blocked',
-        goalBlocked: 'T1 已阻塞：评估器连续 3 次不可用：评估返回了不可解析的结果',
+        goalBlocked: 'T1 已阻塞：连续 3 轮 git diff 哈希与探针结果完全未变：判定为原地打转',
         tasks: raw.tasks.map(task => ({
           ...task,
           status: 'BLOCKED',
-          evalUnavailableStreak: 3,
-          blocked: { reason: '评估器连续 3 次不可用：评估返回了不可解析的结果', next: '检查模型配置后回退重试', remainingCandidates: [], at: 1 },
+          stall: { diffHash: 'd1', probeHash: 'p1', streak: 3, at: 1 },
+          blocked: { reason: '连续 3 轮 git diff 哈希与探针结果完全未变：判定为原地打转', next: '换一种做法改真实代码或补证据', remainingCandidates: [], at: 1 },
           attempts: [{ index: 1, at: 1, signature: 'sig', probeVector: { C1: 'pass' }, evidenceIds: [] }],
         })),
       }, null, 2), 'utf8')
@@ -893,12 +899,12 @@ describe('guard.continue', () => {
       const after = JSON.parse(readFileSync(tasksPath, 'utf8')) as {
         status: string
         goalBlocked?: string
-        tasks: { status: string, evalUnavailableStreak?: number, attempts?: unknown[] }[]
+        tasks: { status: string, blocked?: unknown, attempts?: unknown[] }[]
       }
       assert.equal(after.status, 'active')
       assert.equal(after.goalBlocked, undefined)
       assert.equal(after.tasks[0]?.status, 'IN_PROGRESS')
-      assert.equal(after.tasks[0]?.evalUnavailableStreak, undefined)
+      assert.equal(after.tasks[0]?.blocked, undefined, 'the blocked row is cleared, not just the run status')
       assert.equal(after.tasks[0]?.attempts?.length, 1, 'resuming keeps the attempt history')
       const events = readFileSync(join(root, 'state.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { type: string })
       assert.ok(events.some(event => event.type === 'run.resumed'))

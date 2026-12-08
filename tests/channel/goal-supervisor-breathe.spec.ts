@@ -62,8 +62,10 @@ interface Harness {
   readonly goalCalls: FakeGoalCall[]
   readonly requests: CarrierSessionRequest[]
   readonly cwd: string
-  /** Flipped when the old session's anchor contribution is released. */
+  /** Flipped when the old session's tool guard is released by the handoff. */
   readonly released: { readonly value: boolean }
+  /** Every `tools.guard` callback the old session's ctx received. */
+  readonly guards: unknown[]
   readonly home?: string
 }
 
@@ -101,6 +103,7 @@ async function harness(options: {
   const goalCalls: FakeGoalCall[] = []
   const requests: CarrierSessionRequest[] = []
   const contexts: unknown[] = []
+  const guards: unknown[] = []
   const released = { value: false }
   const homeDir = options.home
   const agent = {
@@ -109,9 +112,21 @@ async function harness(options: {
     model: { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) },
     ctx: {
       get(name: string) {
+        if (name === 'tools') {
+          // The observable half of "the old seat is released": its tool guard is
+          // unregistered when the handoff drops the attachment. (v2's frozen card
+          // is a prompt SECTION whose disposer the L2 mount does not keep, so the
+          // card itself cannot serve as the signal.)
+          return {
+            guard: (fn: unknown) => {
+              guards.push(fn)
+              return () => { released.value = true }
+            },
+          }
+        }
         if (name !== 'systemPrompt') return undefined
         return {
-          context: (input: unknown) => {
+          section: (input: unknown) => {
             contexts.push(input)
             return () => { released.value = true }
           },
@@ -166,6 +181,7 @@ async function harness(options: {
     requests,
     cwd,
     released,
+    guards,
     ...(options.home === undefined ? {} : { home: options.home }),
   }
 }
@@ -222,7 +238,7 @@ describe('goal-supervisor breathe (G3)', () => {
     assert.equal(await readFile(tasksPath, 'utf8'), before)
     // The old seat is released and its goal paused.
     assert.equal(attachedSupervisorFor((h.agent as { id: string }).id, h.runId), undefined)
-    assert.equal(h.released.value, true, 'the old session stops receiving the supervisor anchor')
+    assert.equal(h.released.value, true, 'the old session\'s tool guard is released')
     assert.deepEqual(h.goalCalls, [{ kind: 'pause' }])
     // The old session no longer owns a card; the new one does.
     assert.equal(await findSupervisorRun(h.cwd, (h.agent as { id: string }).id), null)

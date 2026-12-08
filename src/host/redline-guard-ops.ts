@@ -617,7 +617,7 @@ export const resumeSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
       await store.mutate(current => ({
         state: {
           ...current,
-          tasks: current.tasks.map(task => ({ ...task, idleStreak: undefined })),
+          tasks: current.tasks.map(task => ({ ...task, stall: undefined })),
           updatedAt: Date.now(),
         },
         events: [{ type: 'run.resumed' as const, at: Date.now(), reason: '人工继续：重新激活宿主目标' }],
@@ -1210,7 +1210,6 @@ async function l1SummaryOf(
     tasks: [],
     pendingRequests: 0,
     updatedAt: card.updatedAt,
-    trajectory: [],
     guardTier: 'side-eval',
     ...(card.worktreeBranch === undefined ? {} : { worktreeBranch: card.worktreeBranch }),
     ...(worktreeMissing ? { worktreeMissing: true } : {}),

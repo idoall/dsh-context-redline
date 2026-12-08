@@ -361,11 +361,11 @@ describe('goal-supervisor rollback', () => {
     assert.equal(await readFile(join(cwd, 'scratch.md'), 'utf8'), 'mine', 'the user file survives')
   })
 
-  test('the reopened task does not re-trigger an old completion declaration', async () => {
+  test('a reopen leaves an existing notes.md alone and returns the task to TODO', async () => {
     const cwd = await repo()
     const runId = await prepared(cwd)
     const notesPath = join(cwd, 'docs', 'guard', runId, 'tasks', 'T1', 'notes.md')
-    const notes = '# T1\n\n## 完成声明\n\n早先写下的\n'
+    const notes = '# T1\n\n早先写下的笔记\n'
     await writeFile(notesPath, notes, 'utf8')
     const tasksPath = join(cwd, 'docs', 'guard', runId, 'tasks.json')
     const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
@@ -377,7 +377,10 @@ describe('goal-supervisor rollback', () => {
     const outcome = await rollbackRun({ cwd, runId, sessionId: 'session-owner' })
     assert.equal(outcome.ok, true)
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.lastEvalOffset, notes.length, 'the offset sits at the end of notes.md')
+    assert.equal(after.tasks[0]?.status, 'TODO', 'the reopened task runs again from scratch')
+    assert.equal(after.tasks[0]?.blocked, undefined)
+    assert.equal(typeof after.tasks[0]?.reopenedAt, 'number')
+    assert.equal(await readFile(notesPath, 'utf8'), notes, 'the human/model notes are never rewritten by a rollback')
   })
 
   test('a first task that committed its own work is restored, not left in HEAD', async () => {
@@ -743,7 +746,6 @@ describe('goal-supervisor rollback retry', () => {
           ...state.tasks[1]!, status: 'BLOCKED',
           attempts,
           probeResults: { P1: { result: 'fail' as const, at: 1 } },
-          evalUnavailableStreak: 3,
           lastEvalAt: 1, lastEvalScopeHash: 'old-hash',
           blocked: { reason: '达到 50 次上限', next: '回退', remainingCandidates: [], at: Date.now() },
         },
@@ -759,7 +761,7 @@ describe('goal-supervisor rollback retry', () => {
     assert.deepEqual(reopened?.attempts, [], 'the attempt budget is fresh again')
     assert.deepEqual(reopened?.probeResults, {}, 'stale probe verdicts do not survive the reopen')
     assert.equal(reopened?.lastEvalScopeHash, undefined)
-    assert.equal(reopened?.evalUnavailableStreak, undefined, 'evaluator outage streak clears on reopen')
+    assert.equal(reopened?.lastEvalAt, undefined, 'the previous evaluation timestamp clears on reopen')
   })
 
   test('a BLOCKED task wins over an IN_PROGRESS sibling', async () => {

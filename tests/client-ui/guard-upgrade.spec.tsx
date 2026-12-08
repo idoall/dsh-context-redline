@@ -19,12 +19,11 @@ import {
   type ChildCardProps,
 } from '../../src/client/components/childCard'
 import {
-  canBreatheSupervisor, SupervisorBlockRow, SupervisorBreatheButton, SupervisorTrajectory,
+  canBreatheSupervisor, SupervisorBlockRow, SupervisorBreatheButton,
 } from '../../src/client/components/contextView'
 import {
   preflightReportOf,
   type GuardPrepareInput, type GuardPreflightInput, type PreflightReport, type SupervisorBlockCategory,
-  type SupervisorTrajectoryEntry,
 } from '../../src/client/redlineChannel'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
 import { click, makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
@@ -565,37 +564,7 @@ describe('U18 · 快捷探针模板', () => {
   })
 })
 
-describe('U18 · 状态卡：旁路轨迹与分类一键修复', () => {
-  const ENTRIES: SupervisorTrajectoryEntry[] = Array.from({ length: 6 }, (_, index) => ({
-    at: 1000 + index,
-    kind: index % 2 === 0 ? 'done' as const : 'nudge' as const,
-    status: 'pass',
-    rule: 'rule-' + String(index),
-    finding: 'finding-' + String(index),
-    nudge: 'nudge-' + String(index),
-  }))
-
-  test('折叠区只展示最近 5 条，并保留 kind/status/rule/finding/nudge', async () => {
-    const m = await mount(h(SupervisorTrajectory, { entries: ENTRIES, t }))
-    const details = query(m.container, '[data-redline-supervisor-trajectory]')
-    assert.equal(details.getAttribute('data-redline-supervisor-trajectory'), '5')
-    const items = queryAll(m.container, '[data-redline-trajectory-kind]')
-    assert.equal(items.length, 5, '最多 5 条')
-    assert.ok(text(m.container).includes('rule-4'))
-    assert.ok(!text(m.container).includes('rule-5'), '第 6 条不展示')
-    assert.ok(text(m.container).includes('nudge-4'))
-    assert.ok(text(m.container).includes('finding-4'))
-    assert.ok(text(m.container).includes('pass'))
-    await m.unmount()
-  })
-
-  test('轨迹为空：折叠区仍可见并说明暂无', async () => {
-    const m = await mount(h(SupervisorTrajectory, { entries: [], t }))
-    assert.equal(query(m.container, '[data-redline-supervisor-trajectory]').getAttribute('data-redline-supervisor-trajectory'), '0')
-    assert.ok(text(m.container).includes(DICT_EN['supervisor.trajectory.empty']))
-    await m.unmount()
-  })
-
+describe('U18 · 状态卡：分类一键修复', () => {
   test('六类中断各有固定文案', async () => {
     const categories: SupervisorBlockCategory[] = ['infra-timeout', 'infra-quota', 'evidence-gap', 'drift-detected', 'scope-violation', 'human-gate']
     for (const category of categories) {
@@ -664,7 +633,6 @@ describe('U18 · 负例与红线', () => {
     }
     // 卡片必须真的把两块新 UI 接上（否则组件本身绿了、卡片还是旧样子）。
     const view = readFileSync(join(process.cwd(), 'src/client/components/contextView.tsx'), 'utf8')
-    assert.ok(view.includes('h(SupervisorTrajectory'), '状态卡要渲染轨迹折叠区')
     assert.ok(view.includes('h(SupervisorBlockRow'), '状态卡要渲染分类修复行')
     // 档位与台账必须真的穿过 contextView 这一跳（少传一个参数 = L2 悄悄退化成 L1）。
     assert.ok(view.includes('guardRunId'), 'contextView 的封装必须转发 guardRunId')
@@ -693,7 +661,7 @@ describe('U18 · 负例与红线', () => {
     assert.ok(/flex-wrap:\s*wrap/.test(region), '档位/体检行要能换行，不能横向溢出')
     assert.ok(!/#(?:fff|ffffff|000|000000)\b/i.test(region), '深色主题下不许写死颜色，只用别名令牌')
     assert.ok(/var\(--dsw-alias-/.test(region), '颜色取宿主别名令牌（深浅色自适应）')
-    assert.ok(ruleOf(STATS_CSS, '.redline-guard-trajectory') !== '' || STATS_CSS.includes('U18'), '轨迹/分类样式要在样式目录里定义')
+    assert.ok(ruleOf(STATS_CSS, '.redline-guard-block') !== '', '分类样式要在样式目录里定义')
   })
 
   test('迁移/锚定两条确认路径都不在客户端 import Host runtime', () => {

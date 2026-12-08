@@ -119,13 +119,9 @@ describe('goal-supervisor store', () => {
     const events = (await readFile(join(root, 'state.jsonl'), 'utf8')).trim().split('\n')
     assert.equal(events.length, 1)
     assert.equal((JSON.parse(events[0] ?? '{}') as GuardEvent).type, 'task.done')
-    assert.equal(await store.readLastAnchorTruncation(), null)
-
-    await store.appendEvents([
-      { type: 'anchor.truncated', at: 20, side: 'head', originalBytes: 4500, keptBytes: 2400 },
-      { type: 'anchor.truncated', at: 30, side: 'head', originalBytes: 3900, keptBytes: 2399 },
-    ])
-    assert.deepEqual(await store.readLastAnchorTruncation(), { originalBytes: 3900, keptBytes: 2399 })
+    // The `anchor.truncated` event was deleted with the byte budget in v2 (the
+    // anchor it accounted for no longer exists), so there is no truncation
+    // record left to read either.
 
     const rendered = await readFile(join(root, 'TASKS.md'), 'utf8')
     assert.match(rendered, /## T1 · 第一条/)

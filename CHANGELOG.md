@@ -13,7 +13,7 @@
 
 ### PTC（Code Mode）督导支持（本批）
 
-> 需求判定表与三重防线说明见 [docs/17 §26](<docs/17-goal-supervisor-design.md>)。本批仍**未提交推送、未打 tag、未发布**，也**没有**重启生产 `dsh web`。
+> 需求判定表与三重防线说明见 [docs/17 §26](<docs/archive/17-goal-supervisor-design-history.md>)。本批仍**未提交推送、未打 tag、未发布**，也**没有**重启生产 `dsh web`。
 
 - **不再把 PTC 会话降级成 `standard`**：`anchor.plan` / `anchor.start` 与 L2 `carrier.plan` / `carrier.start` 保留源会话预设，`presetFrom` 不再出现；宿主没有 `standard` 预设也照常发车。预设不可读仍在解析阶段 fail-closed。
 - **外层 `run_code` 放行、嵌套 `tools.*` 逐个守卫**：`checkTool` 依据 `agent.session.header.agentPreset` 与 `exec.parent` 区分外层程序与嵌套子调用；严格模式下只放行入口，程序内的 `bash` / `terminal_*` / `apply_patch` / 越界 `write` / `update_goal(complete)` 仍按原规则拒绝。非 PTC 会话直接调用 `run_code` 保持原拦截。
@@ -23,7 +23,7 @@
 
 #### 复审修复（Gemini 4 Neon / high，第 1 轮）
 
-> 全部按 TDD 修复并复跑门禁；需求判定表 R1–R11 口径未变，明细见 [docs/17 §26.5](<docs/17-goal-supervisor-design.md>)。
+> 全部按 TDD 修复并复跑门禁；需求判定表 R1–R11 口径未变，明细见 [docs/17 §26.5](<docs/archive/17-goal-supervisor-design-history.md>)。
 
 - **P1 验证双计**：`run_code` 移出 `VERIFICATION_TOOLS`——外层程序正文不是命令，验证只由真正执行的 `bash` / `shell`（含嵌套 dispatch）记录；只读 `tests/*.spec.ts` 或描述里出现 `test` 不再误记。
 - **P1 破坏性 git 漏拦/误拦**：新增 `destructiveGitProgramDenial()`，先判断程序是否具备执行入口（模块名或调用形态），再把字符串字面量拼成命令行判定；`execFileSync('git', ['commit', …])` 等 Node 数组写法被覆盖，纯 `tools.write` 写文档不再误拦。
@@ -37,7 +37,7 @@
 
 > 复审修复（Gemini 4 Neon / high 对第 1 轮的 P1/P2/P3）：完成声明门禁补齐“模板原样未改”路径（D2b），`declarationWritten` 收敛到 `declarationState === 'real'`；side-eval 增加在途完工竞态检查、回滚后 `runPhase` 复位与非 `user` source 过滤；里程碑 `insufficient` 独立 severity，英文红线词不被 process 标签洗白；lib 提醒落台账/事件并在刷新后保留，目标检出自身命中同样提醒。对应测试：D2b、S5/S6/S7、M6/M7、L1b/④c。
 
-> 需求判定表与逐格正反例见 [docs/17 §23](<docs/17-goal-supervisor-design.md>)。本轮只做行为收口，不重启生产 `dsh web`。
+> 需求判定表与逐格正反例见 [docs/17 §23](<docs/archive/17-goal-supervisor-design-history.md>)。本轮只做行为收口，不重启生产 `dsh web`。
 
 - **完成声明有效性 0ms 前置门禁**：`notesSnapshot()` 返回 `declarationState`（`none` / `template` / `blocked` / `real`），模板标记只在 `evidence.ts` 定义一次，`create.ts` 与 `attach.ts` 共用。`auditTask` 在跑任何探针/评估前读取它：最新声明仍是模板占位、或被其后的 `## 阻塞` 压住且没有更新的真实声明时，任务保持 `IN_PROGRESS`，不提交、不打 tag，落 `declaration.invalid` 事件，锚点显示「声明未就绪」并要求补写正式声明；更晚的真实声明以最后一段为准。这也避免「半残 notes.md 进 DONE 后被里程碑炸车」。
 - **Side-Eval 硬刹车与 Watchdog 降级**：`completed` 谓词同时看 `tasks.json.status` 与 `run.json.phase`，完工后不调模型、不注入、不写 nudge；新的显式用户消息（排除督导自己的 `<supervisor_nudge>` / `<supervisor_round_override>` 注入）在出现异常前不被反向提醒；`enforce` 模式下只有连续错误达到阈值、`spinning` 或卡片外写入才允许异步判词提醒，不再因主会话 `file_edits` / `verifications` 为空或正常规划步数而打扰。
@@ -46,7 +46,7 @@
 
 ### 阶段 2 · 机器牙齿化与脚本化 Skill（本批）
 
-> 需求判定表、正反例与变异证据见 [docs/17 §24](<docs/17-goal-supervisor-design.md>)。本批仍**未提交、未 push、未打 tag、未发布**，也**没有**重启生产 `dsh web`；生产人工视觉/真机验收尚未执行，不得写成已通过。
+> 需求判定表、正反例与变异证据见 [docs/17 §24](<docs/archive/17-goal-supervisor-design-history.md>)。本批仍**未提交、未 push、未打 tag、未发布**，也**没有**重启生产 `dsh web`；生产人工视觉/真机验收尚未执行，不得写成已通过。
 
 - **新增三个只读快检脚本（`--json`，退出码 0 通过 / 1 发现问题 / 2 用法错误，零写入）**：`scripts/guard-card-lint.mjs` 机械校验任务表 4 列、scope 必填/互斥/无顶层通配、探针无 shell 且 `node`/`pnpm` 目标存在、字段字符预算与禁用词、产品场景矩阵四类齐全；`scripts/guard-claim-check.mjs --run-dir <dir> --task <ID>` 校验真实「## 完成声明」、按轮评审非空、`git status` 只改 scope、>1500 行文件已在 `docs/18` 登记拆分；`scripts/doc-drift-scan.mjs` 扫描失效相对链接、未闭环 `TODO` / `TBD` 占位与 `docs/23` 对 `docs/24` 的 handoff 预算漂移。三者各有独立 vitest 单测，含正例、反例、非法入参与零写入验证。
 - **新增可选「产品场景验收矩阵」（gates）**：`GuardTask.gates?` / `GuardState.gates?` 每条含 `id / scenario / probe（或声明用 command） / required`，写台账前统一归一化为已确认探针 id 并拒绝重复 id、未知探针、歧义绑定与空场景。`TASKS.md` 与督导状态摘要输出「门禁矩阵：x/y 通过，距目标差距 n」并点名未通过 ID；`unknown` / `unresolved` 绝不算通过，可选门禁失败不增加差距；未声明该字段的老台账不新增行、不新增摘要键，100% 向后兼容。
@@ -57,7 +57,7 @@
 
 ### 阶段 3 · 长跑架构升级：高缓存命中、低摩擦微调、无痛换气（本批）
 
-> 需求判定表、正反例与变异证据见 [docs/17 §25](<docs/17-goal-supervisor-design.md>)。本批仍**未提交、未 push、未打 tag、未发布**，也**没有**重启生产 `dsh web`；生产人工视觉/真机验收尚未执行，不得写成已通过。
+> 需求判定表、正反例与变异证据见 [docs/17 §25](<docs/archive/17-goal-supervisor-design-history.md>)。本批仍**未提交、未 push、未打 tag、未发布**，也**没有**重启生产 `dsh web`；生产人工视觉/真机验收尚未执行，不得写成已通过。
 
 - **锚点前缀与动态尾部分离（保 Prompt Cache）**：`renderAnchorParts()` 把状态块切成冻结前缀（目标 / 验收 / 纪律 / 硬规则 / 停止条件）与动态尾部（当前任务 / scope / 进度 / 阻塞 / 上次评估 / 空转与声明提示）。前缀使用独立的 1700 B 预算，字段配额固定且不随尾部长度重分配；任务 T1 → T2 切换时前缀逐字节不变，只有尾部变化。`attachSupervisor` 在挂载时钉住前缀字节，只有运行收口或回退重开才重算，因此台账被外部手改也不会悄悄破坏缓存前缀。
 - **`enforce` 下 tests/ 既有单测的窄口径自动放行**：越界集合**全部**是 `baseCommit` 中已存在的 `tests/**/*.spec.ts(x)`、探针全过、不落在其他任务 scope、且本任务自动放行未满 3 次时，插件写 `requests/scope-auto-<taskId>-<n>.json`（`status: approved`、`decidedBy: auto`）并追加 `scope.auto_approved` 事件，不再把任务置为 BLOCKED；检查点提交同时包含业务文件与测试文件；子会话工具层对同一窄口径（仍存在、非软链、非他人 scope）同步放行，真实运行里 worker 才改得到该文件。任何 `src/`、配置、文档、软链、`tests/../…` 或新建/删除测试文件越界仍 100% 硬阻断，原因保持 `scope 外改动`。
@@ -297,7 +297,7 @@
 
 ### 边界 / Boundaries
 
-- 并行任务共享同一个 run worktree（per-task worktree 需要平台为子会话提供单独 cwd，目前没有）；工作区内软链在严格模式下一律拒绝；没有 `doneOrder` 的旧台账在其回退会跨过兄弟检查点时选择拒绝并提示人工。详见 `docs/17-goal-supervisor-design.md`。
+- 并行任务共享同一个 run worktree（per-task worktree 需要平台为子会话提供单独 cwd，目前没有）；工作区内软链在严格模式下一律拒绝；没有 `doneOrder` 的旧台账在其回退会跨过兄弟检查点时选择拒绝并提示人工。详见 `docs/archive/17-goal-supervisor-design-history.md`。
 - 自动化回归、构建与包检查不等于生产界面人工验收；未执行生产重启或安装，真机端到端尚未执行。
 
 ## [0.9.5] — 2026-11-24
