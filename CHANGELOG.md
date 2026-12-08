@@ -2,11 +2,11 @@
 
 ## [未发布 / Unreleased] — v4.0 自主长线护航升级 + v4.1 DSH 工作树与合并确认
 
-> 状态：**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/archive/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/archive/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
+> 状态（2026-12-08 复核）：**已提交在本地 `dev`，未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**；本节下方各批注里写的「本轮未提交」是那批当时的记录。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/archive/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/archive/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
 
 ### 督导全流程交接 7 项缺陷修复（本批）
 
-> 需求判定表与逐格正反例见 [evidence/handoff-handover/requirement-table.md](<evidence/handoff-handover/requirement-table.md>)。本轮**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+> 需求判定表与逐格正反例见 [evidence/handoff-handover/requirement-table.md](<evidence/handoff-handover/requirement-table.md>)。本批**已提交在本地 `dev`，未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
 
 - **发车卡补齐权限开关**：Action Card 增加「开启 danger-full-access 权限」复选框（**默认勾选**，整行文字可点），payload 新增必填布尔 `dangerFullAccess`，勾选时与旧确认框同一个常量（`shared/redline-permission.ts`）透传 `anchor.start` 的 `permissionPreset`，取消勾选时不传；只读预检在「台账在工作区外 + 未勾选」时给出黄色 `permission.ledger` 行，不再用全绿报告掩盖主会话写不进台账这件事。中英文文案同步，无孤儿键。
 - **主会话写台账与沙盒权限对齐**：`checkTool` 在常开路径（不再只在 enforce 内）判断：`plugin-data` 台账 + 会话没有 `danger-full-access` 时直接拒绝并说明原因，不再放行后让 DSH 权限确认把回合卡死；权限服务缺失（纯测试组合）仍然放行，`unknown` 不当成 `restricted`。
@@ -21,7 +21,7 @@
 
 ### 复审 R1 修复（本批 · 4 P1 + 4 P2，`visual.ts` 未改）
 
-> 需求判定表、逐格正反例与变异证据见 [evidence/handoff-handover/requirement-table.md](<evidence/handoff-handover/requirement-table.md>) 的「R1 复审修复」一节。本轮同样**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+> 需求判定表、逐格正反例与变异证据见 [evidence/handoff-handover/requirement-table.md](<evidence/handoff-handover/requirement-table.md>) 的「R1 复审修复」一节。本批同样**已提交在本地 `dev`，未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
 
 - **P1-1 申请文件三态（`scope.ts` / `attach.ts`）**：扫描 `requests/*.json` 改为「待审批 / 跳过 / 非法」三态。已有结论的（`approved` / `rejected`，包括自动适配审计写的 `approved`）与属于本次 run 其他合法任务的申请静默跳过，不再把刚批准的申请立刻报成「没读懂」并注入主会话；只有坏 JSON、缺字段、未知 `status`、未知 `taskId`、非法路径才上报。
 - **P1-2 子会话护栏盘读竞态（`subagent-guard.ts`）**：`refreshSoon` 在盘读落地时先校验发布序号——读盘期间同进程已有新发布就直接放弃这次可能陈旧的读；只有序号未变且跨进程确实更新时才覆盖，同毫秒的相等 `updatedAt` 不再把新 scope 覆盖回旧快照（那会让 `adoptedSeq` 领先而永久拒绝新路径）。
