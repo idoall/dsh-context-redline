@@ -178,10 +178,12 @@ export const supervisedHandoffRouteSchema = z.object({
 /**
  * `payload` — what the card's controls send on a click.
  *
- * `strict`, `useWorktree` and `visualEnabled` are REQUIRED booleans: "absent" is
- * not "off", and a payload that forgot one would silently launch with a mode the
- * human never saw. `tasks` / `probes` are optional so an unexpanded card sends
- * the card's own plan, while an expanded one may carry the human's edit.
+ * `strict`、`useWorktree`、`visualEnabled` 与 `dangerFullAccess` 都是**必填**
+ * 布尔量：「缺省」不等于「关」，漏掉一个就会带着人从没见过的模式静默启动。
+ * `dangerFullAccess` 是决定宿主能否收到 `permissionPreset: 'danger-full-access'`
+ * （与确认对话框发出的线上取值相同）的那个开关，字段一旦丢掉，一个长时间无人
+ * 值守的运行就会在第一次审批处停住。`tasks` / `probes` 是可选的：未展开的卡片
+ * 发卡片自己的计划，展开过的则可能带着人改过的内容。
  */
 export const supervisedHandoffPayloadSchema = z.object({
   executor: supervisedHandoffRouteSchema.optional(),
@@ -191,6 +193,7 @@ export const supervisedHandoffPayloadSchema = z.object({
   visualEnabled: z.boolean(),
   visual: supervisedHandoffRouteSchema.optional(),
   strict: z.boolean(),
+  dangerFullAccess: z.boolean(),
   useWorktree: z.boolean(),
   worktreeFrom: z.string().trim().max(200).optional(),
   tasks: z.array(supervisedHandoffTaskSchema).min(1).max(MAX_TASKS).optional(),
@@ -212,6 +215,8 @@ export interface SupervisedHandoffPlan {
   readonly strict: boolean
   readonly useWorktree: boolean
   readonly visualEnabled: boolean
+  /** 人做出的权限勾选；`permissionPresetOf` 把它转成线上取值。 */
+  readonly dangerFullAccess: boolean
   readonly executor?: SupervisedHandoffRoute
   readonly executorFallback?: SupervisedHandoffRoute
   readonly evaluator?: SupervisedHandoffRoute
@@ -355,6 +360,7 @@ export function supervisedHandoffPlanOf(
       strict: payload.strict,
       useWorktree: payload.useWorktree,
       visualEnabled: payload.visualEnabled,
+      dangerFullAccess: payload.dangerFullAccess,
       ...(payload.executor === undefined ? {} : { executor: payload.executor }),
       ...(payload.executorFallback === undefined ? {} : { executorFallback: payload.executorFallback }),
       ...(payload.evaluator === undefined ? {} : { evaluator: payload.evaluator }),

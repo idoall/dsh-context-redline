@@ -9,8 +9,8 @@ import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import { captureBlockedPatch } from '../../src/host/goal-supervisor/patch'
 import {
-  AUTO_TEST_SCOPE_LIMIT, applyAutoTestScope, decideAutoTestScope, isBroadScopePath, isExistingSpecPath,
-  isSafeScopePath, isSensitivePath, normalizeScopePath, processScopeRequests, writeAutoTestScopeAudit,
+  AUTO_TEST_SCOPE_LIMIT, applyAutoTestScope, classifyScopeRequest, decideAutoTestScope, isBroadScopePath,
+  isExistingSpecPath, isSafeScopePath, isSensitivePath, normalizeScopePath, processScopeRequests, writeAutoTestScopeAudit,
 } from '../../src/host/goal-supervisor/scope'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
@@ -622,5 +622,76 @@ describe('goal-supervisor root path hardening', () => {
       assert.deepEqual(outcome.pending, [], `${path} is refused, not parked as '${path}' waiting for a human`)
       assert.deepEqual(outcome.state.tasks[0]?.scope, ['src/a.ts'], `${path} does not grow the scope`)
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R1 · 申请文件的三态判定（pending / skip / invalid）
+//
+// `requests/` 里同时躺着三种东西：等我审批的申请、**已经有结论**的申请
+// （`writeRequest` 把 approved/rejected 写回同一个文件），以及并行/历史任务的申请。
+// 旧实现把后两种一律当成「没读懂」，于是刚批准完就报错、切任务就报错。
+// 这里钉住判定本身：正例必须安静，反例必须仍然准确点名。
+// ---------------------------------------------------------------------------
+describe('goal-supervisor request files: pending / skip / invalid', () => {
+  const pending = (): Record<string, unknown> => ({
+    version: 1, status: 'pending', taskId: 'T1', id: 'r1', addedPaths: ['src/b.ts'],
+  })
+
+  test('an already-decided or another-task request is SKIPPED, never reported as broken', () => {
+    // 正例 ①：`writeRequest` 写回的结论，以及自动适配审计写的 approved 记录。
+    for (const status of ['approved', 'rejected']) {
+      const verdict = classifyScopeRequest(JSON.stringify({ ...pending(), status }), 'T1')
+      assert.equal(verdict.kind, 'skip', `${status} is history, not a broken file`)
+      assert.match(verdict.kind === 'skip' ? verdict.reason : '', new RegExp(status))
+    }
+    // 正例 ②：属于本次 run 里另一个合法任务（并行/历史）的申请。
+    const other = classifyScopeRequest(JSON.stringify({ ...pending(), taskId: 'T2' }), 'T1', ['T1', 'T2'])
+    assert.equal(other.kind, 'skip', 'a sibling task request is not this task business, and not broken')
+    // 正例 ③：真正等我审批的那一条仍然进等待队列。
+    const mine = classifyScopeRequest(JSON.stringify(pending()), 'T1')
+    assert.equal(mine.kind, 'pending')
+    assert.deepEqual(mine.kind === 'pending' ? mine.request.addedPaths : [], ['src/b.ts'])
+  })
+
+  test('a genuinely broken request is still INVALID, with the reason a writer can act on', () => {
+    // 反例 ①：坏 JSON。
+    const broken = classifyScopeRequest('{ nope', 'T1')
+    assert.equal(broken.kind, 'invalid')
+    assert.match(broken.kind === 'invalid' ? broken.reason : '', /不是合法 JSON/)
+
+    // 反例 ②：未知 status（既不是 pending，也不是已决定）。
+    const unknownStatus = classifyScopeRequest(JSON.stringify({ ...pending(), status: 'oops' }), 'T1')
+    assert.equal(unknownStatus.kind, 'invalid', 'an unknown status is not history')
+    assert.match(unknownStatus.kind === 'invalid' ? unknownStatus.reason : '', /pending/)
+
+    // 反例 ③：完全不属于本次 run 的 taskId（不在 state.tasks 里）。
+    const unknownTask = classifyScopeRequest(JSON.stringify({ ...pending(), taskId: 'T999' }), 'T1', ['T1', 'T2'])
+    assert.equal(unknownTask.kind, 'invalid')
+    assert.match(unknownTask.kind === 'invalid' ? unknownTask.reason : '', /T999/)
+
+    // 反例 ④：缺字段仍然是缺字段，不会被「跳过」吞掉。
+    const missing = classifyScopeRequest(JSON.stringify({ status: 'pending', taskId: 'T1', id: 'x' }), 'T1')
+    assert.equal(missing.kind, 'invalid')
+    assert.match(missing.kind === 'invalid' ? missing.reason : '', /缺字段 version/)
+  })
+
+  test('a decided file on disk produces no invalid list and no second approval', async () => {
+    const cwd = await workspace()
+    const { store, state } = await prepared(cwd, ['src/a.ts'])
+    const requests = join(cwd, 'docs', 'guard', state.runId, 'requests')
+    await mkdir(requests, { recursive: true })
+    await writeFile(join(requests, 'T1-approved.json'), JSON.stringify({
+      version: 1, id: 'r-approved', taskId: 'T1', addedPaths: ['src/b.ts'], status: 'approved', requiresHuman: false,
+    }), 'utf8')
+    await writeFile(join(requests, 'T2-sibling.json'), JSON.stringify({
+      version: 1, id: 'r-sibling', taskId: 'T9', addedPaths: ['src/c.ts'], status: 'pending', requiresHuman: false,
+    }), 'utf8')
+    const outcome = await processScopeRequests(store, state, state.tasks[0]!)
+    // T9 不在本次 run 的任务表里 → 仍然算坏文件；T1-approved 已有结论 → 跳过。
+    assert.deepEqual(outcome.approved, [], 'an approved file is never approved twice')
+    assert.deepEqual(outcome.pending, [])
+    assert.deepEqual(outcome.invalid.map(item => item.file), ['T2-sibling.json'])
+    assert.deepEqual(outcome.state.tasks[0]?.scope, ['src/a.ts'])
   })
 })

@@ -1623,3 +1623,58 @@ describe('T5-D2 · 既有检查对历史输入逐字不变', () => {
     assert.equal(checkOf(report, 'probes.commands').level, 'red')
   })
 })
+
+// ---------------------------------------------------------------------------
+// R1 · the permission row (`permission.ledger`)
+//
+// A new L2 run keeps its ledger in plugin data, OUTSIDE the workspace. With the
+// permission box cleared the main session cannot write it, so the pre-flight must
+// say so instead of showing an all-green report — and a caller that never offered
+// the switch keeps its historical rows byte for byte.
+// ---------------------------------------------------------------------------
+describe('guard.preflight · permission.ledger (R1)', () => {
+  test('R1-6/R1-7 an L2 run without the preset is a yellow row; with it, no row at all', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const body = (extra: Record<string, unknown>): Record<string, unknown> => ({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
+      acceptance: '所有任务 DONE',
+      guardTier: 'supervised',
+      ...extra,
+    })
+
+    const off = value(await ops.call(body({}))) as unknown as PreflightReport
+    const row = checkOf(off, 'permission.ledger')
+    assert.equal(row.level, 'yellow', 'an unticked box must never read as green')
+    assert.match(row.detail, /工作区外/)
+    assert.match(row.detail, new RegExp(REDLINE_DATA_DIR_NAME))
+    assert.match(row.fix ?? '', /danger-full-access/)
+
+    const on = value(await ops.call(body({ permissionPreset: 'danger-full-access' }))) as unknown as PreflightReport
+    assert.equal(on.checks.some(check => check.id === 'permission.ledger'), false)
+
+    // Historical caller (no `guardTier`): the same answer it always got.
+    const legacyBody = body({})
+    delete legacyBody.guardTier
+    const legacy = value(await ops.call(legacyBody)) as unknown as PreflightReport
+    assert.equal(legacy.checks.some(check => check.id === 'permission.ledger'), false)
+  })
+
+  test('R1-6b a permission value that is not the one legal preset is a refusal', async () => {
+    const ops = await boot()
+    const answer = await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
+      acceptance: '所有任务 DONE',
+      guardTier: 'supervised',
+      permissionPreset: 'workspace-write',
+    })
+    assert.equal(answer.ok, false)
+    const refusal = answer.ok ? undefined : answer.error as { code?: string; message?: string }
+    assert.equal(refusal?.code, REDLINE_ERROR.badRequest)
+    assert.match(refusal?.message ?? '', /danger-full-access/)
+  })
+})

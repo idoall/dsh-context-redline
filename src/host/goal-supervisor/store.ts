@@ -11,11 +11,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { realpathSync } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { GuardEvent, GuardState, RunMeta, TaskProbeFile } from './schema'
 import { gateMatrixLine, gateMatrixOf } from './gates'
+import { ledgerKey, publishLedgerState } from './live-ledger'
 
 const TASKS_FILE = 'tasks.json'
 const EVENTS_FILE = 'state.jsonl'
@@ -137,19 +137,8 @@ export function renderTasksMarkdown(state: GuardState): string {
  */
 const LOCKS = new Map<string, SerialLock>()
 
-function canonicalLockKey(root: string): string {
-  const normalized = resolve(root).replace(/\/+$/, '')
-  try {
-    const native = (realpathSync as unknown as { native?: (p: string) => string }).native
-    const real = typeof native === 'function' ? native(normalized) : realpathSync(normalized)
-    return real.replace(/\/+$/, '')
-  } catch {
-    return normalized
-  }
-}
-
 function lockFor(root: string): SerialLock {
-  const key = canonicalLockKey(root)
+  const key = ledgerKey(root)
   const existing = LOCKS.get(key)
   if (existing !== undefined) return existing
   const created = new SerialLock()
@@ -210,6 +199,9 @@ export class GuardStore {
       await writeFileAtomic(this.tasksPath, serialize(state))
       await this.appendEventsUnlocked(events)
       await writeFileAtomic(this.renderedPath, renderTasksMarkdown(state))
+      // 同进程的读取方（子会话那个同步的工具护栏）下一个调用就拿到新的
+      // scope，不必等一个刷新间隔。
+      publishLedgerState(this.root, state)
     })
   }
 
@@ -251,6 +243,7 @@ export class GuardStore {
       await writeFileAtomic(this.tasksPath, serialize(next))
       await this.appendEventsUnlocked(events)
       await writeFileAtomic(this.renderedPath, renderTasksMarkdown(next))
+      publishLedgerState(this.root, next)
       return next
     })
   }
@@ -301,6 +294,7 @@ export class GuardStore {
       const state = await this.readState()
       if (state === null) return null
       await writeFileAtomic(this.renderedPath, renderTasksMarkdown(state))
+      publishLedgerState(this.root, state)
       return state
     })
   }

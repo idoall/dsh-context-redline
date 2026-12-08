@@ -170,9 +170,9 @@ describe('goal-supervisor storage modes', () => {
     // ledger path moved out of the frozen card (which must stay byte-identical
     // for the whole run, so it cannot name a per-run directory) into the
     // model-visible guard/dispatch texts, which is what this asserts.
-    assert.match(deny(join(runRoot, 'tasks.json')) ?? '', /只允许写/)
+    assert.match(deny(join(runRoot, 'tasks.json')) ?? '', /只让写三样/)
     assert.ok((deny(join(runRoot, 'tasks.json')) ?? '').includes(runRoot), 'the denial names the real absolute run root')
-    assert.match(deny(join(runRoot, 'run.json')) ?? '', /只允许写/)
+    assert.match(deny(join(runRoot, 'run.json')) ?? '', /只让写三样/)
     const found = await findRunForSession(cwd, 'sess-plugin', home)
     assert.equal(found?.runId, prepared.runId)
     const summary = await findSupervisorRun(cwd, 'sess-plugin', home)

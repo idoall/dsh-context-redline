@@ -16,6 +16,10 @@
  *      `recommendations.wantStrict` is deliberately not read for it.
  *   2. A `details` object the shared schema rejects renders `props.fallback`
  *      (the frame's title + Not now) — never a blank card and never a crash.
+ *   3. `dangerFullAccess` 默认是 TRUE（见 `HANDOFF_DANGER_FULL_ACCESS_DEFAULT`）：
+ *      运行的台账在工作区之外，所以不勾的框会让主会话想写的第一条笔记就停住。
+ *      取消勾选时仍然从 `anchor.start` 里**省略**这个预设，因为「关」绝不能被
+ *      悄悄当成「开」。
  *
  * The model catalogue comes from the host's own `carrier.models` op through
  * {@link readCarrierModels}, and the last pick is remembered per browser in a
@@ -36,6 +40,7 @@ import {
   type HandoffCheckSummary,
   type SupervisedHandoffDetails,
 } from '../../shared/redline-action-card'
+import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../shared/redline-permission'
 import { browserStorageOf, readModelPrefs, resolvePrefsAgainstCatalog, writeModelPrefs, type HandoffModelPrefs, type HandoffRoutePref } from '../actionCardPrefs'
 import { handoffCollapsedLineOf, handoffCollapsesForRun } from '../handoffCardCollapse'
 import type { Translate } from '../i18n'
@@ -200,6 +205,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [strict, setStrict] = useState(false)
   const [worktree, setWorktree] = useState(recommendations?.wantWorktree === true)
   const [visualEnabled, setVisualEnabled] = useState(false)
+  // 默认开：台账和证据文件都在代码工作区之外，只给工作区权限的会话在写第一条
+  // 笔记时就被宿主的审批门挡住。人仍然可以关掉它，关掉之后就是真的关。
+  const [dangerFullAccess, setDangerFullAccess] = useState(HANDOFF_DANGER_FULL_ACCESS_DEFAULT)
   const [editedProbes, setEditedProbes] = useState(() => details.probes.map(probe => ({ ...probe })))
   const [checksStale, setChecksStale] = useState(false)
   const [prefsNotice, setPrefsNotice] = useState<string | null>(null)
@@ -293,12 +301,15 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         worktree: recommendations?.wantWorktree === true,
         acceptance: details.acceptance,
         guardTier: 'supervised',
+        // 这个勾选是真正的预检输入：不勾时台账就在工作区之外，那一行必须在
+        // 启动**之前**把这件事说清楚。
+        ...(dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
       })
       if (autoPreflightGeneration.current !== mine || !answer.ok) return
       setAutoChecks(answer.value.checks)
     })()
   }, [
-    data.checks.length, details.acceptance, details.probes, details.tasks,
+    dangerFullAccess, data.checks.length, details.acceptance, details.probes, details.tasks,
     isTerminalOrBusy, proposal.cardId, recommendations?.wantWorktree, sessionId,
   ])
 
@@ -313,10 +324,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     const evaluatorFallback = routeOf(models, evalFallbackIndex, evalFallbackEffort)
     const visual = routeOf(models, visualIndex, visualEffort)
     return {
-      // The three explicit switches: the host refuses a payload that omits one.
+      // 四个显式开关：宿主会拒收缺少其中任何一个的载荷。
       strict,
       useWorktree: worktree,
       visualEnabled,
+      dangerFullAccess,
       ...(executor === undefined ? {} : { executor }),
       ...(evaluator === undefined ? {} : { evaluator }),
       ...(executorFallback === undefined ? {} : { executorFallback }),
@@ -326,7 +338,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     }
   }, [
     editedProbes, evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackEffort,
-    execFallbackIndex, execIndex, models, probesEdited, strict, visualEffort, visualEnabled, visualIndex, worktree,
+    dangerFullAccess, execFallbackIndex, execIndex, models, probesEdited, strict, visualEffort, visualEnabled,
+    visualIndex, worktree,
   ])
 
   /** Remember the human's model picks after the host accepted the click. */
@@ -521,6 +534,15 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       prefsNotice === null ? null : h('p', { className: 'redline-handoff-note', role: 'note' }, prefsNotice)),
 
     closed ? null : h('div', { className: 'redline-handoff-switches' },
+      switchRow({
+        domPrefix,
+        id: 'danger-full-access',
+        label: t('handoff.dangerFullAccess'),
+        hint: t('handoff.dangerFullAccessHint'),
+        checked: dangerFullAccess,
+        disabled: controlsLocked,
+        onChange: (next) => { setDangerFullAccess(next); markDirty() },
+      }),
       switchRow({
         domPrefix,
         id: 'strict',

@@ -12,6 +12,7 @@ import { HANDOFF_PREFS_KEY } from '../../src/client/actionCardPrefs'
 import { makeHandoffActionCard, type HandoffCardFrameProps } from '../../src/client/components/handoffActionCard'
 import type { ClientCtx } from '../../src/client/services'
 import { SUPERVISED_HANDOFF_ACTION } from '../../src/shared/redline-action-card'
+import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../src/shared/redline-permission'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import { click, makeTranslate, mount, query, queryAll, text, until } from '../client/helpers/kit'
 
@@ -178,7 +179,7 @@ async function pickEffort(container: HTMLElement, pickerKey: string, effortId: s
 }
 
 describe('supervised handoff card — collapsed body', () => {
-  test('C1 the default card shows the goal, the two counts, the three models in priority order and the three switches', async () => {
+  test('C1 the default card shows the goal, the two counts, the three models in priority order and the four switches', async () => {
     stubCatalog()
     const view = await render(frameProps())
     const body = text(view.container)
@@ -189,6 +190,7 @@ describe('supervised handoff card — collapsed body', () => {
     assert.match(body, /监督 \/ 评估模型/)
     assert.match(body, /执行模型/)
     assert.match(body, /视觉取证模型/)
+    assert.match(body, /开启 danger-full-access 权限/)
     assert.match(body, /严格模式/)
     assert.match(body, /独立 worktree/)
     assert.match(body, /视觉取证/)
@@ -204,6 +206,21 @@ describe('supervised handoff card — collapsed body', () => {
     // Collapsed means the heavy tables are NOT rendered yet.
     assert.equal(body.includes('任务表'), false)
     assert.equal(body.includes('高级模型'), false)
+  })
+
+  test('R1-1/R1-2 danger-full-access is ticked by default and the whole row toggles it', async () => {
+    const view = await render(frameProps())
+    const box = checkbox(view.container, 'danger-full-access')
+    assert.equal(HANDOFF_DANGER_FULL_ACCESS_DEFAULT, true)
+    assert.equal(box.checked, true, 'the default card must not start without the permission')
+    // The row is a <label for=...> around the text, so clicking the TEXT toggles it.
+    const label = query<HTMLLabelElement>(view.container, `label[for="${box.id}"]`)
+    assert.ok(label !== null)
+    assert.match(text(label), /danger-full-access/)
+    await click(label)
+    assert.equal(box.checked, false)
+    await click(label)
+    assert.equal(box.checked, true)
   })
 
   test('C2 strict starts OFF even when the card recommends it; the worktree hint still applies', async () => {
@@ -307,6 +324,7 @@ describe('supervised handoff card — actions and decisions', () => {
     assert.equal(payload.strict, false, 'strict is explicitly false, never omitted and never inferred')
     assert.equal(payload.useWorktree, false)
     assert.equal(payload.visualEnabled, false)
+    assert.equal(payload.dangerFullAccess, HANDOFF_DANGER_FULL_ACCESS_DEFAULT, 'the tick travels with the click')
     assert.deepEqual(payload.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
     assert.equal(payload.executor, undefined, 'the executor follows the session unless the human picks one')
     // The pick is remembered for the next card.

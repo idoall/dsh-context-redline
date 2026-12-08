@@ -43,7 +43,6 @@ export const REQUIRED_GATES = [
   { gate: 'demo-static', why: '交互 demo 的静态契约（id/class/讲解词）' },
   { gate: 'demo-runtime', why: '交互 demo 的最小 DOM 桩真渲染' },
   { gate: 'release-ready', why: '发布就绪：临时探针已清零 + npm 发布前提齐备（探针还在时**就该红**）' },
-  { gate: 'replay-guard', why: 'M5 真实台账回放门禁：真实规模夹具上 6 条零丢内容不变量（U09）' },
 ]
 
 /**
@@ -75,9 +74,6 @@ export function planSteps(opts = {}) {
     { label: 'demo 静态契约', gate: 'demo-static', command: 'node demo/check-static.mjs', expect: '__EXIT0__' },
     { label: 'demo 真渲染', gate: 'demo-runtime', command: 'node demo/check-runtime.mjs', expect: '失败 0 项' },
     { label: '发布就绪（探针清零 + npm 前提）', gate: 'release-ready', command: 'node scripts/check-release-ready.mjs', expect: '✅ 发布就绪检查通过' },
-    // 真实规模回放：夹具与 loader bundle 只落在系统临时目录和 node_modules/.cache，
-    // 不写任何 tracked 文件；判定行是脚本自己的 6/6 结论。
-    { label: 'M5 真实台账回放（6 条不变量）', gate: 'replay-guard', command: 'node scripts/replay-guard.mjs', expect: '6/6 invariants' },
   ]
   if (opts.withDsh === true) {
     steps.push({

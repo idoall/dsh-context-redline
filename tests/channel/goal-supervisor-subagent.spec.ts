@@ -12,6 +12,7 @@ import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
 import {
   installSubagentGuard, MAX_ANCESTOR_HOPS, resolveSupervisedAncestor,
   SUBAGENT_ANCHOR_ORDER, SUBAGENT_ANCHOR_STATE, SUBAGENT_DENIAL_LEDGER,
+  type SupervisedAncestor,
 } from '../../src/host/goal-supervisor/subagent-guard'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
@@ -302,7 +303,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
 
     // enforce：越界写被当场拒绝，并给出允许的 scope 与 requests/ 指引。
     const outside = guard?.({ name: 'write', arguments: { file_path: 'outside.ts' } })
-    assert.match(outside ?? '', /scope/)
+    assert.match(outside ?? '', /允许改动范围/)
     assert.match(outside ?? '', /requests\//)
     assert.match(outside ?? '', /src\/\*\*/)
     assert.equal(guard?.({ name: 'write', arguments: { file_path: 'src/inside.ts' } }), undefined)
@@ -312,7 +313,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
       name: 'apply_patch',
       arguments: { input: '*** Begin Patch\n*** Update File: outside.ts\n@@\n-x\n+y\n*** End Patch' },
     })
-    assert.match(patch ?? '', /scope/)
+    assert.match(patch ?? '', /允许改动范围/)
     assert.equal(guard?.({ name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** End Patch' } }), undefined)
     // 只拦自己的会话：别的 agent 调用同一个 guard 时不受影响。
     assert.equal(guard?.({ name: 'write', arguments: { file_path: 'outside.ts' }, agent: { id: 'other' } }), undefined)
@@ -350,12 +351,12 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.equal(guard({ name: 'edit', arguments: { file_path: 'tests/existing.spec.ts' } }), undefined)
     assert.equal(guard({ name: 'write', arguments: { file_path: 'tests/existing.spec.ts' } }), undefined)
     // A NEW test file is a deliverable, not an adaptation.
-    assert.match(guard({ name: 'write', arguments: { file_path: 'tests/new.spec.ts' } }) ?? '', /scope/)
+    assert.match(guard({ name: 'write', arguments: { file_path: 'tests/new.spec.ts' } }) ?? '', /允许改动范围/)
     // A symlink swapped in for an existing spec must not become a write window.
     await symlink(join(cwd, 'README.md'), join(cwd, 'tests', 'linked.spec.ts'))
-    assert.match(guard({ name: 'edit', arguments: { file_path: 'tests/linked.spec.ts' } }) ?? '', /scope/)
+    assert.match(guard({ name: 'edit', arguments: { file_path: 'tests/linked.spec.ts' } }) ?? '', /允许改动范围/)
     // A real product file is still denied, and the ledger stays denied in every mode.
-    assert.match(guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? '', /scope/)
+    assert.match(guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? '', /允许改动范围/)
     assert.match(guard({ name: 'write', arguments: { file_path: `docs/guard/${run.runId}/tasks/T1/notes.md` } }) ?? '', /台账/)
   })
 
@@ -387,7 +388,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
     await watch.fireCreated(subAgent('spec-sibling-sub', cwd, sub, 'spec-sibling-main'))
     const guard = sub.guardFn()
     assert.ok(guard !== undefined)
-    assert.match(guard({ name: 'edit', arguments: { file_path: 'tests/owned.spec.ts' } }) ?? '', /scope/)
+    assert.match(guard({ name: 'edit', arguments: { file_path: 'tests/owned.spec.ts' } }) ?? '', /允许改动范围/)
   })
 
   test('the out-of-scope denial routes the child through the main session instead of telling it to write requests/', async () => {
@@ -406,14 +407,15 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.match(SCOPE_DENIAL_SAMPLE, HISTORICAL_SCOPE_DENIAL, 'the regex must catch the historical denial')
     assert.match(BOUNDARY_SAMPLE, HISTORICAL_BOUNDARY_HINT, 'the regex must catch the historical hint')
 
-    // ① scopeDenial：仍点名允许 scope 与 requests/ 路径（既有断言依赖），
-    //    但扩范围的动作明确归主会话，子会话只负责汇报。
+    // ① scopeDenial：说清「没放行 / 现在允许什么 / 下一步唯一动作」，
+    //    扩范围的动作明确归主会话（子会话写不了 requests/，也就不该被指使去写）。
     const denial = guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? ''
-    assert.match(denial, /scope/)
+    assert.match(denial, /没放行/)
+    assert.match(denial, /允许改动范围/)
     assert.match(denial, /src\/\*\*/)
     assert.ok(denial.includes(`${runLabel}/requests/`), denial)
-    assert.match(denial, /向主会话汇报/)
-    assert.ok(denial.includes(`由主会话写入 ${runLabel}/requests/*.json`), denial)
+    assert.match(denial, /告诉主会话/)
+    assert.match(denial, /下一步/)
     assert.doesNotMatch(denial, HISTORICAL_SCOPE_DENIAL)
     assert.doesNotMatch(denial, HISTORICAL_BOUNDARY_HINT)
     // 幂等：同一份台账、同一份 scope，重复调用给出逐字相同的拒词（无随机/无状态漂移）。
@@ -423,7 +425,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.equal(sub.contexts.length, 1)
     const text = textOf(sub.contexts[0])
     assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES, `boundary must stay under 400 B: ${text}`)
-    assert.match(text, /扩范围报主线写 requests\//)
+    assert.match(text, /扩范围先报主会话具体路径/)
     assert.doesNotMatch(text, HISTORICAL_BOUNDARY_HINT)
     assert.doesNotMatch(text, HISTORICAL_SCOPE_DENIAL)
     // 边界声明里也不能出现「由你写 requests/」这类换句子的等价指令。
@@ -539,7 +541,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.ok(guard !== undefined, 'a grandchild must inherit the same boundary')
     assert.match(guard({ name: 'write', arguments: { file_path: `docs/guard/${run.runId}/tasks/T1/notes.md` } }) ?? '', /台账|guard/)
     assert.match(guard({ name: 'bash', arguments: { command: 'git push' } }) ?? '', /git/)
-    assert.match(guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? '', /scope/)
+    assert.match(guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? '', /允许改动范围/)
     const text = textOf(grandchild.contexts[0])
     assert.match(text, /nested-main/)
     assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES)
@@ -726,8 +728,192 @@ describe('goal-supervisor subagent guard (U14)', () => {
       SUBAGENT_DENIAL_LEDGER,
     )
     const boundary = textOf(sub.contexts[0])
-    assert.ok(Buffer.byteLength(boundary, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES)
+    assert.ok(Buffer.byteLength(boundary, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES, boundary)
     assert.match(boundary, /T1/)
     assert.match(boundary, /T2/)
+  })
+})
+
+/** 本组竞态用例共用的「所属活跃督导」：enforce + T1 + 只允许 src/**。 */
+function ancestorOf(cwd: string, run: { runId: string; root: string }): SupervisedAncestor {
+  return {
+    runId: run.runId,
+    root: run.root,
+    taskId: 'T1',
+    scope: ['src/**'],
+    mainSessionId: 'race-main',
+    cwd,
+    runLabel: `docs/guard/${run.runId}`,
+    enforcement: 'enforce',
+    mode: 'legacy-docs',
+  }
+}
+
+// ---------------------------------------------------------------------------
+// P1 · 后台盘读不能把「同毫秒刚发布的新 scope」覆盖回旧快照
+//
+// `refreshSoon` 在读盘前记住了发布序号，但 `.then` 里只比 `updatedAt`：
+// 旧盘读与同进程新发布落在同一毫秒时 `T >= T` 成立，`live` 被覆盖回旧快照，
+// 而 `adoptedSeq` 已经是新序号，后续 `adoptPublished()` 全部跳过 ——
+// 子会话就被旧 scope 永久卡住。这里用可控的读盘把那一毫秒复现出来。
+// ---------------------------------------------------------------------------
+describe('goal-supervisor subagent guard · the background read cannot roll a publish back', () => {
+  /** Let every pending microtask/timer of the read settle. */
+  async function settle(): Promise<void> {
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
+  }
+
+  test('a stale same-millisecond disk read never overwrites the freshly published scope', async () => {
+    const cwd = await workspace()
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'race-main' })
+    const store = new GuardStore(run.root)
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+
+    let release: ((state: GuardState | null) => void) | undefined
+    const sub = agentHarness()
+    const info = ancestorOf(cwd, run)
+    const handle = await installSubagentGuard({} as never, sub.ctx, subAgent('race-sub', cwd, sub, 'race-main'), info, {
+      readLive: () => new Promise<GuardState | null>((resolve) => { release = resolve }),
+    })
+    assert.equal(handle.installed, true)
+    // 初始快照只允许 src/**，读盘此刻挂在半空中（模拟一次「旧盘读」）。
+    assert.match(handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }) ?? '', /允许改动范围/)
+
+    // 同进程立刻发布一个更宽的 scope，时间戳与旧盘读落在同一毫秒。
+    const pinned = 1_700_000_000_000
+    const published: GuardState = {
+      ...initial,
+      updatedAt: pinned,
+      tasks: initial.tasks.map(task => ({ ...task, scope: ['src/**', 'tools/**'] })),
+    }
+    await store.update(published)
+    // 同步采纳：新 scope 立即放行（这正是 v2 的「批准后下一个调用就能改」）。
+    assert.equal(handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }), undefined)
+
+    // 旧盘读现在落回：内容与序号都是发布之前的，`updatedAt` 却同样是 pinned。
+    release?.({ ...initial, updatedAt: pinned })
+    await settle()
+
+    assert.equal(
+      handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }),
+      undefined,
+      'a stale read that lands late must not roll the fresh scope back',
+    )
+    assert.match(handle.contextText(), /tools\/\*\*/, 'the boundary text keeps naming the fresh scope')
+  })
+
+  test('a locally published scope survives a read that carries a NEWER timestamp', async () => {
+    const cwd = await workspace()
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'race-main' })
+    const store = new GuardStore(run.root)
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+
+    let release: ((state: GuardState | null) => void) | undefined
+    const sub = agentHarness()
+    const handle = await installSubagentGuard({} as never, sub.ctx, subAgent('race-sub', cwd, sub, 'race-main'), ancestorOf(cwd, run), {
+      readLive: () => new Promise<GuardState | null>((resolve) => { release = resolve }),
+    })
+    assert.match(handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }) ?? '', /允许改动范围/)
+
+    const pinned = 1_700_000_000_000
+    const published: GuardState = {
+      ...initial,
+      updatedAt: pinned,
+      tasks: initial.tasks.map(task => ({ ...task, scope: ['src/**', 'tools/**'] })),
+    }
+    await store.update(published)
+    assert.equal(handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }), undefined)
+
+    // 盘上这份快照带一个「更晚」的 `updatedAt`，但没有刚批下来的 scope
+    // （另一个进程拿着批准前的台账写回，正是丢失更新后的形状）。
+    // 只看时间戳会采信它，把本进程刚发布的批准覆盖掉；
+    // 只有「读盘期间同进程发布过就放弃这次盘读」才能保住批准。
+    release?.({ ...initial, updatedAt: pinned + 5 })
+    await settle()
+    assert.equal(
+      handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }),
+      undefined,
+      'a background read must never undo a publish this process already made',
+    )
+  })
+
+  test('a genuinely newer cross-process snapshot is still adopted', async () => {
+    const cwd = await workspace()
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'race-main' })
+    const store = new GuardStore(run.root)
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+
+    let release: ((state: GuardState | null) => void) | undefined
+    const sub = agentHarness()
+    const handle = await installSubagentGuard({} as never, sub.ctx, subAgent('race-sub', cwd, sub, 'race-main'), ancestorOf(cwd, run), {
+      readLive: () => new Promise<GuardState | null>((resolve) => { release = resolve }),
+    })
+    assert.match(handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }) ?? '', /允许改动范围/)
+
+    // 没有任何本进程发布：盘上的状态严格更新，就是「另一个进程批了 scope」。
+    release?.({
+      ...initial,
+      updatedAt: initial.updatedAt + 1,
+      tasks: initial.tasks.map(task => ({ ...task, scope: ['src/**', 'tools/**'] })),
+    })
+    await settle()
+    assert.equal(
+      handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }),
+      undefined,
+      'a cross-process approval must still reach the child',
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// P2 · 初始化读盘期间发布的新 scope 必须被采纳，不能被这次旧盘读盖回去
+//
+// `installSubagentGuard` 读盘前若**不**采样发布序号，而是读完之后才采样，
+// 「读盘期间同进程又发布了一次」就会让 `live` 停在旧盘上、`adoptedSeq` 记成新序号，
+// 后续 `adoptPublished()` 依据 `entry.seq <= adoptedSeq` 全部跳过 —— 子会话被旧
+// scope 永久卡住。这里用可控的初始化读盘把那个时间窗复现出来。
+// ---------------------------------------------------------------------------
+describe('goal-supervisor subagent guard · the init read cannot roll a publish back', () => {
+  test('a publish made while the init read is in flight is adopted instead of overwritten', async () => {
+    const cwd = await workspace()
+    const run = await prepared(cwd, { enforcement: 'enforce', scope: ['src/**'], sessionId: 'race-main' })
+    const store = new GuardStore(run.root)
+    // 盘上这份快照是「读盘」将要返回的旧内容，先取到手里。
+    const onDisk = await store.readState()
+    assert.ok(onDisk !== null)
+
+    let release: ((state: GuardState | null) => void) | undefined
+    const sub = agentHarness()
+    const installing = installSubagentGuard(
+      {} as never,
+      sub.ctx,
+      subAgent('race-sub', cwd, sub, 'race-main'),
+      ancestorOf(cwd, run),
+      { readInitial: () => new Promise<GuardState | null>((resolve) => { release = resolve }) },
+    )
+    // 初始化读盘此刻挂在半空中；同进程随即批准一个更宽的 scope。
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
+    assert.ok(release !== undefined, 'the init read must be pending')
+    const widened: GuardState = {
+      ...onDisk,
+      updatedAt: onDisk.updatedAt + 1,
+      tasks: onDisk.tasks.map(task => ({ ...task, scope: ['src/**', 'tools/**'] })),
+    }
+    await store.update(widened)
+    // 旧盘读现在才落回：内容与序号都是发布之前的。
+    release?.(onDisk)
+    const handle = await installing
+
+    assert.equal(handle.installed, true)
+    assert.equal(
+      handle.checkTool({ name: 'write', arguments: { file_path: 'tools/b.ts' } }),
+      undefined,
+      'a scope approved during the init read must be visible to the child',
+    )
+    assert.match(handle.contextText(), /tools\/\*\*/, 'the boundary text names the approved scope')
   })
 })

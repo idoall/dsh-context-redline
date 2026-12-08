@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
-import { evidenceDirOf, frozenCardText, renderNavigation } from '../../src/host/goal-supervisor/anchor'
+import {
+  evidenceDirOf, evidenceDirsOf, evidenceRootFilesOf, frozenCardText, renderNavigation,
+} from '../../src/host/goal-supervisor/anchor'
+import { acceptancePathsOf } from '../../src/host/goal-supervisor/loop'
 import { GUARD_SCHEMA_VERSION, type GuardState, type GuardTask } from '../../src/host/goal-supervisor/schema'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
@@ -99,15 +102,28 @@ describe('goal-supervisor navigation message', () => {
     assert.match(text, /【督导导航 · 任务切换】/)
     assert.match(text, /当前任务：T1 \| 状态落盘/)
     assert.match(text, /本任务验收：文件存在；测试通过/)
-    assert.match(text, /本任务 scope：src\/host\/goal-supervisor/)
-    assert.match(text, /下一步：只做当前这一件/)
+    assert.match(text, /本任务允许改：src\/host\/goal-supervisor/)
+    assert.match(text, /下一步：把这一件交给子会话去做/)
   })
 
-  test('a task switch points at the evidence directory and the notes file', () => {
-    const text = renderNavigation(state(), 'switch')
-    assert.match(text, /记录与证据路径/)
-    assert.match(text, /证据：evidence\/t1\/T1\//)
+  test('a task switch points at the evidence the acceptance NAMES, plus the notes file', () => {
+    const ledger = state({
+      tasks: [taskOf({ acceptance: ['导出报告落在 evidence/T1/report.json', 'pnpm test 退出码 0'] })],
+    })
+    const text = renderNavigation(ledger, 'switch')
+    assert.match(text, /记录和证据位置/)
+    // The auditor reads `acceptancePathsOf`, so the pointer must come from there.
+    assert.deepEqual(evidenceDirsOf(ledger.tasks[0]!), ['evidence/T1/'])
+    assert.match(text, /evidence\/T1\//)
     assert.match(text, /笔记：docs\/guard\/20261124-demo\/tasks\/T1\/notes\.md/)
+    assert.ok(!text.includes('evidence/t1/T1/'), 'the hard-coded convention must be gone')
+  })
+
+  test('R7-2 a task whose acceptance names no file gets an honest note, never an invented directory', () => {
+    const text = renderNavigation(state(), 'switch')
+    assert.equal(evidenceDirOf(taskOf()), undefined)
+    assert.match(text, /验收没有点名任何文件/)
+    assert.ok(!text.includes('evidence/'), text)
   })
 
   test('an explicit run directory replaces the default docs/guard path', () => {
@@ -124,18 +140,18 @@ describe('goal-supervisor navigation message', () => {
     })
     const text = renderNavigation(rejected, 'rejected')
     assert.match(text, /【督导导航 · 验收打回】/)
-    assert.match(text, /未通过（T1）：探针未全部通过/)
-    assert.match(text, /缺：P1、P2/)
-    assert.match(text, /下一步：只改本任务 scope 内的真实代码/)
-    assert.match(text, /不要为了让检查变绿去删断言或改探针/)
+    assert.match(text, /没过（T1）：探针未全部通过/)
+    assert.match(text, /差这一项：P1、P2/)
+    assert.match(text, /下一步：让子会话只补上面「差这一项」/)
+    assert.match(text, /不要为了变绿去删测试或改探针/)
   })
 
   test('a rejection with no recorded failure still names the task and the retry rule', () => {
     const text = renderNavigation(state(), 'rejected')
     assert.match(text, /【督导导航 · 验收打回】/)
     assert.match(text, /当前任务：T1/)
-    assert.ok(!text.includes('未通过（'), 'nothing failed, so no rejection line is invented')
-    assert.match(text, /下一步：只改本任务 scope 内的真实代码/)
+    assert.ok(!text.includes('没过（'), 'nothing failed, so no rejection line is invented')
+    assert.match(text, /下一步：让子会话只补上面「差这一项」/)
   })
 
   test('says so plainly when there is no task in flight', () => {
@@ -156,10 +172,10 @@ describe('goal-supervisor navigation message', () => {
     })
     const text = renderNavigation(parallel, 'switch')
     assert.match(text, /并行在途 2 条：T1、T2/)
-    assert.match(text, /- T1 \| 状态落盘 \| scope：a\.ts/)
-    assert.match(text, /- T2 \| 并行第二条 \| scope：b\.ts/)
-    assert.match(text, /- T1 证据：evidence\/t1\/T1\//)
-    assert.match(text, /- T2 证据：evidence\/t2\/T2\//)
+    assert.match(text, /- T1 \| 状态落盘 \| 允许改：a\.ts/)
+    assert.match(text, /- T2 \| 并行第二条 \| 允许改：b\.ts/)
+    assert.match(text, /- T1：验收没有点名任何文件/)
+    assert.match(text, /- T2：验收没有点名任何文件/)
   })
 
   test('carries no byte-budget concept at all', () => {
@@ -183,9 +199,18 @@ describe('goal-supervisor navigation message', () => {
     assert.ok(!text.includes(frozenCardText(ledger)))
   })
 
-  test('evidenceDirOf stays a predictable path convention', () => {
-    assert.equal(evidenceDirOf(taskOf({ id: 'T1' })), 'evidence/t1/T1/')
-    assert.equal(evidenceDirOf(taskOf({ id: 'T12' })), 'evidence/t12/T12/')
+  test('evidenceDirOf is derived from the task declaration, one source with the auditor', () => {
+    const declared = taskOf({
+      acceptance: ['报告写 evidence/export/report.json', '日志写 logs/run/t1.log', '测试通过'],
+    })
+    assert.deepEqual(evidenceDirsOf(declared), ['evidence/export/', 'logs/run/'])
+    assert.equal(evidenceDirOf(declared), 'evidence/export/')
+    // The reader is the auditor's own: whatever `acceptancePathsOf` sees is what
+    // the navigation points at, so the two can never disagree.
+    const declaredPaths = declared.acceptance.flatMap(item => acceptancePathsOf(item))
+    for (const path of declaredPaths) assert.ok(path.startsWith(evidenceDirOf(declared) ?? '') || evidenceDirsOf(declared).some(dir => path.startsWith(dir)))
+    // No declaration → no fabricated folder.
+    assert.equal(evidenceDirOf(taskOf({ acceptance: ['按钮文案正确'] })), undefined)
   })
 })
 
@@ -457,7 +482,10 @@ describe('goal-supervisor pre-step round override (v2: static text)', () => {
     assert.equal(messageText(appended), supervisorRoundOverrideText())
     assert.match(messageText(appended), /<supervisor_round_override>/)
     assert.match(messageText(appended), /<\/supervisor_round_override>/)
-    assert.match(messageText(appended), /Goal Supervisor/)
+    // Plain words only: the main session is told its job, not an internal name.
+    assert.match(messageText(appended), /督导托管/)
+    assert.match(messageText(appended), /只规划|职责/)
+    assert.doesNotMatch(messageText(appended), /scope/i, 'no internal vocabulary in the round override')
     assert.match(messageText(appended), /update_goal\(complete\)/)
     assert.doesNotMatch(messageText(appended), /当前任务：T\d/, 'the task table stays out of the round override')
   })
@@ -499,5 +527,52 @@ describe('goal-supervisor pre-step round override (v2: static text)', () => {
     const untouched = mounted.attached.state.tasks[0]
     assert.equal(untouched?.status, 'TODO', 'a pre-step never audits the task')
     assert.deepEqual(untouched?.probeResults, {}, 'no probe ran from the pre-step')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// P2 · 验收点名「仓库根目录文件」（没有 `/`）时不许说「没点名任何文件」
+//
+// 旧实现只把带 `/` 的路径当证据目录，`REPORT.md` 这样的根目录文件被整个丢掉，
+// 于是导航对着一个明确点了名的验收说「验收没有点名任何文件」。
+// ---------------------------------------------------------------------------
+describe('goal-supervisor navigation · root-level evidence', () => {
+  test('a root-level file the acceptance names is listed, not denied', () => {
+    const task = taskOf({ acceptance: ['REPORT.md 写出结论并含数字阈值', 'pnpm test 退出码 0'] })
+    assert.deepEqual(evidenceRootFilesOf(task), ['REPORT.md'])
+    // 根目录用 `''` 表示目录：不能像旧代码那样把它过滤掉。
+    assert.deepEqual(evidenceDirsOf(task), [''])
+    assert.equal(evidenceDirOf(task), '')
+    const text = renderNavigation(state({ tasks: [task] }), 'switch')
+    assert.match(text, /仓库根目录（REPORT\.md）/)
+    assert.match(text, /笔记：docs\/guard\/20261124-demo\/tasks\/T1\/notes\.md/)
+    assert.doesNotMatch(text, /验收没有点名任何文件/, text)
+  })
+
+  test('a slashed declaration is not double-counted as a root file', () => {
+    const task = taskOf({ acceptance: ['报告写 evidence/T1/report.json，清单写 docs/notes.md'] })
+    assert.deepEqual(evidenceRootFilesOf(task), [], 'a path with a directory belongs to the path reader')
+    assert.deepEqual(evidenceDirsOf(task), ['docs/', 'evidence/T1/'])
+    const text = renderNavigation(state({ tasks: [task] }), 'switch')
+    assert.match(text, /evidence\/T1\//)
+    assert.doesNotMatch(text, /仓库根目录/, text)
+  })
+
+  test('a task that names no file keeps the honest note (no invented root file)', () => {
+    // `e.g` / `v0.10.0` 这类文字不是文件名：收窄的规则不能让它们变成必须存在的东西。
+    const task = taskOf({ acceptance: ['按钮文案正确', '版本 v0.10.0 发布（e.g. 灰度）'] })
+    assert.deepEqual(evidenceRootFilesOf(task), [])
+    assert.deepEqual(evidenceDirsOf(task), [])
+    const text = renderNavigation(state({ tasks: [task] }), 'switch')
+    assert.match(text, /验收没有点名任何文件/)
+    assert.doesNotMatch(text, /仓库根目录/, text)
+  })
+
+  test('a root file and a declared directory are both pointed at', () => {
+    const task = taskOf({ acceptance: ['REPORT.md 与 evidence/T1/data.json 都要有'] })
+    assert.deepEqual(evidenceDirsOf(task), ['', 'evidence/T1/'])
+    const text = renderNavigation(state({ tasks: [task] }), 'switch')
+    assert.match(text, /evidence\/T1\//)
+    assert.match(text, /仓库根目录（REPORT\.md）/)
   })
 })

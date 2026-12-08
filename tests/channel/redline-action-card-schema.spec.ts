@@ -140,11 +140,13 @@ describe('supervised handoff details schema', () => {
 })
 
 describe('supervised handoff payload schema', () => {
-  const validPayload = { strict: false, useWorktree: true, visualEnabled: false }
+  const validPayload = { strict: false, useWorktree: true, visualEnabled: false, dangerFullAccess: true }
 
   test('S6 the explicit switches are required and must be booleans', () => {
     assert.equal(supervisedHandoffPayloadSchema.safeParse(validPayload).success, true)
-    for (const key of ['strict', 'useWorktree', 'visualEnabled']) {
+    // `dangerFullAccess` belongs in this list: "absent" must never read as "off",
+    // or a card click silently launches a run that cannot write its own ledger.
+    for (const key of ['strict', 'useWorktree', 'visualEnabled', 'dangerFullAccess']) {
       const copy: Record<string, unknown> = { ...validPayload }
       delete copy[key]
       assert.equal(supervisedHandoffPayloadSchema.safeParse(copy).success, false, `missing ${key}`)
@@ -233,14 +235,18 @@ describe('state machine and plan merge', () => {
       ...validDetails,
       recommendations: { wantStrict: true, wantWorktree: true, wantVisualWitness: true },
     })
-    const payload = supervisedHandoffPayloadSchema.parse({ strict: false, useWorktree: false, visualEnabled: false })
+    const payload = supervisedHandoffPayloadSchema.parse({
+      strict: false, useWorktree: false, visualEnabled: false, dangerFullAccess: true,
+    })
     const merged = supervisedHandoffPlanOf(details, payload)
     assert.equal(merged.ok, true)
     assert.equal(merged.ok && merged.plan.strict, false, 'a recommendation must never switch strict on')
     assert.equal(merged.ok && merged.plan.useWorktree, false)
     assert.equal(merged.ok && merged.plan.visualEnabled, false)
 
-    const on = supervisedHandoffPayloadSchema.parse({ strict: true, useWorktree: true, visualEnabled: true })
+    const on = supervisedHandoffPayloadSchema.parse({
+      strict: true, useWorktree: true, visualEnabled: true, dangerFullAccess: false,
+    })
     const strictPlan = supervisedHandoffPlanOf(details, on)
     assert.equal(strictPlan.ok && strictPlan.plan.strict, true)
     assert.equal(strictPlan.ok && strictPlan.plan.useWorktree, true)
@@ -253,6 +259,7 @@ describe('state machine and plan merge', () => {
       strict: false,
       useWorktree: false,
       visualEnabled: false,
+      dangerFullAccess: true,
       tasks: [validDetails.tasks[1]],
     })
     const merged = supervisedHandoffPlanOf(details, payload)

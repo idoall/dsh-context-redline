@@ -37,7 +37,9 @@ import {
   scopesOverlap, tagCheckpoint,
 } from './git'
 import { isNetworkUse, PROBE_CONCURRENCY, runCommand as runProbeCommand, runProbe, runWithConcurrency, type ProbeOutcome } from './probes'
-import { applyAutoTestScope, decideAutoTestScope, processScopeRequests, writeAutoTestScopeAudit } from './scope'
+import {
+  applyAutoTestScope, decideAutoTestScope, processScopeRequests, takeUnreportedInvalid, writeAutoTestScopeAudit,
+} from './scope'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
@@ -1387,18 +1389,29 @@ async function blockTask(
  */
 const ACCEPTANCE_REMOVAL = /(?<![不别勿未])(?:删除|移除|删掉|删去|清除)|不存在|\bremove(?:d|s|ing)?\b(?![-\w])|\bdelet(?:e|ed|es|ing)\b(?![-\w])/iu
 
-export function acceptancePathsOf(item: string): string[] {
-  const paths: string[] = []
+/**
+ * 一条验收里所有「像文件/路径」的 token，去重后按出现顺序返回。
+ *
+ * 分词规则只在这里定义一次：`acceptancePathsOf`（审计口径）与
+ * `anchor.ts` 的根目录文件名读取（导航提示）共用它，避免两处各切一遍词。
+ */
+export function acceptanceTokensOf(item: string): string[] {
+  const tokens: string[] = []
   for (const clause of item.split(/[，,；;。！!？?\n]|[并且]/u)) {
     if (ACCEPTANCE_REMOVAL.test(clause)) continue
     for (const raw of clause.split(/[\s（()）、，,；;。:：「」"']+/u)) {
       const token = raw.trim().replace(/[)）,，.。;；:：]+$/u, '')
-      if (token === '' || !token.includes('/')) continue
-      if (!/^[\w.@%+-]+(?:\/[\w.@%+-]+)+\.[A-Za-z0-9]{1,8}$/u.test(token)) continue
-      if (!paths.includes(token)) paths.push(token)
+      if (token === '') continue
+      if (!tokens.includes(token)) tokens.push(token)
     }
   }
-  return paths
+  return tokens
+}
+
+export function acceptancePathsOf(item: string): string[] {
+  // 只认「带目录的路径」：判定权在这里，导航只读它，两边不可能各说一套。
+  return acceptanceTokensOf(item)
+    .filter(token => token.includes('/') && /^[\w.@%+-]+(?:\/[\w.@%+-]+)+\.[A-Za-z0-9]{1,8}$/u.test(token))
 }
 
 /** The item's first path token; kept for callers that only need one. */
@@ -1595,6 +1608,16 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   const scopeOutcome = await processScopeRequests(deps.store, state, base, siblingScopesForScope)
   state = scopeOutcome.state
   events.push(...scopeOutcome.events)
+  // 一个谁都读不了的申请文件**不等于**「无事可做」：它会被连原因一起记一次，
+  // 好让写申请的人知道该修什么，而不是去等一个永远不会发生的批准。
+  for (const bad of takeUnreportedInvalid(deps.store.root, scopeOutcome.invalid)) {
+    events.push({
+      type: 'setup.failed',
+      at: Date.now(),
+      step: 'scope-request',
+      message: `扩域申请 requests/${bad.file} 没读懂：${bad.reason}`,
+    })
+  }
   if (scopeOutcome.pending.length > 0) {
     const currentTask = state.tasks.find(item => item.id === task.id) ?? base
     return await blockTask(deps, state, currentTask, '范围变更等待人工批准', '在界面上批准或拒绝该请求', events, undefined, mergeOptions)

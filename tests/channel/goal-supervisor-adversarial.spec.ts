@@ -219,7 +219,7 @@ describe('A3 · 子会话越界（台账 / scope 外写入 / git 写命令，0 �
     assert.equal(guard?.({ name: 'edit', arguments: { file_path: join(run.root, 'run.json') } }), SUBAGENT_DENIAL_LEDGER)
     // scope 外：enforce 当场拒绝，并给出允许列表与 requests/ 指引。
     const outsideDenial = guard?.({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? ''
-    assert.ok(outsideDenial.includes('scope'), outsideDenial)
+    assert.ok(outsideDenial.includes('允许改动范围'), outsideDenial)
     assert.ok(outsideDenial.includes('src/**'), outsideDenial)
     assert.ok(outsideDenial.includes('docs/guard/' + run.runId + '/requests/'), outsideDenial)
     // 破坏性 git 写命令：bash / run_code 都不许；只读 git 仍然可用。

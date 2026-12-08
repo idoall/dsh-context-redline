@@ -2722,8 +2722,8 @@ describe('goal-supervisor rejection is visible in the next message', () => {
     assert.equal(last?.reason, '探针未全部通过')
     assert.deepEqual(last?.missing, ['P1'], 'the probe id is what is missing')
     const message = renderNavigation(ledger, 'rejected')
-    assert.match(message, /未通过（T1）：探针未全部通过/)
-    assert.match(message, /缺：P1/, '下一次醒来必须知道缺什么')
+    assert.match(message, /没过（T1）：探针未全部通过/)
+    assert.match(message, /差这一项：P1/, '下一次醒来必须知道缺什么')
   })
 })
 

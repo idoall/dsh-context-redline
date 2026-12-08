@@ -33,13 +33,14 @@ import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
 import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, matchesGlob, repoFacts } from './goal-supervisor/git'
 import {
-  acceptanceNeedsVisualEvidence, locateRunRoot, pluginDataRunRoot, VISUAL_EVIDENCE_TERMS,
+  acceptanceNeedsVisualEvidence, locateRunRoot, pluginDataRunRoot, pluginDataRunsRoot, VISUAL_EVIDENCE_TERMS,
 } from './goal-supervisor/run-location'
 import { probeEnv, shellishProbeArg } from './goal-supervisor/probes'
 import { parseGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { GuardStore } from './goal-supervisor/store'
 import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-supervisor/scope'
 import type { GuardState } from './goal-supervisor/schema'
+import { DANGER_FULL_ACCESS, isDangerFullAccess } from '../shared/redline-permission'
 
 // ── M5 · guard.preflight ────────────────────────────────────────────────────
 //
@@ -120,6 +121,13 @@ interface PreflightRequest {
    * Absent (an older caller) keeps the historical yellow answer unchanged.
    */
   readonly guardTier?: GuardTier
+  /**
+   * 调用方已经做过的权限勾选（`danger-full-access`，或没给）。
+   *
+   * 缺省不等于「关」：从没提供过这个开关的老调用方保持它历史上的答案，
+   * 完全不出现权限行。
+   */
+  readonly permissionPreset?: 'danger-full-access'
 }
 
 const PREFLIGHT_PING_SYSTEM = '你是部署自检探针。只输出 JSON，不要解释。'
@@ -281,6 +289,15 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
   }
   const worktreeFrom = typeof call.worktreeFrom === 'string' ? call.worktreeFrom.trim() : ''
   const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
+  // 权限勾选和其他输入一样守三态：缺省表示「调用方没有提供这一项」，任何不是
+  // 那个唯一合法预设的取值都按拒绝处理，而不是静默地「假定已批准」。
+  let permissionPreset: 'danger-full-access' | undefined
+  if (call.permissionPreset !== undefined && call.permissionPreset !== null) {
+    if (!isDangerFullAccess(call.permissionPreset)) {
+      return { ok: false, message: 'permissionPreset must be "' + DANGER_FULL_ACCESS + '" when it is given' }
+    }
+    permissionPreset = DANGER_FULL_ACCESS
+  }
 
   return {
     ok: true,
@@ -296,6 +313,7 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
       ...(worktreeFrom === '' ? {} : { worktreeFrom }),
       ...(runId === '' ? {} : { runId }),
       ...(guardTier === undefined ? {} : { guardTier }),
+      ...(permissionPreset === undefined ? {} : { permissionPreset }),
     },
   }
 }
@@ -926,6 +944,35 @@ function preflightAcceptanceRule(request: PreflightRequest): PreflightCheck | nu
     title,
     detail: parts.join('；'),
     fix: '把验收写成可判定的判据（数字阈值、命令、文件路径）再发车；不需要单独验收的任务不填该字段即可',
+  }
+}
+
+/**
+ * `permission.ledger` 那一行：「这个会话真的写得动它自己的台账吗？」
+ *
+ * 新运行的台账放在插件数据里（`<home>/dsh-context-redline/runs/<id>`），也就是
+ * 代码工作区**之外**。按默认策略的会话写不进去：第一次写 `tasks/<id>/notes.md`
+ * 或 `requests/*.json` 就要向宿主申请审批，无人值守的运行会停在那个提示上。
+ * 所以没勾 `danger-full-access` 时，绝不能读成预检通过。
+ *
+ * 问题不成立时返回 `null` —— 完全不出现这一行：
+ *   · 调用方没要 L2 督导运行（`guardTier` 缺省），它历史上那七行逐字保持原样；
+ *   · 权限已经批下来，或者服务说不清插件数据在哪（没有宿主 home 就按
+ *     工作区内台账处理）。
+ */
+function preflightPermissionCheck(ctx: Context, request: PreflightRequest): PreflightCheck | null {
+  if (request.guardTier !== 'supervised') return null
+  if (request.permissionPreset === DANGER_FULL_ACCESS) return null
+  const home = dshHomeOf(ctx)
+  if (home === null) return null
+  const runsRoot = pluginDataRunsRoot(home)
+  return {
+    id: 'permission.ledger',
+    level: 'yellow',
+    title: '会话权限',
+    detail: '这次督导的台账放在工作区外（' + runsRoot + '/<runId>/）。没勾「开启 danger-full-access 权限」时，'
+      + '主会话写第一条笔记或扩域申请就会被宿主的权限确认拦下，整场督导停在那里等审批。',
+    fix: '勾选「开启 danger-full-access 权限」再创建（旧确认框的同一个开关）。',
   }
 }
 
@@ -1594,6 +1641,10 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
   // something to report, so every historical card keeps the same seven rows.
   const acceptance = preflightAcceptanceRule(request)
   if (acceptance !== null) checks.push(acceptance)
+  // 权限那一行回答的是「启动之后自己救不回来」的问题：台账在工作区之外、开关
+  // 又没打开时，第一次写台账就要人批一次。只在问题成立时才追加这一行。
+  const permission = preflightPermissionCheck(ctx, request)
+  if (permission !== null) checks.push(permission)
   const report: PreflightReport = {
     ok: true,
     checks,

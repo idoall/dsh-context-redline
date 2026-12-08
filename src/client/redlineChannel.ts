@@ -1202,6 +1202,11 @@ export interface GuardPreflightInput {
   readonly evaluatorFallback?: PreflightRoute
   readonly visualEnabled?: boolean
   readonly acceptance: string
+  /**
+   * 对话框的权限勾选，原样转发，好让 `guard.preflight` 报出
+   * `permission.ledger` 那一行。没勾时省略：「缺省」绝不能被读成「已批准」。
+   */
+  readonly permissionPreset?: 'danger-full-access'
   /** Ask the host to check the DSH worktree service (the `worktree.service` row). */
   readonly worktree?: boolean
   /** Base branch the dialog selected: an unknown or unborn ref must turn that row yellow. */
@@ -1294,6 +1299,8 @@ export async function preflight(
     ...(worktreeFrom === '' ? {} : { worktreeFrom }),
     ...(input.runId === undefined ? {} : { runId: input.runId }),
     ...(input.guardTier === undefined ? {} : { guardTier: input.guardTier }),
+    // 权限档位也是体检输入：工作区外台账 + 未开全权限 = 主会话写笔记会被审批卡住。
+    ...(input.permissionPreset === undefined ? {} : { permissionPreset: input.permissionPreset }),
     acceptance: input.acceptance,
   })
   if (!answer.ok) return answer

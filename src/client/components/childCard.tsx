@@ -30,6 +30,7 @@ import { splitTaskRow } from '../../shared/redline-supervisor'
 import { planCountsOf, planDecisionSnapshotOf } from '../redlineChannel'
 import type { AnchorInput, AnchorPlan, AnchorStarted, CarrierAnchorMode, CarrierModelOption, ChildPlan, ChildStarted, GuardPreflightInput, GuardPrepareInput, GuardPrepared, PreflightReport, RedlineResult, RepoFacts } from '../redlineChannel'
 import { GUARD_TIERS, type GuardTier } from '../../shared/redline-guard-tier'
+import { DANGER_FULL_ACCESS } from '../../shared/redline-permission'
 
 /**
  * 工作树意图（`docs/23` §4.6-1）：只带人真的选了的东西。
@@ -404,11 +405,18 @@ export function probeLineOf(template: ProbeTemplate, taskId: string): string {
   return taskId.trim() + ' | ' + [template.cmd, ...template.args].join(' ')
 }
 
-/** 客户端能按 id 自动修补的三类；其余只给文案（不假装能一键改好）。 */
+/**
+ * 客户端能按 id 自动修补的四类；其余只给文案（不假装能一键改好）。
+ *
+ * `permission.ledger` 必须在列：`applyPreflightFix` 里那一支会把权限勾上再复检，
+ * 漏登记时那一支永远不可达（死代码），界面上只剩一句「手动去勾」的文案 ——
+ * 而这恰恰是「台账在工作区外」最容易把人卡住的一行。
+ */
 export const PREFLIGHT_FIXABLE: readonly string[] = Object.freeze([
   'rules.visual',
   'rules.evaluator-fallback',
   'tasks.scope',
+  'permission.ledger',
 ])
 
 export interface PreflightPanelProps {
@@ -1088,6 +1096,9 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       ...(preparedRunId.current === null ? {} : { runId: preparedRunId.current }),
       // 档位也是体检输入：这里恒为 L2（台账型），所以工作树服务不可用时走兼容布局。
       guardTier,
+      // 权限勾选同样是体检输入（`permission.ledger`）：台账在工作区外，
+      // 没开全权限时主会话写笔记会停在宿主的权限确认上。
+      ...(dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
     }
   }
   const runPreflight = async (override?: Partial<GuardPreflightInput>): Promise<PreflightReport | null> => {
@@ -1131,6 +1142,12 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
    * 面板把「能不能修」交给调用方的 `fixable` 清单，修补器不替新行编一个假动作。
    */
   const applyPreflightFix = (checkId: string): null => {
+    if (checkId === 'permission.ledger') {
+      // 唯一能替人做的一步：把权限勾上，然后复检；勾选仍由人可见、可取消。
+      setDangerFullAccess(true)
+      rerunPreflight({ permissionPreset: DANGER_FULL_ACCESS })
+      return null
+    }
     if (checkId === 'rules.visual') {
       setVisualEnabled(true)
       rerunPreflight({ visualEnabled: true })
@@ -1284,7 +1301,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         // （宿主只认台账那一份，多发同值意图不会改变它）。
         ...(supervisorWorktree ? { worktree: true } : {}),
         ...(supervisorWorktree && worktreeFrom !== undefined ? { worktreeFrom } : {}),
-        ...(dangerFullAccess ? { permissionPreset: 'danger-full-access' as const } : {}),
+        ...(dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
       }, frozen.snapshotFingerprint, frozen.requestFingerprint, config)
       setBusy(false)
       setStage('idle')

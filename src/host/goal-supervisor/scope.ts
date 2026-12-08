@@ -170,43 +170,204 @@ interface PendingEntry {
   readonly request: ScopeChangeRequest
 }
 
-/** Read one request file; `null` when it is malformed or unsafe. */
-function parseRequest(raw: string, taskId: string): ScopeChangeRequest | null {
-  let parsed: Partial<ScopeChangeRequest>
-  try {
-    parsed = JSON.parse(raw) as Partial<ScopeChangeRequest>
-  } catch {
-    return null
-  }
-  if (parsed.status !== 'pending' || parsed.taskId !== taskId) return null
-  if (parsed.version !== GUARD_SCHEMA_VERSION) return null
-  if (typeof parsed.id !== 'string' || !SAFE_ID.test(parsed.id)) return null
-  if (!Array.isArray(parsed.addedPaths)) return null
-  if (!parsed.addedPaths.every(isSafeScopePath)) return null
-  if (parsed.addedPaths.length === 0) return null
-  // Store and decide on the normalized form only: `././src/a.ts` and `src\a.ts`
-  // used to be approved verbatim and then never match a git-reported path.
-  return { ...parsed, addedPaths: [...new Set(parsed.addedPaths.map(normalizeScopePath))] } as ScopeChangeRequest
+/**
+ * 申请**必须**带的字段，顺序就是坏申请被报出来的顺序。
+ *
+ * 只有这一份列表：下面的解析器就按这些名字校验，示例文本
+ * （`scopeRequestExample`）也由同一组常量生成。若再手写一份样例，写申请的人
+ * 就只能靠读插件源码去猜字段名。
+ */
+export const SCOPE_REQUEST_REQUIRED_FIELDS = ['version', 'status', 'taskId', 'id', 'addedPaths'] as const
+
+/**
+ * 最小的合法 `requests/<name>.json`，由解析器接受的取值渲染出来 —— 绝不手写
+ * 一份会跟着漂移的拷贝。
+ */
+export function scopeRequestExample(taskId = 'T1'): string {
+  return JSON.stringify({
+    version: GUARD_SCHEMA_VERSION,
+    status: 'pending',
+    taskId,
+    id: 'r-001',
+    addedPaths: ['src/your-file.ts'],
+  }, null, 2)
 }
 
-async function readPendingEntries(store: GuardStore, taskId: string): Promise<PendingEntry[]> {
+/** 申请被拒时写申请的人看到的唯一一段话：错在哪 + 怎么改。 */
+export function scopeRequestHint(taskId?: string): string {
+  return '扩域申请要写成运行目录下 requests/<名字>.json，最小合法内容：\n' + scopeRequestExample(taskId)
+}
+
+export type ScopeRequestParse =
+  | { readonly ok: true; readonly request: ScopeChangeRequest }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * 一条申请文件的判定：待审批 / 跳过 / 非法。
+ *
+ * 只有 `pending` 会真正进入审批；`skip` 是「这条文件现在不该由我处理」，不是坏文件，
+ * 因此既不写 `setup.failed`，也不向主会话注入「没读懂」。
+ */
+export type ScopeRequestVerdict =
+  | { readonly kind: 'pending'; readonly request: ScopeChangeRequest }
+  | { readonly kind: 'skip'; readonly reason: string }
+  | { readonly kind: 'invalid'; readonly reason: string }
+
+/**
+ * 读一个申请文件，回答它**为什么**不能用，而不是甩一个 `null`。
+ *
+ * 旧的 `null` 让写错的申请彻底隐形：它被静默丢掉，审批从未发生，子会话永远
+ * 等下去，台账上也没有一句话说清哪里不对。下面每一种拒绝都点名具体字段，最小
+ * 合法形状则由同一组常量生成。
+ */
+export function parseScopeRequest(raw: string, taskId: string): ScopeRequestParse {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return { ok: false, reason: '不是合法 JSON（常见原因：多一个逗号、少了引号、用了中文引号）' }
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: '最外层必须是一个 JSON 对象（不能是数组、字符串或 null）' }
+  }
+  const bag = parsed as Record<string, unknown>
+  for (const field of SCOPE_REQUEST_REQUIRED_FIELDS) {
+    if (!Object.hasOwn(bag, field)) return { ok: false, reason: `缺字段 ${field}` }
+  }
+  if (bag.version !== GUARD_SCHEMA_VERSION) {
+    return { ok: false, reason: `version 必须写成 ${GUARD_SCHEMA_VERSION}` }
+  }
+  if (bag.status !== 'pending') {
+    return { ok: false, reason: `status 必须是 "pending"（现在写的是 ${JSON.stringify(bag.status)}）` }
+  }
+  if (bag.taskId !== taskId) {
+    return {
+      ok: false,
+      reason: `taskId 必须是当前在跑的任务 ${taskId}（现在写的是 ${JSON.stringify(bag.taskId)}）`,
+    }
+  }
+  if (typeof bag.id !== 'string' || !SAFE_ID.test(bag.id)) {
+    return { ok: false, reason: 'id 只能是 1–64 位字母/数字/_/-' }
+  }
+  if (!Array.isArray(bag.addedPaths)) {
+    return { ok: false, reason: 'addedPaths 必须是路径数组，例如 ["src/a.ts"]' }
+  }
+  if (bag.addedPaths.length === 0) {
+    return { ok: false, reason: 'addedPaths 不能是空数组：至少写一条要新增的路径' }
+  }
+  for (const entry of bag.addedPaths) {
+    if (typeof entry !== 'string' || !isSafeScopePath(entry)) {
+      return {
+        ok: false,
+        reason: `addedPaths 里的 ${JSON.stringify(entry)} 不是安全的工作区相对路径（不能是绝对路径，不能含 ..）`,
+      }
+    }
+  }
+  // Store and decide on the normalized form only: `././src/a.ts` and `src\a.ts`
+  // used to be approved verbatim and then never match a git-reported path.
+  return {
+    ok: true,
+    request: {
+      ...(bag as unknown as ScopeChangeRequest),
+      addedPaths: [...new Set((bag.addedPaths as string[]).map(normalizeScopePath))],
+    },
+  }
+}
+
+/**
+ * 判断一条申请文件此刻该「审批 / 跳过 / 报错」，而不是把一切都当成坏文件。
+ *
+ * `requests/` 里躺着的并不都是「等我审批的申请」：
+ *   · `writeRequest` 会把已经有结论的申请以 `status: 'approved'` / `'rejected'`
+ *     写回同一个文件，`writeAutoTestScopeAudit` 一开始就写 `approved`；
+ *   · 并行任务或切走的任务，它的申请也在这个目录里。
+ * 旧实现把这两类一律判成 `invalid`，于是刚批准完的申请立刻触发一次 `setup.failed`，
+ * 并向主会话注入「扩域申请没读懂」——审批生效了，却告诉人「没生效」。
+ *
+ * `knownTaskIds` 是本次 run 里**其他**合法任务的 id（调用方传 `state.tasks` 的 id 集合）：
+ * 属于它们的申请跳过；完全不属于本次 run 的 taskId（例如 `T999`）才是真的坏文件。
+ */
+export function classifyScopeRequest(
+  raw: string,
+  taskId: string,
+  knownTaskIds: readonly string[] = [],
+): ScopeRequestVerdict {
+  // 先做一次宽松解析，只为读出 status / taskId 这两个「这条文件该不该现在处理」的事实；
+  // 真正的字段校验仍然走 parseScopeRequest，避免两处规则各说一套（SSOT）。
+  let bag: Record<string, unknown> | null = null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      bag = parsed as Record<string, unknown>
+    }
+  } catch {
+    // 坏 JSON 交给 parseScopeRequest 给出那句可执行的原因（保留原有文案）。
+    bag = null
+  }
+  if (bag !== null) {
+    // 已经有结论的申请是历史记录：静默跳过，不重复审批、不重复报错。
+    if (bag.status === 'approved' || bag.status === 'rejected') {
+      return { kind: 'skip', reason: `status 已经是 ${bag.status}` }
+    }
+    const owner = bag.taskId
+    // 属于本次 run 里另一个合法任务的申请：不是本任务的，也不是坏文件。
+    if (typeof owner === 'string' && owner !== taskId && knownTaskIds.includes(owner)) {
+      return { kind: 'skip', reason: `属于任务 ${owner}` }
+    }
+  }
+  const parsed = parseScopeRequest(raw, taskId)
+  return parsed.ok ? { kind: 'pending', request: parsed.request } : { kind: 'invalid', reason: parsed.reason }
+}
+
+/** 一个读不了的申请文件，附带人能据以处置的原因。 */
+export interface InvalidRequest {
+  readonly file: string
+  readonly reason: string
+}
+
+interface PendingScan {
+  readonly entries: readonly PendingEntry[]
+  readonly invalid: readonly InvalidRequest[]
+}
+
+/**
+ * 扫描 `requests/*.json`，把每条文件归成「待审批 / 跳过 / 非法」。
+ *
+ * `knownTaskIds` 由调用方给出（本次 run 的 `state.tasks`）：并行、历史或已决定过的
+ * 申请都被跳过，只有真正读不懂的文件才进 `invalid`。
+ */
+async function scanPendingEntries(
+  store: GuardStore,
+  taskId: string,
+  knownTaskIds: readonly string[] = [],
+): Promise<PendingScan> {
   const dir = join(store.root, 'requests')
-  let entries: string[] = []
-  try { entries = await readdir(dir) } catch { return [] }
+  let names: string[] = []
+  try { names = await readdir(dir) } catch { return { entries: [], invalid: [] } }
   const found: PendingEntry[] = []
-  for (const entry of entries) {
+  const invalid: InvalidRequest[] = []
+  for (const entry of names) {
     if (!entry.endsWith('.json')) continue
     const file = basename(entry)
     try {
-      const request = parseRequest(await readFile(join(dir, file), 'utf8'), taskId)
-      if (request !== null) found.push({ file, request })
-    } catch { /* a malformed request is ignored, never trusted */ }
+      const verdict = classifyScopeRequest(await readFile(join(dir, file), 'utf8'), taskId, knownTaskIds)
+      // 三态分流：待审批才进 entries；跳过就静默放回；只有非法才上报。
+      if (verdict.kind === 'pending') found.push({ file, request: verdict.request })
+      else if (verdict.kind === 'invalid') invalid.push({ file, reason: verdict.reason })
+    } catch (error) {
+      // 读不出来的**文件**同样要报：「读不了」本身也是一个原因。
+      invalid.push({ file, reason: `读不出来：${error instanceof Error ? error.message : String(error)}` })
+    }
   }
-  return found
+  return { entries: found, invalid }
 }
 
-export async function readPendingRequests(store: GuardStore, taskId: string): Promise<ScopeChangeRequest[]> {
-  return (await readPendingEntries(store, taskId)).map(entry => entry.request)
+export async function readPendingRequests(
+  store: GuardStore,
+  taskId: string,
+  knownTaskIds: readonly string[] = [],
+): Promise<ScopeChangeRequest[]> {
+  return (await scanPendingEntries(store, taskId, knownTaskIds)).entries.map(entry => entry.request)
 }
 
 /** Write a decided request back to the file it came from. */
@@ -216,11 +377,79 @@ async function writeRequest(store: GuardStore, entry: PendingEntry, request: Sco
   await writeFile(join(store.root, 'requests', file), `${JSON.stringify(request, null, 2)}\n`, 'utf8')
 }
 
+/**
+ * 已经记到审计流水上的无效文件，按文件身份做键。
+ *
+ * `auditTask` 每次回合结束都跑，而读不了的申请会一直躺在盘上等人修：每个回合
+ * 都追加同样一行会把 `state.jsonl` 的其余内容埋掉。所以这里有上限，并按原因
+ * 做键：**变了**的失败还会再报一次 —— 沉默只留给逐字重复的那一次。
+ */
+const REPORTED_INVALID = new Map<string, string>()
+const REPORTED_INVALID_LIMIT = 512
+
+/** `invalid` 里还没记过的那部分，并把它记下来。 */
+export function takeUnreportedInvalid(root: string, invalid: readonly InvalidRequest[]): InvalidRequest[] {
+  const fresh: InvalidRequest[] = []
+  for (const item of invalid) {
+    const key = `${root}\u0000${item.file}`
+    if (REPORTED_INVALID.get(key) === item.reason) continue
+    if (REPORTED_INVALID.size >= REPORTED_INVALID_LIMIT) REPORTED_INVALID.clear()
+    REPORTED_INVALID.set(key, item.reason)
+    fresh.push(item)
+  }
+  return fresh
+}
+
+/** 测试注入点：忘掉已报过的内容（新台账值得重新说一遍）。 */
+export function forgetReportedInvalid(): void {
+  REPORTED_INVALID.clear()
+}
+
+/**
+ * 「已转人工审批」已经通知过的申请，键与 `takeUnreportedInvalid` 同构。
+ *
+ * 转人工的申请在磁盘上仍是 `pending`，每次扫描都会被重新读成「还需要等人工」；
+ * 每轮都往主会话注入一遍同一句话就是刷屏。所以只在**第一次**看到时通知，
+ * 人的决定（文件被改成 approved/rejected）之后自然不再命中。
+ */
+const REPORTED_PENDING = new Map<string, string>()
+const REPORTED_PENDING_LIMIT = 512
+
+/** 还没通知过「已转人工审批」的申请，并记住它们。 */
+export function takeUnreportedPending(
+  root: string,
+  pending: readonly ScopeChangeRequest[],
+): ScopeChangeRequest[] {
+  const fresh: ScopeChangeRequest[] = []
+  for (const request of pending) {
+    // 同一份台账同一个申请 id 只提醒一次；decisionNote 变了说明理由变了，也算新消息。
+    const key = `${root}\u0000${request.taskId}\u0000${request.id}`
+    const why = request.decisionNote ?? ''
+    if (REPORTED_PENDING.get(key) === why) continue
+    if (REPORTED_PENDING.size >= REPORTED_PENDING_LIMIT) REPORTED_PENDING.clear()
+    REPORTED_PENDING.set(key, why)
+    fresh.push(request)
+  }
+  return fresh
+}
+
+/** 测试注入点：忘掉哪些「等待人工批准」的提示已经注入过。 */
+export function forgetReportedPending(): void {
+  REPORTED_PENDING.clear()
+}
+
 export interface ScopeOutcome {
   readonly state: GuardState
   readonly events: GuardEvent[]
   readonly pending: readonly ScopeChangeRequest[]
   readonly approved: readonly ScopeChangeRequest[]
+  /**
+   * 读不了的申请文件，以及原因。
+   *
+   * 绝不能「空着又不说话」：调用方会把它们记进 `state.jsonl`，这样写错的申请
+   * 会变成一行可读的审计记录，而不是一个永远等下去的子会话。
+   */
+  readonly invalid: readonly InvalidRequest[]
 }
 
 /**
@@ -237,8 +466,14 @@ export async function processScopeRequests(
   task: GuardTask,
   siblings: readonly (readonly string[])[] = [],
 ): Promise<ScopeOutcome> {
-  const pending = await readPendingEntries(store, task.id)
-  if (pending.length === 0) return { state, events: [], pending: [], approved: [] }
+  // 本次 run 里所有合法任务 id（含并行任务和历史任务）：它们的申请不属于当前任务，
+  // 但也不是坏文件，扫描时跳过，避免「切换任务后把别人的申请报成非法」。
+  const knownTaskIds = state.tasks.map(item => item.id)
+  const scan = await scanPendingEntries(store, task.id, knownTaskIds)
+  const pending = scan.entries
+  if (pending.length === 0) {
+    return { state, events: [], pending: [], approved: [], invalid: scan.invalid }
+  }
   const events: GuardEvent[] = []
   const approved: ScopeChangeRequest[] = []
   const waiting: ScopeChangeRequest[] = []
@@ -281,7 +516,7 @@ export async function processScopeRequests(
   const tasks = state.tasks.map(item => item.id === task.id
     ? { ...current, scope, scopeApprovedCount: approvedCount }
     : item)
-  return { state: { ...state, tasks, updatedAt: Date.now() }, events, pending: waiting, approved }
+  return { state: { ...state, tasks, updatedAt: Date.now() }, events, pending: waiting, approved, invalid: scan.invalid }
 }
 
 // ── test/lint-only automatic adaptation (阶段 3 · G2) ────────────────────────

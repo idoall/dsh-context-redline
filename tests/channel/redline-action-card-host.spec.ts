@@ -21,6 +21,7 @@ import { Context } from '@deepseek-ai/cordis'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { pluginDataRunRoot, pluginDataRunsRoot } from '../../src/host/goal-supervisor/run-location'
+import { DANGER_FULL_ACCESS, permissionPresetOf } from '../../src/shared/redline-permission'
 import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
 import {
   SUPERVISED_HANDOFF_ACTION,
@@ -57,6 +58,8 @@ interface Ops {
   readonly home: string
   readonly cwd: string
   readonly kinds: CapturedKind[]
+  /** Every `permissionPresets.set` the host performed, in order. */
+  readonly presets: { readonly preset: string }[]
   /** Every decision the kind recorded, in order. */
   readonly decisions: CardDecision[]
   readonly creates: Record<string, unknown>[]
@@ -114,7 +117,9 @@ function detailsOf(over: Record<string, unknown> = {}): SupervisedHandoffDetails
 /** A probe the pre-flight must refuse: the binary is not on PATH. */
 const RED_DETAILS = { probes: [{ taskId: 'T1', command: 'definitely-missing-binary-xyz --version' }] }
 
-const PAYLOAD = { strict: false, useWorktree: false, visualEnabled: false }
+const PAYLOAD = { strict: false, useWorktree: false, visualEnabled: false, dangerFullAccess: true }
+/** The same click with the permission box cleared. */
+const NO_PERMISSION = { ...PAYLOAD, dangerFullAccess: false }
 
 async function boot(): Promise<Ops> {
   const home = mkdtempSync(join(tmpdir(), 'redline-card-home-'))
@@ -126,9 +131,24 @@ async function boot(): Promise<Ops> {
   const decisions: CardDecision[] = []
   const creates: Record<string, unknown>[] = []
   const followups: unknown[] = []
+  const presets: { readonly preset: string }[] = []
 
-  ctx.provide('connection', { fetch: { register(route: CapturedRoute) { routes.push(route); return () => {} } } })
+  ctx.provide('connection', {
+    fetch: {
+      register(route: CapturedRoute) {
+        routes.push(route)
+        return () => {}
+      },
+    },
+  })
   ctx.provide('dshHomePath', (...segments: string[]) => join(home, ...segments))
+  // The session control applies the confirmed preset through this service; a
+  // missing one makes the launch fail loudly (`permission-preset-unavailable`),
+  // which is why the card's own suite needs it too.
+  ctx.provide('permissionPresets', {
+    current() { return 'workspace-write' },
+    set(_session: unknown, preset: string) { presets.push({ preset }) },
+  })
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
 
@@ -247,6 +267,7 @@ async function boot(): Promise<Ops> {
     home,
     cwd,
     kinds,
+    presets,
     decisions,
     creates,
     followups,
@@ -375,7 +396,7 @@ describe('supervised handoff card — launch', () => {
     // The card recommends strict; the human did NOT tick it.
     const recommended = detailsOf({ recommendations: { wantStrict: true, wantWorktree: true } })
     const off = await boot()
-    const offResult = await act(off, 'launch', { strict: false, useWorktree: false, visualEnabled: false }, { details: recommended })
+    const offResult = await act(off, 'launch', { strict: false, useWorktree: false, visualEnabled: false, dangerFullAccess: true }, { details: recommended })
     assert.equal(offResult.decision?.phase, 'launched')
     const offRun = String(offResult.decision?.data?.runId)
     assert.equal(stateOf(off, offRun).enforcement, 'warn-only', 'a recommendation must never switch strict on')
@@ -383,7 +404,7 @@ describe('supervised handoff card — launch', () => {
 
     // The same card, with the human's explicit tick.
     const on = await boot()
-    const onResult = await act(on, 'launch', { strict: true, useWorktree: false, visualEnabled: false }, { details: recommended })
+    const onResult = await act(on, 'launch', { strict: true, useWorktree: false, visualEnabled: false, dangerFullAccess: true }, { details: recommended })
     assert.equal(onResult.decision?.phase, 'launched')
     const onRun = String(onResult.decision?.data?.runId)
     assert.equal(stateOf(on, onRun).enforcement, 'enforce', 'the explicit tick is the only way strict turns on')
@@ -521,5 +542,67 @@ describe('supervised handoff card — the recorded kind contract', () => {
     assert.equal(red.status, 'settled')
     assert.equal(red.decision?.phase, 'preflight-failed')
     assert.equal(ops.creates.length, 0, 'an unowned missing script must still block launch')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R1 · the human's permission tick
+//
+// The defect this pins: the card launched a supervised run whose ledger lives
+// OUTSIDE the workspace, without forwarding `danger-full-access` — so the first
+// note the main session wrote asked the host for an approval and the run parked
+// there. The old dialog has always forwarded the value; the card must too, and
+// both must use the one shared spelling.
+// ---------------------------------------------------------------------------
+
+describe('supervised handoff card — permission preset (R1)', () => {
+  test('R1-3 a ticked box forwards the ONE shared preset to anchor.start', async () => {
+    const ops = await boot()
+    const result = await act(ops, 'launch', PAYLOAD)
+    assert.equal(result.decision?.phase, 'launched')
+
+    // `anchor.start` forwards `permissionPreset` and the session control applies
+    // it through `permissionPresets.set`, so observing the applied value is the
+    // end-to-end proof that the field survived the whole chain.
+    assert.deepEqual(ops.presets.map(entry => entry.preset), [permissionPresetOf(true)],
+      'the created session must receive the shared preset')
+    assert.deepEqual(ops.presets.map(entry => entry.preset), [DANGER_FULL_ACCESS])
+  })
+
+  test('R1-4 an empty box omits the preset everywhere — "off" is never silently on', async () => {
+    const ops = await boot()
+    const result = await act(ops, 'launch', NO_PERMISSION)
+    assert.equal(result.decision?.phase, 'launched')
+
+    assert.deepEqual(ops.presets, [], 'no permission was applied to the new session')
+    assert.equal(ops.creates.length, 1, 'the run still starts; only the permission is left at the host default')
+    assert.equal(permissionPresetOf(false), undefined, 'the shared helper agrees on "off"')
+  })
+
+  test('R1-5 the payload refuses a click that forgets the switch', async () => {
+    const ops = await boot()
+    const refused = await act(ops, 'launch', { strict: false, useWorktree: false, visualEnabled: false })
+    assert.equal(refused.status, 'refused')
+    assert.match(String(refused.reason), /dangerFullAccess/)
+    assert.equal(ops.creates.length, 0)
+  })
+
+  test('R1-6 an empty box turns the pre-flight yellow: the ledger is outside the workspace', async () => {
+    const ops = await boot()
+    const off = await act(ops, 'preflight', NO_PERMISSION)
+    assert.equal(off.decision?.phase, 'preflight-ok', 'a warning row is not a red light')
+    const offChecks = (off.decision?.data?.checks ?? []) as { id: string, level: string, detail: string, fix?: string }[]
+    const row = offChecks.find(check => check.id === 'permission.ledger')
+    assert.ok(row !== undefined, 'the unticked box must not read as an all-green report')
+    assert.equal(row.level, 'yellow')
+    assert.match(row.detail, /工作区外/)
+    assert.match(row.detail, /danger-full-access/)
+    assert.equal(typeof row.fix, 'string')
+
+    // Positive control: a ticked box keeps the historical seven rows.
+    const on = await act(ops, 'preflight', PAYLOAD)
+    const onChecks = (on.decision?.data?.checks ?? []) as { id: string }[]
+    assert.equal(onChecks.some(check => check.id === 'permission.ledger'), false,
+      'a granted permission is not a warning')
   })
 })

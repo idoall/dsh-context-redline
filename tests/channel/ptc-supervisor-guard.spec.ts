@@ -127,7 +127,7 @@ describe('PTC supervisor guard: nested tools.* (R5)', () => {
 
   test('R5: nested writes stay scope-checked', async () => {
     const { check } = await guarded({ preset: 'ptc', enforcement: 'enforce' })
-    assert.match(check(nested('write', { file_path: 'docs/outside.md' })) ?? '', /scope/)
+    assert.match(check(nested('write', { file_path: 'docs/outside.md' })) ?? '', /允许改动范围/)
     assert.equal(check(nested('write', { file_path: 'src/a.ts' })), undefined, 'an in-scope nested write must pass')
   })
 

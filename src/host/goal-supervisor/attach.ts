@@ -20,15 +20,21 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { GuardState, ModelRoute, RunMeta } from './schema'
+import type { GuardEvent, GuardState, ModelRoute, RunMeta, ScopeChangeRequest } from './schema'
 import { failureAction } from './failure-policy'
 import { judgeRouteLabel } from './judge-runtime'
 import { frozenCardText, renderNavigation } from './anchor'
 import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL } from './budget'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
 import { pathInScope } from './git'
+import { DANGER_FULL_ACCESS } from '../../shared/redline-permission'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { auditTurn, runningTasks } from './loop'
+import {
+  processScopeRequests, scopeRequestHint, takeUnreportedInvalid, takeUnreportedPending,
+} from './scope'
+import { declaredWritePaths } from './write-paths'
+import { forgetLedgerState } from './live-ledger'
 import { detectMirror, type MirrorConfig } from './mirror'
 import { GuardStore, SerialLock } from './store'
 import { guardDirRelOf, locateRunRoot, runDirLabel, scanRuns, type StorageMode } from './run-location'
@@ -52,6 +58,77 @@ export const SUPERVISOR_ROUND_OVERRIDE_CLOSE = '</supervisor_round_override>'
  */
 export const L1_GOAL_DENIAL = 'guard: L1 规则会话不允许自改目标；变更目标请由用户重新发起对话。'
 
+/**
+ * 主会话想写一份自己没有权限写的台账时，它听到的话。
+ *
+ * 运行的台账在插件数据里（`<home>/dsh-context-redline/runs/<id>`），也就是代码
+ * 工作区**之外**。在这里放行并不会让写入当场失败：宿主的沙箱会弹一个审批提示，
+ * 整个回合就停在那条提示上。提前把话说清楚，才是人唯一能据以处置的结果 ——
+ * 而「再申请多点权限」恰恰是**不要**做的那个动作。
+ */
+export function outsideLedgerDenial(runLabel: string): string {
+  return `guard: 这次督导的记录（台账）在工作区外：${runLabel}。本会话没有 danger-full-access 权限，直接写它会被宿主拦下并卡在审批上，所以这里先拒掉。`
+    + '下一步：不要再申请提权，也不要重试；把结论写在本回合的回复里，记录由督导自己维护。'
+}
+
+/** 这个宿主对一个会话权限的说法；`unknown` 永远不等于「受限」。 */
+export type SessionPermission = 'danger-full-access' | 'restricted' | 'unknown'
+
+/**
+ * 读这个会话实际生效的权限预设。
+ *
+ * `unknown` 是一个如实的答案，绝不并进 `restricted`：裸测试组合里没有
+ * `permissionPresets` 服务，若在那里把所有写入都判成越权，就等于把「宿主说不清」
+ * 变成「这个会话不被允许」。
+ */
+export function sessionPermissionOf(ctx: unknown, session: unknown): SessionPermission {
+  const bag = ctx as { get?(name: string): unknown } | undefined
+  if (typeof bag?.get !== 'function') return 'unknown'
+  // 手里没有会话就没有「权限预设」这个问题可问：结构体缺字段（测试组合、冷启动）
+  // 时把 `undefined` 交给 `permissionPresets.current` 只会得到一个假的 `restricted`，
+  // 于是正常的台账写入被判成越权。`unknown` 才是如实的答案。
+  if (session === undefined || session === null) return 'unknown'
+  let face: { current?(session: unknown): unknown } | undefined
+  try {
+    face = bag.get('permissionPresets') as { current?(session: unknown): unknown } | undefined
+  } catch {
+    return 'unknown'
+  }
+  if (typeof face?.current !== 'function') return 'unknown'
+  try {
+    return face.current(session) === DANGER_FULL_ACCESS ? 'danger-full-access' : 'restricted'
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
+ * 宿主的存活 agent 登记表；宿主没暴露就是 `undefined`。
+ *
+ * 只当**交叉校验**用，绝不作为唯一信号：登记表已经不认识的子会话 id 算已收口，
+ * 但整张登记表缺失时，绝不能被读成「所有子会话都没了」。
+ */
+function agentRegistryOf(ctx: unknown): { get?(id: string): unknown } | undefined {
+  const bag = ctx as { get?(name: string): unknown } | undefined
+  if (typeof bag?.get !== 'function') return undefined
+  try {
+    return bag.get('agents') as { get?(id: string): unknown } | undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 收口通知的首行，给那些不记录 `subagent-settled` 来源的宿主用。
+ *
+ * 每一种停止原因都刻意匹配上。旧模式只认 `<name> finished`，于是失败、被取消
+ * 或跑没空间的子会话永远停在「活跃」上，本会话此后再也不做审计。
+ */
+const SUBAGENT_SETTLED = /^Background subagent (\S+) (?:finished|was stopped|ran out of room|declined|failed|ended)\b/
+
+/** 工作区相对的 posix 路径是否指向一个扩范围申请文件。 */
+const SCOPE_REQUEST_FILE = /^requests\/[^/]+\.json$/
+
 /** Writes the main session may make inside its own run directory. */
 const GUARD_WRITABLE = [
   /^tasks\/[A-Za-z0-9_-]+\/notes\.md$/,
@@ -61,6 +138,13 @@ const GUARD_WRITABLE = [
 
 /** Tools that would sidestep the write-scope rules; denied in enforce mode. */
 const DENIED_IN_ENFORCE = new Set(['apply_patch', 'str_replace_editor', 'pwsh'])
+/**
+ * 会写文件的工具名：它们的参数里带目标路径。
+ *
+ * `apply_patch` 的文件名写在补丁正文里，只看 `file_path` 会漏掉它的多文件写入，
+ * 所以路径一律交给 `declaredWritePaths` 读（与子会话护栏同一份定义）。
+ */
+const WRITE_TOOL_NAMES = new Set(['write', 'edit', 'apply_patch', 'patch'])
 /**
  * Shell-shaped tools; the supervisor's whole point is that probes, not the
  * model, run commands.
@@ -90,7 +174,7 @@ const QUESTION_TOOLS: ReadonlySet<string> = new Set([
 ])
 
 /** The one refusal a question tool gets: keep working, or record the blocker. */
-export const QUESTION_DENIAL = 'guard: 督导运行中不允许调用提问工具。请基于现有证据和合理假设继续推进；若确实阻塞，将阻塞原因写入任务记录（运行目录下的 tasks/<任务ID>/notes.md）并停下，等待人工介入。'
+export const QUESTION_DENIAL = 'guard: 督导运行中不允许调用提问工具（问了也不会有人答，只会空转一轮）。请基于现有证据和合理假设继续推进；确实做不下去，就把阻塞原因写入任务记录（运行目录下的 tasks/<任务ID>/notes.md），然后停下等人来看。'
 
 /**
  * A destructive git write command found in a PTC program's source text.
@@ -249,7 +333,14 @@ async function extendAndResume(goals: GoalsFace, agent: SupervisorAgentFace, vie
 }
 
 export interface SupervisorDeps {
-  readonly ctx: { get(name: string): GoalsFace | { (name: string): string } | undefined }
+  readonly ctx: {
+    get(name: string): GoalsFace | { (name: string): string } | undefined
+    /**
+     * 根上下文事件。这里只读 `agent/disposed`，用来释放那种进程已经消失、
+     * 却没留下收口通知的子会话。
+     */
+    on?(name: string, handler: (payload: unknown) => unknown): unknown
+  }
   readonly agentCtx: {
     get?(name: string): SystemPromptFace | undefined
     on?(name: string, handler: (...args: unknown[]) => unknown): unknown
@@ -609,10 +700,11 @@ function rejectsStep(decision: unknown): boolean {
  */
 export function supervisorRoundOverrideText(): string {
   const lines = [
-    '本会话由 Goal Supervisor 托管：上面通用的 <goal_round> 只是宿主 goal 的续轮提示，其中「自行调用 update_goal(complete) 即可结束」不适用于本会话，请不要执行。',
-    '只做当前任务：改本任务 scope 内的真实代码、把证据落到 evidence 目录、让插件自己跑的探针退出 0。',
-    '任务是否通过由插件确定性核对（scope / 证据文件 / 探针退出码 / 冒烟命令（如有）/ 冻结卡哈希）；不要在 notes.md 里写任何“已完工”声明段落。',
-    '不要中途提问；确实阻塞就把原因写进本任务 notes.md 后停下。',
+    '本会话由督导托管：上面那段通用的 <goal_round> 只是宿主的续轮提示，其中“自己调用 update_goal(complete) 就能结束”不适用本会话，别执行。',
+    '你的职责只有五件事：看计划、把当前任务派给子会话、看子会话回来的结果、写任务笔记、需要扩范围时写扩域申请。',
+    '不要自己改业务代码，也不要自己跑命令：命令由插件的探针执行，代码由子会话改。',
+    '任务过没过由插件自己判定（改动落在哪些路径、验收点名的文件在不在、探针退出 0、冒烟命令、冻结卡哈希有没有被改）；在笔记里写“已完工”不算数。',
+    '只做当前任务：一次派一个，做完再派下一个；不要中途提问，确实卡住就把原因写进本任务笔记（tasks/<任务ID>/notes.md）后停下。',
   ]
   return `${SUPERVISOR_ROUND_OVERRIDE_OPEN}\n${lines.join('\n')}\n${SUPERVISOR_ROUND_OVERRIDE_CLOSE}`
 }
@@ -621,7 +713,9 @@ export function supervisorRoundOverrideText(): string {
 function guardDirDenial(relativeToRun: string, runLabel: string): string | undefined {
   return GUARD_WRITABLE.some(pattern => pattern.test(relativeToRun))
     ? undefined
-    : `guard: 记录目录里只允许写 ${runLabel}/tasks/<ID>/notes.md、${runLabel}/review/*.md、${runLabel}/requests/*.json。`
+    : `guard: 这个记录目录只让写三样：${runLabel}/tasks/<任务ID>/notes.md（任务笔记）、`
+      + `${runLabel}/review/*.md（评审）、${runLabel}/requests/*.json（扩域申请）。`
+      + '下一步：把这次要写的内容改成这三者之一。'
 }
 
 /**
@@ -1200,9 +1294,63 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     runId: deps.runId,
   })
 
-  const activeSubagents = new Set<string>()
+  /**
+   * 本会话派出去、还没看到收口的子会话。
+   *
+   * 值（VALUE）是子会话的持久会话 id —— 只要宿主告诉过我们（`subagent/catalog`
+   * v2+ 会带上它，收口通知的 `senderSessionId` 也会）。裸名字既没法跟宿主的登记表
+   * 对上，也没法跟处置事件对上，所以 id 要在这里记下来。
+   */
+  const activeSubagents = new Map<string, string | undefined>()
+  /**
+   * 名字 → 子会话 id 的持久映射（首轮结束后仍然保留）。
+   *
+   * 子会话首轮结束时 `activeSubagents` 里那条会被删掉；主会话再用 `send_message`
+   * 续跑同一个子会话时，条目只能从「还活着的条目」里取，取不到就成了 `undefined`，
+   * 于是 `subagent-settled.senderSessionId`、`agent/disposed` 与 `pruneSettledSubagents`
+   * 这三条兜底清理全部失效。这里把 id 记久一点，续跑时用它恢复。
+   */
+  const knownChildIds = new Map<string, string>()
+  /** 有界：一次长跑派出的子会话名不该无限增长（超出后整表重来）。 */
+  const KNOWN_CHILD_IDS_LIMIT = 256
+  /** 记住一个子会话名字和它的 id（宿主没给 id 时不覆盖已有的记忆）。 */
+  const rememberChildId = (name: string, childId: string | undefined): void => {
+    if (name === '' || childId === undefined) return
+    if (knownChildIds.size >= KNOWN_CHILD_IDS_LIMIT && !knownChildIds.has(name)) knownChildIds.clear()
+    knownChildIds.set(name, childId)
+  }
+  /**
+   * 恢复某条子会话的活跃状态，用「当下活着的 id」优先，其次用记下来的 id。
+   *
+   * 续跑的语义就是这样：主会话 `send_message` 唤回一个已经首轮结束的子会话，
+   * 它的 id 还在，只是不在活跃表里。
+   */
+  const reviveSubagent = (name: string): void => {
+    activeSubagents.set(name, activeSubagents.get(name) ?? knownChildIds.get(name))
+  }
+  /** 释放子会话 id 为 `childId` 的那一条（收口或处置）。 */
+  const forgetSubagentByChild = (childId: string): void => {
+    for (const [name, id] of [...activeSubagents]) {
+      if (id === childId) activeSubagents.delete(name)
+    }
+  }
   const pendingSendMessages = new Map<string, string>()
+  /** 此刻正在写 `requests/*.json` 的工具调用 id。 */
+  const pendingScopeWrites = new Set<string>()
   const activeTaskKey = (state: GuardState): string => runningTasks(state).map(task => task.id).join(',')
+  /** 这次调用是否往本运行的台账里写一份扩范围申请。 */
+  const isScopeRequestWrite = (toolName: string, args: Record<string, unknown>): boolean => {
+    if (!WRITE_TOOL_NAMES.has(toolName)) return false
+    // 路径读取走 `declaredWritePaths`：`apply_patch` 的文件名在补丁正文里，
+    // 只看 `file_path` 会让它写 `requests/*.json` 时不被识别成扩域申请。
+    for (const path of declaredWritePaths(toolName, args)) {
+      const absolute = isAbsolute(path) ? path : join(deps.cwd, path)
+      const inside = relativeUnderRoot(root, absolute)
+      if (inside !== null && SCOPE_REQUEST_FILE.test(inside)) return true
+    }
+    return false
+  }
+
   const applyLiveState = (next: GuardState | null, observedPhase?: RunMeta['phase']): void => {
     if (next === null) return
     const switched = activeTaskKey(next) !== activeTaskKey(live)
@@ -1288,6 +1436,95 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     })
   }
 
+  /** 在对话末尾追加一条短消息，但绝不因此唤醒会话。 */
+  const injectText = (text: string): void => {
+    if (typeof deps.agent.inject !== 'function') return
+    try {
+      deps.agent.inject(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    } catch {
+      /* 收不了消息的会话不能把审计搞崩 */
+    }
+  }
+
+  /**
+   * 扩范围申请一落到盘上就批准（或挂起）。
+   *
+   * 为什么这不是 `handler`：子会话在跑的时候 `auditTurn` 会被跳过 —— 在那儿审计
+   * 会对半成品跑重探针 —— 而那恰恰是写扩范围申请时的状态。等子会话退出再批，
+   * 意味着子会话在等一个只有它退出之后才会发生的批准：死锁，两边都解不开。
+   *
+   * 所以这里只跑确定性的那一半（`processScopeRequests`：解析、敏感路径规则、
+   * 兄弟任务冲突、三次批准预算），在同一个审计锁下把结论写进 `tasks.json`，
+   * 再告诉主会话现在可以派什么。不跑探针，不做验收。
+   */
+  const scopeApproval = async (): Promise<void> => {
+    if (detached) return
+    await auditLock.run(async () => {
+      if (detached) return
+      const current = await store.readState()
+      if (current === null || current.status !== 'active') return
+      const tasks = runningTasks(current)
+      if (tasks.length === 0) return
+      let state = current
+      const events: GuardEvent[] = []
+      const approved: ScopeChangeRequest[] = []
+      const waiting: ScopeChangeRequest[] = []
+      const broken = new Map<string, string>()
+      for (const task of tasks) {
+        const siblings = state.tasks
+          .filter(item => item.id !== task.id && state.activeTaskIds.includes(item.id))
+          .map(item => item.scope)
+        const outcome = await processScopeRequests(store, state, task, siblings)
+        state = outcome.state
+        events.push(...outcome.events)
+        approved.push(...outcome.approved)
+        waiting.push(...outcome.pending)
+        for (const bad of outcome.invalid) broken.set(bad.file, bad.reason)
+      }
+      const invalid = takeUnreportedInvalid(root, [...broken].map(([file, reason]) => ({ file, reason })))
+      // 转人工审批的申请只提醒一次：文件仍留在磁盘上，下一轮扫描还会读到它。
+      const notified = takeUnreportedPending(root, waiting)
+      for (const bad of invalid) {
+        events.push({
+          type: 'setup.failed',
+          at: Date.now(),
+          step: 'scope-request',
+          message: `扩域申请 requests/${bad.file} 没读懂：${bad.reason}`,
+        })
+      }
+      if (events.length === 0) return
+      const saved = await store.mutate(() => ({ state, events }))
+      if (saved === null) return
+      applyLiveState(saved)
+      if (invalid.length > 0) {
+        injectText([
+          '【扩域申请没读懂，没有生效】',
+          ...invalid.map(bad => `- requests/${bad.file}：${bad.reason}`),
+          scopeRequestHint(),
+        ].join('\n'))
+      }
+      if (approved.length > 0) {
+        const lines = approved.map(request => `- ${request.taskId}：新增可改 ${request.addedPaths.join('、')}（已写进台账）`)
+        injectText(['【扩域已批准】', ...lines, '下一步：告诉正在等这件事的子会话，可以继续改这些文件了。'].join('\n'))
+      }
+      if (notified.length > 0) {
+        // 敏感路径、整仓通配、与并行任务相交、或本任务已扩过 3 次：这些不自动批，
+        // 要人点头。旧实现把结论写进文件就什么也不说，子会话只能干等。
+        const lines = notified.map((request) => {
+          const why = request.decisionNote === undefined || request.decisionNote === ''
+            ? '需要人工批准'
+            : request.decisionNote
+          return `- ${request.taskId}：新增可改 ${request.addedPaths.join('、')}（${why}）`
+        })
+        injectText([
+          '【扩域申请已转人工审批，暂时还不能改】',
+          ...lines,
+          '下一步：等用户在宿主界面确认这条申请；在批准之前，别让子会话重试这些路径，也别自己造替代文件。',
+        ].join('\n'))
+      }
+    })
+  }
+
   const refresh = async (): Promise<void> => {
     // Re-read the phase too: a rollback (or an external completion) writes
     // `run.json`, and a stale local phase would either silence a live run or
@@ -1297,6 +1534,13 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     applyLiveState(next, currentMeta?.phase)
   }
 
+  /**
+   * 记下哪些子会话还在干活，哪些刚刚收口。
+   *
+   * 宿主能报的每一种结束都处理了。`subagent-settled` 来源带着子会话的会话 id，
+   * 所以失败 / 取消 / 中止释放的是和正常完成**同一条**记录；给没有该来源的宿主
+   * 用的兜底文案匹配也已经覆盖所有停止原因，而不只是「finished」。
+   */
   const trackSubagentEvent = (raw: unknown): void => {
     if (raw === null || typeof raw !== 'object') return
     const record = raw as Record<string, unknown>
@@ -1305,28 +1549,46 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     if (data === undefined) return
     if (type === 'subagent/catalog') {
       const name = typeof data.name === 'string' ? data.name.trim() : ''
-      if (name !== '') activeSubagents.add(name)
+      if (name === '') return
+      const childId = typeof data.childId === 'string' && data.childId !== '' ? data.childId : undefined
+      activeSubagents.set(name, childId)
+      // 首轮结束后 `activeSubagents` 会被清空，这里另存一份 id 供续跑恢复。
+      rememberChildId(name, childId)
       return
     }
-    if (type === 'tool/call' && data.name === 'send_message') {
+    if (type === 'tool/call') {
       const callId = typeof data.callId === 'string' ? data.callId : ''
       const args = argsOf(data.arguments)
-      const target = typeof args.agent === 'string' ? args.agent.trim() : ''
-      if (callId !== '' && target !== '') pendingSendMessages.set(callId, target)
+      if (data.name === 'send_message') {
+        const target = typeof args.agent === 'string' ? args.agent.trim() : ''
+        if (callId !== '' && target !== '') pendingSendMessages.set(callId, target)
+        return
+      }
+      // 往 `requests/` 写，是唯一能让一个等扩范围的子会话继续走下去的动作：
+      // 先记下这次调用，等字节落盘后再审计。
+      if (callId !== '' && isScopeRequestWrite(typeof data.name === 'string' ? data.name : '', args)) {
+        pendingScopeWrites.add(callId)
+      }
       return
     }
-    // PTC (Code Mode): the same send_message arrives as a nested dispatch keyed
-    // by `subCallId`; the start records the target, the settled dispatch proves
-    // whether the worker was actually reached.
-    if (type === 'tool/ptc-dispatch-start' && data.name === 'send_message') {
+    // PTC（代码模式）：同样的调用以 `subCallId` 为键的嵌套派发形式到达；
+    // 派发开始时记下事实，派发落定后才算得到证实。
+    if (type === 'tool/ptc-dispatch-start') {
       const subCallId = typeof data.subCallId === 'string' ? data.subCallId : ''
       const args = argsOf(data.arguments)
-      const target = typeof args.agent === 'string' ? args.agent.trim() : ''
-      if (subCallId !== '' && target !== '') pendingSendMessages.set(subCallId, target)
+      if (data.name === 'send_message') {
+        const target = typeof args.agent === 'string' ? args.agent.trim() : ''
+        if (subCallId !== '' && target !== '') pendingSendMessages.set(subCallId, target)
+        return
+      }
+      if (subCallId !== '' && isScopeRequestWrite(typeof data.name === 'string' ? data.name : '', args)) {
+        pendingScopeWrites.add(subCallId)
+      }
       return
     }
     if (type === 'tool/ptc-dispatch') {
       const subCallId = typeof data.subCallId === 'string' ? data.subCallId : ''
+      const wasScopeWrite = subCallId !== '' && pendingScopeWrites.delete(subCallId)
       let target = subCallId === '' ? undefined : pendingSendMessages.get(subCallId)
       if (subCallId !== '') pendingSendMessages.delete(subCallId)
       // A truncated stream can lose the start event; the settled dispatch
@@ -1336,9 +1598,10 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         const recovered = typeof args.agent === 'string' ? args.agent.trim() : ''
         if (recovered !== '') target = recovered
       }
-      if (target === undefined) return
       const failed = data.isError === true || data.error !== undefined
-      if (!failed) activeSubagents.add(target)
+      if (wasScopeWrite && !failed) void scopeApproval()
+      if (target === undefined) return
+      if (!failed) reviveSubagent(target)
       return
     }
     if (type === 'tool/result') {
@@ -1351,20 +1614,26 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
             ? message.toolCallId
             : ''
       if (callId === '') return
+      const failed = data.isError === true || data.error !== undefined || message?.isError === true
+      if (pendingScopeWrites.delete(callId) && !failed) void scopeApproval()
       const target = pendingSendMessages.get(callId)
       if (target === undefined) return
       pendingSendMessages.delete(callId)
-      const failed = data.isError === true || data.error !== undefined || message?.isError === true
-      if (!failed) activeSubagents.add(target)
+      if (!failed) reviveSubagent(target)
       return
     }
     if (type === 'user/message') {
+      const source = data.source !== null && typeof data.source === 'object'
+        ? data.source as Record<string, unknown>
+        : undefined
+      const senderId = typeof source?.senderSessionId === 'string' ? source.senderSessionId : ''
+      if (source?.kind === 'subagent-settled' && senderId !== '') forgetSubagentByChild(senderId)
       const content = Array.isArray(data.content) ? data.content : []
       for (const block of content) {
         if (block === null || typeof block !== 'object') continue
         const text = (block as { text?: unknown }).text
         if (typeof text !== 'string') continue
-        const match = /^Background subagent ([^\s]+) finished\b/.exec(text)
+        const match = SUBAGENT_SETTLED.exec(text)
         if (match?.[1] !== undefined) activeSubagents.delete(match[1])
       }
     }
@@ -1384,22 +1653,50 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     if (detached) return
     detached = true
     activeSubagents.clear()
+    knownChildIds.clear()
     pendingSendMessages.clear()
+    // 这份进程内台账缓存是「本进程写过的最新状态」。会话已解绑后它就不再属于任何
+    // 活的护栏：留着会让同一个目录被重新挂载时从一个已经不该相信的快照回答。
+    forgetLedgerState(root)
     for (const dispose of l2Disposers.splice(0)) {
       try { dispose() } catch { /* disposer error must not break detach */ }
     }
   }
 
   /**
-   * Audit on every turn stop.
+   * 在相信「某个子会话还在忙」之前，先和宿主自己的登记表对一遍。
    *
-   * The audit is deterministic (probes + scope + evidence + frozen card), so
-   * there is no claim to wait for and no steer to race. A background subagent
-   * still running means the main session is yielding to its wakeup: auditing now
-   * would run heavy probes on empty work.
+   * 收口通知是主信号，但一个被杀掉的子会话、或收口始终没送到本会话的子会话，
+   * 不能把审计永久锁死。登记表已经不认识的子会话 id 就是已收口，没有例外；
+   * 还没有 id 的条目保留（没有任何东西能替它回答）。
+   */
+  const pruneSettledSubagents = (): void => {
+    if (activeSubagents.size === 0) return
+    const registry = agentRegistryOf(deps.ctx)
+    if (typeof registry?.get !== 'function') return
+    for (const [name, childId] of [...activeSubagents]) {
+      if (childId === undefined) continue
+      let known: unknown
+      try {
+        known = registry.get(childId)
+      } catch {
+        return
+      }
+      if (known === undefined) activeSubagents.delete(name)
+    }
+  }
+
+  /**
+   * 每次回合结束都审计。
+   *
+   * 审计是确定性的（探针 + scope + 证据 + 冻结卡），所以没有等谁主张的事，也没有
+   * 可以抢跑的转向。后台子会话还在跑，说明主会话正让出给它的唤醒点：此时审计会
+   * 对空工作跑重探针。「还在跑」要和登记表对照着判，所以一个死掉的子会话无法
+   * 把这扇门一直关着。
    */
   const turnStopping = async (): Promise<void> => {
     if (detached) return
+    pruneSettledSubagents()
     if (activeSubagents.size > 0) return
     await handler()
   }
@@ -1463,6 +1760,20 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       }
       if (live.enforcement === 'enforce') return undefined
     }
+    // 即使在只警告模式下，台账也是本会话**必须**完成的那一种写（它的笔记和它的
+    // 扩范围申请）。若宿主会因为缺少完全权限预设而拒掉它，就在这里说清楚，别让
+    // 沙箱把回合停在一条没人看着的审批提示上。
+    if (WRITE_TOOL_NAMES.has(name) && mode === 'plugin-data') {
+      // 路径来源与 enforce 分支同一个读者：`apply_patch` 的目标写在补丁正文里，
+      // 旧代码只看 `file_path`，于是它可以绕过这条「台账在工作区外」的提前拒绝。
+      const targetsLedger = declaredWritePaths(name, args).some((path) => {
+        const absolute = isAbsolute(path) ? path : join(deps.cwd, path)
+        return relativeUnderRoot(root, absolute) !== null
+      })
+      if (targetsLedger && sessionPermissionOf(deps.ctx, deps.agent.session) === 'restricted') {
+        return outsideLedgerDenial(runLabel)
+      }
+    }
     if (live.enforcement !== 'enforce') return undefined
     if (DENIED_IN_ENFORCE.has(name) || isShellTool(name)) {
       return isShellTool(name)
@@ -1471,7 +1782,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     }
     if (name === 'write' || name === 'edit') {
       const raw = typeof args.file_path === 'string' ? args.file_path : ''
-      if (raw === '') return 'guard: 写操作缺少文件路径。'
+      if (raw === '') return 'guard: 这次写入没说要改哪个文件。下一步：补上 file_path 再调用。'
       // The run directory FIRST, wherever it lives: a plugin-data ledger is
       // outside the workspace, so its absolute path must be recognized before
       // the workspace-relative rule rejects it. Its three record files stay the
@@ -1480,7 +1791,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       const insideRun = relativeUnderRoot(root, absolute)
       if (insideRun !== null) return guardDirDenial(insideRun, runLabel)
       const path = relativePathOf(deps.cwd, raw)
-      if (path === null) return 'guard: 只允许写工作区内的文件。'
+      if (path === null) return 'guard: 只允许写工作区内的文件（这次给的是工作区外路径）。'
       // Historical `docs/guard` spelling, including the case-alias form: on APFS
       // `docs/GUARD/...` is the same directory as the plugin's own ledger.
       if (path === legacyGuardDir) return guardDirDenial('', runLabel)
@@ -1491,7 +1802,8 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       const tasks = runningTasks(live)
       if (tasks.some(task => pathInScope(path, task.scope))) return undefined
       const names = tasks.map(task => task.id).join('、')
-      return `guard: ${path} 不在当前任务 scope 内${names === '' ? '' : `（${names}）`}；先提交范围变更。`
+      return `guard: ${path} 不在当前任务的允许改动范围${names === '' ? '' : `（${names}）`}内，这次写入没放行。`
+        + `下一步：把 ${path} 这个具体路径写进 ${runLabel}/requests/<名字>.json 申请扩大范围，批准后再改。`
     }
     return undefined
   }
@@ -1510,6 +1822,23 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       trackSubagentEvent(event)
     }))
     registerDisposer(deps.agentCtx.on('agent/turn-stopping', () => turnStopping()))
+    // 子会话可能不留收口通知就消失（进程被杀、工作区被归档）。处置事件会点名
+    // 子会话和它的父会话，这足以确定性地释放那条记录。
+    if (typeof deps.ctx.on === 'function') {
+      registerDisposer(deps.ctx.on('agent/disposed', (payload: unknown) => {
+        if (detached) return
+        const child = (payload as {
+          agent?: {
+            readonly id?: unknown
+            readonly session?: { readonly header?: { readonly parentSession?: unknown } }
+          }
+        } | undefined)?.agent
+        const childId = child?.id
+        if (typeof childId !== 'string' || childId === '') return
+        if (child?.session?.header?.parentSession !== deps.agent.id) return
+        forgetSubagentByChild(childId)
+      }))
+    }
     registerDisposer(deps.agentCtx.on('agent/pre-step', async (payload: unknown, next: unknown) => {
       if (detached) return typeof next === 'function' ? await (next as () => unknown)() : undefined
       // A blocked run must not burn a model round on a step the audit refuses

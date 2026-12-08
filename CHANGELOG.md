@@ -4,6 +4,42 @@
 
 > 状态：**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/archive/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/archive/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
 
+### 督导全流程交接 7 项缺陷修复（本批）
+
+> 需求判定表与逐格正反例见 [evidence/handoff-handover/requirement-table.md](<evidence/handoff-handover/requirement-table.md>)。本轮**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+
+- **发车卡补齐权限开关**：Action Card 增加「开启 danger-full-access 权限」复选框（**默认勾选**，整行文字可点），payload 新增必填布尔 `dangerFullAccess`，勾选时与旧确认框同一个常量（`shared/redline-permission.ts`）透传 `anchor.start` 的 `permissionPreset`，取消勾选时不传；只读预检在「台账在工作区外 + 未勾选」时给出黄色 `permission.ledger` 行，不再用全绿报告掩盖主会话写不进台账这件事。中英文文案同步，无孤儿键。
+- **主会话写台账与沙盒权限对齐**：`checkTool` 在常开路径（不再只在 enforce 内）判断：`plugin-data` 台账 + 会话没有 `danger-full-access` 时直接拒绝并说明原因，不再放行后让 DSH 权限确认把回合卡死；权限服务缺失（纯测试组合）仍然放行，`unknown` 不当成 `restricted`。
+- **扩域死锁**：主会话写完 `requests/*.json`（`tool/call` + `tool/result` 确定性钩子，含 PTC `subCallId`）立即跑 `processScopeRequests` 并把批准结果写回 `tasks.json`、记 `scope.approved`、注入一条人话通知——**不再等子会话退出**（`auditTurn` 在子会话存活时本来就会被跳过）。
+- **子会话护栏不再被 1 秒旧快照误拦**：新增 `goal-supervisor/live-ledger.ts`，台账写入（`GuardStore.update/mutate/refreshRendered`）带发布序号；子会话护栏同步采纳新状态，批准后下一次工具调用即放行，异步刷新只用于跨进程。
+- **`activeSubagents` 不再泄漏**：改为 `name → childId`，正常完成/失败/取消/异常文案都清；`subagent-settled` 的 `senderSessionId`、`agent/disposed`（父会话匹配）与宿主注册表交叉核对三重兜底，死掉的子会话不能永久跳过 `auditTurn`。
+- **扩域协议可读**：`parseScopeRequest` 返回明确原因（缺字段/非法 JSON/路径越界/任务不匹配），最小合法样例与校验共用同一份常量；读不懂的申请文件记进 `state.jsonl` 并注入给主会话，不再静默丢弃。子会话护栏的破坏性 git 拦截不再误杀 heredoc 正文里的文档文字，`next-env.d.ts` / `*.tsbuildinfo` / `.next/` 这类生成物的 `git checkout --` 还原放行。
+- **证据路径单一真相源 + 说人话**：导航消息的证据目录改为从任务自己的验收声明派生（与验收器共用 `acceptancePathsOf`），没有点名文件时明说「不需要额外造证据」；主会话 / 子会话的提示与所有拒绝文案改成直白人话（主会话只规划、分派、审查、写笔记、提扩域；子会话只在允许路径内改代码、跑验证、复用同一个本地服务端口；扩域先报具体路径），每条拦截都回答「过没过 / 差哪一项 / 下一步唯一动作」。
+- **证据**：新增 `tests/channel/handoff-handover.spec.ts`（R2–R6 共 20 例，跨 `attachSupervisor` / `GuardStore` / `processScopeRequests` / `installSubagentGuard` 真实联动）；`redline-action-card-host.spec.ts` 增加 R1 权限透传与预检行；`guard-preflight.spec.ts` 增加 `permission.ledger`；`handoff-action-card.spec.tsx` / `child-card.spec.ts` 断言两侧共用同一常量。四门禁 lane 2253 例、全量 3578 例全绿。
+
+### 复审 R1 修复（本批 · 4 P1 + 4 P2，`visual.ts` 未改）
+
+> 需求判定表、逐格正反例与变异证据见 [evidence/handoff-handover/requirement-table.md](<evidence/handoff-handover/requirement-table.md>) 的「R1 复审修复」一节。本轮同样**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+
+- **P1-1 申请文件三态（`scope.ts` / `attach.ts`）**：扫描 `requests/*.json` 改为「待审批 / 跳过 / 非法」三态。已有结论的（`approved` / `rejected`，包括自动适配审计写的 `approved`）与属于本次 run 其他合法任务的申请静默跳过，不再把刚批准的申请立刻报成「没读懂」并注入主会话；只有坏 JSON、缺字段、未知 `status`、未知 `taskId`、非法路径才上报。
+- **P1-2 子会话护栏盘读竞态（`subagent-guard.ts`）**：`refreshSoon` 在盘读落地时先校验发布序号——读盘期间同进程已有新发布就直接放弃这次可能陈旧的读；只有序号未变且跨进程确实更新时才覆盖，同毫秒的相等 `updatedAt` 不再把新 scope 覆盖回旧快照（那会让 `adoptedSeq` 领先而永久拒绝新路径）。
+- **P1-3 `send_message` 续跑丢 `childId`（`attach.ts`）**：新增 `knownChildIds`（`subagent/catalog` 记录 `name → childId`，有界），续跑时用 `activeSubagents.get(name) ?? knownChildIds.get(name)` 恢复，`subagent-settled.senderSessionId`、`agent/disposed`、注册表交叉核对三条兜底清理对续跑子会话重新生效。
+- **P1-4 heredoc 正文不再无条件跳过（`subagent-guard.ts`）**：只有「分隔符显式加引号（`<<'EOF'` / `<<"EOF"` / `<<\EOF`）」且「打开它的命令不是 shell/解释器入口（`sh`/`bash`/`zsh`/`dash`/`ksh`/`fish`/`eval`/`python`/`node` 等）」时才当数据跳过；`sh <<'EOF'`、`bash <<EOF`、`cat > x <<EOF` + `$(git push)` 里的 git 写命令重新被 `SUBAGENT_DENIAL_GIT` 拦下。
+- **P2-1 转人工审批要告知主会话（`attach.ts`）**：`outcome.pending` 收集后注入一条「已转人工审批」通知（任务、路径、原因、等待人工确认），同一条申请只提醒一次（`takeUnreportedPending` 去重，理由变化才算新消息）。
+- **P2-2 `permission.ledger` 纳入可修清单（`childCard.tsx`）**：`PREFLIGHT_FIXABLE` 加入 `permission.ledger`，`applyPreflightFix` 那一支从死代码变成可点按钮；三处权限字面量统一改用 `DANGER_FULL_ACCESS` 常量。
+- **P2-3 根目录证据不再误报（`anchor.ts` / `loop.ts`）**：验收点名仓库根目录文件（`REPORT.md`，无 `/`）时，导航写「仓库根目录（REPORT.md）」而不是「验收没有点名任何文件」；分词规则收敛成 `acceptanceTokensOf` 一份（审计口径 `acceptancePathsOf` 行为不变），根目录文件名规则收窄到「扩展名以字母开头且至少两位」，`e.g`、`v0.10.0` 不会被误认成文件。
+- **P2-4 边界防御（`attach.ts`）**：`sessionPermissionOf(ctx, session)` 在 `session` 缺失时返回 `'unknown'`（不再折成 `'restricted'`）；`isScopeRequestWrite` 与 `checkTool` 的工作区外台账权限检查改用 `declaredWritePaths`，`apply_patch` 既不能再绕过台账权限，也能被识别成扩域申请；`detach()` 调 `forgetLedgerState(root)` 清掉本进程的台账快照。
+- **证据**：新增正反例 24 例（`goal-supervisor-scope.spec.ts` 3 例、`handoff-handover.spec.ts` R7/R8/R9/R10/R11 共 13 例、`goal-supervisor-subagent.spec.ts` 竞态 3 例、`goal-supervisor-anchor.spec.ts` 4 例、`child-card.spec.ts` 1 例），逐条做过「改坏实现就变红」的变异实测；四门禁 lane 2277 例全绿。
+
+### 门禁收口：退役 M5 回放死门禁（本批）
+
+- **`scripts/replay-guard.mjs` 与 `release-check` 的 `replay-guard` 步骤一并删除**：它回放的是
+  旁路评估的证据/候选/判官管道（`docs/21` U09），而该管道已在 `7993ad4` 的 v2 减法重构中删除，
+  夹具 `tests/fixtures/guard-replay/`、对应 spec 与 `EVAL_INITIAL_PAYLOAD_BUDGET` 同时消失，
+  门禁此后只会报「缺失夹具入口」。守护「证据不被静默丢弃」的不变量现由确定性验收承担
+  （验收点名文件必须存在且非空 + `git status` 全量对账），`docs/17 §9「已删除的机制」` 已登记。
+  删除后 `node scripts/release-check.mjs` 由 14/15 变为 **14/14 全绿**。
+
 ### 兼容性 · DSH 0.2.3-alpha.4（本批）
 
 - **验证基线提升到 DSH `0.2.3-alpha.4`**：`engines.dsh`、直接 `@deepseek-ai/dsh-*` 对等依赖下限、`BASELINE_DSH_VERSION` 与开发依赖同步到该版本；README、PRODUCT 与 0.10.0 发布说明的兼容性声明同步更新。alpha.2/alpha.3 视为低于基线，运行时走既有 fallback 单元而不是加载不兼容契约。

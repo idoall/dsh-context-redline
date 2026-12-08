@@ -12,10 +12,11 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { describe, test, vi } from 'vitest'
-import { makeChildCard, type ChildCardProps } from '../../src/client/components/childCard'
+import { makeChildCard, PREFLIGHT_FIXABLE, type ChildCardProps } from '../../src/client/components/childCard'
 import { childRowsOf, type ChildRow } from '../../src/client/childSessions'
 import { DICT_EN } from '../../src/client/i18n'
 import { repoFactsOf, type RepoFacts } from '../../src/client/redlineChannel'
+import { DANGER_FULL_ACCESS } from '../../src/shared/redline-permission'
 import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 /** 确认框样式表原文：下面两条真机回归就是拿它判的。 */
@@ -1058,7 +1059,9 @@ describe('督导运行：评估模型选择与旧目标守卫下线', () => {
     assert.equal(starts.length, 1)
     const anchorInput = starts[0]?.[1] as { permissionPreset?: string }
     const sentConfig = starts[0]?.[4] as { provider?: string; model?: string; reasoningEffort?: string }
-    assert.equal(anchorInput.permissionPreset, 'danger-full-access')
+    // Cross-entry alignment (R1-5): the dialog and the Action Card must hand
+    // `anchor.start` the SAME wire value — one shared constant, not two literals.
+    assert.equal(anchorInput.permissionPreset, DANGER_FULL_ACCESS)
     assert.deepEqual(sentConfig, { provider: 'dimagent-oauth', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' })
     await m.unmount()
   })
@@ -2093,6 +2096,82 @@ describe('T4-E2 · 新样式闭包与 360px 窄屏', () => {
     for (const body of [origin, dirty]) {
       assert.equal(/\bwidth:\s*\d{3,}px/.test(body), false, '不写死三位数宽度')
       assert.equal(body.includes('white-space: nowrap'), false, '窄屏不许 nowrap')
+    }
+  })
+})
+
+// L2 发车前体检 · `permission.ledger` 必须真的可修
+//
+// 这一行说的是「台账在工作区外，没开 danger-full-access 时主会话写第一条笔记就会
+// 被宿主拦下」。`applyPreflightFix` 早就会替人勾上那一格，但 `PREFLIGHT_FIXABLE`
+// 漏登记它，于是界面只画一句「请手动去勾」的死文案 —— 修补分支成了死代码。
+describe('L2 发车前体检：permission.ledger 可一键修补', () => {
+  const OPEN_L2 = async (m: Mounted): Promise<HTMLElement> => {
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]').click() })
+    return query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
+  }
+  const fillL2 = async (modal: HTMLElement): Promise<void> => {
+    const set = async (selector: string, value: string): Promise<void> => {
+      const area = query<HTMLTextAreaElement>(modal, selector)
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+        setter?.call(area, value)
+        area.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    }
+    await set('[data-redline-anchor-task]', '任务 A')
+    await set('[data-redline-anchor-acceptance]', '验收 A')
+    await set('[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
+  }
+
+  test('permission.ledger 在可修清单里，点修补会勾上权限并带 preset 复检', async () => {
+    assert.ok(PREFLIGHT_FIXABLE.includes('permission.ledger'), '漏登记就等于把修补分支变成死代码')
+    const calls: (string | undefined)[] = []
+    const m = await open({
+      preflight: (input) => {
+        calls.push(input.permissionPreset)
+        return Promise.resolve({
+          ok: true as const,
+          value: {
+            ok: true as const,
+            elapsedMs: 1,
+            checks: [{
+              id: 'permission.ledger',
+              level: 'yellow' as const,
+              title: '会话权限',
+              detail: '台账在工作区外',
+              fix: '勾选「开启 danger-full-access 权限」再创建',
+            }],
+          },
+        })
+      },
+    })
+    try {
+      const modal = await OPEN_L2(m)
+      await fillL2(modal)
+      const confirm = query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]')
+      assert.equal(confirm.disabled, false, '字段齐全时按钮可点')
+      await act(async () => { confirm.click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+      // 这一行必须是可点的修补按钮，不是「请手动处理」的死文案。
+      assert.equal(queryAll(modal, '[data-redline-preflight-manual="permission.ledger"]').length, 0, '可修的灯不许画成手动文案')
+      const fix = queryAll(modal, '[data-redline-preflight-fix]')
+        .find(element => element.getAttribute('data-redline-preflight-fix') === 'permission.ledger')
+      assert.ok(fix !== undefined, 'permission.ledger 必须给出可点的修补按钮')
+
+      const box = query<HTMLInputElement>(modal, '[data-redline-anchor-danger-full-access]')
+      assert.equal(box.checked, false, '体检没通过前那一格是空的')
+      const before = calls.length
+      await act(async () => { fix.click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+      assert.equal(box.checked, true, '点修补必须真的把权限勾上（人仍可见、可取消）')
+      assert.equal(calls.length, before + 1, '修补后立即复检')
+      assert.equal(calls.at(-1), DANGER_FULL_ACCESS, '复检带着新的权限输入，而不是把旧输入再跑一遍')
+    } finally {
+      await m.unmount()
     }
   })
 })

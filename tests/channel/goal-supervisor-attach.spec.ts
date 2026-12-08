@@ -150,7 +150,7 @@ describe('goal-supervisor attach', () => {
     const inside = guardFn?.({ name: 'write', arguments: { file_path: 'src/a.ts' } })
     assert.equal(inside, undefined)
     const outside = guardFn?.({ name: 'write', arguments: { file_path: 'docs/x.md' } })
-    assert.match(outside ?? '', /scope/)
+    assert.match(outside ?? '', /允许改动范围/)
     const guardPath = guardFn?.({ name: 'write', arguments: { file_path: `docs/guard/${runId}/tasks/T1/notes.md` } })
     assert.equal(guardPath, undefined)
     assert.match(guardFn?.({ name: 'bash', arguments: { command: 'rm -rf /' } }) ?? '', /子会话/)
@@ -179,10 +179,10 @@ describe('goal-supervisor attach', () => {
     assert.equal(deny(`docs/guard/${runId}/review/round-1.md`), undefined)
     assert.equal(deny(`docs/guard/${runId}/requests/scope-T1-1.json`), undefined)
     // Everything else inside the run directory is the plugin's own ledger.
-    assert.match(deny(`docs/guard/${runId}/tasks.json`) ?? '', /只允许写/)
-    assert.match(deny(`docs/guard/${runId}/run.json`) ?? '', /只允许写/)
-    assert.match(deny(`docs/guard/${runId}/state.jsonl`) ?? '', /只允许写/)
-    assert.match(deny(`docs/guard/${runId}/probes/T1.json`) ?? '', /只允许写/)
+    assert.match(deny(`docs/guard/${runId}/tasks.json`) ?? '', /只让写三样/)
+    assert.match(deny(`docs/guard/${runId}/run.json`) ?? '', /只让写三样/)
+    assert.match(deny(`docs/guard/${runId}/state.jsonl`) ?? '', /只让写三样/)
+    assert.match(deny(`docs/guard/${runId}/probes/T1.json`) ?? '', /只让写三样/)
     // Path traversal never becomes a write.
     assert.match(deny('../outside.ts') ?? '', /工作区内/)
     assert.match(deny('/etc/passwd') ?? '', /工作区内/)
@@ -210,7 +210,7 @@ describe('goal-supervisor attach', () => {
     assert.match(guardFn?.({ name: 'str_replace_editor', arguments: {} }) ?? '', /严格模式/)
     assert.match(guardFn?.({ name: 'pwsh', arguments: { command: 'ls' } }) ?? '', /严格模式/)
     // A JSON-string argument object must be parsed, not silently treated as empty.
-    assert.match(guardFn?.({ name: 'write', arguments: JSON.stringify({ file_path: 'docs/x.md' }) }) ?? '', /scope/)
+    assert.match(guardFn?.({ name: 'write', arguments: JSON.stringify({ file_path: 'docs/x.md' }) }) ?? '', /允许改动范围/)
     assert.equal(guardFn?.({ name: 'write', arguments: JSON.stringify({ file_path: 'src/a.ts' }) }), undefined)
     // A guard is scoped to its own session even if another agent's call reaches it.
     assert.equal(guardFn?.({ name: 'bash', arguments: {}, agent: { id: 'other-session' } }), undefined)
@@ -608,7 +608,7 @@ describe('goal-supervisor enforce path checks', () => {
     assert.equal(check({ name: 'write', arguments: { file_path: 'src/new/deep/file.ts' } }), undefined)
     assert.equal(check({ name: 'write', arguments: { file_path: './src/a.ts' } }), undefined)
     assert.equal(check({ name: 'write', arguments: { file_path: join(cwd, 'src', 'a.ts') } }), undefined, 'an absolute in-workspace path is accepted')
-    assert.match(check({ name: 'write', arguments: { file_path: 'docs/outside.md' } }) ?? '', /scope/)
+    assert.match(check({ name: 'write', arguments: { file_path: 'docs/outside.md' } }) ?? '', /允许改动范围/)
   })
 
   test('update_goal cannot mark the run blocked or edited by itself', async () => {
@@ -968,7 +968,7 @@ describe('goal-supervisor single-turn boundary and pre-step audit', () => {
     })
 
     // While active, out-of-scope edits, shell commands, and new goals are denied.
-    assert.match(guardFn?.({ name: 'edit', arguments: { file_path: 'tmp/README.md' } }) ?? '', /scope/)
+    assert.match(guardFn?.({ name: 'edit', arguments: { file_path: 'tmp/README.md' } }) ?? '', /允许改动范围/)
     assert.match(guardFn?.({ name: 'bash', arguments: { command: 'ls' } }) ?? '', /子会话/)
     assert.match(guardFn?.({ name: 'create_goal', arguments: { objective: 'next' } }) ?? '', /不要另建 goal/)
 
@@ -976,7 +976,7 @@ describe('goal-supervisor single-turn boundary and pre-step audit', () => {
     const raw = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     await writeFile(tasksPath, JSON.stringify({ ...raw, status: 'blocked', activeTaskIds: [] }, null, 2), 'utf8')
     await attached.refresh()
-    assert.match(guardFn?.({ name: 'edit', arguments: { file_path: 'tmp/README.md' } }) ?? '', /scope/)
+    assert.match(guardFn?.({ name: 'edit', arguments: { file_path: 'tmp/README.md' } }) ?? '', /允许改动范围/)
     assert.match(guardFn?.({ name: 'bash', arguments: { command: 'ls' } }) ?? '', /子会话/)
     assert.match(guardFn?.({ name: 'update_goal', arguments: { action: 'complete' } }) ?? '', /不能标记目标完成/)
 
@@ -996,7 +996,7 @@ describe('goal-supervisor single-turn boundary and pre-step audit', () => {
     // If a human rolls back / reopens the run, refresh() must re-engage the guard.
     await writeFile(tasksPath, JSON.stringify({ ...raw, status: 'active', activeTaskIds: ['T1'] }, null, 2), 'utf8')
     await attached.refresh()
-    assert.match(guardFn?.({ name: 'edit', arguments: { file_path: 'tmp/README.md' } }) ?? '', /scope/)
+    assert.match(guardFn?.({ name: 'edit', arguments: { file_path: 'tmp/README.md' } }) ?? '', /允许改动范围/)
     assert.match(guardFn?.({ name: 'bash', arguments: { command: 'ls' } }) ?? '', /子会话/)
   })
 })

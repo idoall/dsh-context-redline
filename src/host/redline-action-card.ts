@@ -31,6 +31,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { stableFingerprint } from '../redline/manifest'
+import { DANGER_FULL_ACCESS } from '../shared/redline-permission'
 import type { RedlineCall } from '../shared/redline-route'
 import {
   OPEN_PHASES,
@@ -205,6 +206,10 @@ async function preflightOf(
     acceptance: details.acceptance,
     // A card always launches an L2 supervised run, so the tier row is exact.
     guardTier: 'supervised',
+    // 权限那一行（`permission.ledger`）依赖人的勾选：运行的台账在工作区**之外**
+    // （`plugin-data`），没有这个预设，主会话根本写不了它。没勾时整个字段省略
+    // （绝不给 `undefined`），与对话框自己的预检完全一致。
+    ...(plan.plan.dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
   }
   const answer = await guardPreflight({ ctx, call })
   if (!answer.ok) return { ok: false, reason: `${answer.error.code}: ${answer.error.message}` }
@@ -377,6 +382,9 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           ...draft,
           guardRunId: runId,
           ...(worktreePath === undefined ? {} : { guardWorktreePath: worktreePath }),
+          // 台账是插件数据（在工作区之外）：没有这个预设，运行自己的主会话每写
+          // 一条笔记都要审批一次，回合在第一条笔记上就卡住。
+          ...(plan.dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
           ...(plan.useWorktree ? { worktree: true } : {}),
           ...(plan.useWorktree && plan.worktreeFrom !== undefined ? { worktreeFrom: plan.worktreeFrom } : {}),
           // Forward the human's chosen executor model + reasoning effort so the

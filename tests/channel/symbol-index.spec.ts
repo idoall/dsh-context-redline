@@ -276,15 +276,15 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(body.depth, 1)
     assert.equal(body.nested, true)
     assert.equal(body.container, 'makeContextView')
-    assert.equal(body.startLine, 813)
-    assert.equal(body.endLine, 2038)
+    assert.equal(body.startLine, 777)
+    assert.equal(body.endLine, 1997)
 
     const depthTwoAnchors: Array<[string, number, number]> = [
-      ['setDnaMode', 903, 906],
-      ['toggleKind', 916, 922],
-      ['load', 1061, 1108],
-      ['applySupervisorAnswer', 1192, 1202],
-      ['refreshSupervisorNow', 1208, 1215],
+      ['setDnaMode', 867, 870],
+      ['toggleKind', 880, 886],
+      ['load', 1025, 1072],
+      ['applySupervisorAnswer', 1156, 1166],
+      ['refreshSupervisorNow', 1172, 1179],
     ]
     for (const [name, startLine, endLine] of depthTwoAnchors) {
       const row = symbolNamed(report, name)
@@ -352,14 +352,14 @@ describe('symbol-index: --json and table output', () => {
     const exported = tableRowFor(rows, 'WorktreeMergeArea')
     assert.equal(exported.cells[0], 'export-function')
     assert.equal(exported.cells[1], '*WorktreeMergeArea')
-    assert.equal(exported.cells[2], '332')
-    assert.equal(exported.cells[3], '773')
+    assert.equal(exported.cells[2], '296')
+    assert.equal(exported.cells[3], '737')
     assert.equal(exported.cells[4], '442')
 
     const nested = tableRowFor(rows, 'confirmMerge')
     assert.equal(nested.cells[0], 'nested-const')
-    assert.equal(nested.cells[2], '549')
-    assert.equal(nested.cells[3], '585')
+    assert.equal(nested.cells[2], '513')
+    assert.equal(nested.cells[3], '549')
     assert.equal(nested.cells[4], '37')
     assert.equal(nested.cells[5], 'WorktreeMergeArea')
   })

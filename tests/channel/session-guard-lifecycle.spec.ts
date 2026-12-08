@@ -374,7 +374,7 @@ describe('L1 goal-only tool guard (U15 / docs/21 §4.1)', () => {
     const guard = l2.guards[0]!
     assert.match(guard({ name: 'create_goal', arguments: {} }) ?? '', /不要另建 goal/)
     assert.match(guard({ name: 'bash', arguments: { command: 'ls' } }) ?? '', /子会话/)
-    assert.match(guard({ name: 'write', arguments: { file_path: 'tmp/x.md' } }) ?? '', /scope/)
+    assert.match(guard({ name: 'write', arguments: { file_path: 'tmp/x.md' } }) ?? '', /允许改动范围/)
     forgetSessionAttachments(sessionId)
   })
 })

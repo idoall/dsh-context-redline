@@ -35,7 +35,7 @@ describe('goal-supervisor round override is static (prefix cache)', () => {
     assert.match(text, /探针退出 0/)
     // 3. acceptance is deterministic: the card hash and the probe exit codes are
     // what decide, and no completion-declaration section is asked for.
-    assert.match(text, /确定性核对/)
+    assert.match(text, /插件自己判定/)
     assert.match(text, /冻结卡哈希/)
     assert.doesNotMatch(text, /## 完成声明/)
     // 4. no mid-run questions; write the blocker into the task record instead
