@@ -22,7 +22,6 @@
  *     first task, that single commit).
  */
 
-import { readFile } from 'node:fs/promises'
 import {
   blobAt, changedPaths, changedPathsSince, commitsAfter, deleteRef, foreignPluginCommitPaths, hasRef, hashPath,
   headBlob, headCommit, isAncestor, isRevertSubject, matchesTaskBaseline, pathInScope, pluginCommitShas, refCommit,
@@ -30,7 +29,6 @@ import {
 } from './git'
 import { captureBlockedPatch, captureRollbackBackup } from './patch'
 import { guardDirRelOf, locateRunRoot, defaultDshHome } from './run-location'
-import { notesSnapshot } from './evidence'
 import { orderedByCompletion } from './schema'
 import type { GuardState, GuardTask, RollbackResidueEntry } from './schema'
 import { GuardStore } from './store'
@@ -447,9 +445,6 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
   const advancedBase = !reopeningDone && reverted.length > 0 && !reopenedBefore
     ? await headCommit(cwd)
     : null
-  const notesText = await readFile(store.notesPath(target.id), 'utf8').catch(() => '')
-  const notesLength = notesText.length
-  const notesState = notesSnapshot(notesText)
   const reopened: GuardState = {
     ...state,
     tasks: state.tasks.map(task => task.id === target.id
@@ -470,13 +465,6 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
         probeResults: {},
         lastEvalAt: undefined,
         lastEvalScopeHash: undefined,
-        evalUnavailableStreak: undefined,
-        // Keep the offset at the current end of notes.md: the guidance skeleton
-        // (and anything already written) must not read as a fresh declaration.
-        lastEvalOffset: notesLength,
-        lastEvalNotesHash: notesState.notesHash,
-        lastEvalDeclarationHash: notesState.declarationHash,
-        lastEval: undefined,
         evidence: patch === null
           ? task.evidence
           : [...task.evidence, { id: `patch-rollback-${at}`, kind: 'patch' as const, path: evidencePathOf(store, patch), at }],

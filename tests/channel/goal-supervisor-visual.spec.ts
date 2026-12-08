@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { describe, test } from 'vitest'
-import { runVisualWitness } from '../../src/host/goal-supervisor/visual'
+import { isScreenshotPath, runVisualWitness, visualImagePathsOf } from '../../src/host/goal-supervisor/visual'
+import { reviewMilestone } from '../../src/host/goal-supervisor/milestone'
 import { acceptanceNeedsVisualEvidence } from '../../src/host/goal-supervisor/run-location'
+import { GuardStore } from '../../src/host/goal-supervisor/store'
 import { GUARD_SCHEMA_VERSION, type GuardState, type GuardTask } from '../../src/host/goal-supervisor/schema'
+
+const run = promisify(execFile)
 
 function task(overrides: Partial<GuardTask> = {}): GuardTask {
   return {
@@ -34,6 +40,100 @@ const agent = { model: { current: () => ({ provider: 'p', model: 'm' }) } }
 
 function storeFace(root: string) {
   return { evidencePath: (taskId: string, name: string) => join(root, 'tasks', taskId, 'evidence', name) }
+}
+
+/** Every text block of a request message list, joined — what the model would read. */
+function promptTextOf(messages: readonly unknown[]): string {
+  const parts: string[] = []
+  for (const message of messages) {
+    const content = (message as { content?: unknown }).content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      const text = (block as { text?: unknown }).text
+      if (typeof text === 'string') parts.push(text)
+    }
+  }
+  return parts.join('\n')
+}
+
+/** How many image attachments one request carries. */
+function imageBlocksOf(messages: readonly unknown[]): number {
+  let count = 0
+  for (const message of messages) {
+    const content = (message as { content?: unknown }).content
+    if (!Array.isArray(content)) continue
+    for (const block of content) if ((block as { type?: unknown }).type === 'image') count += 1
+  }
+  return count
+}
+
+const WITNESS_ANSWER = JSON.stringify({
+  findings: [{ criterion: '首页截图无错位', severity: 'warn', what: '右下角按钮溢出 4px', where: '右下角' }],
+  summary: '整体可读，一处溢出',
+})
+
+interface MilestoneFakeOptions {
+  /** What the text panel answers; the witness answers {@link WITNESS_ANSWER}. */
+  readonly verdict?: 'pass' | 'fail' | 'insufficient'
+  /** A witness reply that does not decode into findings (a text-only model). */
+  readonly witnessPayload?: string
+}
+
+/**
+ * One service registry that serves BOTH seats a milestone review uses.
+ *
+ * It speaks the real DSH chunk protocol, so the code under test stays the
+ * production `callModel` / `callJudgeRoute` path — this fixture supplies a
+ * provider, it never replaces the logic being asserted.
+ */
+function milestoneFake(options: MilestoneFakeOptions = {}) {
+  const calls = { witness: 0, reviewer: 0, adjudicator: 0 }
+  const imageBlocks: number[] = []
+  const uploaded: number[] = []
+  const reviewerPrompts: string[] = []
+  const reviewerSystems: string[] = []
+  const ctx = {
+    get(name: string) {
+      if (name === 'attachments') {
+        return {
+          saveImages: async (inputs: readonly { data: Uint8Array }[]) => {
+            uploaded.push(inputs.length)
+            return inputs.map((_input: unknown, index: number) => ({ attachmentId: `att-${index}` }))
+          },
+        }
+      }
+      if (name !== 'llm') return undefined
+      return {
+        prepareCall: async (config: Record<string, unknown>) => ({
+          config: { provider: String(config.provider), model: String(config.model), temperature: 0 },
+          // The witness refuses a route that never declared image input; this
+          // fixture IS a vision model, so it declares one.
+          inputModalities: ['text', 'image'],
+          stream: (streamOptions: { system?: string; messages?: readonly unknown[] }) => (async function* () {
+            const system = streamOptions.system ?? ''
+            const messages = streamOptions.messages ?? []
+            let payload: string
+            if (system.includes('视觉取证员')) {
+              calls.witness += 1
+              imageBlocks.push(imageBlocksOf(messages))
+              payload = options.witnessPayload ?? WITNESS_ANSWER
+            } else if (system.includes('里程碑裁决者')) {
+              calls.adjudicator += 1
+              payload = JSON.stringify({ verdict: 'pass', why: '一致通过', defects: [] })
+            } else {
+              calls.reviewer += 1
+              reviewerPrompts.push(promptTextOf(messages))
+              reviewerSystems.push(system)
+              payload = JSON.stringify({ verdict: options.verdict ?? 'pass', reasons: ['已核对真实产物'], defects: [] })
+            }
+            yield { type: 'text-delta', index: 0, text: payload }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+          })(),
+        }),
+      }
+    },
+  }
+  return { ctx, calls, imageBlocks, uploaded, reviewerPrompts, reviewerSystems }
 }
 
 describe('visual witness', () => {
@@ -429,6 +529,173 @@ describe('visual witness', () => {
       assert.equal(witness?.result, 'unavailable')
       assert.match(witness?.result === 'unavailable' ? witness.reason : '', /未声明图片输入/)
       assert.equal(witness?.images.length, 1, 'the image is still recorded as evidence identity')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  /**
+   * The call chain this whole file exists for: `runVisualWitness` used to have
+   * ZERO callers, so `state.visual` persisted, the card showed "已启用", and no
+   * screenshot was ever looked at.
+   */
+  test('a milestone review really calls the witness, feeds both seats and writes 视觉取证 into the report', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'visual-milestone-ok-'))
+    try {
+      await mkdir(join(root, 'docs', 'uat'), { recursive: true })
+      await writeFile(join(root, 'docs', 'uat', 'home.png'), PNG)
+      const store = new GuardStore(root)
+      const fake = milestoneFake()
+      const ledger = state({
+        visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+        tasks: [task({ scope: ['docs/**'], acceptance: ['首页截图无错位'] })],
+      })
+
+      const review = await reviewMilestone(fake.ctx, agent, ledger, ledger.tasks, 1, store, {
+        cwd: root, guardDir: 'docs/guard/demo',
+      })
+
+      assert.equal(review?.verdict, 'pass')
+      assert.equal(fake.calls.witness, 1, 'the vision model is really called')
+      assert.deepEqual(fake.imageBlocks, [1], 'the witness received the screenshot as an image attachment')
+      assert.equal(fake.uploaded[0], 1, 'the screenshot really went through attachments.saveImages')
+      assert.match(fake.reviewerPrompts.join('\n'), /visual_witnesses/, 'the panel got the structured field')
+      assert.match(fake.reviewerSystems[0] ?? '', /视觉取证/, 'the panel was told what the field means')
+      const entry = review?.visualWitnesses?.[0]
+      assert.equal(entry?.taskId, 'T1')
+      assert.equal(entry?.required, true)
+      assert.equal(entry?.witness.result, 'ok')
+      assert.equal(entry?.witness.result === 'ok' ? entry.witness.model : '', 'vision/eyes')
+      assert.match(entry?.witness.result === 'ok' ? entry.witness.images[0]?.sha256 ?? '' : '', /^[0-9a-f]{64}$/)
+      const report = await readFile(join(root, review?.path ?? ''), 'utf8')
+      assert.match(report, /## 视觉取证/)
+      assert.match(report, /docs\/uat\/home\.png/)
+      assert.match(report, /右下角按钮溢出/)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('a required visual task with no screenshot cannot pass, whatever the text panel says', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'visual-milestone-missing-'))
+    try {
+      const store = new GuardStore(root)
+      const fake = milestoneFake({ verdict: 'pass' })
+      const ledger = state({
+        visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+        tasks: [task({ scope: ['docs/**'], acceptance: ['页面截图无错位'] })],
+      })
+
+      const review = await reviewMilestone(fake.ctx, agent, ledger, ledger.tasks, 1, store, { cwd: root })
+
+      // The witness itself needs no model call to answer this: no screenshot means
+      // `unavailable` before any route is dispatched. What matters is that the
+      // observation EXISTS and that the plugin refuses to call it a pass.
+      assert.equal(fake.calls.witness, 0, 'no screenshot means no vision call at all')
+      assert.equal(review?.visualWitnesses?.length, 1, 'a visual acceptance criterion is audited even with no screenshot')
+      assert.equal(review?.verdict, 'insufficient', 'the plugin flips the panel pass itself')
+      assert.equal(review?.severity, 'insufficient')
+      assert.equal(review?.blocking, false, 'insufficient keeps the run going, it never dead-ends it')
+      assert.match(review?.reason ?? '', /视觉验收缺少可用取证/)
+      assert.match(review?.reason ?? '', /T1/)
+      const entry = review?.visualWitnesses?.[0]
+      assert.equal(entry?.witness.result, 'unavailable')
+      assert.match(entry?.witness.result === 'unavailable' ? entry.witness.reason : '', /截图/)
+      const report = await readFile(join(root, review?.path ?? ''), 'utf8')
+      assert.match(report, /结论：insufficient/)
+      assert.match(report, /不可用原因/)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('with visual evidence disabled the witness is never called and no visual rule reaches the panel', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'visual-milestone-off-'))
+    try {
+      const store = new GuardStore(root)
+      const fake = milestoneFake()
+      // Acceptance names a screenshot, and there is none: with the feature OFF
+      // that must stay a plain text review instead of becoming an insufficient.
+      const ledger = state({ tasks: [task({ scope: ['docs/**'], acceptance: ['页面截图无错位'] })] })
+
+      const review = await reviewMilestone(fake.ctx, agent, ledger, ledger.tasks, 1, store, { cwd: root })
+
+      assert.equal(fake.calls.witness, 0, 'no witness call when the run never enabled it')
+      assert.equal(review?.verdict, 'pass', 'a disabled run is never judged insufficient for a missing screenshot')
+      assert.equal(review?.visualWitnesses, undefined)
+      assert.ok(!fake.reviewerPrompts.join('\n').includes('visual_witnesses'), 'no visual field is injected')
+      assert.ok(!(fake.reviewerSystems[0] ?? '').includes('视觉取证'), 'no visual rule is injected')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('an enabled run whose task is purely backend never pays for a vision call', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'visual-milestone-backend-'))
+    try {
+      const store = new GuardStore(root)
+      const fake = milestoneFake()
+      const ledger = state({
+        visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+        tasks: [task({ scope: ['src/**'], acceptance: ['网关重挂接全部模块路由，单测退出 0'] })],
+      })
+
+      const review = await reviewMilestone(fake.ctx, agent, ledger, ledger.tasks, 1, store, { cwd: root })
+
+      assert.equal(fake.calls.witness, 0, 'a backend task has nothing to look at')
+      assert.equal(review?.verdict, 'pass')
+      assert.equal(review?.visualWitnesses, undefined)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('candidate screenshots stay inside the task scope, including gitignored and acceptance-named ones', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'visual-candidates-'))
+    try {
+      await run('git', ['init', '-q'], { cwd: root })
+      await run('git', ['config', 'user.email', 'witness@test'], { cwd: root })
+      await run('git', ['config', 'user.name', 'witness'], { cwd: root })
+      await mkdir(join(root, 'docs', 'uat'), { recursive: true })
+      await writeFile(join(root, 'docs', 'uat', 'old.png'), PNG)
+      await writeFile(join(root, '.gitignore'), 'docs/uat/ignored/\n')
+      await run('git', ['add', '.'], { cwd: root })
+      await run('git', ['commit', '-qm', 'base'], { cwd: root })
+      const base = (await run('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim()
+      await mkdir(join(root, 'docs', 'uat', 'ignored'), { recursive: true })
+      await writeFile(join(root, 'docs', 'uat', 'ignored', 'new.png'), PNG)
+      await mkdir(join(root, 'assets'), { recursive: true })
+      await writeFile(join(root, 'assets', 'logo.png'), PNG)
+      // The ledger's own files are never the task's evidence: a screenshot parked
+      // under the run directory must not become a witness candidate even when the
+      // task scope covers it.
+      await mkdir(join(root, 'docs', 'guard', 'demo', 'tasks', 'T1', 'evidence'), { recursive: true })
+      await writeFile(join(root, 'docs', 'guard', 'demo', 'tasks', 'T1', 'evidence', 'ledger.png'), PNG)
+
+      // A screenshot directory is normally gitignored, so `git status` alone
+      // would report "no screenshot" while the deliverable sits on disk.
+      const scoped = task({ scope: ['docs/**'], baseCommit: base })
+      assert.deepEqual(
+        await visualImagePathsOf({ cwd: root, task: scoped, guardDir: 'docs/guard/demo', runId: 'r' }),
+        ['docs/uat/ignored/new.png'],
+      )
+      // …and the same walk must never reach outside the declared scope: a logo
+      // next to the deliverable is not this task's evidence.
+      const wider = task({ scope: ['assets/**'], baseCommit: base })
+      assert.deepEqual(
+        await visualImagePathsOf({ cwd: root, task: wider, guardDir: 'docs/guard/demo', runId: 'r' }),
+        ['assets/logo.png'],
+      )
+      // A screenshot committed BEFORE `baseCommit` is invisible to the range
+      // diff, so the acceptance line naming it is the only way the witness sees
+      // it — it is added, never substituted for the ignored one.
+      const named = task({ scope: ['docs/**'], baseCommit: base, acceptance: ['docs/uat/old.png 无穿帮'] })
+      assert.deepEqual(
+        await visualImagePathsOf({ cwd: root, task: named, guardDir: 'docs/guard/demo', runId: 'r' }),
+        ['docs/uat/ignored/new.png', 'docs/uat/old.png'],
+      )
+      assert.equal(isScreenshotPath('docs/uat/home.PNG'), true)
+      assert.equal(isScreenshotPath('docs/uat/home.apng'), false)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

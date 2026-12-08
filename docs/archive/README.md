@@ -8,6 +8,7 @@
 
 | 文件 | 原用途 | 归档原因 |
 |---|---|---|
+| `17-goal-supervisor-design-history.md` | v3.1 督导设计稿（含已废除的完成声明 / claim.json / 8 KB 阶梯 / 3 步工具上限） | v2 减法重构后由当前 `docs/17` 取代 |
 | `17-goal-supervisor-design.v2.md` | 2026-11-24 早期讨论稿 | 未实现的过时草稿 |
 | `18-problem-register.md` | 跨版本缺陷登记表 | 仅留作历史踩坑教训参考，其中的数字补丁方案已作废 |
 | `20-context-diagnostics-execution.md` | Context Diagnostics V1 执行清单 | 已完结的历史批执行记录 |

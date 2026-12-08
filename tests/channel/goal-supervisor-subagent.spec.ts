@@ -6,19 +6,20 @@ import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import {
-  forgetSessionAttachments, SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
+  forgetSessionAttachments, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
+import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
 import {
   installSubagentGuard, MAX_ANCESTOR_HOPS, resolveSupervisedAncestor,
-  SUBAGENT_ANCHOR_ORDER, SUBAGENT_ANCHOR_STATE, SUBAGENT_CONTEXT_BUDGET_BYTES, SUBAGENT_DENIAL_LEDGER,
+  SUBAGENT_ANCHOR_ORDER, SUBAGENT_ANCHOR_STATE, SUBAGENT_DENIAL_LEDGER,
 } from '../../src/host/goal-supervisor/subagent-guard'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
 /**
  * U14 · 子会话护栏继承（docs/21 §4.4，docs/22 U14）。
  *
- * 受督导主会话派出的子会话过去没有任何护栏：它可以改写 `docs/guard/**` 的台账、
- * 代写「## 完成声明」，或用 `git commit/push` 绕过检查点。这里按真实接线
+ * 受督导主会话派出的子会话过去没有任何护栏：它可以改写 `docs/guard/**` 的台账，
+ * 或用 `git commit/push` 绕过检查点（v2 已删掉「完成声明」这条入口）。这里按真实接线
  * （`watchGoalSupervisors` 的 `agent/created`）断言继承结果，并用负例守住
  * 「普通会话零干扰 / 嵌套受控 / 循环不死循环 / 收口解除 / 无宿主降级」。
  */
@@ -40,6 +41,14 @@ const ALL_SESSIONS = [
   'ledger-main', 'ledger-sub',
   'spec-main', 'spec-sub', 'spec-sibling-main', 'spec-sibling-sub',
 ]
+
+/**
+ * The subagent boundary hint is injected into a CHILD session's prompt, so it has
+ * to stay a short block instead of a second goal card. v2 dropped the exported
+ * byte constant with the anchor budgets; the bound is a product requirement, so
+ * the test owns the number.
+ */
+const SUBAGENT_BOUNDARY_MAX_BYTES = 400
 
 const roots: string[] = []
 
@@ -315,7 +324,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.equal(sub.contexts[0]!.required, false)
     assert.equal(sub.contexts[0]!.interpolate, false)
     const text = textOf(sub.contexts[0])
-    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES, `boundary must stay under 400 B: ${text}`)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES, `boundary must stay under 400 B: ${text}`)
     assert.match(text, /<subagent_boundary>/)
     assert.match(text, /T1/)
     assert.match(text, /src\/\*\*/)
@@ -413,7 +422,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
     // ② 边界声明：≤400 B，扩范围指引只说「报主线写」，不再让子会话自己动手。
     assert.equal(sub.contexts.length, 1)
     const text = textOf(sub.contexts[0])
-    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES, `boundary must stay under 400 B: ${text}`)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES, `boundary must stay under 400 B: ${text}`)
     assert.match(text, /扩范围报主线写 requests\//)
     assert.doesNotMatch(text, HISTORICAL_BOUNDARY_HINT)
     assert.doesNotMatch(text, HISTORICAL_SCOPE_DENIAL)
@@ -481,7 +490,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
     )
     assert.match(guard({ name: 'bash', arguments: { command: 'git commit -m x' } }) ?? '', /git/)
     const text = textOf(sub.contexts[0])
-    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES)
     assert.doesNotMatch(text, /越界写当场拒绝/)
   })
 
@@ -533,7 +542,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
     assert.match(guard({ name: 'write', arguments: { file_path: 'outside.ts' } }) ?? '', /scope/)
     const text = textOf(grandchild.contexts[0])
     assert.match(text, /nested-main/)
-    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES)
   })
 
   test('a subagent whose header still names the source project binds through the effective checkout', async () => {
@@ -621,7 +630,9 @@ describe('goal-supervisor subagent guard (U14)', () => {
     const own = agentHarness()
     await prepared(cwd, { enforcement: 'enforce', sessionId: 'own-sub' })
     await watch.fireCreated(subAgent('own-sub', cwd, own, 'own-main'))
-    assert.deepEqual(own.contexts.map(item => item.name), [SUPERVISOR_ANCHOR_STATE], 'a supervised session mounts its own anchors')
+    // A supervised session mounts its own frozen card as a SECTION (v2: the
+    // per-step state context is gone), and never the inherited subagent block.
+    assert.deepEqual(own.sections.map(item => item.name), [RUNTIME_ANCHOR_NAME], 'a supervised session mounts its own card')
     assert.equal(own.contexts.some(item => item.name === SUBAGENT_ANCHOR_STATE), false)
   })
 
@@ -715,7 +726,7 @@ describe('goal-supervisor subagent guard (U14)', () => {
       SUBAGENT_DENIAL_LEDGER,
     )
     const boundary = textOf(sub.contexts[0])
-    assert.ok(Buffer.byteLength(boundary, 'utf8') <= SUBAGENT_CONTEXT_BUDGET_BYTES)
+    assert.ok(Buffer.byteLength(boundary, 'utf8') <= SUBAGENT_BOUNDARY_MAX_BYTES)
     assert.match(boundary, /T1/)
     assert.match(boundary, /T2/)
   })

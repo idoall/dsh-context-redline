@@ -39,7 +39,7 @@ import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import type { DshCreatedWorktree } from '../../src/host/dsh-worktree'
 import { finalizeDshWorktreeRun, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
-  SUPERVISOR_ANCHOR_STATE, attachedL1For, attachedSupervisorFor, forgetSessionAttachments, watchSessionGuards,
+  attachedL1For, attachedSupervisorFor, forgetSessionAttachments, watchSessionGuards,
 } from '../../src/host/goal-supervisor/attach'
 import { findSupervisorRun } from '../../src/host/goal-supervisor/status'
 import { GUARD_SCHEMA_VERSION, type GuardState, type RunMeta } from '../../src/host/goal-supervisor/schema'
@@ -406,13 +406,9 @@ describe('L2 cold start on a DSH worktree (docs/23 §4.4-4)', () => {
     watchSessionGuards(watcher.ctx as never)
     await watcher.created[0]!({ agent: face })
 
-    // The mount directory is observable: the state block names the run directory
-    // `attachSupervisor` was given. A source-project mount would name headerCwd.
-    const block = agent.contexts.find(item => item.name === SUPERVISOR_ANCHOR_STATE)
-    assert.ok(block !== undefined, 'the L2 dynamic state block must be re-registered')
-    const stateText = textOf(block)
-    assert.match(stateText, new RegExp(`运行目录：${escapeRegExp(rig.created.path)}`))
-    assert.equal(stateText.includes(rig.sourceCwd), false, 'the source project must never be the run directory')
+    // v2: no per-step dynamic context. The mount directory is observable through
+    // the frozen-card section and the navigation message instead.
+    assert.deepEqual(agent.contexts, [], 'no per-step dynamic context may be registered')
     assert.equal(agent.sections.some(item => item.name === RUNTIME_ANCHOR_NAME), true, 'the frozen card comes back')
     assert.ok(attachedSupervisorFor(sessionId, rig.runId) !== undefined, 'the run is attached')
 
@@ -427,7 +423,7 @@ describe('L2 cold start on a DSH worktree (docs/23 §4.4-4)', () => {
   })
 
   // ── B · 重启后 L1 恢复 ────────────────────────────────────────────────────
-  test('B · a restarted L1 rule session mounts its frozen card and Side-Eval from the checkout', async () => {
+  test('B · a restarted L1 rule session mounts its frozen card from the checkout', async () => {
     const rig = await dshRig('20261129-w06-l1-restart')
     const sessionId = 'session-anchor-w06-l1'
     sessions.add(sessionId)
@@ -453,15 +449,15 @@ describe('L2 cold start on a DSH worktree (docs/23 §4.4-4)', () => {
     assert.equal(attached.anchor.repositoryRoot, rig.sourceCwd)
     assert.deepEqual({
       sections: agent.sections.map(item => item.name),
-      sessionEvents: agent.hooks['session/event']?.length ?? 0,
       requestErrors: agent.hooks['agent/request-error']?.length ?? 0,
-      turnStopping: agent.hooks['agent/turn-stopping']?.length ?? 0,
     }, {
       sections: [RUNTIME_ANCHOR_NAME],
-      sessionEvents: 1,
       requestErrors: 1,
-      turnStopping: 1,
     })
+    // v2 deleted the Side-Eval controller and its turn-stopping pull-back: an L1
+    // restart restores the frozen card and the executor fallback, nothing more.
+    assert.equal(agent.hooks['session/event'], undefined, 'no Side-Eval event listener')
+    assert.equal(agent.hooks['agent/turn-stopping'], undefined, 'no turn-stopping pull-back')
     assert.match(textOf(agent.sections[0]!), /^目标：深色模式改造不漂移/)
     assert.deepEqual(watcher.warns, [])
   })
@@ -624,7 +620,7 @@ describe('the status card carries the DSH worktree facts', () => {
     assert.ok(plain !== null)
     assert.deepEqual(Object.keys(plain).sort(), [
       'currentTaskId', 'done', 'enforcement', 'goal', 'parallel', 'pendingRequests',
-      'phase', 'runId', 'status', 'tasks', 'total', 'trajectory', 'updatedAt',
+      'phase', 'runId', 'status', 'tasks', 'total', 'updatedAt',
     ])
     assert.equal('worktreeMode' in plain, false)
     assert.equal('worktreePath' in plain, false)
@@ -1160,9 +1156,7 @@ describe('negative paths (W06)', () => {
     watchSessionGuards(watcher.ctx as never)
     await watcher.created[0]!({ agent: face })
 
-    const block = agent.contexts.find(item => item.name === SUPERVISOR_ANCHOR_STATE)
-    assert.ok(block !== undefined)
-    assert.match(textOf(block), new RegExp(`运行目录：${escapeRegExp(checkout)}`))
+    assert.deepEqual(agent.contexts, [], 'no per-step dynamic context may be registered')
     assert.ok(attachedSupervisorFor(sessionId, runId) !== undefined, 'the historical path still mounts')
     await settled(() => goals.creates > 0)
     assert.equal(goals.creates, 1)
@@ -1194,9 +1188,7 @@ describe('negative paths (W06)', () => {
       })
       watchSessionGuards(watcher.ctx as never)
       await watcher.created[0]!({ agent: face })
-      const block = agent.contexts.find(item => item.name === SUPERVISOR_ANCHOR_STATE)
-      assert.ok(block !== undefined, 'an older host still mounts the run')
-      assert.match(textOf(block), new RegExp(`运行目录：${escapeRegExp(cwd)}`))
+      assert.equal(attachedSupervisorFor(sessionId) !== undefined, true, 'an older host still mounts the run')
       await settled(() => goals.creates > 0)
       assert.equal(goals.creates, 1)
       assert.deepEqual(watcher.warns, [])

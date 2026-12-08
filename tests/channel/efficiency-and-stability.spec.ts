@@ -11,7 +11,6 @@ import { mergeRuntimeConfig } from '../../src/host/goal-supervisor/loop'
 import { reviewMilestone } from '../../src/host/goal-supervisor/milestone'
 import { GUARD_SCHEMA_VERSION, type GuardState, type ProbeDef } from '../../src/host/goal-supervisor/schema'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
-import { LiveActivityWindow } from '../../src/host/goal-supervisor/side-eval'
 
 const exec = promisify(execFile)
 const roots: string[] = []
@@ -128,34 +127,6 @@ describe('efficiency and stability regressions', () => {
     assert.equal(merged.tasks.find(t => t.id === 'T2')?.scopeApprovedCount, 1)
   })
 
-  test('LiveActivityWindow parses showing-lines footer strings into numeric line bounds', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'tool/call', data: { callId: 'c1', name: 'read', arguments: { file_path: 'src/a.ts' } } })
-    win.observe({
-      type: 'tool/result',
-      data: {
-        callId: 'c1',
-        message: { content: [{ type: 'text', text: 'line 1\n[showing lines 1-50 of 200]' }] },
-      },
-    })
-    const snap1 = win.snapshot()
-    assert.equal(snap1.truncatedReads.length, 1)
-    assert.equal(snap1.truncatedReads[0].atOffset, 1)
-
-    // Paging forward to lines 51-100 of 200 advances atOffset to 51 (proving parseReadFooter parsed numeric startLine).
-    win.observe({ type: 'tool/call', data: { callId: 'c2', name: 'read', arguments: { file_path: 'src/a.ts' } } })
-    win.observe({
-      type: 'tool/result',
-      data: {
-        callId: 'c2',
-        message: { content: [{ type: 'text', text: 'mid\n[showing lines 51-100 of 200]' }] },
-      },
-    })
-    const snap2 = win.snapshot()
-    assert.equal(snap2.truncatedReads.length, 1)
-    assert.equal(snap2.truncatedReads[0].atOffset, 51)
-  })
-
   test('reviewMilestone passes material.facts to adjudicator and reuses passing reviewer seats on fallback', async () => {
     const dir = await tempDir('milestone-adj-')
     const store = new GuardStore(dir)
@@ -212,7 +183,11 @@ describe('efficiency and stability regressions', () => {
     assert.ok(review !== null)
     assert.equal(review.verdict, 'pass')
     // Only 1 reviewer seat should have been re-run on p2 (not all 3!).
-    const p2ReviewerCalls = calls.filter(c => c.provider === 'p2' && c.system.includes('你是里程碑独立审阅者'))
+    // The seat prompt is `<reviewer system>\n你是第 N 位审阅者。`; matching on
+    // `位审阅者` (not the reviewer system's own wording) keeps this filter stable
+    // when the acceptance prompt is reworded, and still excludes the adjudicator
+    // whose prompt says `里程碑裁决者`.
+    const p2ReviewerCalls = calls.filter(c => c.provider === 'p2' && c.system.includes('位审阅者'))
     assert.equal(p2ReviewerCalls.length, 1)
     // Adjudicator must receive material.facts (probe verdicts) in its messages!
     const adjCall = calls.find(c => c.system.includes('裁决者'))

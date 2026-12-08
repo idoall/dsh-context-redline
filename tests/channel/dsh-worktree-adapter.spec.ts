@@ -641,13 +641,6 @@ function legacyCardJson(sessionId: string): string {
     discipline,
     goalHash: anchorGoalHash({ goal, acceptance, discipline }),
     cwd: '/workspace/project',
-    sideEvalConfig: {
-      enabled: true,
-      everySteps: 6,
-      cooldownMs: 45_000,
-      idleTimeoutMs: 20_000,
-      totalTimeoutMs: 45_000,
-    },
     createdAt: 1,
     updatedAt: 2,
   }, null, 2) + '\n'
@@ -690,7 +683,7 @@ describe('L1 rule card worktree fields (docs/23 §4.2.5)', () => {
     const raw = JSON.parse(await readFile(join(dir, 'session-worktree-1.json'), 'utf8')) as Record<string, unknown>
     assert.deepEqual(Object.keys(raw), [
       'version', 'sessionId', 'guardTier', 'goal', 'acceptance', 'discipline',
-      'goalHash', 'cwd', 'sideEvalConfig', 'createdAt', 'updatedAt',
+      'goalHash', 'cwd', 'createdAt', 'updatedAt',
     ])
   })
 

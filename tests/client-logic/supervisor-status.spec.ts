@@ -1,7 +1,7 @@
-// U17 · M5 状态摘要与通道协议（guardTier / blockCategory / Side-Eval 旁路轨迹）
+// U17 · M5 状态摘要与通道协议（guardTier / blockCategory）
 //
 // 这张卡的断言跨两半：
-//  1. 宿主 `status.ts` 的 summary：新字段、阻塞分类映射、最近 5 条旁路轨迹；
+//  1. 宿主 `status.ts` 的 summary：新字段、阻塞分类映射；
 //  2. 客户端 `redlineChannel.ts` 的解析与「迟到回答不污染当前会话」防线。
 //
 // 宿主那一半直接在真实台账目录上跑（和 tests/channel/goal-supervisor-status.spec.ts
@@ -9,8 +9,8 @@
 // 只接触 `node:fs` 与台账文件，不启动任何宿主运行时；客户端那一半用 stubbed `fetch`
 // 走真实的传输代码。两条都必须在 node 里跑，所以这份 spec 放在 client-logic lane。
 //
-// 红灯（写这份文件的当天实跑）：status summary 里没有 guardTier/blockCategory/
-// trajectory；调用超时/额度/漂移/scope/缺证据五类文案拿不到分类；客户端把非法
+// 红灯（写这份文件的当天实跑）：status summary 里没有 guardTier/blockCategory；
+// 调用超时/额度/漂移/scope/缺证据五类文案拿不到分类；客户端把非法
 // guardTier 与未知分类原样透传（等于替宿主编造档位与分类）。
 
 import assert from 'node:assert/strict'
@@ -24,7 +24,6 @@ import {
   BLOCK_CATEGORIES,
   classifyBlockText,
   findSupervisorRun,
-  sideEvalTrajectoryOf,
   suggestedActionOf,
 } from '../../src/host/goal-supervisor/status'
 import { GUARD_SCHEMA_VERSION, type GuardState, type GuardTask } from '../../src/host/goal-supervisor/schema'
@@ -67,7 +66,6 @@ function state(runId: string, tasks: readonly GuardTask[], extra: Partial<GuardS
 interface RunOptions {
   readonly guardTier?: string
   readonly events?: readonly unknown[]
-  readonly rawEventLines?: readonly string[]
 }
 
 /** One run in the historical `docs/guard` layout the scan still reads. */
@@ -87,8 +85,7 @@ async function writeRun(
     mirror: { mode: 'auto' }, createdAt: 1, updatedAt: 1,
     ...(options.guardTier === undefined ? {} : { guardTier: options.guardTier }),
   }), 'utf8')
-  const lines = options.rawEventLines
-    ?? (options.events ?? []).map(event => JSON.stringify(event))
+  const lines = (options.events ?? []).map(event => JSON.stringify(event))
   await writeFile(join(dir, 'state.jsonl'), lines.length === 0 ? '' : lines.join('\n') + '\n', 'utf8')
 }
 
@@ -99,7 +96,6 @@ interface StatusView {
   readonly blockCategory?: unknown
   readonly suggestedAction?: unknown
   readonly suggestedActionId?: unknown
-  readonly trajectory?: unknown
   readonly turnOpen?: unknown
 }
 
@@ -111,7 +107,6 @@ async function summaryFor(options: {
   readonly guardTier?: string
   readonly tasks?: readonly GuardTask[]
   readonly events?: readonly unknown[]
-  readonly rawEventLines?: readonly string[]
   readonly extra?: Partial<GuardState>
 } = {}): Promise<StatusView> {
   const cwd = await freshRoot()
@@ -119,7 +114,6 @@ async function summaryFor(options: {
   await writeRun(cwd, runId, 'session-u17', state(runId, options.tasks ?? [task('T1', 'DONE')], options.extra), {
     ...(options.guardTier === undefined ? {} : { guardTier: options.guardTier }),
     ...(options.events === undefined ? {} : { events: options.events }),
-    ...(options.rawEventLines === undefined ? {} : { rawEventLines: options.rawEventLines }),
   })
   const summary = await findSupervisorRun(cwd, 'session-u17', join(cwd, 'home'))
   assert.ok(summary !== null, 'the run must be found')
@@ -244,82 +238,20 @@ describe('U17 · blockCategory 由阻塞原因稳定映射（六类 + 建议动�
   })
 })
 
-// ── 宿主：旁路轨迹 ─────────────────────────────────────────────────────────
-
-describe('U17 · 最近 5 条 Side-Eval 护航轨迹', () => {
-  test('只取最近 5 条，按时间倒序，字段带 kind/status/finding/nudge', async () => {
-    const events: unknown[] = []
-    for (let index = 0; index < 7; index += 1) {
-      events.push({
-        type: 'side_eval.done', at: 100 + index, trigger: 'steps', step: index, turn: 1,
-        status: index === 6 ? 'drifting' : 'on_track', confidence: 'high',
-        alignment: index === 6 ? 'drifted' : 'aligned', finding: 'finding-' + index,
-        model: 'judge', latencyMs: 12, delivered: false,
-      })
-      if (index === 6) {
-        events.push({
-          type: 'side_eval.nudge', at: 200, trigger: 'drift', step: 7, turn: 2,
-          status: 'drifting', confidence: 'high', finding: '偏离目标', nudge: '回到冻结卡' + '\n'.repeat(200),
-        })
-        events.push({
-          type: 'side_eval.skipped', at: 201, trigger: 'steps', step: 8, turn: 2,
-          reason: 'timeout', latencyMs: 20000, model: 'judge',
-        })
-      }
-    }
-    const summary = await summaryFor({ events })
-    assert.ok(Array.isArray(summary.trajectory), '轨迹必须是数组')
-    const rows = summary.trajectory as readonly Record<string, unknown>[]
-    assert.equal(rows.length, 5, '最多 5 条')
-    assert.deepEqual(rows.map(row => row.at), [201, 200, 106, 105, 104], '时间倒序')
-    assert.equal(rows[0]?.kind, 'skipped')
-    assert.equal(rows[0]?.status, 'timeout', '跳过原因必须看得见，否则轨迹只报喜')
-    assert.equal(rows[1]?.kind, 'nudge')
-    assert.equal(rows[1]?.nudge, '回到冻结卡', 'nudge 有界：换行被折叠、长度受限')
-    assert.equal(rows[2]?.kind, 'done')
-    assert.equal(rows[2]?.status, 'drifting')
-    assert.equal(rows[2]?.finding, 'finding-6')
-  })
-
-  test('老台账没有任何 side_eval 事件：空数组优雅降级', async () => {
-    const summary = await summaryFor()
-    assert.deepEqual(summary.trajectory, [])
-  })
-
-  test('坏行/未知事件/非 JSON 字段不抛也不冒充轨迹', async () => {
-    const summary = await summaryFor({
-      rawEventLines: [
-        '{"type":"side_eval.done","at":9,"status":"on_track","finding":"ok"}',
-        'not json at all',
-        '{"type":"task.started","at":10}',
-        '{"type":"side_eval.done","at":"not-a-number","status":"on_track"}',
-        '{"type":"side_eval.done","at":11,"status":"on_track","finding":{"nested":true}}',
-      ],
-    })
-    const rows = summary.trajectory as readonly Record<string, unknown>[]
-    assert.equal(rows.length, 1, '只有第一条是能安全展示的轨迹')
-    assert.equal(rows[0]?.at, 9)
-  })
-})
-
 // ── 客户端：透传与不伪造 ───────────────────────────────────────────────────
 
 describe('U17 · client 通道透传新字段（解析后可用）', () => {
-  test('guardTier / blockCategory / suggestedAction / trajectory 解析后字段可用', async () => {
+  test('guardTier / blockCategory / suggestedAction 解析后字段可用', async () => {
     const view = await readViaChannel(payload({
       guardTier: 'supervised',
       blockCategory: 'infra-timeout',
       suggestedAction: '切换评估模型后继续',
       suggestedActionId: 'switch-evaluator',
-      trajectory: [{ at: 9, kind: 'done', status: 'drifting', finding: '偏离目标' }],
     }))
     assert.equal(view?.guardTier, 'supervised')
     assert.equal(view?.blockCategory, 'infra-timeout')
     assert.equal(view?.suggestedAction, '切换评估模型后继续')
     assert.equal(view?.suggestedActionId, 'switch-evaluator')
-    const rows = view?.trajectory as readonly Record<string, unknown>[]
-    assert.equal(rows.length, 1)
-    assert.equal(rows[0]?.kind, 'done')
   })
 
   test('非法 guardTier（L1）不被伪造成任何档位', async () => {
@@ -335,28 +267,10 @@ describe('U17 · client 通道透传新字段（解析后可用）', () => {
     assert.equal(view?.suggestedAction, undefined, '非字符串建议动作必须剔除')
   })
 
-  test('轨迹不是数组 / 条目损坏 → 逐条剔除，不崩溃', async () => {
-    const view = await readViaChannel(payload({ trajectory: 'nope' }))
-    assert.equal(view?.trajectory, undefined)
-
-    const mixed = await readViaChannel(payload({
-      trajectory: [
-        { at: 5, kind: 'done', status: 'on_track' },
-        { at: 'x', kind: 'done' },
-        { at: 6, kind: 'unknown-kind' },
-        null,
-      ],
-    }))
-    const rows = mixed?.trajectory as readonly Record<string, unknown>[]
-    assert.equal(rows.length, 1, '只有形状完整的条目能进渲染')
-    assert.equal(rows[0]?.at, 5)
-  })
-
   test('老 payload 没有新字段：其余字段照旧，新字段缺省', async () => {
     const view = await readViaChannel(payload({ done: 2 }))
     assert.equal(view?.guardTier, undefined)
     assert.equal(view?.blockCategory, undefined)
-    assert.equal(view?.trajectory, undefined)
     assert.equal((view as Record<string, unknown>).done, 2)
   })
 
@@ -418,19 +332,6 @@ describe('U17 · 六类词表与建议动作是封闭集合', () => {
     assert.equal(classifyBlockText('范围变更等待人工批准'), 'human-gate')
     assert.equal(classifyBlockText(''), 'human-gate', '空文案也只能兜底，不能抛')
   })
-
-  test('sideEvalTrajectoryOf：循环引用/函数字段的事件整条跳过，超长文本有界', () => {
-    const circular: Record<string, unknown> = { type: 'side_eval.done', at: 3, status: 'on_track' }
-    circular.self = circular
-    assert.deepEqual(sideEvalTrajectoryOf([circular]), [])
-    assert.deepEqual(sideEvalTrajectoryOf([{ type: 'side_eval.done', at: 4, finding: () => 'x' }]), [])
-    const rows = sideEvalTrajectoryOf([
-      { type: 'side_eval.nudge', at: 5, status: 'drifting', nudge: 'x'.repeat(500) },
-    ])
-    assert.equal(rows.length, 1)
-    assert.ok((rows[0]?.nudge ?? '').length <= 201)
-    assert.equal((rows[0]?.nudge ?? '').includes('\n'), false)
-  })
 })
 
 // ── 运行级阻塞与非摘要台账 ────────────────────────────────────────────────
@@ -447,7 +348,9 @@ describe('U17 · 运行级阻塞与残缺台账', () => {
   test('台账只剩事件解释阻塞时用最后一条：events 兜底', async () => {
     const summary = await summaryFor({
       tasks: [task('T1', 'BLOCKED')],
-      events: [{ type: 'eval.unavailable', at: 1, reason: 'QUOTA', model: 'judge', latencyMs: 1, streak: 3 }],
+      // A live event type: `eval.unavailable` was removed from the block-event
+      // set with the v2 evaluator, so the fallback must read a real one.
+      events: [{ type: 'task.blocked', at: 1, taskId: 'T1', reason: 'QUOTA' }],
     })
     assert.equal(summary.blockCategory, 'infra-quota')
   })

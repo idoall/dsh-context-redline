@@ -5,13 +5,11 @@ import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import {
   AnchorStoreError,
-  DEFAULT_ANCHOR_SIDE_EVAL,
   anchorGoalHash,
   buildAnchorRecord,
   createRedlineAnchorStore,
   type AnchorRecord,
   type AnchorRecordInput,
-  type AnchorSideEvalConfig,
   type RedlineAnchorStore,
 } from '../../src/host/redline-anchor-store'
 import { createRedlineCarrierStore } from '../../src/host/redline-carrier-store'
@@ -291,7 +289,7 @@ describe('L1 anchor store', () => {
     const raw = JSON.parse(await readFile(anchorFile(dir, 'session-1'), 'utf8')) as Record<string, unknown>
     assert.deepEqual(Object.keys(raw), [
       'version', 'sessionId', 'guardTier', 'goal', 'acceptance', 'discipline',
-      'goalHash', 'cwd', 'sideEvalConfig', 'createdAt', 'updatedAt',
+      'goalHash', 'cwd', 'createdAt', 'updatedAt',
     ])
   })
 
@@ -349,9 +347,6 @@ describe('L1 anchor store', () => {
     await rejectsAnchor(store.read('session-1'), 'schema')
     const { cwd: _cwd, ...withoutCwd } = record
     await writeFile(anchorFile(dir, 'session-1'), JSON.stringify(withoutCwd))
-    await rejectsAnchor(store.read('session-1'), 'schema')
-    const { sideEvalConfig: _config, ...withoutConfig } = record
-    await writeFile(anchorFile(dir, 'session-1'), JSON.stringify(withoutConfig))
     await rejectsAnchor(store.read('session-1'), 'schema')
   })
 
@@ -423,7 +418,6 @@ describe('L1 anchor store', () => {
     assert.equal(record.guardTier, 'side-eval')
     assert.equal(record.goal, 'ship it')
     assert.equal(record.goalHash, anchorGoalHash({ goal: 'ship it', acceptance: 'pnpm test is green', discipline: 'never rewrite the goal' }))
-    assert.deepEqual(record.sideEvalConfig, DEFAULT_ANCHOR_SIDE_EVAL)
     assert.equal(record.createdAt, 777)
     assert.equal(record.updatedAt, 777)
     assert.equal('executorFallback' in record, false)
@@ -444,26 +438,9 @@ describe('L1 anchor store', () => {
     assert.throws(() => buildAnchorRecord(anchorInput(patch)), (error: unknown) => error instanceof AnchorStoreError && error.code === 'schema')
   })
 
-  test.each<[string, AnchorSideEvalConfig]>([
-    ['zero everySteps', { ...DEFAULT_ANCHOR_SIDE_EVAL, everySteps: 0 }],
-    ['idle longer than total', { ...DEFAULT_ANCHOR_SIDE_EVAL, idleTimeoutMs: 60_000 }],
-    ['fractional cooldown', { ...DEFAULT_ANCHOR_SIDE_EVAL, cooldownMs: 1.5 }],
-  ])('buildAnchorRecord refuses an invalid side-eval config (%s)', (_name, sideEvalConfig) => {
-    assert.throws(() => buildAnchorRecord(anchorInput({ sideEvalConfig })), (error: unknown) => error instanceof AnchorStoreError && error.code === 'schema')
-  })
-
-  test('round-trips a custom side-eval config and executor fallback exactly', async () => {
+  test('round-trips a custom executor fallback exactly', async () => {
     const { dir, store } = await storeHarness()
-    const sideEvalConfig: AnchorSideEvalConfig = {
-      ...DEFAULT_ANCHOR_SIDE_EVAL,
-      enabled: false,
-      everySteps: 3,
-      cooldownMs: 10_000,
-      evaluator: { provider: 'judge-provider', model: 'judge-model', reasoningEffort: 'low' },
-      evaluatorFallback: { provider: 'judge-backup', model: 'judge-model-2' },
-    }
     const record = buildAnchorRecord(anchorInput({
-      sideEvalConfig,
       executorFallback: { provider: 'exec-provider', model: 'exec-model' },
       now: 1_234,
     }))
@@ -472,17 +449,49 @@ describe('L1 anchor store', () => {
     const raw = JSON.parse(await readFile(anchorFile(dir, 'session-1'), 'utf8')) as Record<string, unknown>
     assert.deepEqual(Object.keys(raw), [
       'version', 'sessionId', 'guardTier', 'goal', 'acceptance', 'discipline',
-      'goalHash', 'cwd', 'sideEvalConfig', 'executorFallback', 'createdAt', 'updatedAt',
+      'goalHash', 'cwd', 'executorFallback', 'createdAt', 'updatedAt',
     ])
   })
 
-  test('refuses an invalid persisted side-eval config', async () => {
+  test('a card written before the Side-Eval removal is migrated on read, never rejected', async () => {
     const { dir, store } = await storeHarness()
     await mkdir(dir, { recursive: true })
-    const record = buildAnchorRecord(anchorInput())
+    const record = buildAnchorRecord(anchorInput({ now: 1_234 }))
+    // The exact on-disk shape an older build left behind: the whole card plus the
+    // removed `sideEvalConfig` block. Refusing it would lose the user's frozen
+    // rules on the next cold start, so the key is dropped instead.
+    const legacy = {
+      ...record,
+      sideEvalConfig: {
+        enabled: true,
+        everySteps: 24,
+        cooldownMs: 45_000,
+        idleTimeoutMs: 20_000,
+        totalTimeoutMs: 45_000,
+      },
+    }
+    await writeFile(anchorFile(dir, 'session-1'), JSON.stringify(legacy, null, 2) + '\n')
+
+    const read = await store.read('session-1')
+    assert.deepEqual(read, record, 'the frozen card must survive the key removal unchanged')
+    assert.equal(read !== null && 'sideEvalConfig' in read, false, 'the removed key must not come back on the record')
+
+    const rewritten = JSON.parse(await readFile(anchorFile(dir, 'session-1'), 'utf8')) as Record<string, unknown>
+    assert.deepEqual(Object.keys(rewritten), [
+      'version', 'sessionId', 'guardTier', 'goal', 'acceptance', 'discipline',
+      'goalHash', 'cwd', 'createdAt', 'updatedAt',
+    ], 'the migrated card is written back once without the legacy key')
+    assert.deepEqual(await store.read('session-1'), record, 'a second read is already clean')
+  })
+
+  test('the migration does not become a loophole for any other unknown key', async () => {
+    const { dir, store } = await storeHarness()
+    await mkdir(dir, { recursive: true })
+    const record = buildAnchorRecord(anchorInput({ now: 1_234 }))
     await writeFile(anchorFile(dir, 'session-1'), JSON.stringify({
       ...record,
-      sideEvalConfig: { ...record.sideEvalConfig, everySteps: 0 },
+      sideEvalConfig: { enabled: true },
+      supervisorTrajectory: [],
     }))
     await rejectsAnchor(store.read('session-1'), 'schema')
   })

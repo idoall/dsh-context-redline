@@ -5,12 +5,6 @@
  *
  *   - R8: a successful PTC `send_message` dispatch marks `worker-1` as an active
  *         background subagent (turn-stopping waits); a failed dispatch does not.
- *   - R9: `LiveActivityWindow` folds PTC dispatches into the SAME activity
- *         records the native tools produce (edits, verifications, truncated
- *         reads, subagent counts, consecutive errors) keyed by `subCallId`, and
- *         does not count a nested call as an extra step.
- *   - R10: `apply_patch` counts as a write, including the files its patch body
- *         declares.
  */
 
 import assert from 'node:assert/strict'
@@ -21,7 +15,6 @@ import { afterEach, describe, test } from 'vitest'
 import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
-import { LiveActivityWindow } from '../../src/host/goal-supervisor/side-eval'
 
 const roots: string[] = []
 
@@ -166,145 +159,5 @@ describe('PTC telemetry: background send_message (R8)', () => {
     const during = await h.store.readState()
     assert.equal(during?.tasks[0]?.attempts.length ?? 0, 0, 'a start-less dispatch must still postpone the audit')
     assert.equal(h.steers.length, 0)
-  })
-})
-
-describe('PTC telemetry: LiveActivityWindow folding (R9)', () => {
-  test('R9: nested writes, verifications, subagents and errors are recorded once per subCallId', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    win.observe({ type: 'tool/call', data: { callId: 'root-1', name: 'run_code', arguments: JSON.stringify({ code: '...' }) } })
-    win.observe(start('root-1:ptc:1', 'write', { file_path: 'src/a.ts' }))
-    win.observe(settle('root-1:ptc:1', 'write', { file_path: 'src/a.ts' }))
-    win.observe(start('root-1:ptc:2', 'bash', { command: 'npm test' }))
-    win.observe(settle('root-1:ptc:2', 'bash', { command: 'npm test' }, { text: 'all green' }))
-    win.observe(start('root-1:ptc:3', 'subagent', { name: 'worker' }))
-    win.observe(settle('root-1:ptc:3', 'subagent', { name: 'worker' }))
-
-    const snapshot = win.snapshot()
-    assert.equal(snapshot.fileEditHistogram['src/a.ts'], 1)
-    assert.equal(snapshot.verifications.length, 1)
-    assert.match(snapshot.verifications[0]?.command ?? '', /npm test/)
-    assert.deepEqual(snapshot.subagentEvents, { calls: 1, completed: 1 })
-    // Same events without the nested dispatches: the step meter must not move.
-    const control = new LiveActivityWindow()
-    control.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    control.observe({ type: 'tool/call', data: { callId: 'root-1', name: 'run_code', arguments: JSON.stringify({ code: '...' }) } })
-    assert.equal(
-      snapshot.stepsSinceLastEval,
-      control.snapshot().stepsSinceLastEval,
-      'nested dispatches must not add steps the outer run_code already counted',
-    )
-  })
-
-  test('R9: a nested read keeps its truncated tail armed', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    win.observe({ type: 'tool/call', data: { callId: 'root-1', name: 'run_code', arguments: '{"code":"..."}' } })
-    win.observe(start('root-1:ptc:4', 'read', { file_path: 'big.ts' }))
-    win.observe(settle('root-1:ptc:4', 'read', { file_path: 'big.ts' }, {
-      text: '<path>big.ts</path>\nshowing lines 1-20 of 100',
-    }))
-    const snapshot = win.snapshot()
-    assert.equal(snapshot.truncatedReads.length, 1)
-    assert.equal(snapshot.truncatedReads[0]?.path, 'big.ts')
-    assert.equal(snapshot.truncatedReads[0]?.marker, 'showing-lines')
-  })
-
-  test('R9: consecutive nested failures raise and clear the same counter as native results', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    win.observe({ type: 'tool/call', data: { callId: 'root-1', name: 'run_code', arguments: '{"code":"..."}' } })
-    for (const index of [1, 2, 3]) {
-      win.observe(start(`root-1:ptc:${index}`, 'bash', { command: 'npm test' }))
-      win.observe(settle(`root-1:ptc:${index}`, 'bash', { command: 'npm test' }, {
-        isError: true,
-        error: { name: 'Error', code: 'E_TEST' },
-      }))
-    }
-    assert.equal(win.snapshot().consecutiveToolErrors, 3)
-    win.observe(start('root-1:ptc:4', 'bash', { command: 'npm test' }))
-    win.observe(settle('root-1:ptc:4', 'bash', { command: 'npm test' }))
-    assert.equal(win.snapshot().consecutiveToolErrors, 0)
-  })
-
-  test('R9: the outer PTC program is not a verification by itself', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    // The program TEXT mentions a test command and reads a spec file; neither
-    // is an execution, so the window must not count a verification yet.
-    win.observe({
-      type: 'tool/call',
-      data: {
-        callId: 'root-1',
-        name: 'run_code',
-        arguments: JSON.stringify({
-          code: "const out = await tools.bash({ command: 'npm test' })\nawait tools.read({ file_path: 'tests/foo.spec.ts' })\nreturn out",
-          description: 'run the test suite',
-        }),
-      },
-    })
-    assert.equal(win.snapshot().verifications.length, 0, 'the program text is not a command')
-
-    win.observe(start('root-1:ptc:9', 'bash', { command: 'npm test' }))
-    win.observe(settle('root-1:ptc:9', 'bash', { command: 'npm test' }))
-    assert.equal(win.snapshot().verifications.length, 1, 'the nested execution is the one verification')
-  })
-
-  test('R9: a successful run_code does not hide nested failures it swallowed', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    win.observe({ type: 'tool/call', data: { callId: 'root-1', name: 'run_code', arguments: '{"code":"..."}' } })
-    for (const index of [1, 2, 3]) {
-      win.observe(start(`root-1:ptc:${index}`, 'bash', { command: 'npm test' }))
-      win.observe(settle(`root-1:ptc:${index}`, 'bash', { command: 'npm test' }, {
-        isError: true,
-        error: { name: 'Error', code: 'E_TEST' },
-      }))
-    }
-    assert.equal(win.snapshot().consecutiveToolErrors, 3)
-    win.observe({ type: 'tool/result', data: { callId: 'root-1', message: { content: [{ type: 'text', text: 'handled' }] } } })
-    assert.equal(win.snapshot().consecutiveToolErrors, 3, 'a successful program must not erase nested failures')
-
-    // A later program with no nested failure is a real recovery and clears it.
-    win.observe({ type: 'step/start', data: { turn: 1, step: 2 } })
-    win.observe({ type: 'tool/call', data: { callId: 'root-2', name: 'run_code', arguments: '{"code":"..."}' } })
-    win.observe({ type: 'tool/result', data: { callId: 'root-2', message: { content: [{ type: 'text', text: 'ok' }] } } })
-    assert.equal(win.snapshot().consecutiveToolErrors, 0)
-  })
-})
-
-describe('PTC telemetry: apply_patch counts as a write (R10)', () => {
-  const PATCH = [
-    '*** Begin Patch',
-    '*** Add File: src/new-a.ts',
-    '+export const a = 1',
-    '*** Update File: src/existing.ts',
-    '@@',
-    '-old',
-    '+new',
-    '*** Move to: src/moved.ts',
-    '*** End Patch',
-  ].join('\n')
-
-  test('R10: a native apply_patch records every declared file', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    win.observe({ type: 'tool/call', data: { callId: 'c1', name: 'apply_patch', arguments: JSON.stringify({ input: PATCH }) } })
-    const snapshot = win.snapshot()
-    assert.equal(snapshot.fileEditHistogram['src/new-a.ts'], 1)
-    assert.equal(snapshot.fileEditHistogram['src/existing.ts'], 1)
-    assert.equal(snapshot.fileEditHistogram['src/moved.ts'], 1)
-  })
-
-  test('R10: a nested PTC apply_patch records the same edit footprint', () => {
-    const win = new LiveActivityWindow()
-    win.observe({ type: 'step/start', data: { turn: 1, step: 1 } })
-    win.observe({ type: 'tool/call', data: { callId: 'root-1', name: 'run_code', arguments: '{"code":"..."}' } })
-    win.observe(start('root-1:ptc:5', 'apply_patch', { input: PATCH }))
-    win.observe(settle('root-1:ptc:5', 'apply_patch', { input: PATCH }))
-    const snapshot = win.snapshot()
-    assert.equal(snapshot.fileEditHistogram['src/new-a.ts'], 1)
-    assert.equal(snapshot.fileEdits.length, 3)
   })
 })

@@ -45,7 +45,6 @@ import { createRunWorktree, dirtyHashes, excludeRunWorktreeRoot, existingGuardBr
 import { isBroadScopePath, isSafeScopePath } from './scope'
 import { shellishProbeArg } from './probes'
 import { resolveGateDeclarations } from './gates'
-import { notesSnapshot, NOTES_TEMPLATE_MARKER } from './evidence'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { GuardStore } from './store'
 
@@ -302,6 +301,13 @@ function hasDependencyCycle(tasks: readonly GuardTask[]): boolean {
   return tasks.some(task => walk(task.id))
 }
 
+/**
+ * The free-form notes skeleton seeded for every task.
+ *
+ * There is no completion-declaration ritual any more: the plugin decides
+ * acceptance deterministically from probes, scope and evidence files, so notes
+ * are for the human and for the next session's context — not a machine trigger.
+ */
 function notesSkeleton(task: GuardTask): string {
   const lines = [
     `# ${task.id} · ${task.title}`,
@@ -310,13 +316,12 @@ function notesSkeleton(task: GuardTask): string {
     `- 允许改动：${task.scope.length === 0 ? '（未声明）' : task.scope.map(path => `\`${path}\``).join('、')}`,
     '- 验收：',
     ...task.acceptance.map(item => `  - ${item}`),
-    '- 证据：（待补）',
     '',
-    '## 完成声明',
+    '## 记录（自由格式）',
     '',
-    `（${NOTES_TEMPLATE_MARKER}，禁止让子会话代写。`,
-    '  写清做了什么、主会话如何复核的；新增一段“## 完成声明”后请立刻结束当前回合，',
-    '  督导才会运行探针、独立评估并把锚点切到下一个任务。）',
+    '- 做了什么：',
+    '- 证据路径：',
+    '- 未解决的问题：',
     '',
   ]
   return lines.join('\n')
@@ -672,19 +677,8 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
       ...(gateDeclarations.taskGates[task.id] === undefined ? {} : { gates: gateDeclarations.taskGates[task.id] }),
       baselineDirty: perTaskBaseline,
     }
-    const skeleton = notesSkeleton(shaped)
-    skeletons.set(task.id, skeleton)
-    // The skeleton already contains the "## 完成声明" heading it teaches the model
-    // to use. Starting the evaluation offset past it keeps turn one from looking
-    // like a fresh completion declaration (which would force heavy probes and an
-    // evaluation before anything changed).
-    const snapshot = notesSnapshot(skeleton)
-    return {
-      ...shaped,
-      lastEvalOffset: skeleton.length,
-      lastEvalNotesHash: snapshot.notesHash,
-      lastEvalDeclarationHash: snapshot.declarationHash,
-    }
+    skeletons.set(task.id, notesSkeleton(shaped))
+    return shaped
   })
 
   const state = {
@@ -694,6 +688,8 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     acceptance,
     discipline,
     goalHash: guardHashOf({ goal, acceptance, discipline, tasks: input.tasks }),
+    // Check ④ re-folds the same seed, so the raw table it hashed is stored once.
+    taskTable: input.tasks,
     tasks: stateTasks,
     ...(gateDeclarations.gates.length === 0 ? {} : { gates: gateDeclarations.gates }),
     activeTaskIds: [],

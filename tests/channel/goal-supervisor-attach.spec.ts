@@ -9,10 +9,9 @@ import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   armSupervisorGoal, attachSupervisor, attachedSupervisorFor, forgetSupervisor, forgetSessionAttachments,
-  nextRunPhase, resumeSupervisorGoal,
-  SUPERVISOR_ANCHOR_STATE, watchGoalSupervisors,
+  nextRunPhase, resumeSupervisorGoal, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
-import { RUNTIME_ANCHOR_NAME } from '../../src/shared/redline-carrier'
+import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../src/shared/redline-carrier'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
 
@@ -20,7 +19,10 @@ const git = promisify(execFile)
 const roots: string[] = []
 
 afterEach(async () => {
-  for (const sessionId of ['session-supervisor', 's', 's-bg', 's-bg-claimed', 'session-cold', 'session-reopen', 'session-mirror']) {
+  for (const sessionId of [
+    'session-supervisor', 's', 's-bg', 's-bg-claimed', 'session-cold', 'session-reopen', 'session-mirror',
+    's-nav', 's-nav-blocked', 's-nav-same-ms', 's-nav-attempts',
+  ]) {
     forgetSessionAttachments(sessionId)
   }
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
@@ -44,12 +46,13 @@ async function prepared(cwd: string): Promise<string> {
 }
 
 describe('goal-supervisor attach', () => {
-  test('registers the single state anchor, arms the goal after mount and audits light probes', async () => {
+  test('registers the frozen card as a section, arms the goal after mount and audits light probes', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
     await writeFile(join(cwd, 'a.ts'), 'ok')
 
     const contexts: { name: string; order: number; text: () => string }[] = []
+    const sections: { name: string; order: number; text: () => string }[] = []
     const handlers: Record<string, () => void | Promise<void>> = {}
     let created: { objective: string } | undefined
     const ctx = {
@@ -66,6 +69,7 @@ describe('goal-supervisor attach', () => {
         if (name !== 'systemPrompt') return undefined
         return {
           context: (input: { name: string; order: number; text: () => string }) => { contexts.push(input) },
+          section: (input: { name: string; order: number; text: () => string }) => { sections.push(input) },
         }
       },
       on(name: string, handler: () => void | Promise<void>) { handlers[name] = handler },
@@ -79,15 +83,15 @@ describe('goal-supervisor attach', () => {
       cwd,
     })
 
-    // U10 §4.6: one merged state block replaces the duplicate head + tail pair.
-    assert.deepEqual(contexts.map(item => item.name), [SUPERVISOR_ANCHOR_STATE])
-    assert.deepEqual(contexts.map(item => item.order), [900])
-    assert.match(contexts[0]!.text(), /目标守卫 · 锚点/)
-    // The injected anchor must name the directory the probes run in: the model
-    // otherwise has to reverse-engineer it from the ledger and burns the turn.
-    assert.ok(
-      contexts[0]!.text().includes(`运行目录：${cwd}`),
-      `anchor must name the run directory: ${contexts[0]!.text()}`,
+    // v2: no per-step runtime context at all. The frozen card is written ONCE as
+    // a prompt section, in full, so the provider's prefix cache can reuse it.
+    assert.deepEqual(contexts, [], 'no per-step state context is injected')
+    assert.deepEqual(sections.map(item => item.name), [RUNTIME_ANCHOR_NAME])
+    assert.deepEqual(sections.map(item => item.order), [RUNTIME_ANCHOR_ORDER])
+    assert.equal(
+      sections[0]!.text(),
+      '目标：把目标漂移修好\n\n验收：所有任务 DONE\n\n纪律：主会话只规划/分派/审查',
+      'the registered text is the whole card, verbatim',
     )
     // Attaching never touches the goal service: `setup` runs before the agent is live.
     // (Snapshotted, because `assert.equal` narrows the live variable.)
@@ -113,9 +117,12 @@ describe('goal-supervisor attach', () => {
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.deepEqual(state.activeTaskIds, ['T1'])
-    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS')
+    // v2: the audit is the plugin's own deterministic acceptance — one passing
+    // probe and nothing out of scope is enough, with no claim and no model call.
+    assert.deepEqual(state.activeTaskIds, [], 'the task finished without staying in flight')
+    assert.equal(state.tasks[0]?.status, 'DONE')
     assert.equal(state.tasks[0]?.probeResults.P1?.result, 'pass')
+    assert.equal(state.tasks[0]?.lastAcceptance?.passed, true)
 
     const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
     assert.ok(events.some(line => (JSON.parse(line) as { type: string }).type === 'probe.run'))
@@ -279,12 +286,10 @@ describe('goal-supervisor attach', () => {
     watchGoalSupervisors(ctx as never)
     assert.equal(listeners.length, 1)
     await listeners[0]!({ agent })
-    // U10 §4.6: the dynamic state is ONE context and the frozen card is a
-    // SECTION, so the card is written into the prompt instead of re-sent.
-    assert.deepEqual(contexts, [SUPERVISOR_ANCHOR_STATE])
+    // v2: the frozen card is a SECTION and there is no per-step context at all.
+    assert.deepEqual(contexts, [], 'no per-step state context survives a restart')
     assert.deepEqual(sections, [RUNTIME_ANCHOR_NAME])
-    // A cold start must give the model the same frozen card, not only the
-    // supervisor's short state rendering.
+    // A cold start must give the model the same frozen card, not a shortened state.
     assert.match(texts[RUNTIME_ANCHOR_NAME] ?? '', /^目标：/)
     assert.match(texts[RUNTIME_ANCHOR_NAME] ?? '', /验收：/)
     assert.match(texts[RUNTIME_ANCHOR_NAME] ?? '', /纪律：/)
@@ -306,6 +311,7 @@ describe('goal-supervisor attach', () => {
     await writeFile(metaPath, JSON.stringify({ ...meta, sessionId: 'session-cold-worktree' }, null, 2), 'utf8')
 
     const contexts: string[] = []
+    const sections: string[] = []
     const handlers: Record<string, () => void | Promise<void>> = {}
     const listeners: ((payload: { agent: unknown }) => void | Promise<void>)[] = []
     const agent = {
@@ -314,7 +320,10 @@ describe('goal-supervisor attach', () => {
       ctx: {
         get(name: string) {
           if (name !== 'systemPrompt') return undefined
-          return { context: (input: { name: string }) => { contexts.push(input.name) } }
+          return {
+            context: (input: { name: string }) => { contexts.push(input.name) },
+            section: (input: { name: string }) => { sections.push(input.name) },
+          }
         },
         on(name: string, handler: () => void | Promise<void>) { handlers[name] = handler },
       },
@@ -330,7 +339,8 @@ describe('goal-supervisor attach', () => {
     }
     watchGoalSupervisors(ctx as never)
     await listeners[0]!({ agent })
-    assert.deepEqual(contexts, [SUPERVISOR_ANCHOR_STATE], 'the ledger is found in the checkout')
+    assert.deepEqual(sections, [RUNTIME_ANCHOR_NAME], 'the ledger is found in the checkout')
+    assert.deepEqual(contexts, [])
     assert.equal(typeof handlers['agent/turn-stopping'], 'function')
   })
 
@@ -414,14 +424,15 @@ describe('goal-supervisor attach', () => {
       session: { header: { cwd } },
       ctx: {
         get(name: string) {
-          if (name === 'systemPrompt') return { context: () => { remounted += 1 } }
+          // v2 registers the frozen card as a section, not a runtime context.
+          if (name === 'systemPrompt') return { section: () => { remounted += 1 } }
           return undefined
         },
         on: () => {},
       },
     }
     await listeners['agent/created'][0]!({ agent: second })
-    assert.ok(remounted >= 1, 'the state anchor is registered again')
+    assert.ok(remounted >= 1, 'the frozen card is registered again')
   })
 
   test('re-attaching keeps the durable mirror issue identity', async () => {
@@ -676,30 +687,39 @@ describe('goal-supervisor case-insensitive guard paths', () => {
 // symlink must not carry a write outside the workspace, and a workspace reached
 // through a symlink must accept the canonical absolute path its tools report.
 describe('goal-supervisor arming and path hardening', () => {
-  test('armSupervisorGoal re-arms a goal that the cold start disarmed', async () => {
+  test('a cold start that the host disarmed is recorded as PAUSED, never auto-resumed', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
     let resumeCalls = 0
     let createCalls = 0
-    let activation = 'disarmed'
     const ctx = {
       get(name: string) {
         if (name !== 'goals') return undefined
         return {
-          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation }),
-          create: () => { createCalls += 1; activation = 'armed' },
-          resume: () => { resumeCalls += 1; activation = 'armed' },
+          // The host disarms a goal it finds on `agent/created`: that is the
+          // "this process was restarted" signal.
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: 'disarmed' }),
+          create: () => { createCalls += 1 },
+          resume: () => { resumeCalls += 1 },
         }
       },
     }
     const armed = await armSupervisorGoal({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
-    assert.equal(armed, true)
-    assert.equal(resumeCalls, 1, 'a disarmed goal is resumed, not merely declared armed')
+    assert.equal(armed, true, 'the ledger is still the live goal of this session')
+    // RESTART = PAUSED (v2): resuming here meant a crash at 03:00 silently
+    // continued the run without a human.
+    assert.equal(resumeCalls, 0, 'a restart must not resume the goal')
     assert.equal(createCalls, 0, 'an existing goal is never replaced')
-    assert.equal(activation, 'armed')
     const meta = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'run.json'), 'utf8')) as RunMeta
-    assert.equal(meta.setup.goal, true)
-    assert.equal(meta.phase, 'running')
+    assert.equal(meta.setup.goal, true, 'the goal step is satisfied: the goal already exists on this host')
+    // The pause is the state of this run. Marking run.json 'running' here made
+    // the card and the cold start disagree with the run.paused event below.
+    assert.equal(meta.phase, 'ready', 'a paused restart must not claim the run is driving turns')
+    const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; reason?: string })
+    const paused = events.filter(event => event.type === 'run.paused')
+    assert.equal(paused.length, 1, 'exactly one pause record per restart')
+    assert.match(paused[0]?.reason ?? '', /不自动续跑|等待用户/)
   })
 
   test('a paused goal is not auto-resumed on cold start', async () => {
@@ -721,14 +741,18 @@ describe('goal-supervisor arming and path hardening', () => {
     assert.equal(resumeCalls, 0, 'a human pause is respected')
   })
 
-  test('a resume that the goal service refuses is recorded, not reported as armed', async () => {
+  test('an exhausted round cap that the goal service refuses to raise is recorded, not reported as armed', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
     const ctx = {
       get(name: string) {
         if (name !== 'goals') return undefined
         return {
-          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: 'disarmed' }),
+          // The one auto-resume v2 keeps: a round-limit block is not a human
+          // decision and cannot be cleared from the UI, so the cap is raised —
+          // but a refusal there is a real failure and must be recorded.
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'blocked', activation: 'disarmed', roundsStarted: 256, maxGoalRounds: 256 }),
+          edit: () => ({ id: 'goal-1', revision: 3, phase: 'blocked', activation: 'disarmed', roundsStarted: 256, maxGoalRounds: 2000 }),
           create: () => { throw new Error('must not create') },
           resume: () => { throw new Error('round budget exhausted') },
         }
@@ -843,7 +867,10 @@ describe('goal-supervisor mirror probe budget', () => {
 })
 
 describe('goal-supervisor single-turn boundary and pre-step audit', () => {
-  test('blocks dispatching a new subagent once the current task wrote a completion claim, and pre-step audits it automatically', async () => {
+  // 该行为已在 v2 删除：旧用例断言「写了 ## 完成声明 就拒绝派发子会话、并由 pre-step
+  // 立刻审计」。v2 没有完成声明这一入口——验收由插件在 turn-stopping 跑确定性检查，
+  // pre-step 只负责追加静态 round override。取而代之的接线断言见下一条用例。
+  test('a turn boundary is audited on turn-stopping without any completion claim', async () => {
     const cwd = await workspace()
     const runId = (await prepareGuardRun(cwd, {
       goal: '把目标漂移修好',
@@ -858,26 +885,8 @@ describe('goal-supervisor single-turn boundary and pre-step audit', () => {
     await writeFile(join(cwd, 'a.ts'), 'done\n')
 
     const hooks = new Map<string, ((...args: unknown[]) => unknown)[]>()
-    const ctx = {
-      get(name: string) {
-        if (name !== 'llm') return undefined
-        return {
-          prepareCall: async () => ({
-            config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-            stream: () => (async function* () {
-              const current = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-              const payload = JSON.stringify({
-                goal_hash: current.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
-              })
-              yield { type: 'text-delta', index: 0, text: payload }
-              yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-            })(),
-          }),
-        }
-      },
-    }
     const attached = await attachSupervisor({
-      ctx: ctx as never,
+      ctx: { get: () => undefined } as never,
       agentCtx: {
         get: () => undefined,
         on(event: string, fn: (...args: unknown[]) => unknown) {
@@ -891,29 +900,25 @@ describe('goal-supervisor single-turn boundary and pre-step audit', () => {
       cwd,
     })
 
-    // Before T1 declares completion, subagent is allowed and pre-step is a no-op.
-    assert.equal(attached.checkTool({ name: 'subagent', arguments: { name: 'm0' } }), undefined)
+    // A free-form record is just a note: it neither gates a tool nor triggers work.
+    const notesPath = join(cwd, 'docs', 'guard', runId, 'tasks', 'T1', 'notes.md')
+    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 记录（自由格式）\n\n已写好 a.ts\n`)
+
     const preSteps = hooks.get('agent/pre-step') ?? []
     assert.equal(preSteps.length, 1, 'attaches a pre-step listener')
     let nextCalls = 0
     const nextResult = await preSteps[0]!({}, async () => { nextCalls += 1; return { kind: 'enter', messages: [] } })
     assert.equal(nextCalls, 1)
     assert.deepEqual(nextResult, { kind: 'enter', messages: [] })
-    assert.equal(attached.state.tasks[0]?.status, 'TODO', 'pre-step must not audit before a completion claim exists')
+    assert.equal(attached.state.tasks[0]?.status, 'TODO', 'pre-step never audits')
+    assert.deepEqual(attached.state.tasks[0]?.probeResults, {}, 'no probe runs from the pre-step')
 
-    // Once T1 appends "## 完成声明", dispatching another subagent in the same turn is refused.
-    const notesPath = join(cwd, 'docs', 'guard', runId, 'tasks', 'T1', 'notes.md')
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 完成声明\nT1 完成\n`)
-    const denied = attached.checkTool({ name: 'subagent', arguments: { name: 'm1' } })
-    assert.match(denied ?? '', /完成声明/)
-    assert.equal(attached.checkTool({ name: 'read', arguments: { file_path: 'a.ts' } }), undefined, 'non-subagent tools remain allowed')
-
-    // When the next step enters agent/pre-step, the supervisor audits T1 immediately and advances to T2.
-    await preSteps[0]!({}, async () => { nextCalls += 1; return { kind: 'enter', messages: [] } })
-    assert.equal(nextCalls, 2)
-    assert.equal(attached.state.tasks[0]?.status, 'DONE')
-    // Now current task is T2 (which has no completion claim yet), so dispatching T2's subagent succeeds.
-    assert.equal(attached.checkTool({ name: 'subagent', arguments: { name: 'm1' } }), undefined)
+    // The audit is the plugin's own work, done when the turn stops.
+    await attached.handler()
+    const audited = attached.state.tasks[0]
+    assert.equal(audited?.status, 'DONE', 'the deterministic audit accepts the task on its own')
+    assert.equal(audited?.probeResults.P1?.result, 'pass', 'the deterministic probe ran, no claim needed')
+    assert.equal(audited?.lastAcceptance?.passed, true)
   })
 
   test('re-attaching a completed run preserves run.json phase as completed', async () => {
@@ -1054,12 +1059,220 @@ describe('goal-supervisor long-run goal budget', () => {
     const denial = guardFn?.({ name: 'update_goal', arguments: { action: 'complete' } }) ?? ''
     assert.match(denial, /不能标记目标完成/)
     assert.ok(denial.includes(`docs/guard/${runId}/tasks/T1/notes.md`), denial)
-    assert.match(denial, /完成声明/)
+    // It names the two things the plugin actually checks, not a claim ritual.
+    assert.match(denial, /探针退出 0/)
+    assert.doesNotMatch(denial, /完成声明/)
+  })
+
+  test('every question tool is hard-denied with the continue-on-evidence instruction', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    let guardFn: ((exec: Record<string, unknown>) => string | undefined) | undefined
+    const agentCtx = {
+      get(name: string) {
+        if (name === 'tools') return { guard: (fn: typeof guardFn) => { guardFn = fn } }
+        return undefined
+      },
+      on() {},
+    }
+    await attachSupervisor({ ctx: { get: () => undefined } as never, agentCtx: agentCtx as never, agent: { id: 's' } as never, runId, cwd })
+    for (const name of ['ask_user_question', 'elicitation', 'request_user_input']) {
+      const denial = guardFn?.({ name, arguments: {} }) ?? ''
+      assert.match(denial, /不允许调用提问工具/, `${name} must be denied`)
+      assert.match(denial, /基于现有证据和合理假设继续推进/, `${name} must say how to continue`)
+      assert.ok(denial.includes('notes.md'), `${name} must name the record file for a real blocker`)
+    }
+    // The denial is a tool guard, not a session lock: writing stays allowed.
+    assert.equal(guardFn?.({ name: 'write', arguments: { file_path: 'a.ts' } }), undefined)
   })
 })
 
 describe('goal-supervisor turn-stopping skips premature audit while background subagents are active', () => {
-  test('skips probes and steer when a background subagent is running and no completion claim exists, then resumes once finished', async () => {
+  test('appends exactly one navigation message when the active task switches, and stays quiet otherwise', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 第一步 | 文件存在 | a.ts\nT2 | 第二步 | 文件存在 | b.ts',
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    const injected: { content?: { type: string; text?: string }[] }[] = []
+    await attachSupervisor({
+      ctx: { get: () => undefined } as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: { id: 's-nav', inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) } } as never,
+      runId,
+      cwd,
+    })
+    const attachAgain = attachedSupervisorFor('s-nav', runId)
+    assert.ok(attachAgain !== undefined)
+
+    // T1 finishes, so the run's focus moves on: exactly one navigation message,
+    // appended at the END of the session (never per step).
+    await attachAgain.handler()
+    assert.equal(injected.length, 1, 'one switch, one message')
+    const text = (injected[0]?.content ?? []).map(block => block.text ?? '').join('')
+    assert.match(text, /【督导导航 · 任务切换】/)
+    assert.match(text, /当前任务：T2/)
+    // The event is appended off the audit's critical path (`void appendEvents`),
+    // so give the writer a bounded window instead of racing it.
+    type NavEvent = { type: string; reason?: string; message?: string }
+    let navs: NavEvent[] = []
+    for (let tick = 0; tick < 100 && navs.length === 0; tick += 1) {
+      const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+        .map(line => JSON.parse(line) as NavEvent)
+      navs = events.filter(event => event.type === 'navigation.appended')
+      if (navs.length === 0) await new Promise<void>((resolve) => { setTimeout(resolve, 5) })
+    }
+    assert.equal(navs.length, 1, 'one switch is one ledger record')
+    assert.equal(navs[0]?.reason, 'switch')
+    assert.equal(navs[0]?.message, text, 'the ledger records the exact bytes that were injected')
+
+    // The last task finishing completes the run. There is no next task to
+    // navigate to, so the old "当前没有在途任务：等待督导收口" message — which
+    // woke a session whose work was already over — must NOT be appended.
+    await attachAgain.handler()
+    assert.equal(injected.length, 1, 'a completed run has nothing to navigate to')
+    const allText = injected.map(message => (message.content ?? []).map(block => block.text ?? '').join('')).join('\n')
+    assert.doesNotMatch(allText, /等待督导收口/, 'no navigation message may tell a finished run to wait for the supervisor')
+    const stateAfter = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(stateAfter.status, 'completed')
+
+    // A finished run audits nothing at all, so it appends nothing either: the
+    // quiet turns are what keep the prompt prefix cacheable.
+    await attachAgain.handler()
+    assert.equal(injected.length, 1, 'a finished run appends nothing more')
+  })
+
+  test('a run that stalls into blocked appends no "wait for the supervisor" navigation', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 一步 | src/report.md 存在 | src/**',
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'a')
+    // The promised evidence never appears, so every audit rejects identically and
+    // the third one trips the stall fuse.
+    const injected: { content?: { type: string; text?: string }[] }[] = []
+    await attachSupervisor({
+      ctx: { get: () => undefined } as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: { id: 's-nav-blocked', inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) } } as never,
+      runId,
+      cwd,
+    })
+    const attached = attachedSupervisorFor('s-nav-blocked', runId)
+    assert.ok(attached !== undefined)
+
+    // STALL_LIMIT = 3 CONSECUTIVE unchanged rounds after the first attempt, so
+    // the fourth audit is the one that pauses the run.
+    for (let round = 0; round < 4; round += 1) await attached.handler()
+
+    const state = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.status, 'blocked', 'identical rejections must eventually pause the run')
+    const texts = injected.map(message => (message.content ?? []).map(block => block.text ?? '').join(''))
+    assert.equal(texts.length, 3, 'only the three real rejections navigate; the block itself does not')
+    assert.ok(texts.every(text => text.includes('【督导导航 · 验收打回】')))
+    assert.ok(!texts.some(text => /等待督导收口/.test(text)), 'a stopped run must not be told to wait for close-out')
+  })
+
+  test('two rejections in the same millisecond still both reach the session', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 一步 | src/report.md 存在 | src/**',
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'a')
+    const injected: unknown[] = []
+    await attachSupervisor({
+      ctx: { get: () => undefined } as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: { id: 's-nav-same-ms', inject: (message: unknown) => { injected.push(message) } } as never,
+      runId,
+      cwd,
+    })
+    const attached = attachedSupervisorFor('s-nav-same-ms', runId)
+    assert.ok(attached !== undefined)
+
+    const realNow = Date.now
+    Date.now = () => 1_700_000_000_000
+    try {
+      await attached.handler()
+      await attached.handler()
+    } finally {
+      Date.now = realNow
+    }
+    // Same `at`, same reason: the attempts counter is the proof that a NEW
+    // verdict landed, so the second rejection must not be silenced.
+    assert.equal(injected.length, 2, 'a same-millisecond second rejection is still news')
+  })
+
+  test('a rejection past the 20-attempt window still reaches the session', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 一步 | src/report.md 存在 | src/**',
+      scopes: { T1: ['src/**'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'a')
+    const injected: unknown[] = []
+    const mount = async (): Promise<void> => {
+      await attachSupervisor({
+        ctx: { get: () => undefined } as never,
+        agentCtx: { get: () => undefined, on() {} } as never,
+        agent: { id: 's-nav-attempts', inject: (message: unknown) => { injected.push(message) } } as never,
+        runId,
+        cwd,
+      })
+    }
+    const realNow = Date.now
+    const pinned = 1_700_000_000_000
+    Date.now = () => pinned
+    try {
+      await mount()
+      const first = attachedSupervisorFor('s-nav-attempts', runId)
+      assert.ok(first !== undefined)
+      await first.handler()
+      assert.equal(injected.length, 1, 'the first rejection is news')
+
+      const tasksPath = join(cwd, 'docs', 'guard', runId, 'tasks.json')
+      const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+      const live = state.tasks[0]
+      assert.ok(live !== undefined)
+      assert.equal(live.lastAcceptance?.passed, false, 'the rejection is on the ledger')
+      // A task that has already filled the whole 20-entry window: the NEXT
+      // rejection appends index 21 and the window still holds exactly 20 rows.
+      const padded = Array.from({ length: 20 }, (_unused, index) => ({
+        index: index + 1, at: pinned, signature: 'sig', probeVector: {}, evidenceIds: [],
+      }))
+      await writeFile(tasksPath, JSON.stringify({ ...state, tasks: [{ ...live, attempts: padded }] }, null, 2), 'utf8')
+      // A fresh mount reads that window. The next audit produces the SAME `at`
+      // (pinned) and the SAME reason (the same missing evidence file), so the
+      // only difference between the two verdicts is the attempt index.
+      await mount()
+      const second = attachedSupervisorFor('s-nav-attempts', runId)
+      assert.ok(second !== undefined)
+      await second.handler()
+    } finally {
+      Date.now = realNow
+    }
+    assert.equal(injected.length, 2, 'a rejection at attempt 21 is still news')
+    const after = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.tasks[0]?.attempts.length, 20, 'the window is full: its length cannot be the signal')
+    assert.equal(after.tasks[0]?.attempts.at(-1)?.index, 21)
+  })
+
+  test('skips probes while a background subagent is running, then audits once it finishes', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
     const handlers: Record<string, (...args: unknown[]) => unknown> = {}
@@ -1100,7 +1313,7 @@ describe('goal-supervisor turn-stopping skips premature audit while background s
     )
   })
 
-  test('still audits immediately when a completion claim is written even if a background subagent was tracked', async () => {
+  test('a running background subagent skips the audit even when the notes file was just written', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
     const handlers: Record<string, (...args: unknown[]) => unknown> = {}
@@ -1116,13 +1329,13 @@ describe('goal-supervisor turn-stopping skips premature audit while background s
       data: { childId: 'c1', name: 't1-worker', mode: 'continuable' },
     })
     const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
-    await writeFile(store.notesPath('T1'), '## 完成声明\nT1 完成。\n', 'utf8')
+    // v2: notes are a record, not a trigger — so a freshly written note cannot
+    // cut in front of a subagent the main session is still waiting on.
+    await writeFile(store.notesPath('T1'), '## 记录（自由格式）\n\nT1 改完了\n', 'utf8')
     await handlers['agent/turn-stopping']?.({ turn: 1 })
     const after = await store.readState()
-    assert.ok(
-      (after?.tasks[0]?.attempts.length ?? 0) > 0 || Object.keys(after?.tasks[0]?.probeResults ?? {}).length > 0,
-      '已写完成声明时必须立即审计',
-    )
+    assert.equal(after?.tasks[0]?.attempts.length ?? 0, 0, 'no probe record while a subagent is running')
+    assert.deepEqual(Object.keys(after?.tasks[0]?.probeResults ?? {}), [], 'no probe ran while a subagent is running')
   })
 })
 

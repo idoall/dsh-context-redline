@@ -31,7 +31,7 @@ function routeLabel(route: { readonly provider: string; readonly model: string; 
  * 结构化中断分类（`docs/21` §4.11，U17 的 `blockCategory`）。
  *
  * 界面上的「为什么停了」只有这六种答案。分类由**既有台账文本/事件/失败码**映射而来，
- * 不新增第二份状态：循环、评估器、side-eval 写的是什么，这里就读什么。未知文案落到
+ * 不新增第二份状态：循环、评估器写的是什么，这里就读什么。未知文案落到
  * `human-gate`（兜底），而不是替用户猜一个更吓人的原因。
  */
 export const BLOCK_CATEGORIES = [
@@ -118,7 +118,7 @@ export interface BlockClassification {
   readonly suggestedAction: SuggestedAction
 }
 
-const BLOCK_EVENT_TYPES = new Set(['run.blocked', 'task.blocked', 'eval.unavailable', 'scope.violation', 'setup.failed', 'review.milestone', 'side_eval.skipped'])
+const BLOCK_EVENT_TYPES = new Set(['run.blocked', 'task.blocked', 'scope.violation', 'setup.failed', 'review.milestone'])
 
 /** 最后一条解释了阻塞的事件文本；台账里没有就 undefined。 */
 function lastBlockEventText(events: readonly unknown[]): string | undefined {
@@ -151,109 +151,10 @@ export function blockClassificationOf(
   return { category, suggestedAction: suggestedActionOf(category) }
 }
 
-export const SUPERVISOR_TRAJECTORY_LIMIT = 5
-const TRAJECTORY_TEXT_LIMIT = 200
-
-/** 一条 Side-Eval 护航轨迹（有界、纯 JSON，界面直接渲染）。 */
-export interface SupervisorSideEvalTrace {
-  readonly at: number
-  readonly kind: 'done' | 'nudge' | 'skipped'
-  /** 判定状态；`skipped` 时是跳过原因（timeout / unavailable / unparseable …）。 */
-  readonly status?: string
-  /** 触发它的规则 id（当前事件尚未携带；字段保留给后续规则层）。 */
-  readonly rule?: string
-  readonly finding?: string
-  readonly nudge?: string
-}
-
 function plainRecord(value: unknown): Record<string, unknown> | null {
   return value === null || typeof value !== 'object' || Array.isArray(value)
     ? null
     : value as Record<string, unknown>
-}
-
-function boundedText(value: unknown, max: number = TRAJECTORY_TEXT_LIMIT): string | undefined {
-  if (typeof value !== 'string') return undefined
-  // 轨迹是一行摘要，不是 nudge 全文：换行/制表符压成空格，再截断。
-  const flat = value.replace(/\s+/g, ' ').trim()
-  if (flat === '') return undefined
-  return flat.length <= max ? flat : flat.slice(0, max) + '…'
-}
-
-/** `ok:false` = 字段在、但不是字符串：这行事件是坏的，整行不展示（不抹成“没有”）。 */
-type TextField = { readonly ok: true; readonly value?: string } | { readonly ok: false }
-
-function textField(bag: Record<string, unknown>, key: string): TextField {
-  const value = bag[key]
-  if (value === undefined) return { ok: true }
-  const text = boundedText(value)
-  return text === undefined ? { ok: false } : { ok: true, value: text }
-}
-
-/** 一行 `state.jsonl` → 一条轨迹；`null` = 这一行不能安全展示。 */
-function traceOf(raw: unknown): SupervisorSideEvalTrace | null {
-  const bag = plainRecord(raw)
-  if (bag === null) return null
-  const kind = bag.type === 'side_eval.done'
-    ? 'done' as const
-    : bag.type === 'side_eval.nudge'
-      ? 'nudge' as const
-      : bag.type === 'side_eval.skipped'
-        ? 'skipped' as const
-        : null
-  if (kind === null) return null
-  // 跨不过 JSON 的值（循环引用、BigInt、函数）不能进摘要：整条事件跳过，
-  // 让缺的是一条轨迹，而不是让整个状态卡崩掉。
-  try { JSON.stringify(raw) } catch { return null }
-  const at = bag.at
-  if (typeof at !== 'number' || !Number.isFinite(at)) return null
-  const finding = textField(bag, 'finding')
-  if (!finding.ok) return null
-  const rule = textField(bag, 'rule')
-  if (!rule.ok) return null
-  const nudge = textField(bag, 'nudge')
-  if (!nudge.ok) return null
-  let status: TextField = textField(bag, 'status')
-  if (!status.ok) return null
-  if (status.value === undefined && kind === 'skipped') {
-    // 没判定的那条只说明“为什么跳过”：原因就是它的状态。
-    for (const key of ['reason', 'failure', 'code']) {
-      const attempted = textField(bag, key)
-      if (!attempted.ok) return null
-      if (attempted.value !== undefined) { status = attempted; break }
-    }
-  }
-  return {
-    at,
-    kind,
-    ...(status.value === undefined ? {} : { status: status.value }),
-    ...(rule.value === undefined ? {} : { rule: rule.value }),
-    ...(finding.value === undefined ? {} : { finding: finding.value }),
-    ...(nudge.value === undefined ? {} : { nudge: nudge.value }),
-  }
-}
-
-/**
- * 最近 `limit` 条 Side-Eval 护航轨迹，最新在前。
- *
- * 只读 `side_eval.done/nudge/skipped` 三种事件：别的审计事件不是“护航”，混进来只会
- * 把一条真正的旁路判定挤出卡片。
- */
-export function sideEvalTrajectoryOf(
-  events: readonly unknown[],
-  limit: number = SUPERVISOR_TRAJECTORY_LIMIT,
-): SupervisorSideEvalTrace[] {
-  const rows: SupervisorSideEvalTrace[] = []
-  for (const raw of events) {
-    const trace = traceOf(raw)
-    if (trace !== null) rows.push(trace)
-  }
-  // 同一毫秒的两条按写入顺序倒排：后写的才是更新的那条。
-  return rows
-    .map((trace, index) => ({ trace, index }))
-    .sort((left, right) => right.trace.at - left.trace.at || right.index - left.index)
-    .slice(0, Math.max(0, Math.trunc(limit)))
-    .map(entry => entry.trace)
 }
 
 const STATE_EVENT_TAIL_BYTES = 1_048_576
@@ -320,8 +221,6 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   readonly suggestedAction?: string
   /** 稳定动作 id（switch-evaluator / switch-executor / resume / rollback / review）。 */
   readonly suggestedActionId?: SuggestedActionId
-  /** 最近的 Side-Eval 护航轨迹（最多 5 条，最新在前）；老台账是空数组。 */
-  readonly trajectory: readonly SupervisorSideEvalTrace[]
   /**
    * 这段运行用的隔离检出由谁准备（`docs/23` §4.1/§4.2）。
    *
@@ -410,7 +309,6 @@ function summaryOf(
   const block = blockClassificationOf(state, events)
   const goalBlockKind = state.goalBlockKind
     ?? (state.goalBlocked?.includes('里程碑审阅未通过') === true ? 'milestone' as const : undefined)
-  const trajectory = sideEvalTrajectoryOf(events)
   // Worktree facts, in this order: what the ledger declares, then what the host
   // recorded at prepare time, then the historical meaning of "enabled". A run
   // without a worktree has none of these keys — a legacy card keeps its keys.
@@ -441,7 +339,6 @@ function summaryOf(
         suggestedActionId: block.suggestedAction.id,
       }),
     ...(goalBlockKind === undefined ? {} : { goalBlockKind }),
-    trajectory,
     done,
     total: state.tasks.length,
     ...(active === undefined ? {} : { currentTaskId: active }),

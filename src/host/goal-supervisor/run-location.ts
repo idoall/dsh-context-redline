@@ -1,5 +1,5 @@
 /**
- * Where one supervisor run lives on disk, and how its short claim is stored.
+ * Where one supervisor run lives on disk.
  *
  * Historical runs kept their whole machine ledger inside the user's repository
  * (`docs/guard/<run-id>`), which made a long run look like source work. That
@@ -21,8 +21,6 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { SAFE_RUN_ID } from './run-id'
-import { notesSnapshot } from './evidence'
-import { clipBytes } from './evidence'
 import type { RunMeta, StorageMode } from './schema'
 
 export type { StorageMode }
@@ -390,122 +388,6 @@ export async function scanRuns(input: {
     }
   }
   return found
-}
-
-/* ------------------------------------------------------------------------- *
- * Structured short claim
- * ------------------------------------------------------------------------- */
-
-/** Version of `tasks/<id>/claim.json`. */
-export const CLAIM_VERSION = 1 as const
-
-/** Hard ceiling of the WHOLE claim file. */
-export const CLAIM_MAX_BYTES = 16_384
-
-/** Hard ceiling of the declaration field (the whole file is tighter still). */
-export const CLAIM_DECLARATION_LIMIT = 16_384
-
-/** Declarations never paste raw logs; a claim names at most this many paths. */
-export const CLAIM_CHANGED_PATHS_LIMIT = 30
-
-/** Evidence pointers are ids/filenames, so they stay cheap. */
-export const CLAIM_EVIDENCE_POINTER_LIMIT = 20
-
-/** Appended when the declaration had to be cut to fit the hard limit. */
-export const CLAIM_TRUNCATION_NOTE = '…（声明超 16KB 已截断，完整文本见 notes.md）'
-
-const MIN_DECLARATION_BYTES = 240
-const MAX_PATH_CHARS = 240
-const MAX_POINTER_CHARS = 160
-
-/** `tasks/<id>/claim.json`: the bounded, hash-addressed completion claim. */
-export interface RunClaim {
-  readonly version: typeof CLAIM_VERSION
-  readonly taskId: string
-  readonly declaration: string
-  readonly declarationHash: string
-  readonly changedPaths: readonly string[]
-  readonly evidencePointers: readonly string[]
-  readonly notesBytes: number
-  readonly updatedAt: number
-}
-
-export interface ClaimSource {
-  readonly taskId: string
-  /** The full `notes.md`, however large; only the latest declaration survives. */
-  readonly notesText: string
-  readonly changedPaths: readonly string[]
-  readonly evidencePointers: readonly string[]
-  readonly updatedAt: number
-}
-
-/** Exact byte size of a claim as it is written to disk. */
-export function claimBytes(claim: RunClaim): number {
-  return Buffer.byteLength(`${JSON.stringify(claim, null, 2)}\n`, 'utf8')
-}
-
-/** Cut one declaration to a UTF-8 byte budget and mark the cut. */
-export function truncateDeclaration(text: string, budget: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= budget) return text
-  const markerBytes = Buffer.byteLength(CLAIM_TRUNCATION_NOTE, 'utf8')
-  if (budget <= markerBytes) return clipBytes(CLAIM_TRUNCATION_NOTE, budget)
-  return `${clipBytes(text, budget - markerBytes).trimEnd()}${CLAIM_TRUNCATION_NOTE}`
-}
-
-function cleanList(items: readonly string[], limit: number, maxChars: number): string[] {
-  const out: string[] = []
-  for (const item of items) {
-    const trimmed = item.trim().slice(0, maxChars)
-    if (trimmed === '' || out.includes(trimmed)) continue
-    out.push(trimmed)
-    if (out.length >= limit) break
-  }
-  return out
-}
-
-/**
- * Build the claim for the latest `## 完成声明`.
- *
- * `declarationHash` is the hash of the FULL declaration (the same value the
- * ledger compares against `lastEvalDeclarationHash`), so truncating the stored
- * text never makes the claim look like a different declaration. The stored text,
- * the path list and the pointers are then shrunk until the serialized file is at
- * most {@link CLAIM_MAX_BYTES} bytes.
- */
-export function buildClaimPayload(source: ClaimSource): RunClaim | null {
-  const snapshot = notesSnapshot(source.notesText)
-  if (snapshot.declaration === null || snapshot.declarationHash === '') return null
-  let declaration = truncateDeclaration(snapshot.declaration, CLAIM_DECLARATION_LIMIT)
-  let changedPaths = cleanList(source.changedPaths, CLAIM_CHANGED_PATHS_LIMIT, MAX_PATH_CHARS)
-  let evidencePointers = cleanList(source.evidencePointers, CLAIM_EVIDENCE_POINTER_LIMIT, MAX_POINTER_CHARS)
-  const make = (): RunClaim => ({
-    version: CLAIM_VERSION,
-    taskId: source.taskId,
-    declaration,
-    declarationHash: snapshot.declarationHash,
-    changedPaths,
-    evidencePointers,
-    notesBytes: Buffer.byteLength(source.notesText, 'utf8'),
-    updatedAt: source.updatedAt,
-  })
-  for (let round = 0; round < 64; round += 1) {
-    const claim = make()
-    if (claimBytes(claim) <= CLAIM_MAX_BYTES) return claim
-    // Shrink in usefulness order: the prose first (a shortened declaration is
-    // still honestly marked and still hashed whole), then the evidence pointers,
-    // and only as a last resort the changed-path list. The hash keeps the claim
-    // honest at every size.
-    const size = Buffer.byteLength(declaration, 'utf8')
-    if (size > MIN_DECLARATION_BYTES) {
-      declaration = truncateDeclaration(declaration, Math.max(MIN_DECLARATION_BYTES, size - 400))
-      continue
-    }
-    if (evidencePointers.length > 0) { evidencePointers = []; continue }
-    if (changedPaths.length > 1) { changedPaths = changedPaths.slice(0, Math.ceil(changedPaths.length / 2)); continue }
-    if (changedPaths.length === 1) { changedPaths = []; continue }
-    return make()
-  }
-  return make()
 }
 
 /* ------------------------------------------------------------------------- *

@@ -16,7 +16,6 @@ import { captureRollbackBackup } from '../../src/host/goal-supervisor/patch'
 import {
   configureRealpathCache, guardDirRelOf, locateRunRoot, runDirLabel, runRootFor, scanRuns, storageModeOf,
 } from '../../src/host/goal-supervisor/run-location'
-import { notesSnapshot } from '../../src/host/goal-supervisor/evidence'
 import { GUARD_SCHEMA_VERSION, type GuardState, type RunMeta } from '../../src/host/goal-supervisor/schema'
 
 /**
@@ -121,12 +120,6 @@ async function markSession(root: string, sessionId: string, storageMode?: string
   await writeFile(metaPath, JSON.stringify({ ...meta, sessionId, ...(storageMode === undefined ? {} : { storageMode }) }, null, 2), 'utf8')
 }
 
-function notesWithDeclarations(body: string): string {
-  const lines = ['# T1 · 一', '', '- 状态：TODO', '- 允许改动：`a.ts`', '- 验收：', '  - 通过', '- 证据：（待补）', '']
-  lines.push('## 完成声明', '', '第1段声明已被取代。', '')
-  lines.push('## 完成声明', '', body, '')
-  return lines.join('\n')
-}
 
 describe('goal-supervisor storage modes', () => {
   test('a new run lives in plugin data and leaves the workspace untouched', async () => {
@@ -173,10 +166,13 @@ describe('goal-supervisor storage modes', () => {
     assert.equal(deny(join(runRoot, 'tasks', 'T1', 'notes.md')), undefined)
     assert.equal(deny(join(runRoot, 'review', 'round-1.md')), undefined)
     assert.equal(deny(join(runRoot, 'requests', 'scope-T1-1.json')), undefined)
+    // The model is told the REAL writable location, not docs/guard/<id>. The
+    // ledger path moved out of the frozen card (which must stay byte-identical
+    // for the whole run, so it cannot name a per-run directory) into the
+    // model-visible guard/dispatch texts, which is what this asserts.
     assert.match(deny(join(runRoot, 'tasks.json')) ?? '', /只允许写/)
+    assert.ok((deny(join(runRoot, 'tasks.json')) ?? '').includes(runRoot), 'the denial names the real absolute run root')
     assert.match(deny(join(runRoot, 'run.json')) ?? '', /只允许写/)
-    // The model is told the REAL writable location, not docs/guard/<id>.
-    assert.ok(contexts.some(context => context.text().includes(runRoot)), 'anchor names the real run root')
     const found = await findRunForSession(cwd, 'sess-plugin', home)
     assert.equal(found?.runId, prepared.runId)
     const summary = await findSupervisorRun(cwd, 'sess-plugin', home)
@@ -214,83 +210,6 @@ describe('goal-supervisor blocked patches', () => {
   })
 })
 
-describe('goal-supervisor claim json', () => {
-  test('a 6 KB declaration is kept whole in a claim under 16KB', async () => {
-    const cwd = await repo()
-    const prepared = await prepareGuardRun(cwd, card)
-    const notesPath = join(prepared.root, 'tasks', 'T1', 'notes.md')
-    // 2,000 Chinese characters are ~6,000 UTF-8 bytes: the old 4 KB claim
-    // ceiling cut this declaration, the 16 KB ceiling must not.
-    const body = '验'.repeat(2000)
-    const notes = notesWithDeclarations(body)
-    const declaration = notesSnapshot(notes).declaration
-    assert.notEqual(declaration, null)
-    const declarationBytes = Buffer.byteLength(declaration ?? '', 'utf8')
-    assert.ok(declarationBytes >= 5_900 && declarationBytes < 16_384, `fixture declaration is ~6 KB, got ${declarationBytes}`)
-    await writeFile(notesPath, notes, 'utf8')
-    await writeFile(join(cwd, 'a.ts'), 'done work')
-    const attached = await attachSupervisor({
-      ctx: { get: () => undefined } as never,
-      agentCtx: toolsCtx({}) as never,
-      agent: { id: 'sess-claim' } as never,
-      runId: prepared.runId,
-      cwd,
-    })
-    await attached.handler()
-    const claimPath = join(prepared.root, 'tasks', 'T1', 'claim.json')
-    const claimText = await readFile(claimPath, 'utf8')
-    const claim = JSON.parse(claimText) as {
-      version: number
-      taskId: string
-      declaration: string
-      declarationHash: string
-      changedPaths: string[]
-      evidencePointers: string[]
-      notesBytes: number
-      updatedAt: number
-    }
-    assert.ok(Buffer.byteLength(claimText, 'utf8') <= 16_384, `claim.json must stay under 16KB: ${Buffer.byteLength(claimText, 'utf8')}`)
-    assert.equal(claim.version, 1)
-    assert.equal(claim.taskId, 'T1')
-    assert.ok(claim.declaration.includes(body), 'a 6 KB declaration must be stored whole')
-    assert.ok(!claim.declaration.includes('第1段声明'), 'the superseded declaration is not copied')
-    assert.ok(!claim.declaration.includes('已截断'), 'a declaration under 16 KB must not be marked truncated')
-    assert.equal(claim.declaration, declaration, 'the stored declaration is byte-identical to the latest section')
-    assert.ok(Buffer.byteLength(claim.declaration, 'utf8') <= 16_384)
-    assert.equal(claim.declarationHash, notesSnapshot(notes).declarationHash)
-    assert.equal(claim.notesBytes, Buffer.byteLength(notes, 'utf8'))
-    assert.deepEqual(claim.changedPaths, ['a.ts'])
-    assert.ok(claim.evidencePointers.length <= 30)
-    assert.equal(typeof claim.updatedAt, 'number')
-  })
-
-  test('an oversized declaration is truncated with the 16KB note and the claim still fits', async () => {
-    const cwd = await repo()
-    const prepared = await prepareGuardRun(cwd, card)
-    const notesPath = join(prepared.root, 'tasks', 'T1', 'notes.md')
-    const body = '证'.repeat(6800)
-    const notes = notesWithDeclarations(body)
-    assert.ok(Buffer.byteLength(notesSnapshot(notes).declaration ?? '', 'utf8') > 20_000, 'fixture declaration is ~20 KB')
-    await writeFile(notesPath, notes, 'utf8')
-    await writeFile(join(cwd, 'a.ts'), 'done work')
-    const attached = await attachSupervisor({
-      ctx: { get: () => undefined } as never,
-      agentCtx: toolsCtx({}) as never,
-      agent: { id: 'sess-claim-big' } as never,
-      runId: prepared.runId,
-      cwd,
-    })
-    await attached.handler()
-    const claimText = await readFile(join(prepared.root, 'tasks', 'T1', 'claim.json'), 'utf8')
-    const claim = JSON.parse(claimText) as { declaration: string; declarationHash: string, notesBytes: number }
-    assert.ok(Buffer.byteLength(claimText, 'utf8') <= 16_384, `claim.json must stay under 16KB: ${Buffer.byteLength(claimText, 'utf8')}`)
-    assert.ok(claim.declaration.endsWith('…（声明超 16KB 已截断，完整文本见 notes.md）'), 'the 16KB ceiling announces its cut')
-    assert.ok(!claim.declaration.includes('4KB'))
-    assert.ok(Buffer.byteLength(claim.declaration, 'utf8') <= 16_384)
-    assert.equal(claim.declarationHash, notesSnapshot(notes).declarationHash, 'the hash still covers the full declaration')
-    assert.equal(claim.notesBytes, Buffer.byteLength(notes, 'utf8'))
-  })
-})
 
 describe('goal-supervisor legacy docs runs', () => {
   test('an old ledger whose run.json has no storageMode is still found and readable', async () => {

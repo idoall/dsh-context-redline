@@ -1,16 +1,18 @@
 /**
  * The handoff card is the runtime rule pasted into `systemPrompt.context`
- * (docs/23 §2.2-4, docs/24). This gate is written from the requirement — a card
- * slim enough to keep working, and complete enough that a supervised sub-session
- * cannot drift — never from the prose it measures:
+ * (docs/25). This gate is written from the requirement — a card that freezes a
+ * user-perspective acceptance checklist into the goal card, keeps the work in
+ * three named domains, and stays free of the retired artificial caps — never
+ * from the prose it measures:
  *
- * - the governance budget is 4200 (docs/23 §2.2-4, unchanged); this file holds
- *   the DELIVERED body to the stricter 3200-character target, and neither number
- *   may be copied into the prose;
- * - the nine mandatory clauses each carry markers, so a shorter body is not a
- *   pass by itself;
+ * - the checklist is the product decision of this refactor: four categories,
+ *   each with an observable result, frozen into the goal card before any work
+ *   starts and never edited afterwards;
  * - every retired section is negative-asserted with a matcher that first proves
- *   it recognizes the copy it forbids, so a matcher cannot silently decay.
+ *   it recognizes the copy it forbids, so a matcher cannot silently decay;
+ * - the registration shape, the injected-fiber robustness and the
+ *   `recommendations{}` / zod key equality stay pinned: they are contracts, not
+ *   copy.
  */
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
@@ -54,118 +56,100 @@ function forbidden(body: string, rule: RegExp, sample: string, why: string): voi
   assert.ok(!rule.test(body), `${why}: ${String(rule)}`)
 }
 
-/**
- * The nine clauses the slim card must still carry. Dropping any one of them is
- * the failure this whole file exists to catch: each is a behaviour the
- * supervisor otherwise has to trust the model to remember.
- */
-const REQUIRED_CLAUSES: { id: string; markers: string[] }[] = [
-  {
-    id: 'Step 1 只读实证',
-    markers: ['## Step 1 只读实证（强制）', '路径 + 行号 + 退出码', '禁止凭经验'],
-  },
-  {
-    id: 'Step 2 歧义先问',
-    markers: ['## Step 2 歧义先问（强制）', '先向用户提问', '不得自行编造', '待确认'],
-  },
-  {
-    id: '垂直切片正反例',
-    markers: ['## 垂直切片铁律', '端到端', '可观察', '坏拆法', '好拆法', '按层横切'],
-  },
-  {
-    id: '域 A / 域 B 落点分工',
-    markers: [
-      '## 落点分工（域 A / 域 B）',
-      '域 A',
-      '域 B',
-      'evidence/<主题>/<任务ID>/',
-      'docs/<topic>/',
-      '${runDir}',
-      'review/<任务ID>-review-r<n>.md',
-      '不覆盖',
-      '子会话不写台账',
-    ],
-  },
-  {
-    id: '唯一四字段模板',
-    markers: ['唯一模板', '首条任务：', '目标：', '验收标准：', '执行纪律：'],
-  },
-  {
-    id: '四列任务表与无 shell 探针',
-    markers: [
-      '任务ID | 标题 | 验收 | scope',
-      'scope 必填',
-      '写域互斥',
-      '禁顶层通配',
-      '第 5 列',
-      '任务ID | 命令',
-      '按空白切分',
-      '不经过 shell',
-      '逐 token',
-    ],
-  },
-  {
-    id: '七项一句话决策表',
-    markers: [
-      '7 行',
-      '| 选项 | 结论 | 理由 |',
-      '不设置回退 / 不勾选也是结论，同样要写理由',
-    ],
-  },
-  {
-    id: '回合边界',
-    markers: ['## 完成声明', '只能由主会话', '禁止子会话代写', '立刻结束本回合', 'tasks/<ID>/notes.md'],
-  },
-  {
-    id: '产品场景矩阵',
-    markers: [
-      '## 产品场景矩阵',
-      '正常',
-      '异常',
-      '兼容',
-      '交互组合',
-      '对应探针 / 测试命令',
-      '缺类不验收',
-    ],
-  },
-  {
-    id: '出卡前自检',
-    markers: [
-      '## 出卡前自检',
-      'guard-card-lint.mjs',
-      '退出码必须为 0',
-      '可单独观察',
-      '判不了就改成命令 / 文件 / 可观察结果',
-    ],
-  },
-]
+/** The four categories the frozen checklist must cover, in this order. */
+const ACCEPTANCE_CATEGORIES = ['正常路径', '异常输入', '兼容性', '关键交互']
 
 describe('context handoff skill (slim card)', () => {
-  test('the body fits the 3200-character target inside the 4200 governance budget', () => {
-    // Two numbers, two jobs: 4200 is the governance budget in docs/23 §2.2-4 and
-    // stays unchanged; 3200 is this phase's stricter delivery target. The prose
-    // may carry neither copy.
+  test('the user-perspective acceptance checklist is filled in before any work and frozen into the goal card', () => {
+    const heading = '## 用户/产品视角验收清单'
+    const start = content.indexOf(heading)
+    assert.ok(start > 0, 'the checklist must be its own named section')
+    assert.ok(content.includes('开工前'), 'the checklist is a precondition of the run, not a footnote')
     assert.ok(
-      content.length <= 3200,
-      `the body must stay within the 3200-character target, got ${content.length}`,
+      content.includes('冻结进目标卡'),
+      'the checklist is frozen into the goal card together with goal / acceptance / discipline',
     )
-    for (const number of ['4200', '8400', '7600']) {
-      assert.ok(!content.includes(number), `the body must not carry the budget number ${number}`)
-    }
-    // A ceiling is not a licence to gut the card: the nine clauses below are
-    // asserted on their own, and a body too short to hold them is not a pass.
+    assert.match(
+      content,
+      /冻结[^。\n]{0,16}不(?:再)?(?:改|增|减)/,
+      'a frozen card is not edited afterwards, so drift cannot be renamed as scope',
+    )
+    // "before any work" is positional: the checklist precedes the clipboard
+    // fields and the supervisor parameters, so the model meets it first.
     assert.ok(
-      content.length > 1200,
-      `a ${content.length}-character body cannot carry the nine mandatory clauses`,
+      start < content.indexOf('## 四个字段'),
+      'the checklist comes before the four copy-paste fields are filled in',
+    )
+    assert.ok(
+      start < content.indexOf('## 督导运行参数'),
+      'the checklist comes before the task table and probes',
     )
   })
 
-  test('the nine mandatory clauses survive the cut', () => {
-    for (const { id, markers } of REQUIRED_CLAUSES) {
-      for (const marker of markers) {
-        assert.ok(content.includes(marker), `clause ${id} lost its marker: ${marker}`)
-      }
+  test('the checklist covers the four required categories, each with an observable result', () => {
+    const section = sectionOf(content, '## 用户/产品视角验收清单')
+    const positions = ACCEPTANCE_CATEGORIES.map((category) => {
+      const at = section.indexOf(category)
+      assert.ok(at >= 0, `the checklist must cover 类别 ${category}`)
+      return at
+    })
+    assert.deepEqual(
+      positions,
+      [...positions].sort((left, right) => left - right),
+      'the four categories keep their stated order',
+    )
+    for (const marker of ['可观察', '命令退出码', '文件', '用户看得到']) {
+      assert.ok(section.includes(marker), `the checklist must demand an observable result: ${marker}`)
     }
+    // Un-observable acceptance is refused, not softened into a sentence.
+    assert.match(section, /「?体验良好」?[^。\n]{0,10}不算/, 'un-observable acceptance is refused')
+    assert.match(section, /判不了就改成能判的/, 'an un-judgeable line is rewritten, not shipped')
+    assert.match(section, /缺类不算验收/, 'a missing category is not an acceptance')
+    forbidden(
+      content,
+      /验收[^。\n]{0,8}(?:看着|感觉|体验)正常即可/,
+      '验收标准：看着正常即可',
+      'an eyeball-only acceptance line cannot come back',
+    )
+  })
+
+  test('the landing split names domain A, domain B and domain C with ledger ownership', () => {
+    const section = sectionOf(content, '## 落点分工')
+    for (const marker of [
+      '域 A',
+      '域 B',
+      '域 C',
+      '路径指针',
+      'evidence/<主题>/<任务ID>/',
+      'docs/<topic>/',
+      '${runDir}',
+      '子会话不写台账',
+      'tasks.json',
+      '只读参考',
+    ]) {
+      assert.ok(section.includes(marker), `missing landing marker ${marker}`)
+    }
+    assert.match(
+      section,
+      /域 A[\s\S]{0,80}evidence\/<主题>\/<任务ID>\//,
+      'domain A is the repository task scope, stated in one clause',
+    )
+    assert.match(
+      section,
+      /域 B[\s\S]{0,40}\$\{runDir\}/,
+      'domain B is the supervisor ledger reached through the dynamic anchor',
+    )
+    assert.match(
+      section,
+      /review\/<任务ID>-review-r<n>\.md`[^。\n]{0,24}不覆盖/,
+      'r1 and r2 are separate files, never one overwritten file',
+    )
+    forbidden(
+      content,
+      /(模型|子会话)[^。\n]{0,6}(写|落)[^。\n]{0,24}(final-regression|round-)/,
+      '模型把报告落在 ${runDir}/final-regression/',
+      'the plugin-owned run directory is never written by a model',
+    )
   })
 
   test('Step 1 forces read-only evidence before any task is cut', () => {
@@ -228,6 +212,8 @@ describe('context handoff skill (slim card)', () => {
     for (const label of ['首条任务：', '目标：', '验收标准：', '执行纪律：']) {
       assert.ok(block.includes(label), `the single template must carry ${label}`)
     }
+    // The frozen checklist is part of the acceptance line, not a separate sheet.
+    assert.match(block, /验收标准[：:][\s\S]{0,120}验收清单/, 'the acceptance line points at the frozen checklist')
     forbidden(content, /情况 A/, '情况 A：开启普通新会话', 'the duplicate 情况 A template is retired')
     forbidden(content, /情况 B/, '情况 B：新建带规则的对话', 'the duplicate 情况 B template is retired')
     forbidden(
@@ -280,6 +266,22 @@ describe('context handoff skill (slim card)', () => {
     // so the user learns why nothing started instead of waiting on a dead card.
     assert.ok(content.includes('只读预检'), 'the preflight is named next to the probes')
     assert.ok(content.includes('红灯默认不发出'), 'a red preflight does not launch by default')
+    // The card carries pointers, never a pasted log: the raw output stays on
+    // disk under `evidence/` so the next session can re-read it unchanged.
+    assert.ok(content.includes('不粘贴原始日志'), 'the card never pastes a raw log')
+    forbidden(
+      content,
+      /(?:直接|原样)[^。\n]{0,6}(?:粘贴|贴回)[^。\n]{0,10}(?:日志|原始输出|evidence)|日志[^。\n]{0,6}(?:直接|原样)[^。\n]{0,4}(?:粘贴|贴回)/,
+      '做完后把原始日志直接粘贴进卡',
+      'a raw log is never pasted into the card',
+    )
+    // Task acceptance is deterministic only; milestone and final acceptance are
+    // the strong model's user-perspective review.
+    assert.match(
+      content,
+      /确定性核对[\s\S]{0,80}scope[\s\S]{0,20}证据文件[\s\S]{0,20}探针退出码[\s\S]{0,20}冻结卡哈希/,
+      'a task is accepted by deterministic checks: scope, evidence files, probe exit codes, frozen-card hash',
+    )
   })
 
   test('the seven run options are one-line decisions with a reason each', () => {
@@ -305,7 +307,6 @@ describe('context handoff skill (slim card)', () => {
       assert.ok(cells[1].length > 0, `${label} needs a conclusion, "not set" included`)
       assert.ok(cells[2].length > 4, `${label} needs a reason`)
       assert.ok(!cells[2].includes('。'), `${label}'s reason is one sentence, not a paragraph`)
-      assert.ok(cells[2].length <= 60, `${label}'s reason stays one line`)
     }
     for (const coverage of ['含推理等级', '不设置回退 / 不勾选也是结论，同样要写理由', '跨 provider']) {
       assert.ok(content.includes(coverage), `missing decision coverage ${coverage}`)
@@ -319,69 +320,12 @@ describe('context handoff skill (slim card)', () => {
     )
   })
 
-  test('the landing split names domain A, domain B and the ledger ban', () => {
-    const section = sectionOf(content, '## 落点分工')
-    for (const marker of [
-      '路径指针',
-      'evidence/<主题>/<任务ID>/',
-      'docs/<topic>/',
-      '${runDir}',
-      'review/<任务ID>-review-r<n>.md',
-      '不覆盖',
-      '子会话不写台账',
-      'notes.md',
-      'claim.json',
-      'tasks.json',
-    ]) {
-      assert.ok(section.includes(marker), `missing landing marker ${marker}`)
-    }
-    assert.match(
-      section,
-      /域 A[\s\S]{0,80}evidence\/<主题>\/<任务ID>\//,
-      'domain A is the repository task scope, stated in one clause',
-    )
-    assert.match(
-      section,
-      /review\/<任务ID>-review-r<n>\.md`[^。\n]{0,24}不覆盖/,
-      'r1 and r2 are separate files, never one overwritten file',
-    )
-    forbidden(
-      content,
-      /(模型|子会话)[^。\n]{0,6}(写|落)[^。\n]{0,24}(final-regression|round-)/,
-      '模型把报告落在 ${runDir}/final-regression/',
-      'the plugin-owned run directory is never written by a model',
-    )
-  })
-
-  test('完成声明 belongs to the main session and closes the turn', () => {
-    for (const marker of [
-      '只能由主会话',
-      '禁止子会话代写',
-      '立刻结束本回合',
-      'tasks/<ID>/notes.md',
-    ]) {
-      assert.ok(content.includes(marker), `missing turn-boundary marker ${marker}`)
-    }
-    assert.match(
-      content,
-      /只能由主会话[\s\S]{0,40}亲自写入/,
-      'the declaration is written by the main session itself',
-    )
-    assert.match(content, /写完立刻结束本回合/, 'writing the declaration ends the turn')
-    forbidden(
-      content,
-      /(让|请|交给|交由)\s*子会话\s*(代)?写[^。\n]{0,10}(完成声明|notes\.md)/,
-      '让子会话代写 notes.md',
-      'a sub-session never writes the declaration',
-    )
-  })
-
-  test('the pre-card self-check runs before the card ships', () => {
+  test('the pre-card self-check runs the machine lint and checks the frozen checklist', () => {
     const marker = '## 出卡前自检'
     const start = content.indexOf(marker)
     assert.ok(start > 0, 'the self-check must be a named section')
     const section = sectionOf(content, marker)
-    for (const clause of ['实证', '歧义', '可单独观察', 'scope', '探针', '验收']) {
+    for (const clause of ['实证', '歧义', '可单独观察', 'scope', '探针', '验收', '四类']) {
       assert.ok(section.includes(clause), `the self-check must check ${clause}`)
     }
     // The self-check is machine-run before the eye pass: the lint is the
@@ -401,18 +345,42 @@ describe('context handoff skill (slim card)', () => {
     )
   })
 
-  test('the declaration carries a summary, not a byte cap or a pasted log', () => {
-    assert.ok(content.includes('不粘贴原始日志'), 'the declaration states what it omits')
-    for (const literal of ['4 KB', '4KB', '4096', '万字日志', '前 800', '待续', '编号不冲突']) {
-      assert.ok(!content.includes(literal), `the retired hard cap is back: ${literal}`)
+  test('the retired artificial caps and the hand-written declaration stay deleted', () => {
+    // Every matcher first proves it recognizes the retired copy, then the body
+    // must be clean: a future edit cannot bring a cap back and stay green.
+    const retired: { rule: RegExp; sample: string; why: string }[] = [
+      { rule: /##\s*完成声明/, sample: '## 完成声明', why: 'the hand-written declaration section is retired' },
+      {
+        rule: /完成声明/,
+        sample: '写完完成声明后立刻结束本回合',
+        why: 'the supervisor no longer asks the model for a declaration at all',
+      },
+      { rule: /立刻结束本回合/, sample: '写完立刻结束本回合', why: 'the turn-boundary ritual is retired' },
+      { rule: /字数上限/, sample: '正文有 3200 字字数上限', why: 'an artificial character budget is banned' },
+      {
+        rule: /不超过[^。\n]{0,8}字/,
+        sample: '正文不超过 3200 字',
+        why: 'a paraphrased character cap is the same rule in new clothes',
+      },
+      { rule: /≤\s*\d*\s*KB/, sample: 'summary.md（≤ 4 KB 索引/摘要）', why: 'a byte cap on prose is retired' },
+      { rule: /1\.5\s*MB/, sample: '证据单文件硬上限 1.5 MB', why: 'the evidence byte ceiling is retired' },
+      { rule: /固定\s*4\s*问/, sample: '固定 4 问未覆盖反查', why: 'the fixed questionnaire is retired' },
+      {
+        rule: /每轮(?:固定)?输出\s*4\s*行/,
+        sample: '主会话每轮固定输出 4 行',
+        why: 'the fixed dashboard line count is retired',
+      },
+      {
+        rule: /(?:4200|3200|8400|7600)/,
+        sample: '4200 字治理预算 / 3200 字交付目标',
+        why: 'the old budget numbers may not live in the prose',
+      },
+      { rule: /九条/, sample: '九条必带子句缺一不可', why: 'the nine-clause checklist is retired' },
+      { rule: /字数|字符数/, sample: '本卡字符数不超过三千', why: 'no self-imposed length talk in the card' },
+    ]
+    for (const { rule, sample, why } of retired) {
+      forbidden(content, rule, sample, why)
     }
-    // A paraphrased byte cap is the same rule in new clothes.
-    forbidden(
-      content,
-      /声明[^。\n]{0,12}(≤|不超过)[^。\n]{0,6}(KB|字节)/,
-      '完成声明 ≤ 4 KB',
-      'no byte cap on the declaration',
-    )
   })
 
   test('the retired heavyweight sections stay deleted', () => {

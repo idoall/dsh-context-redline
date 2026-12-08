@@ -153,7 +153,14 @@ export async function checkoutUsability(ownerCwd: string, checkout: string): Pro
 }
 
 /** True when the path belongs to the run's own ledger directory. */
-function inGuardDir(path: string, guardDir: string): boolean {
+/**
+ * True for a path inside the run's own ledger directory.
+ *
+ * Exported because EVERY change reader must exclude that prefix: the ledger's own
+ * churn is not the task's work, and a second copy of this rule would let one
+ * reader quietly count `TASKS.md` (or a ledger-side artifact) as evidence.
+ */
+export function inGuardDir(path: string, guardDir: string): boolean {
   return path === guardDir || path.startsWith(`${guardDir}/`)
 }
 
@@ -1256,8 +1263,15 @@ function hasGlob(value: string): boolean {
   return GLOB_CHARS.test(value)
 }
 
-/** Everything before the first wildcard, trimmed to its directory. */
-function staticPrefix(glob: string): string {
+/**
+ * Everything before the first wildcard, trimmed to its directory.
+ *
+ * ONE definition, because three callers depend on the same answer: the overlap
+ * test (`globsOverlap`), the gitignored-scope snapshot, and the visual witness's
+ * on-disk scope walk. A second copy would let the witness look somewhere the
+ * other two never do.
+ */
+export function staticPrefix(glob: string): string {
   const index = glob.search(GLOB_CHARS)
   if (index < 0) return glob
   const prefix = glob.slice(0, index)

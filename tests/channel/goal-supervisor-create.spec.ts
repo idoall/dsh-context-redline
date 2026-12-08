@@ -267,15 +267,22 @@ describe('goal-supervisor run creation', () => {
     }
   })
 
-  test('the initial notes skeleton is excluded from the completion offset', async () => {
+  test('seeds a free-form notes skeleton with no completion-claim ritual', async () => {
     const cwd = await workspace()
     const prepared = await prepareGuardRun(cwd, card)
     const state = await readJson<GuardState>(join(prepared.root, 'tasks.json'))
     const notes = await readFile(join(prepared.root, 'tasks', 'T1', 'notes.md'), 'utf8')
-    assert.equal(state.tasks[0]?.lastEvalOffset, notes.length)
-    assert.ok(notes.includes('## 完成声明'), 'the guidance stays in the skeleton')
-    assert.match(notes, /主会话审查/)
-    assert.match(notes, /禁止让子会话代写/)
+    // v2: acceptance is deterministic, so notes carry no machine trigger and no
+    // completion offset is tracked on the ledger row.
+    assert.equal(Object.hasOwn(state.tasks[0] ?? {}, 'lastEvalOffset'), false, 'no completion offset is recorded')
+    assert.ok(notes.includes('## 记录（自由格式）'), notes)
+    assert.ok(!notes.includes('## 完成声明'), 'the declaration section is gone from the skeleton')
+    assert.ok(!notes.includes('主会话审查'), 'the review ritual is gone too')
+    // The skeleton still names the task, its scope and its acceptance items, so a
+    // later reader knows what the file is about without opening tasks.json.
+    assert.match(notes, /^# T1 · /m)
+    assert.match(notes, /- 允许改动：/)
+    assert.match(notes, /- 验收：/)
   })
 
   test('a probe that names an unknown task refuses the run instead of being dropped', async () => {
@@ -457,7 +464,8 @@ describe('goal-supervisor first message marker', () => {
     assert.match(rendered, /- 依赖：T1/)
     assert.match(rendered, /- 依赖：T2/)
     const notes = await readFile(join(seq.root, 'tasks', 'T1', 'notes.md'), 'utf8')
-    assert.match(notes, /立刻结束当前回合/)
+    assert.match(notes, /## 记录（自由格式）/)
+    assert.doesNotMatch(notes, /完成声明/)
 
     // Negative 1: parallel > 1 must NOT auto-chain dependencies.
     const par = await prepareGuardRun(cwd, {

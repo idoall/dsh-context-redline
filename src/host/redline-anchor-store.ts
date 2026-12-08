@@ -53,37 +53,12 @@ export const ANCHOR_DIR_NAME = 'anchors'
  */
 export const ANCHOR_FAILURE_LOG = 'anchor-failures.jsonl'
 
-/** One model route (executor fallback / side-eval judge). */
+/** One model route (executor fallback). */
 export interface AnchorModelRoute {
   readonly provider: string
   readonly model: string
   readonly reasoningEffort?: string
 }
-
-/**
- * Side-Eval settings frozen with the card (defaults mirror `docs/21` §4.3).
- *
- * Numbers are milliseconds for the timeouts and the nudge cooldown. `evaluator`
- * absent means “follow the session's model”; `evaluatorFallback` absent means “no
- * route switch for the bypass judge”.
- */
-export interface AnchorSideEvalConfig {
-  readonly enabled: boolean
-  readonly everySteps: number
-  readonly cooldownMs: number
-  readonly idleTimeoutMs: number
-  readonly totalTimeoutMs: number
-  readonly evaluator?: AnchorModelRoute
-  readonly evaluatorFallback?: AnchorModelRoute
-}
-
-export const DEFAULT_ANCHOR_SIDE_EVAL: AnchorSideEvalConfig = Object.freeze({
-  enabled: true,
-  everySteps: 24,
-  cooldownMs: 45_000,
-  idleTimeoutMs: 20_000,
-  totalTimeoutMs: 45_000,
-})
 
 /**
  * The durable L1 card. `goalHash` covers exactly the three frozen fields, so a
@@ -102,7 +77,6 @@ export interface AnchorRecord {
   readonly worktreeBranch?: string
   /** The repository root of that worktree; an absolute path (optional). */
   readonly repositoryRoot?: string
-  readonly sideEvalConfig: AnchorSideEvalConfig
   readonly executorFallback?: AnchorModelRoute
   /**
    * The route the executor was auto-switched to (docs/21 §4.5).
@@ -123,7 +97,6 @@ export interface AnchorRecordInput {
   readonly cwd: string
   readonly worktreeBranch?: string
   readonly repositoryRoot?: string
-  readonly sideEvalConfig?: AnchorSideEvalConfig
   readonly executorFallback?: AnchorModelRoute
   readonly activeExecutor?: AnchorModelRoute
   /** Epoch milliseconds; omitted = now. Kept injectable so tests are deterministic. */
@@ -158,20 +131,25 @@ export interface RedlineAnchorStore {
 
 const MAX_SESSION_ID_LENGTH = 120
 const MAX_IDENTIFIER_LENGTH = 200
-const MAX_EVERY_STEPS = 100
-const MAX_COOLDOWN_MS = 600_000
-const MAX_TIMEOUT_MS = 1_800_000
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
 
 const RECORD_FIELDS: ReadonlySet<string> = new Set([
   'version', 'sessionId', 'guardTier', 'goal', 'acceptance', 'discipline',
   'goalHash', 'cwd', 'worktreeBranch', 'repositoryRoot',
-  'sideEvalConfig', 'executorFallback', 'activeExecutor', 'createdAt', 'updatedAt',
+  'executorFallback', 'activeExecutor', 'createdAt', 'updatedAt',
 ])
-const SIDE_EVAL_FIELDS: ReadonlySet<string> = new Set([
-  'enabled', 'everySteps', 'cooldownMs', 'idleTimeoutMs', 'totalTimeoutMs',
-  'evaluator', 'evaluatorFallback',
-])
+/**
+ * Keys an OLDER build wrote that this one no longer stores.
+ *
+ * `sideEvalConfig` froze the deleted bypass evaluator's settings. A card written
+ * before the removal still carries it, while the card itself (goal/acceptance/
+ * discipline/hash) is still the user's real frozen rules — refusing the whole
+ * record would silently lose those rules on the next cold start. So the key is
+ * dropped on read and the cleaned record is written back once. This is a data
+ * migration, not a second source of truth: nothing reads the value, and every
+ * OTHER unknown key is still a schema error.
+ */
+const LEGACY_RECORD_FIELDS: ReadonlySet<string> = new Set(['sideEvalConfig'])
 const ROUTE_FIELDS: ReadonlySet<string> = new Set(['provider', 'model', 'reasoningEffort'])
 
 function schemaError(message: string): AnchorStoreError {
@@ -201,11 +179,12 @@ function rejectUnknownFields(value: Record<string, unknown>, allowed: ReadonlySe
   }
 }
 
-function integerIn(value: unknown, min: number, max: number, where: string): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw schemaError('anchor ' + where + ' must be an integer in [' + String(min) + ', ' + String(max) + ']')
+/** `RECORD_FIELDS` plus the migrated-away keys; every other key is still refused. */
+function rejectUnknownRecordFields(value: Record<string, unknown>): void {
+  for (const key of Object.keys(value)) {
+    if (RECORD_FIELDS.has(key) || LEGACY_RECORD_FIELDS.has(key)) continue
+    throw schemaError('unknown field "' + key + '" in anchor record')
   }
-  return value
 }
 
 function identifierOf(value: unknown, where: string): string {
@@ -275,30 +254,6 @@ function routeOf(value: unknown, where: string): AnchorModelRoute {
   return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
 }
 
-function sideEvalConfigOf(value: unknown): AnchorSideEvalConfig {
-  if (!isRecord(value)) throw schemaError('anchor sideEvalConfig must be an object')
-  rejectUnknownFields(value, SIDE_EVAL_FIELDS, 'sideEvalConfig')
-  if (typeof value.enabled !== 'boolean') throw schemaError('anchor sideEvalConfig.enabled must be a boolean')
-  const everySteps = integerIn(value.everySteps, 1, MAX_EVERY_STEPS, 'sideEvalConfig.everySteps')
-  const cooldownMs = integerIn(value.cooldownMs, 0, MAX_COOLDOWN_MS, 'sideEvalConfig.cooldownMs')
-  const idleTimeoutMs = integerIn(value.idleTimeoutMs, 1, MAX_TIMEOUT_MS, 'sideEvalConfig.idleTimeoutMs')
-  const totalTimeoutMs = integerIn(value.totalTimeoutMs, 1, MAX_TIMEOUT_MS, 'sideEvalConfig.totalTimeoutMs')
-  if (idleTimeoutMs > totalTimeoutMs) throw schemaError('anchor sideEvalConfig.idleTimeoutMs must not exceed totalTimeoutMs')
-  const evaluator = value.evaluator === undefined ? undefined : routeOf(value.evaluator, 'sideEvalConfig.evaluator')
-  const evaluatorFallback = value.evaluatorFallback === undefined
-    ? undefined
-    : routeOf(value.evaluatorFallback, 'sideEvalConfig.evaluatorFallback')
-  return {
-    enabled: value.enabled,
-    everySteps,
-    cooldownMs,
-    idleTimeoutMs,
-    totalTimeoutMs,
-    ...(evaluator === undefined ? {} : { evaluator }),
-    ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
-  }
-}
-
 /**
  * One session id → one safe filename component.
  *
@@ -346,9 +301,6 @@ export function buildAnchorRecord(input: AnchorRecordInput): AnchorRecord {
   const worktreeBranch = input.worktreeBranch === undefined ? undefined : worktreeBranchOf(input.worktreeBranch)
   const repositoryRoot = input.repositoryRoot === undefined ? undefined : repositoryRootOf(input.repositoryRoot)
   const now = timestampOf(input.now ?? Date.now(), 'updatedAt')
-  const sideEvalConfig = input.sideEvalConfig === undefined
-    ? DEFAULT_ANCHOR_SIDE_EVAL
-    : sideEvalConfigOf(input.sideEvalConfig)
   const executorFallback = input.executorFallback === undefined
     ? undefined
     : routeOf(input.executorFallback, 'executorFallback')
@@ -366,7 +318,6 @@ export function buildAnchorRecord(input: AnchorRecordInput): AnchorRecord {
     cwd,
     ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
     ...(repositoryRoot === undefined ? {} : { repositoryRoot }),
-    sideEvalConfig,
     ...(executorFallback === undefined ? {} : { executorFallback }),
     ...(activeExecutor === undefined ? {} : { activeExecutor }),
     createdAt: now,
@@ -376,7 +327,7 @@ export function buildAnchorRecord(input: AnchorRecordInput): AnchorRecord {
 
 function normalizeRecord(value: unknown, expectedSessionId: string | null): AnchorRecord {
   if (!isRecord(value)) throw schemaError('anchor record must be an object')
-  rejectUnknownFields(value, RECORD_FIELDS, 'record')
+  rejectUnknownRecordFields(value)
   if (value.version !== ANCHOR_STORE_VERSION) {
     throw schemaError('unsupported anchor schema version ' + describe(value.version))
   }
@@ -400,7 +351,6 @@ function normalizeRecord(value: unknown, expectedSessionId: string | null): Anch
   const cwd = cwdOf(value.cwd)
   const worktreeBranch = value.worktreeBranch === undefined ? undefined : worktreeBranchOf(value.worktreeBranch)
   const repositoryRoot = value.repositoryRoot === undefined ? undefined : repositoryRootOf(value.repositoryRoot)
-  const sideEvalConfig = sideEvalConfigOf(value.sideEvalConfig)
   const executorFallback = value.executorFallback === undefined
     ? undefined
     : routeOf(value.executorFallback, 'executorFallback')
@@ -420,7 +370,6 @@ function normalizeRecord(value: unknown, expectedSessionId: string | null): Anch
     cwd,
     ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
     ...(repositoryRoot === undefined ? {} : { repositoryRoot }),
-    sideEvalConfig,
     ...(executorFallback === undefined ? {} : { executorFallback }),
     ...(activeExecutor === undefined ? {} : { activeExecutor }),
     createdAt,
@@ -428,7 +377,14 @@ function normalizeRecord(value: unknown, expectedSessionId: string | null): Anch
   }
 }
 
-function parseAnchor(raw: string, expectedSessionId: string): AnchorRecord {
+/** One parsed card plus whether the file still carries keys this build migrated away. */
+interface ParsedAnchor {
+  readonly record: AnchorRecord
+  /** true when the file on disk must be rewritten without the legacy keys. */
+  readonly migrated: boolean
+}
+
+function parseAnchor(raw: string, expectedSessionId: string): ParsedAnchor {
   if (raw.trim() === '') throw new AnchorStoreError('corrupt', 'anchor file is empty')
   let parsed: unknown
   try {
@@ -436,11 +392,12 @@ function parseAnchor(raw: string, expectedSessionId: string): AnchorRecord {
   } catch (error) {
     throw new AnchorStoreError('corrupt', 'anchor file is not valid JSON', { cause: error })
   }
-  return normalizeRecord(parsed, expectedSessionId)
+  const record = normalizeRecord(parsed, expectedSessionId)
+  const migrated = isRecord(parsed) && Object.keys(parsed).some(key => LEGACY_RECORD_FIELDS.has(key))
+  return { record, migrated }
 }
 
 function serializeRecord(record: AnchorRecord): string {
-  const config = record.sideEvalConfig
   return JSON.stringify({
     version: record.version,
     sessionId: record.sessionId,
@@ -452,15 +409,6 @@ function serializeRecord(record: AnchorRecord): string {
     cwd: record.cwd,
     ...(record.worktreeBranch === undefined ? {} : { worktreeBranch: record.worktreeBranch }),
     ...(record.repositoryRoot === undefined ? {} : { repositoryRoot: record.repositoryRoot }),
-    sideEvalConfig: {
-      enabled: config.enabled,
-      everySteps: config.everySteps,
-      cooldownMs: config.cooldownMs,
-      idleTimeoutMs: config.idleTimeoutMs,
-      totalTimeoutMs: config.totalTimeoutMs,
-      ...(config.evaluator === undefined ? {} : { evaluator: config.evaluator }),
-      ...(config.evaluatorFallback === undefined ? {} : { evaluatorFallback: config.evaluatorFallback }),
-    },
     ...(record.executorFallback === undefined ? {} : { executorFallback: record.executorFallback }),
     ...(record.activeExecutor === undefined ? {} : { activeExecutor: record.activeExecutor }),
     createdAt: record.createdAt,
@@ -546,7 +494,7 @@ export function createRedlineAnchorStore(ctx: AnchorStoreContext): RedlineAnchor
     return target
   }
 
-  const existingOf = async (target: string, sessionId: string): Promise<AnchorRecord | null> => {
+  const existingOf = async (target: string, sessionId: string): Promise<ParsedAnchor | null> => {
     let raw: string
     try {
       raw = await readFile(target, 'utf8')
@@ -557,9 +505,34 @@ export function createRedlineAnchorStore(ctx: AnchorStoreContext): RedlineAnchor
     return parseAnchor(raw, sessionId)
   }
 
+  /**
+   * Rewrite a card that still carries a migrated-away key.
+   *
+   * Best-effort by contract: the card in hand is already the correct one, so a
+   * failed cleanup must not turn a readable rule card into a failed mount. It
+   * runs under the SAME lock as `write`, and re-reads first so a newer card
+   * written meanwhile is never clobbered by this migration.
+   */
+  const migrateAnchor = async (target: string, sessionId: string, seen: ParsedAnchor): Promise<void> => {
+    try {
+      const lock = lockFor(directory + '\u0000' + sessionId)
+      await lock.run(async () => {
+        const current = await existingOf(target, sessionId)
+        if (current === null || !current.migrated) return
+        if (current.record.updatedAt !== seen.record.updatedAt) return
+        await writeFileAtomic(target, serializeRecord(current.record))
+      })
+    } catch {
+      /* the record is already valid in memory; the cleanup is advisory */
+    }
+  }
+
   const readAnchor = async (sessionId: string): Promise<AnchorRecord | null> => {
     const target = targetOf(sessionId)
-    return await existingOf(target, sessionId)
+    const found = await existingOf(target, sessionId)
+    if (found === null) return null
+    if (found.migrated) await migrateAnchor(target, sessionId, found)
+    return found.record
   }
 
   const writeAnchor = async (record: AnchorRecord): Promise<AnchorWriteResult> => {
@@ -568,8 +541,8 @@ export function createRedlineAnchorStore(ctx: AnchorStoreContext): RedlineAnchor
     const lock = lockFor(directory + '\u0000' + normalized.sessionId)
     const result = await lock.run(async (): Promise<AnchorWriteResult> => {
       const existing = await existingOf(target, normalized.sessionId)
-      if (existing !== null && existing.updatedAt > normalized.updatedAt) {
-        return { anchor: existing, persisted: false }
+      if (existing !== null && existing.record.updatedAt > normalized.updatedAt) {
+        return { anchor: existing.record, persisted: false }
       }
       await writeFileAtomic(target, serializeRecord(normalized))
       return { anchor: normalized, persisted: true }

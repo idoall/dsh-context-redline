@@ -27,7 +27,7 @@ import {
 } from '../redlineChannel'
 import type {
   CarrierAnchorMode, ChildPlan, ChildStarted, GuardPreflightInput, MergeAppliedSnapshot, MergePreviewSnapshot,
-  MergeReasonCode, RedlineResult, SupervisorBlockCategory, SupervisorStatusSummary, SupervisorTrajectoryEntry,
+  MergeReasonCode, RedlineResult, SupervisorBlockCategory, SupervisorStatusSummary,
 } from '../redlineChannel'
 import { mergeAppliedFor, mergePreviewFor } from '../redlineChannel'
 import type { GuardTier } from '../../shared/redline-guard-tier'
@@ -56,42 +56,6 @@ import { makeErrorBoundary } from './errorBoundary'
 const viewScroll = new Map<string, number>()
 
 const EVENT_KINDS = ['inject', 'compaction', 'prune', 'model', 'mode'] as const
-
-/**
- * 「旁路护航动态」折叠区（U18 · docs/21 §4.11）。
- *
- * 只展示宿主给的最近 5 条（宿主已倒序；这里再兜一层上限），每条只报它有的字段：
- * 没有 `rule` 就不写"规则：空"，没有 `nudge` 就不编一句提醒。轨迹为空时折叠区
- * 仍然在，并明说"暂无关卡" —— 一个不出现的区块会被读成"没有这个功能"。
- */
-export interface SupervisorTrajectoryProps {
-  readonly entries?: readonly SupervisorTrajectoryEntry[]
-  readonly t: ViewKit['t']
-}
-
-export function SupervisorTrajectory(props: SupervisorTrajectoryProps): ReactElement {
-  const entries = (props.entries ?? []).slice(0, 5)
-  const { t } = props
-  return h('details', {
-    className: 'redline-guard-trajectory',
-    'data-redline-supervisor-trajectory': String(entries.length),
-  },
-  h('summary', { className: 'redline-guard-trajectory-summary' },
-    t('supervisor.trajectory.title', { count: entries.length })),
-  entries.length === 0
-    ? h('div', { className: 'redline-guard-trajectory-empty' }, t('supervisor.trajectory.empty'))
-    : h('ul', { className: 'redline-guard-trajectory-list' }, entries.map((entry, index) => h('li', {
-      key: String(entry.at) + '-' + String(index),
-      className: 'redline-guard-trajectory-item',
-      'data-redline-trajectory-kind': entry.kind,
-    },
-    h('div', { className: 'redline-guard-trajectory-meta' },
-      h('span', { className: 'redline-guard-trajectory-kind' }, t('supervisor.trajectory.' + entry.kind)),
-      ...(entry.status === undefined ? [] : [h('span', { className: 'redline-guard-trajectory-status' }, entry.status)])),
-    ...(entry.rule === undefined ? [] : [h('div', { className: 'redline-guard-trajectory-text' }, t('supervisor.trajectory.rule', { rule: entry.rule }))]),
-    ...(entry.finding === undefined ? [] : [h('div', { className: 'redline-guard-trajectory-text' }, t('supervisor.trajectory.finding', { finding: entry.finding }))]),
-    ...(entry.nudge === undefined ? [] : [h('div', { className: 'redline-guard-trajectory-text' }, t('supervisor.trajectory.nudgeText', { nudge: entry.nudge }))])))))
-}
 
 /**
  * 「为什么停了」+ 一键修复（U18）。
@@ -846,7 +810,7 @@ export function makeContextView(
     // one switch, both cards move. It forces total semantics (the bands are the
     // composition), so turning it on parks the Total/Delta switch at total.
     const [dna, setDna] = useState(false)
-    // U17/U18 的协议字段（guardTier/blockCategory/suggestedActionId/trajectory）
+    // U17/U18 的协议字段（guardTier/blockCategory/suggestedActionId）
     // 由客户端严格解析后随摘要一起到达；状态用扩展类型，旧摘要仍然结构兼容。
     const [supervisor, setSupervisor] = useState<SupervisorStatusSummary | null>(null)
     const [supervisorBusy, setSupervisorBusy] = useState(false)
@@ -1613,12 +1577,7 @@ export function makeContextView(
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-switch-apply': '1',
               disabled: writeBlocked || switchTarget === '',
               onClick: switchEvaluatorTo,
-            }, t('supervisor.switchApply'))),
-        // 旁路护航动态：最近 5 条 Side-Eval 轨迹（折叠，避免把卡片撑长）。
-        h(SupervisorTrajectory, {
-          ...(supervisor.trajectory === undefined ? {} : { entries: supervisor.trajectory }),
-          t,
-        }))
+            }, t('supervisor.switchApply'))))
     })()
 
     // Chat → Context jump, leg 1: pick up the assistant-action relay's request for this session —

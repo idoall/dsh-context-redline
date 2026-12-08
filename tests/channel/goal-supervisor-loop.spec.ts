@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { markFirstMessageDelivered, prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import { renderNavigation } from '../../src/host/goal-supervisor/anchor'
 import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
-import { IDLE_STALL_LIMIT, auditTask, auditTurn, canResume, evaluatorBlockHint, imageCandidates, mergeRuntimeConfig, needsVisualEvidence, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
+import { STALL_LIMIT, auditTask, auditTurn, canResume, mergeRuntimeConfig, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
 import { rollbackRun } from '../../src/host/goal-supervisor/rollback'
-import { renderAnchor } from '../../src/host/goal-supervisor/anchor'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
-import type { GuardState } from '../../src/host/goal-supervisor/schema'
+import { findSupervisorRun } from '../../src/host/goal-supervisor/status'
+import type { GuardState, GuardTask } from '../../src/host/goal-supervisor/schema'
 
 const run = promisify(execFile)
 const roots: string[] = []
@@ -34,22 +35,19 @@ async function repo(): Promise<string> {
 }
 
 /**
- * The 0 ms declaration gate (docs/17 §23.1) requires a REAL claim before a task
- * can be judged. These fixtures used to reach DONE on code movement alone; a
- * real run always writes the declaration first, so the shared helpers below do
- * it for every task. Tests that specifically exercise the template/blocker
- * states call `prepareGuardRun` directly and never pass through here.
+ * Notes are a free-form record in v2 (see `notesSkeleton`): there is no
+ * completion-declaration gate and no model judges the note. These helpers only
+ * keep the fixtures realistic — a run whose tasks were worked on leaves a note
+ * behind — so the ledger a test reads back looks like the one a human would see.
  */
-async function declareTasks(
+async function noteProgress(
   cwd: string,
   runId: string,
   text = '本轮已复核产物。',
   taskIds?: readonly string[],
 ): Promise<void> {
   const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-  // Default: the active task(s) plus the first unfinished one. A real run
-  // declares each task when its own work is done; writing every task up front
-  // lets a later task with no required probes accumulate a vacuous pass.
+  // Default: the active task(s) plus the first unfinished one.
   const firstUnfinished = state.tasks.find(task => task.status !== 'DONE')?.id
   const targets = state.tasks.filter(task => taskIds === undefined
     ? task.status === 'IN_PROGRESS' || task.id === firstUnfinished
@@ -57,40 +55,24 @@ async function declareTasks(
   for (const task of targets) {
     const path = join(cwd, 'docs/guard', runId, `tasks/${task.id}/notes.md`)
     const notes = await readFile(path, 'utf8')
-    if (notes.includes('## 完成声明\n\n本轮已复核产物。')) continue
-    await writeFile(path, `${notes}\n## 完成声明\n\n${text}\n`, 'utf8')
+    if (notes.includes('## 记录（自由格式）\n\n本轮已复核产物。')) continue
+    await writeFile(path, `${notes}\n## 记录（自由格式）\n\n${text}\n`, 'utf8')
   }
 }
 
-/**
- * Attach a supervisor after writing the completion claim the 0 ms gate needs.
- * The four `attachRaw` call sites are the tests that deliberately exercise the
- * template/blocker/idle states and must NOT get a synthetic claim.
- */
-async function attachWithClaim(fake: unknown, cwd: string, runId: string): Promise<ReturnType<typeof attachSupervisor>> {
-  await declareTasks(cwd, runId)
+/** Attach a supervisor to a prepared run whose tasks already carry a note. */
+async function attachRun(fake: unknown, cwd: string, runId: string): Promise<ReturnType<typeof attachSupervisor>> {
+  await noteProgress(cwd, runId)
   return await attachSupervisor({ ...(fake as Record<string, unknown>), cwd, runId } as never)
 }
 
-const attachRaw = attachSupervisor
-
-async function prepared(cwd: string, probePath = 'a.ts', claim = true): Promise<string> {
+async function prepared(cwd: string, probePath = 'a.ts', note = true): Promise<string> {
   const result = await prepareGuardRun(cwd, {
     goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
     tasks: 'T1 | 落盘 | 文件存在',
     probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: probePath }, enabled: true }],
   })
-  if (claim) await declareTasks(cwd, result.runId)
-  return result.runId
-}
-
-async function preparedHeavy(cwd: string): Promise<string> {
-  const result = await prepareGuardRun(cwd, {
-    goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
-    tasks: 'T1 | 落盘 | 文件存在',
-    probes: [{ id: 'H1', taskId: 'T1', weight: 'heavy', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-  })
-  await declareTasks(cwd, result.runId)
+  if (note) await noteProgress(cwd, result.runId)
   return result.runId
 }
 
@@ -103,19 +85,29 @@ async function preparedTwo(cwd: string): Promise<string> {
       { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
     ],
   })
-  await declareTasks(cwd, result.runId, "本轮已复核产物。", ["T1", "T2"])
+  await noteProgress(cwd, result.runId, "本轮已复核产物。", ["T1", "T2"])
   return result.runId
+}
+
+/**
+ * Assert one deterministic acceptance rejection caused by a path outside the
+ * task's declared scope.
+ *
+ * v2 does not block the task on the spot: the ledger records `lastAcceptance`,
+ * the next navigation message tells the model exactly what is outside its
+ * scope, and only a REAL loop (STALL_LIMIT identical audits) or the attempt
+ * ceiling stops the run.
+ */
+function assertScopeRejected(task: GuardTask | undefined, label: string): void {
+  assert.equal(task?.status, 'IN_PROGRESS', label)
+  assert.equal(task?.lastAcceptance?.passed, false, label)
+  assert.match(task?.lastAcceptance?.reason ?? '', /不在本任务 scope 内/, label)
+  assert.ok((task?.lastAcceptance?.missing ?? []).length > 0, `${label}: ${JSON.stringify(task?.lastAcceptance)}`)
 }
 
 interface LoopHooks {
   readonly complete?: () => void
   readonly block?: (reason: { code: string; message: string }) => void
-  /** Verdict the per-task evaluation returns; defaults to `pass`. */
-  readonly evaluate?: 'pass' | 'fail' | 'insufficient'
-  /** Verdict the lightweight progress evaluation returns. */
-  readonly progress?: 'advancing' | 'spinning' | 'scope_blocked' | 'unverifiable'
-  /** Sequence of progress verdicts, one per call; the last one repeats. */
-  readonly progressSequence?: readonly ('advancing' | 'spinning' | 'scope_blocked' | 'unverifiable')[]
   /** Host goal view reported by the `goals` service. */
   readonly goal?: {
     readonly phase?: 'active' | 'paused' | 'blocked' | 'complete'
@@ -129,58 +121,79 @@ interface LoopHooks {
   readonly adjudicate?: 'pass' | 'fail' | 'insufficient'
   /** Verbatim reviewer output, used to exercise the unparseable path. */
   readonly reviewerPayload?: string
-  /** Captures the evidence prompt the task judge receives. */
-  readonly onEvalPrompt?: (prompt: string) => void
-  /** `missing` list returned by an `insufficient` verdict. */
-  readonly evalMissing?: readonly string[]
+  /**
+   * Serve the visual witness: an `attachments` service plus a vision answer for
+   * the witness seat. Off by default, so every other case keeps exactly the two
+   * model seats it asserts.
+   */
+  readonly visual?: boolean
 }
+
+/** One tiny valid PNG (1x1), so the witness reads real bytes. */
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
 
 function deps(cwd: string, runId: string, hooks: LoopHooks | (() => void) = {}) {
   const resolved: LoopHooks = typeof hooks === 'function' ? { complete: hooks } : hooks
-  let progressCalls = 0
   let reviewerCalls = 0
+  let witnessCalls = 0
+  let witnessImageBlocks = 0
   const goalEdits: { maxGoalRounds?: number }[] = []
   const state = {
-    get progressCalls(): number { return progressCalls },
     get reviewerCalls(): number { return reviewerCalls },
+    get witnessCalls(): number { return witnessCalls },
+    get witnessImageBlocks(): number { return witnessImageBlocks },
     goalEdits,
   }
   const api = {
     views: state,
     ctx: {
       get(name: string) {
+        if (name === 'attachments') {
+          // The witness is the only consumer of `saveImages`; a run that did not
+          // ask for visual evidence gets no such service at all.
+          return resolved.visual === true
+            ? {
+              saveImages: async (inputs: readonly unknown[]) =>
+                inputs.map((_input: unknown, index: number) => ({ attachmentId: `att-${index}` })),
+            }
+            : undefined
+        }
         if (name === 'llm') {
           return {
             prepareCall: async (config: Record<string, unknown>) => ({
               config: { provider: 'p', model: 'm', temperature: 0, maxTokens: config.maxTokens },
-              stream: (options: { system?: string; messages?: readonly { content?: readonly { text?: string }[] }[] }) => (async function* () {
-                const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+              inputModalities: ['text', 'image'],
+              // v2 has no per-task judge and no progress auditor: the only model
+              // seats left are the milestone reviewer panel, its adjudicator, and
+              // the observation-only visual witness.
+              stream: (options: { system?: string; messages?: readonly unknown[] }) => (async function* () {
                 const system = options?.system ?? ''
                 let payload: string
-                if (system.includes('里程碑裁决者')) {
+                if (system.includes('视觉取证员')) {
+                  witnessCalls += 1
+                  witnessImageBlocks = (options?.messages ?? []).reduce<number>((count, message) => {
+                    const content = (message as { content?: unknown }).content
+                    if (!Array.isArray(content)) return count
+                    return count + content.filter(block => (block as { type?: unknown }).type === 'image').length
+                  }, 0)
+                  payload = JSON.stringify({
+                    findings: [{ criterion: '首页截图无错位', severity: 'info', what: '画面干净', where: '整页' }],
+                    summary: '未发现错位',
+                  })
+                } else if (system.includes('里程碑裁决者')) {
                   payload = JSON.stringify({ verdict: resolved.adjudicate ?? 'fail', why: '裁决理由' })
-                } else if (system.includes('里程碑独立审阅者')) {
+                } else if (system.includes('位审阅者')) {
+                  // Seat line: `<reviewer system>\n你是第 N 位审阅者。` — stable across
+                  // wording changes, and it still excludes the adjudicator above.
                   const verdicts = resolved.reviewers ?? ['pass']
                   reviewerCalls += 1
                   payload = resolved.reviewerPayload
                     ?? JSON.stringify({ verdict: verdicts[(reviewerCalls - 1) % verdicts.length], reasons: ['审阅理由'], defects: [] })
-                } else if (system.includes('进度审计员')) {
-                  progressCalls += 1
-                  const sequence = resolved.progressSequence
-                  const verdict = sequence === undefined
-                    ? (resolved.progress ?? 'spinning')
-                    : sequence[Math.min(progressCalls - 1, sequence.length - 1)]
-                  payload = JSON.stringify({
-                    verdict,
-                    reason: verdict === 'unverifiable' ? '看不到改动，缺 diff 与行号' : 'same failure',
-                  })
                 } else {
-                  resolved.onEvalPrompt?.((options.messages ?? [])
-                    .map(message => message.content?.[0]?.text ?? '')
-                    .join('\n'))
-                  payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict: resolved.evaluate ?? 'pass', criteria: [], violations: [], missing: resolved.evalMissing ?? [], correction: resolved.evaluate === undefined || resolved.evaluate === 'pass' ? '' : '未通过', next_action: 'continue',
-                  })
+                  payload = JSON.stringify({ verdict: 'pass', pass: true, reason: 'other seat' })
                 }
                 yield { type: 'text-delta', index: 0, text: payload }
                 yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
@@ -227,7 +240,7 @@ describe('goal-supervisor loop', () => {
     const runId = await prepared(cwd)
     await writeFile(join(cwd, 'a.ts'), 'ok')
     let completed = 0
-    const attached = await attachWithClaim(deps(cwd, runId, () => { completed += 1 }), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, () => { completed += 1 }), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -256,8 +269,8 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     await writeFile(join(cwd, 'b.ts'), 'b')
-    const attached = await attachWithClaim(deps(cwd, runId, () => {}), cwd, runId)
-    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
+    const attached = await attachRun(deps(cwd, runId, () => {}), cwd, runId)
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -278,7 +291,7 @@ describe('goal-supervisor loop', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
-    const attached = await attachWithClaim(deps(cwd, runId, () => {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, () => {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.notEqual(state.tasks[0]?.status, 'DONE')
@@ -286,17 +299,28 @@ describe('goal-supervisor loop', () => {
     assert.ok((state.tasks[0]?.attempts.length ?? 0) >= 1)
   })
 
-  test('three identical failing audits block the task', async () => {
+  test('the stall fuse blocks after STALL_LIMIT identical audits, and not before', async () => {
     const cwd = await repo()
     const runId = await prepared(cwd, 'missing.ts')
-    const attached = await attachWithClaim(deps(cwd, runId, () => {}), cwd, runId)
-    await attached.handler()
-    await attached.handler()
-    await attached.handler()
+    const attached = await attachRun(deps(cwd, runId, () => {}), cwd, runId)
+    const read = async (): Promise<GuardState> =>
+      JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
 
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /打转|same failure/)
+    // The first audit only establishes the baseline; the fuse counts identical
+    // REPEATS, so STALL_LIMIT audits with no byte changed must not block yet.
+    for (let round = 1; round <= STALL_LIMIT; round += 1) {
+      await attached.handler()
+      const state = await read()
+      assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', `round ${String(round)} must keep the task open`)
+      assert.equal(state.tasks[0]?.stall?.streak, round - 1, `round ${String(round)} records the streak`)
+    }
+    await attached.handler()
+    const blocked = await read()
+    assert.equal(blocked.tasks[0]?.status, 'BLOCKED', 'a real loop pauses the task instead of spinning')
+    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /打转/)
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; streak?: number })
+    assert.ok(events.some(event => event.type === 'stall.paused' && event.streak === STALL_LIMIT))
   })
 
   test('a failed commit keeps the task IN_PROGRESS and records the failure', async () => {
@@ -305,7 +329,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'ok')
     // A pre-commit hook that always fails is the cheapest honest commit failure.
     await writeFile(join(cwd, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -325,7 +349,7 @@ describe('goal-supervisor loop', () => {
     const runId = await prepared(cwd)
     await writeFile(join(cwd, 'a.ts'), 'ok')
     await run('git', ['tag', `guard/${runId}/T1`], { cwd })
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -333,49 +357,64 @@ describe('goal-supervisor loop', () => {
     assert.match(state.tasks[0]?.blocked?.reason ?? '', /已存在/)
   })
 
-  test('a completion declaration is not consumed while required probes still fail', async () => {
+  test('P1-4: the checkpoint-collision block merges the ledger it finds under the lock', async () => {
     const cwd = await repo()
-    const runId = await prepared(cwd, 'missing.ts')
-    // The model declares completion, but the deterministic probe still fails.
-    await writeFile(join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md'), '# T1\n\n## 完成声明\n\n做完了\n', 'utf8')
-    const before = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    const skeletonOffset = before.tasks[0]?.lastEvalOffset
-    assert.equal(typeof skeletonOffset, 'number', 'the notes skeleton is excluded from the offset')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
-    await attached.handler()
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.lastEvalOffset, skeletonOffset, 'the offset must not advance without an evaluation')
-    assert.notEqual(state.tasks[0]?.status, 'DONE')
+    const runId = await preparedTwo(cwd)
+    await writeFile(join(cwd, 'a.ts'), 'ok')
+    await run('git', ['tag', `guard/${runId}/T1`], { cwd })
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let injected = false
+    // A human pins a checkpoint on the SIBLING task while T1's audit runs. The
+    // collision block lands after seconds of probes, so it must merge the ledger
+    // it finds under the lock instead of writing this audit's snapshot back.
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: (state: GuardState) => unknown): Promise<GuardState | null> => {
+            const current = await target.readState()
+            if (current === null) return null
+            let base = current
+            if (!injected) {
+              injected = true
+              base = {
+                ...current,
+                tasks: current.tasks.map(task => task.id === 'T2' ? { ...task, checkpointRef: 'guard/human/T2' } : task),
+                updatedAt: current.updatedAt + 1,
+              }
+              await target.update(base)
+            }
+            const applied = apply(base) as
+              | GuardState
+              | { readonly state: GuardState; readonly events?: readonly never[] }
+              | null
+            if (applied === null) return base
+            const next = 'state' in applied ? applied.state : applied
+            await target.update(next, 'state' in applied ? applied.events ?? [] : [])
+            return next
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+
+    const outcome = await auditTask({ ...deps(cwd, runId, {}), cwd, runId, store: racing }, 'T1')
+
+    assert.ok(outcome !== null)
+    const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.tasks.find(task => task.id === 'T1')?.status, 'BLOCKED')
+    assert.match(after.tasks.find(task => task.id === 'T1')?.blocked?.reason ?? '', /已存在/)
+    assert.equal(
+      after.tasks.find(task => task.id === 'T2')?.checkpointRef,
+      'guard/human/T2',
+      'the concurrent human change must survive the collision block',
+    )
   })
 
-  test('an advancing verdict resets the identical-failure streak', async () => {
-    const cwd = await repo()
-    const runId = await prepared(cwd, 'missing.ts')
-    const fake = deps(cwd, runId, { progress: 'advancing' })
-    const attached = await attachWithClaim(fake, cwd, runId)
-    for (let index = 0; index < 5; index += 1) await attached.handler()
-    // Three identical failures trigger one evaluation; the exemption restarts the
-    // count, so the next two turns must not burn another evaluation.
-    assert.equal(fake.views.progressCalls, 1)
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.notEqual(state.tasks[0]?.status, 'BLOCKED')
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; verdict?: string })
-    const advancing = events.filter(event => event.type === 'progress.eval' && event.verdict === 'advancing')
-    assert.equal(advancing.length, 1)
-  })
+  // 该行为已在 v2 删除：完成声明与完成偏移量（lastEvalOffset）都已删除；任务只按四项确定性检查验收
 
-  test('the third identical failure blocks without a third evaluation once exemptions run out', async () => {
-    const cwd = await repo()
-    const runId = await prepared(cwd, 'missing.ts')
-    const fake = deps(cwd, runId, { progress: 'advancing' })
-    const attached = await attachWithClaim(fake, cwd, runId)
-    for (let index = 0; index < 9; index += 1) await attached.handler()
-    assert.equal(fake.views.progressCalls, 2, 'exactly two exemptions, no third call')
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /豁免 2 次/)
-  })
+  // 该行为已在 v2 删除：进度评估（advancing/spinning）已删除；原地打转改由 stall 保险丝判定
+
+  // 该行为已在 v2 删除：进度评估及其豁免额度已删除；连续不变由 STALL_LIMIT 收口
 
   test('the 50-attempt ceiling is reachable even though the attempt window is 20', async () => {
     const cwd = await repo()
@@ -392,7 +431,7 @@ describe('goal-supervisor loop', () => {
       })),
     }
     await writeFile(tasksPath, JSON.stringify(filled, null, 2), 'utf8')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'BLOCKED')
@@ -409,7 +448,7 @@ describe('goal-supervisor loop', () => {
       tasks: before.tasks.map(task => ({ ...task, status: 'BLOCKED', blocked: { reason: '需要人工', next: '看看', remainingCandidates: [], at: Date.now() } })),
     }, null, 2), 'utf8')
     const reasons: { code: string; message: string }[] = []
-    const attached = await attachWithClaim(deps(cwd, runId, { block: reason => reasons.push(reason) }), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, { block: reason => reasons.push(reason) }), cwd, runId)
     await attached.handler()
     await attached.handler()
     assert.equal(reasons.length, 1, 'the block is idempotent')
@@ -437,8 +476,8 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     await writeFile(join(cwd, 'b.ts'), 'b')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
-    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE')
@@ -461,7 +500,7 @@ describe('goal-supervisor loop', () => {
     })).runId
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'ok')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE', 'the pre-existing dirty file is not an out-of-scope change')
@@ -481,7 +520,7 @@ describe('goal-supervisor loop', () => {
         spec: { kind: 'command', cmd: process.execPath, args: ['-e', 'console.error("boom"); process.exit(3)'] },
       }],
     })).runId
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     const evidence = state.tasks[0]?.evidence ?? []
@@ -506,7 +545,7 @@ describe('goal-supervisor loop', () => {
     assert.notEqual(worktree, '')
     await mkdir(join(worktree, 'src'), { recursive: true })
     await writeFile(join(worktree, 'src/a.ts'), 'export const a = 1\n')
-    await writeFile(join(prepared.root, 'tasks/T1/notes.md'), '# T1\n\n## 完成声明\n\n完了\n', 'utf8')
+    await writeFile(join(prepared.root, 'tasks/T1/notes.md'), '# T1\n\n## 记录（自由格式）\n\nsrc/a.ts 已写好\n', 'utf8')
     const attached = await attachSupervisor({ ...deps(worktree, prepared.runId, {}), cwd: worktree, runId: prepared.runId } as never)
     await attached.handler()
 
@@ -536,7 +575,7 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     const fake = deps(cwd, runId, { reviewers: ['pass'] })
-    const attached = await attachWithClaim(fake, cwd, runId)
+    const attached = await attachRun(fake, cwd, runId)
     await attached.handler()
 
     // T1 is DONE but T2 is still pending, so the milestone fired for round 1.
@@ -552,6 +591,66 @@ describe('goal-supervisor loop', () => {
     assert.equal(state.status, 'active', 'a passing milestone does not stop the run')
   })
 
+  /**
+   * The end-to-end closure of the visual-evidence feature: the review called the
+   * witness, the ledger recorded it, and the status card can count it. Before
+   * this, `state.visual` persisted and the card said "已启用" while
+   * `runVisualWitness` had no caller anywhere in the repository.
+   */
+  test('visual evidence: the milestone records visual.witness and the status card counts it', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '首页改版', acceptance: '页面可用', discipline: '先验证再交付',
+      tasks: 'T1 | 首页改版 | 首页截图无错位',
+      milestoneEvery: 1,
+      visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+      scopes: { T1: ['docs/**'] },
+      probes: [{
+        id: 'P1', taskId: 'T1', weight: 'light',
+        spec: { kind: 'file_exists', path: 'docs/uat/home.png' }, enabled: true,
+      }],
+    })).runId
+    await mkdir(join(cwd, 'docs', 'uat'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'uat', 'home.png'), PNG)
+    const fake = deps(cwd, runId, { reviewers: ['pass'], visual: true })
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'DONE')
+    assert.equal(state.status, 'completed')
+    assert.equal(fake.views.witnessCalls, 1, 'the milestone really called the vision model')
+    assert.equal(fake.views.witnessImageBlocks, 1, 'the screenshot travelled as an image attachment')
+
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as {
+        type: string
+        taskId?: string
+        result?: string
+        model?: string
+        images?: readonly { path: string; sha256: string }[]
+        findings?: number
+      })
+    const witness = events.find(event => event.type === 'visual.witness')
+    assert.ok(witness !== undefined, 'visual.witness is appended to state.jsonl')
+    assert.equal(witness?.taskId, 'T1')
+    assert.equal(witness?.result, 'ok')
+    assert.equal(witness?.model, 'vision/eyes')
+    assert.equal(witness?.images?.[0]?.path, 'docs/uat/home.png')
+    assert.match(witness?.images?.[0]?.sha256 ?? '', /^[0-9a-f]{64}$/)
+    assert.equal(witness?.findings, 1)
+
+    // The status card is a READER of `state.jsonl`: this is the assertion that
+    // fails when the append is removed, whatever the review decided internally.
+    const summary = await findSupervisorRun(cwd, 'session-supervisor', null)
+    assert.equal(summary?.visualWitness, true)
+    assert.equal(summary?.visualWitnessCount, 1, '「仅观察，已取证 N 次」 counts a real observation')
+
+    const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
+    assert.match(report, /## 视觉取证/)
+    assert.match(report, /docs\/uat\/home\.png/)
+  })
+
   test('a split milestone review is settled by the adjudicator, and a fail stops the run', async () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
@@ -565,7 +664,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     const blocks: { code: string; message: string }[] = []
     const fake = deps(cwd, runId, { reviewers: ['pass', 'fail', 'pass'], adjudicate: 'fail', block: reason => blocks.push(reason) })
-    const attached = await attachWithClaim(fake, cwd, runId)
+    const attached = await attachRun(fake, cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -594,13 +693,13 @@ describe('goal-supervisor loop', () => {
       reviewers: ['fail'],
       reviewerPayload: JSON.stringify({
         verdict: 'fail',
-        reasons: ['完成声明格式不规范'],
-        defects: [{ kind: 'process', detail: '完成声明缺少小节标题' }],
+        reasons: ['任务记录不规范'],
+        defects: [{ kind: 'process', detail: '任务记录缺少小节标题' }],
       }),
       complete: () => { completed += 1 },
       block: reason => blocks.push(reason),
     })
-    const attached = await attachWithClaim(fake, cwd, runId)
+    const attached = await attachRun(fake, cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE')
@@ -636,7 +735,7 @@ describe('goal-supervisor loop', () => {
       complete: () => { completed += 1 },
       block: reason => blocks.push(reason),
     })
-    const attached = await attachWithClaim(fake, cwd, runId)
+    const attached = await attachRun(fake, cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.status, 'blocked')
@@ -657,7 +756,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     // Reviewers answer prose instead of JSON: the review cannot be produced.
     const fake = deps(cwd, runId, { reviewerPayload: '我觉得还行，但没有结论。' })
-    const attached = await attachWithClaim(fake, cwd, runId)
+    const attached = await attachRun(fake, cwd, runId)
     await attached.handler()
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; verdict?: string; path?: string; reason?: string })
@@ -686,7 +785,7 @@ describe('goal-supervisor loop', () => {
       version: 1, id: 'r1', taskId: 'T1', requestedBy: 'main', reason: 'need b',
       addedPaths: ['other/b.ts'], evidenceIds: [], requiresHuman: false, status: 'pending', createdAt: 1,
     }), 'utf8')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE', 'the approved scope must survive into the commit')
@@ -696,126 +795,11 @@ describe('goal-supervisor loop', () => {
     assert.match(log.stdout, /other\/b\.ts/)
   })
 
-  test('the notes skeleton does not count as a completion declaration on turn one', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 落盘 | 文件存在 | src/**',
-      scopes: { T1: ['src/a.ts'] },
-      probes: [
-        { id: 'L1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true },
-        { id: 'H1', taskId: 'T1', weight: 'heavy', spec: { kind: 'command', cmd: process.execPath, args: ['-e', 'process.exit(1)'] }, enabled: true },
-      ],
-    })).runId
-    const fake = deps(cwd, runId, {})
-    const attached = await attachRaw({ ...fake, cwd, runId } as never)
-    // Nothing written yet: the light probe fails, so no heavy probe may run.
-    await attached.handler()
-    assert.equal(fake.views.reviewerCalls, 0)
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; probeId?: string; weight?: string })
-    assert.ok(!events.some(event => event.type === 'probe.run' && event.weight === 'heavy'), 'no heavy probe on turn one')
-  })
+  // 该行为已在 v2 删除：notes 骨架不再触发审计（没有「完成声明」这道入口）
 
-  // ── 阶段1 · 完成声明有效性 0ms 前置门禁（docs/17 §23.1）────────────────────
-  // The helper prepares one task whose only probe is `a.ts` exists; the test
-  // writes a real file and edits notes.md into the state under test.
-  async function declarationGateRun(): Promise<{ cwd: string; runId: string; notesPath: string }> {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 落盘 | 文件存在 | a.ts',
-      scopes: { T1: ['a.ts'] },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-    })).runId
-    await writeFile(join(cwd, 'a.ts'), 'ok')
-    return { cwd, runId, notesPath: join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md') }
-  }
-
-  async function stateOf(cwd: string, runId: string): Promise<GuardState> {
-    return JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-  }
-
-  async function eventsOf(cwd: string, runId: string): Promise<{ type: string; reason?: string }[]> {
-    return (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; reason?: string })
-  }
-
-  test('D2: a template-only declaration is stopped before probe/eval and never commits', async () => {
-    const { cwd, runId, notesPath } = await declarationGateRun()
-    const skeleton = await readFile(notesPath, 'utf8')
-    // Still the plugin's own sentence, but the file changed, so the hash says
-    // "a new declaration" while the content is not a claim.
-    await writeFile(notesPath, skeleton.replace('禁止让子会话代写。', '禁止让子会话代写。\n（仍待补充。'), 'utf8')
-    const attached = await attachRaw({ ...deps(cwd, runId, {}), cwd, runId } as never)
-    await attached.handler()
-    const state = await stateOf(cwd, runId)
-    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', 'template placeholder must not advance DONE')
-    assert.equal(state.tasks[0]?.declarationIssue, 'template')
-    const events = await eventsOf(cwd, runId)
-    assert.ok(events.some(event => event.type === 'declaration.invalid' && event.reason === 'template'))
-    assert.ok(!events.some(event => event.type === 'probe.run'), 'the 0 ms gate runs before any probe')
-    assert.ok(!events.some(event => event.type === 'eval.done'), 'no evaluator call on an invalid claim')
-    assert.ok(!events.some(event => event.type === 'task.done'), 'no DONE')
-    assert.ok(!events.some(event => event.type === 'commit.done'), 'no commit')
-    const anchor = renderAnchor(state)
-    assert.match(anchor, /声明未就绪/)
-    assert.match(anchor, /补写正式「## 完成声明」/)
-  })
-
-  test('D2b (P1): an untouched template is not judged or committed even when code moved', async () => {
-    const { cwd, runId } = await declarationGateRun()
-    // No notes edit at all: the seeded skeleton hash still matches
-    // `lastEvalDeclarationHash`, so `declared` is false. The code DID move, so
-    // the old loop would evaluate and reach DONE on the template.
-    const attached = await attachRaw({ ...deps(cwd, runId, {}), cwd, runId } as never)
-    await attached.handler()
-    const state = await stateOf(cwd, runId)
-    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', 'template must never advance DONE')
-    assert.equal(state.tasks[0]?.declarationIssue, 'template')
-    const events = await eventsOf(cwd, runId)
-    assert.ok(events.some(event => event.type === 'declaration.invalid' && event.reason === 'template'))
-    assert.ok(!events.some(event => event.type === 'eval.done'), 'the evaluator is not asked to bless a template')
-    assert.ok(!events.some(event => event.type === 'task.done'))
-    assert.ok(!events.some(event => event.type === 'commit.done'))
-  })
-
-  test('D3: a blocking section after the latest declaration is stopped, not judged', async () => {
-    const { cwd, runId, notesPath } = await declarationGateRun()
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}
-## 完成声明
-已实现 a.ts。
-## 阻塞
-上游接口未就绪。
-`, 'utf8')
-    const attached = await attachRaw({ ...deps(cwd, runId, {}), cwd, runId } as never)
-    await attached.handler()
-    const state = await stateOf(cwd, runId)
-    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS')
-    assert.equal(state.tasks[0]?.declarationIssue, 'blocked')
-    const events = await eventsOf(cwd, runId)
-    assert.ok(events.some(event => event.type === 'declaration.invalid' && event.reason === 'blocked'))
-    assert.ok(!events.some(event => event.type === 'eval.done'))
-    const anchor = renderAnchor(state)
-    assert.match(anchor, /「## 阻塞」/)
-  })
-
-  test('D4: a newer real declaration after a blocking section is accepted', async () => {
-    const { cwd, runId, notesPath } = await declarationGateRun()
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}
-## 完成声明
-已实现 a.ts。
-## 阻塞
-上游接口未就绪。
-## 完成声明
-上游已放行，a.ts 完成并复核。
-`, 'utf8')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
-    await attached.handler()
-    const state = await stateOf(cwd, runId)
-    assert.equal(state.tasks[0]?.status, 'DONE', 'the latest real claim wins over the older blocking section')
-    const events = await eventsOf(cwd, runId)
-    assert.ok(events.some(event => event.type === 'eval.done'))
-    assert.ok(events.some(event => event.type === 'commit.done'))
-  })
+  // 完成声明有效性门禁（模板 / 阻断小节 / 偏移量，docs/17 §23.1）已在 v2 删除：
+  // 验收只看四项确定性检查，notes 不再触发也不阻塞任何审计。相关四条用例
+  // （D2 / D2b / D3 / D4）与被测行为一起删除。
 
   test('a failing smoke command is retried on the next turn instead of being latched', async () => {
     const cwd = await repo()
@@ -825,7 +809,7 @@ describe('goal-supervisor loop', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     await attached.handler()
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
@@ -844,7 +828,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     let completed = 0
     const fake = deps(cwd, runId, { reviewers: ['pass'], complete: () => { completed += 1 } })
-    const attached = await attachWithClaim(fake, cwd, runId)
+    const attached = await attachRun(fake, cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
     assert.match(report, /结论：pass/)
@@ -864,7 +848,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd, 'a.ts'), 'a')
     let completed = 0
     const fake = deps(cwd, runId, { reviewers: ['pass', 'fail', 'pass'], adjudicate: 'fail', complete: () => { completed += 1 } })
-    const attached = await attachWithClaim(fake, cwd, runId)
+    const attached = await attachRun(fake, cwd, runId)
     await attached.handler()
     assert.equal(completed, 0, 'a failed final review must not complete the goal')
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -882,7 +866,7 @@ describe('goal-supervisor loop', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     const split = deps(cwd, runId, { reviewers: ['pass', 'fail', 'pass'], adjudicate: 'fail' })
-    const attached = await attachWithClaim(split, cwd, runId)
+    const attached = await attachRun(split, cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
     assert.match(report, /- 理由：裁决理由/, 'the adjudicator reason is rendered, not dropped')
@@ -898,7 +882,7 @@ describe('goal-supervisor loop', () => {
     await writeFile(join(cwd2, 'a.ts'), 'a')
     const mixed = deps(cwd2, runId2, { reviewers: ['pass', 'pass', 'insufficient'], adjudicate: 'pass' })
     const attached2 = await attachSupervisor({ ...mixed, cwd: cwd2, runId: runId2 } as never)
-    await declareTasks(cwd2, runId2)
+    await noteProgress(cwd2, runId2)
     await attached2.handler()
     const events = (await readFile(join(cwd2, 'docs/guard', runId2, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; verdict?: string })
@@ -914,7 +898,7 @@ describe('goal-supervisor loop', () => {
       scopes: { T1: ['src/**'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
     })).runId
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     // First turn: start the task (records baseCommit) and keep it open on a failing probe.
     await attached.handler()
     const started = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -928,8 +912,7 @@ describe('goal-supervisor loop', () => {
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED', 'the committed out-of-scope file still blocks the task')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(state.tasks[0], 'the committed out-of-scope file still blocks the task')
   })
 
   test('a sibling that finished in an earlier turn is not blamed on this task', async () => {
@@ -945,8 +928,8 @@ describe('goal-supervisor loop', () => {
         { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
       ],
     })).runId
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
-    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T2'])
 
     // Turn 1: nothing exists yet, so BOTH tasks start and share one base commit.
     await attached.handler()
@@ -995,7 +978,7 @@ describe('goal-supervisor loop', () => {
     }, null, 2), 'utf8')
     assert.notEqual(baseCommit, (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim())
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const restarted = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(restarted.tasks[0]?.baseCommit, baseCommit, 'the original base commit survives the restart')
@@ -1011,7 +994,7 @@ describe('goal-supervisor loop', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     const baseCommit = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     // A subagent commits an out-of-scope file; the audit blocks in enforce mode.
     await writeFile(join(cwd, 'straggler.ts'), 'bad')
@@ -1021,8 +1004,8 @@ describe('goal-supervisor loop', () => {
     await attached.handler()
     const tasksPath = join(cwd, 'docs/guard', runId, 'tasks.json')
     const blocked = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(blocked.tasks[0]?.status, 'BLOCKED')
-    assert.equal(blocked.tasks[0]?.baseCommit, baseCommit)
+    assertScopeRejected(blocked.tasks[0], 'an out-of-scope subagent commit is rejected')
+    assert.equal(blocked.tasks[0]?.baseCommit, baseCommit, 'the base commit does not move on a rejection')
 
     // Roll back: the reckless commit is reverted and the base commit advances.
     // The run must be bound to the asking session first.
@@ -1046,33 +1029,7 @@ describe('goal-supervisor loop', () => {
     )
   })
 
-  test('an unavailable progress evaluator blocks the task instead of spinning', async () => {
-    const cwd = await repo()
-    // The evaluator never answers: `llm.prepareCall` throws every time.
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 文件存在 | a.ts',
-      scopes: { T1: ['a.ts'] },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-    })).runId
-    const base = deps(cwd, runId, {})
-    const broken = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name === 'llm') return { prepareCall: async () => { throw new Error('provider unavailable') } }
-          return base.ctx.get(name)
-        },
-      },
-    }
-    const attached = await attachWithClaim(broken, cwd, runId)
-    // Three identical probe failures trigger one progress evaluation; it cannot
-    // answer, so the task must stop instead of repeating fifty times.
-    for (let round = 0; round < 3; round += 1) await attached.handler()
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /进展评估不可用/)
-    assert.ok((state.tasks[0]?.attempts.length ?? 0) <= 4, 'the attempt budget is not burned')
-  })
+  // 该行为已在 v2 删除：进度评估器已删除；打转由 stall 保险丝 + STALL_LIMIT 处理
 
   test('enforce denies the real terminal tools and a symlinked escape', async () => {
     const cwd = await repo()
@@ -1082,7 +1039,7 @@ describe('goal-supervisor loop', () => {
       scopes: { T1: ['src/**'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
     })).runId
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'ok')
@@ -1144,7 +1101,7 @@ describe('goal-supervisor test-only automatic scope in enforce mode (G2)', () =>
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
     await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// adapted one line\n')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -1175,11 +1132,10 @@ describe('goal-supervisor test-only automatic scope in enforce mode (G2)', () =>
     await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
     await writeFile(join(cwd, 'src', 'b.ts'), 'out of scope\n')
     await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// adapted\n')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.equal(state.tasks[0]?.blocked?.reason, 'scope 外改动')
+    assertScopeRejected(state.tasks[0], 'one out-of-scope src file rejects the whole adaptation set')
     const log = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
     assert.match(log, /"type":"scope\.violation".*src\/b\.ts/)
     assert.ok(!existsSync(join(cwd, 'docs/guard', runId, 'requests', 'scope-auto-T1-1.json')))
@@ -1191,11 +1147,10 @@ describe('goal-supervisor test-only automatic scope in enforce mode (G2)', () =>
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
     await writeFile(join(cwd, 'tests', 'brand-new.spec.ts'), '// new\n')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.equal(state.tasks[0]?.blocked?.reason, 'scope 外改动')
+    assertScopeRejected(state.tasks[0], 'a brand-new test file is never auto-approved')
     const log = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
     assert.match(log, /"type":"scope\.violation".*brand-new\.spec\.ts/)
   })
@@ -1206,11 +1161,10 @@ describe('goal-supervisor test-only automatic scope in enforce mode (G2)', () =>
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src', 'a.ts'), 'ok\n')
     await writeFile(join(cwd, 'tests', 'existing.spec.ts'), '// adapted\n')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.equal(state.tasks[0]?.blocked?.reason, 'scope 外改动')
+    assertScopeRejected(state.tasks[0], 'a test file owned by another task cannot be auto-approved')
     const log = await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')
     assert.match(log, /"type":"scope\.violation"/)
     assert.ok(!existsSync(join(cwd, 'docs/guard', runId, 'requests', 'scope-auto-T1-1.json')))
@@ -1248,7 +1202,7 @@ describe('goal-supervisor finish and meta races', () => {
     await run('git', ['rm', '-q', 'a.ts'], { cwd })
     await run('git', ['commit', '-qm', 'subagent removes a.ts'], { cwd })
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(after.tasks[0]?.status, 'DONE', JSON.stringify(after.tasks[0]?.blocked))
@@ -1394,7 +1348,7 @@ describe('goal-supervisor cross-task rollback residue', () => {
     const { cwd, runId, tasksPath } = await twoDoneTasksRolledBack()
     // T1's retry: HEAD still contains b.ts, so the worktree diff over C0 names it.
     // It is T2's rollback residue, not T1's change.
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(
@@ -1462,11 +1416,10 @@ describe('goal-supervisor cross-task rollback residue', () => {
     // The out-of-scope deletion leaves the worktree matching the old residue hash.
     await rm(join(cwd, 'b.ts'), { force: true })
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(after.tasks[3]?.status, 'BLOCKED', 'the deletion is blamed on T4, not excused by T2')
-    assert.match(after.tasks[3]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(after.tasks[3], 'the deletion is blamed on T4, not excused by T2')
   })
 
   test('a DONE commit clears the same path from another task residue', async () => {
@@ -1496,7 +1449,7 @@ describe('goal-supervisor cross-task rollback residue', () => {
     }, null, 2), 'utf8')
     await writeFile(join(cwd, 'b.ts'), 'T3 ships it')
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(after.tasks[2]?.status, 'DONE')
@@ -1511,11 +1464,10 @@ describe('goal-supervisor cross-task rollback residue', () => {
     await writeFile(join(cwd, 'b.ts'), 'sneaky new work')
     await run('git', ['add', 'b.ts'], { cwd })
     await run('git', ['commit', '-qm', 'subagent recreates b.ts'], { cwd })
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.status, 'BLOCKED')
-    assert.match(after.tasks[0]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(after.tasks[0], 'a scope violation is rejected, not accepted')
   })
 })
 
@@ -1566,7 +1518,7 @@ describe('goal-supervisor self-committed residue', () => {
     // why `staged` is empty here while the path is still the task's own.
     await writeFile(join(cwd, 'b.ts'), 'same blob')
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const afterT3 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT3.tasks[2]?.status, 'DONE', JSON.stringify(afterT3.tasks[2]?.blocked))
@@ -1583,11 +1535,10 @@ describe('goal-supervisor self-committed residue', () => {
       activeTaskIds: ['T4'],
     }, null, 2), 'utf8')
     await rm(join(cwd, 'b.ts'), { force: true })
-    const next = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const next = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await next.handler()
     const afterT4 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(afterT4.tasks[3]?.status, 'BLOCKED', 'the stale residue must not excuse the deletion')
-    assert.match(afterT4.tasks[3]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(afterT4.tasks[3], 'the stale residue must not excuse the deletion')
   })
 })
 
@@ -1627,7 +1578,7 @@ describe('goal-supervisor milestone batch order', () => {
       doneOrder: ['T3', 'T2', 'T1'],
     }, null, 2), 'utf8')
 
-    const attached = await attachWithClaim(deps(cwd, runId, { reviewers: ['pass'] }), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, { reviewers: ['pass'] }), cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-2.md'), 'utf8')
     assert.match(report, /- 本批任务：T1、T4/, report)
@@ -1681,7 +1632,7 @@ describe('goal-supervisor stale residue on a clean retry', () => {
     // T3 restores the exact blob HEAD holds: no worktree change, nothing to commit.
     await writeFile(join(cwd, 'b.ts'), 'same blob')
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const afterT3 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT3.tasks[2]?.status, 'DONE', JSON.stringify(afterT3.tasks[2]?.blocked))
@@ -1699,11 +1650,10 @@ describe('goal-supervisor stale residue on a clean retry', () => {
       activeTaskIds: ['T4'],
     }, null, 2), 'utf8')
     await rm(join(cwd, 'b.ts'), { force: true })
-    const next = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const next = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await next.handler()
     const afterT4 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(afterT4.tasks[3]?.status, 'BLOCKED', 'the out-of-scope deletion is caught')
-    assert.match(afterT4.tasks[3]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(afterT4.tasks[3], 'the out-of-scope deletion is caught')
   })
 })
 
@@ -1741,7 +1691,7 @@ describe('goal-supervisor milestone duplicate doneOrder', () => {
       doneOrder: ['T1', 'T2', 'T2'],
     }, null, 2), 'utf8')
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const report = await readFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-1.md'), 'utf8')
     assert.match(report, /- 本批任务：T1、T2、T3/, report)
@@ -1796,7 +1746,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
       doneOrder: [],
     }, null, 2), 'utf8')
 
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const afterT3 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.equal(afterT3.tasks[2]?.status, 'DONE', JSON.stringify(afterT3.tasks[2]?.blocked))
@@ -1817,11 +1767,10 @@ describe('goal-supervisor residue outside the finishing scope', () => {
       activeTaskIds: ['T4'],
     }, null, 2), 'utf8')
     await rm(join(cwd, 'b.ts'), { force: true })
-    const next = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const next = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await next.handler()
     const afterT4 = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(afterT4.tasks[3]?.status, 'BLOCKED', 'the stale residue must not excuse the deletion')
-    assert.match(afterT4.tasks[3]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(afterT4.tasks[3], 'the stale residue must not excuse the deletion')
   })
 
   test('preparing the next task file early is not blamed on the running task', async () => {
@@ -1840,7 +1789,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     await writeFile(join(cwd, 'src/a.ts'), 'a')
     // The agent also prepares T2's file in the same turn.
     await writeFile(join(cwd, 'src/b.ts'), 'b')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
@@ -1865,8 +1814,8 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     })).runId
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'a')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
-    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
     // T2 now runs and stomps on T1's finished file.
     await writeFile(join(cwd, 'src/b.ts'), 'b')
@@ -1874,8 +1823,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[1]?.status, 'BLOCKED', 'a DONE task\'s file is not a free pass')
-    assert.match(state.tasks[1]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(state.tasks[1], 'a DONE task\'s file is not a free pass')
   })
 
   test('a task a rollback reopened owns its files again even without a base commit', async () => {
@@ -1902,12 +1850,11 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     }, null, 2), 'utf8')
     await writeFile(join(cwd, 'a.ts'), 'a')
     await writeFile(join(cwd, 'b.ts'), 'stomped by the retry')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const after = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.status, 'BLOCKED', 'a reopened task is not an excuse')
-    assert.match(after.tasks[0]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(after.tasks[0], 'a reopened task is not an excuse')
   })
 
   test('a committed write to a future task scope is NOT excused in enforce mode', async () => {
@@ -1920,7 +1867,7 @@ describe('goal-supervisor residue outside the finishing scope', () => {
       scopes: { T1: ['src/a.ts'], T2: ['src/b.ts'] },
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
     })).runId
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     // Turn 1: start T1 and record its baseCommit while probe fails.
     await attached.handler()
     await mkdir(join(cwd, 'src'), { recursive: true })
@@ -1933,119 +1880,16 @@ describe('goal-supervisor residue outside the finishing scope', () => {
     await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED', 'a committed future-task file must block T1')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /scope 外改动/)
+    assertScopeRejected(state.tasks[0], 'a committed future-task file must block T1')
   })
 })
 
-describe('goal-supervisor evaluator reliability and evidence', () => {
-  test('evaluator outage does not burn attempts or cursors, resets on recovery, and blocks after 3 consecutive outages', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 一 | 文件存在 | src/a.ts',
-      scopes: { T1: ['src/a.ts'] },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
-    })).runId
-    await mkdir(join(cwd, 'src'), { recursive: true })
-    await writeFile(join(cwd, 'src/a.ts'), 'export const a = 1\n')
-    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    const initial = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    const initialOffset = initial.tasks[0]?.lastEvalOffset ?? 0
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 完成声明\n完成 T1\n`, 'utf8')
+describe('goal-supervisor deterministic acceptance and evidence', () => {
+  // 该行为已在 v2 删除：任务级评估器已删除，evaluator outage / evalUnavailableStreak 概念不再存在
 
-    // One observation retries a dropped call once, so an outage that lasts two
-    // turns costs four failed calls, not two.
-    let failuresLeft = 4
-    const base = deps(cwd, runId, {})
-    const flaky = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name !== 'llm') return base.ctx.get(name)
-          return {
-            prepareCall: async () => {
-              if (failuresLeft > 0) {
-                failuresLeft -= 1
-                throw new Error('gateway timeout 504')
-              }
-              const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-              const payload = JSON.stringify({
-                goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
-              })
-              return {
-                config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-                stream: () => (async function* () {
-                  yield { type: 'text-delta', index: 0, text: payload }
-                  yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-                })(),
-              }
-            },
-          }
-        },
-      },
-    }
-    const attached = await attachWithClaim(flaky, cwd, runId)
-    // Outage #1 and #2: no attempt consumed, cursors untouched, streak increments.
-    await attached.handler()
-    let after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.status, 'IN_PROGRESS')
-    assert.equal(after.tasks[0]?.attempts.length, 0, 'outage must not consume attempts')
-    assert.equal(after.tasks[0]?.lastEvalScopeHash, undefined, 'outage must not advance scope hash')
-    assert.equal(after.tasks[0]?.lastEvalOffset, initialOffset, 'outage must not consume completion note offset')
-    assert.equal(after.tasks[0]?.evalUnavailableStreak, 1)
+  // 该行为已在 v2 删除：任务级评估器已删除；该文案只属于里程碑/收口座席
 
-    await attached.handler()
-    after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.evalUnavailableStreak, 2)
-    assert.equal(after.tasks[0]?.attempts.length, 0)
-
-    // Turn 3 recovers: task completes and streak resets.
-    await attached.handler()
-    after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.status, 'DONE')
-    assert.equal(after.tasks[0]?.evalUnavailableStreak, undefined)
-
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; reason?: string; streak?: number })
-    const outages = events.filter(event => event.type === 'eval.unavailable')
-    assert.equal(outages.length, 2)
-    assert.equal(outages[0]?.streak, 1)
-    assert.match(outages[0]?.reason ?? '', /gateway timeout 504/)
-
-    // Now test 3 consecutive outages blocking with a clear reason.
-    const cwd2 = await repo()
-    const runId2 = (await prepareGuardRun(cwd2, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 一 | 文件存在 | src/a.ts',
-      scopes: { T1: ['src/a.ts'] },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
-    })).runId
-    await mkdir(join(cwd2, 'src'), { recursive: true })
-    await writeFile(join(cwd2, 'src/a.ts'), 'a')
-    const base2 = deps(cwd2, runId2, {})
-    const alwaysDown = {
-      ...base2,
-      ctx: {
-        get(name: string) {
-          if (name === 'llm') return { prepareCall: async () => { throw new Error('connection refused') } }
-          return base2.ctx.get(name)
-        },
-      },
-    }
-    const attached2 = await attachSupervisor({ ...alwaysDown, cwd: cwd2, runId: runId2 } as never)
-    await declareTasks(cwd2, runId2)
-    await attached2.handler()
-    await attached2.handler()
-    await attached2.handler()
-    const blocked = JSON.parse(await readFile(join(cwd2, 'docs/guard', runId2, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(blocked.tasks[0]?.status, 'BLOCKED')
-    assert.equal(blocked.tasks[0]?.attempts.length, 0)
-    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /评估器连续 3 次不可用/)
-    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /connection refused/)
-  })
-
-  test('评估器连续输出被截断时，阻断原因直接给出「降到 High / 配回退」的修法', async () => {
+  test('a hand-edited goal card is rejected before any probe is trusted', async () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
       goal: 'g', acceptance: 'a', discipline: 'd',
@@ -2054,188 +1898,26 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'ok')
-    const base = deps(cwd, runId, {})
-    const truncated = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name === 'llm') {
-            return {
-              prepareCall: async () => ({
-                config: {},
-                stream: () => (async function* () {
-                  yield { type: 'finish', reason: { kind: 'max-tokens' } }
-                })(),
-              }),
-            }
-          }
-          return base.ctx.get(name)
-        },
-      },
-    }
-    const attached = await attachWithClaim(truncated, cwd, runId)
+    const tasksPath = join(cwd, 'docs/guard', runId, 'tasks.json')
+    const stored = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+    // The frozen card is the goal/acceptance/discipline text plus the raw task
+    // table it was hashed from; editing the goal by hand must be detected.
+    await writeFile(tasksPath, JSON.stringify({ ...stored, goal: '被篡改的目标' }, null, 2), 'utf8')
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
-    await attached.handler()
-    await attached.handler()
-    const blocked = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(blocked.tasks[0]?.status, 'BLOCKED')
-    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /MAX_TOKENS/)
-    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /降到 High/)
-    assert.match(blocked.tasks[0]?.blocked?.next ?? '', /降到 High/)
-    assert.match(blocked.tasks[0]?.blocked?.next ?? '', /继续运行/)
+    const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+    assert.notEqual(state.tasks[0]?.status, 'DONE', 'a tampered card never passes acceptance')
+    assert.equal(state.tasks[0]?.lastAcceptance?.passed, false)
+    assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /冻结目标卡哈希已变/)
+    assert.deepEqual(state.tasks[0]?.lastAcceptance?.missing, [stored.goalHash])
+    // It is a deterministic verdict, not a retryable outage: one audit is enough
+    // and no failure counter is invented.
+    assert.equal(state.tasks[0]?.attempts.length, 1)
   })
 
-  test('goal hash mismatch blocks immediately instead of retrying as an outage', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 一 | 文件存在 | a.ts',
-      scopes: { T1: ['a.ts'] },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-    })).runId
-    await writeFile(join(cwd, 'a.ts'), 'ok')
-    const base = deps(cwd, runId, {})
-    const wrongHash = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name !== 'llm') return base.ctx.get(name)
-          const payload = JSON.stringify({ goal_hash: 'tampered', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue' })
-          return {
-            prepareCall: async () => ({
-              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-              stream: () => (async function* () {
-                yield { type: 'text-delta', index: 0, text: payload }
-                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-              })(),
-            }),
-          }
-        },
-      },
-    }
-    const attached = await attachWithClaim(wrongHash, cwd, runId)
-    await attached.handler()
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED', 'integrity mismatch must block on the first hit')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /目标 hash 不匹配/)
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; reason?: string })
-    assert.ok(events.some(event => event.type === 'eval.done' && /目标 hash 不匹配/.test(event.reason ?? '')))
-  })
+  // 该行为已在 v2 删除：进度评估已删除；同一工作区的收敛由 stall 保险丝负责
 
-  test('alternating fail and insufficient verdicts on an unchanged workspace still converge via progress evaluation', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 一 | 文件存在 | a.ts',
-      scopes: { T1: ['a.ts'] },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-    })).runId
-    await writeFile(join(cwd, 'a.ts'), 'same content')
-    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    const replies = [
-      { verdict: 'insufficient', missing: ['缺证据 A'], correction: '措辞一' },
-      { verdict: 'fail', violations: [{ type: 'quality', why: '未达标 B' }], missing: [], correction: '措辞二' },
-      { verdict: 'insufficient', missing: ['缺证据 C'], correction: '措辞三' },
-    ]
-    let evalCalls = 0
-    let progressCalls = 0
-    const base = deps(cwd, runId, {})
-    const oscillating = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name !== 'llm') return base.ctx.get(name)
-          return {
-            prepareCall: async (config: Record<string, unknown>) => ({
-              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: config.maxTokens },
-              stream: (options: { system?: string }) => (async function* () {
-                const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-                let payload: string
-                if ((options?.system ?? '').includes('进度审计员')) {
-                  progressCalls += 1
-                  payload = JSON.stringify({ verdict: 'spinning', reason: 'unchanged tree oscillating' })
-                } else {
-                  const reply = replies[evalCalls] ?? replies.at(-1)!
-                  evalCalls += 1
-                  payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, criteria: [], violations: [], ...reply, next_action: 'retry',
-                  })
-                }
-                yield { type: 'text-delta', index: 0, text: payload }
-                yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-              })(),
-            }),
-          }
-        },
-      },
-    }
-    const attached = await attachWithClaim(oscillating, cwd, runId)
-    for (let turn = 0; turn < 3; turn += 1) {
-      await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 完成声明\n轮次 ${turn + 1}\n`, 'utf8')
-      await attached.handler()
-    }
-    assert.equal(evalCalls, 3)
-    assert.equal(progressCalls, 1, 'state-based signature must converge despite alternating verdicts and wording')
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /打转/)
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; reason?: string })
-    const evalEvents = events.filter(event => event.type === 'eval.done')
-    assert.equal(evalEvents.length, 3)
-    assert.match(evalEvents[0]?.reason ?? '', /缺证据 A/)
-    assert.match(evalEvents[1]?.reason ?? '', /未达标 B/)
-    assert.match(evalEvents[2]?.reason ?? '', /缺证据 C/)
-  })
-
-  test('auditTask passes deterministic probe specs, in-scope diff excerpt, and notes to the evaluator', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 加 multiply | 文件含 multiply | src/math.ts',
-      scopes: { T1: ['src/math.ts'] },
-      probes: [{ id: 'C1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/math.ts' }, enabled: true }],
-    })).runId
-    await mkdir(join(cwd, 'src'), { recursive: true })
-    await writeFile(join(cwd, 'src/math.ts'), 'export function multiply(a: number, b: number) { return a * b }\n')
-    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n## 完成声明\n已经实现 multiply\n`, 'utf8')
-
-    let segments: string[] = []
-    const base = deps(cwd, runId, {})
-    const capturing = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name !== 'llm') return base.ctx.get(name)
-          return {
-            prepareCall: async () => ({
-              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-              stream: (options: { messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
-                segments = (options.messages ?? []).map(message => message.content?.[0]?.text ?? '')
-                return (async function* () {
-                  const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-                  const payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [], missing: [], correction: '', next_action: 'continue',
-                  })
-                  yield { type: 'text-delta', index: 0, text: payload }
-                  yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-                })()
-              },
-            }),
-          }
-        },
-      },
-    }
-    const attached = await attachWithClaim(capturing, cwd, runId)
-    await attached.handler()
-    assert.equal(segments.length, 3, '评估请求默认拆成 3 段')
-    const capturedPrompt = segments.join('\n')
-    assert.match(capturedPrompt, /file_exists: src\/math\.ts/)
-    assert.match(capturedPrompt, /export function multiply/)
-    assert.match(capturedPrompt, /已经实现 multiply/)
-  })
+  // 该行为已在 v2 删除：任务级评估器已删除；探针结果只写进 ledger 与证据文件
 
   test('a workspace with over 200 pre-existing dirty files does not trigger false enforce violations or bloat task rows', async () => {
     const cwd = await repo()
@@ -2255,7 +1937,7 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
 
     await mkdir(join(cwd, 'src'), { recursive: true })
     await writeFile(join(cwd, 'src/a.ts'), 'export const a = 1\n')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(after.tasks[0]?.status, 'DONE', `pre-existing cache must not block T1: ${JSON.stringify(after.tasks[0]?.blocked)}`)
@@ -2270,89 +1952,19 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     // one. The blocked row and its reason remain the observable record.
     await writeFile(join(cwd, 'src/b.ts'), 'export const b = 2\n')
     await writeFile(join(cwd, 'rogue.ts'), 'outside scope\n')
-    await declareTasks(cwd, runId, '本轮已复核产物。', ['T2'])
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T2'])
     await attached.handler()
     const afterT2 = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(afterT2.tasks[1]?.status, 'BLOCKED')
-    assert.equal(afterT2.tasks[1]?.blocked?.reason, 'scope 外改动')
+    assertScopeRejected(afterT2.tasks[1], 'a real out-of-scope write is rejected for T2')
     assert.equal(afterT2.tasks[1]?.evidence.some(item => item.kind === 'patch'), false, 'blocking captures no patch')
     const evidenceFiles = await readdir(join(cwd, 'docs/guard', runId, 'tasks', 'T2', 'evidence'))
     assert.deepEqual(evidenceFiles.filter(name => name.endsWith('.patch')), [], 'no blocked patch file is written')
     assert.equal(existsSync(join(cwd, 'rogue.ts')), true, 'a block never removes the work it reports')
   })
 
-  test('gitignored scope directories still feed deterministic file snapshot, excerpt and fingerprint to the evaluator', async () => {
-    const cwd = await repo()
-    await writeFile(join(cwd, '.gitignore'), '/_archive/\n')
-    await run('git', ['add', '.gitignore'], { cwd })
-    await run('git', ['commit', '-qm', 'ignore archive'], { cwd })
+  // 该行为已在 v2 删除：任务级评估器的证据摘要已删除；scopeFingerprint 仍服务于 stall 保险丝
 
-    const runId = (await prepareGuardRun(cwd, {
-      goal: '逆向分析', acceptance: '00-baseline.md 含版本串', discipline: 'd',
-      tasks: 'T1 | 基线固定 | 00-baseline.md 含版本串 | _archive/x9-work',
-      probes: [{ id: 'C1', taskId: 'T1', weight: 'heavy', spec: { kind: 'command', cmd: 'test', args: ['-f', '_archive/x9-work/00-baseline.md'] }, enabled: true }],
-    })).runId
-
-    await mkdir(join(cwd, '_archive/x9-work/bin'), { recursive: true })
-    await writeFile(join(cwd, '_archive/x9-work/00-baseline.md'), '# Baseline\nxuan-daemon 1.6.85\nsha256: 05befeef\n')
-    await writeFile(join(cwd, '_archive/x9-work/bin/x9.bin'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02]))
-
-    const prompts: string[] = []
-    const segmentCounts: number[] = []
-    let evalCount = 0
-    const base = deps(cwd, runId, {})
-    const capturing = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name !== 'llm') return base.ctx.get(name)
-          return {
-            prepareCall: async () => ({
-              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-              stream: (options: { messages?: readonly { content?: readonly { text?: string }[] }[] }) => {
-                const segments = (options.messages ?? []).map(message => message.content?.[0]?.text ?? '')
-                segmentCounts.push(segments.length)
-                prompts.push(segments.join('\n'))
-                evalCount += 1
-                const verdict = evalCount === 1 ? 'insufficient' : 'pass'
-                return (async function* () {
-                  const tasks = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-                  const payload = JSON.stringify({
-                    goal_hash: tasks.goalHash, goal_alignment: 'aligned', verdict, criteria: [], violations: [],
-                    missing: verdict === 'pass' ? [] : ['need sha256'], correction: '', next_action: 'continue',
-                  })
-                  yield { type: 'text-delta', index: 0, text: payload }
-                  yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-                })()
-              },
-            }),
-          }
-        },
-      },
-    }
-    const attached = await attachWithClaim(capturing, cwd, runId)
-    // Turn 1: without even writing notes, changing the ignored scope file triggers evaluation.
-    await attached.handler()
-    assert.equal(evalCount, 1)
-    const p1 = prompts[0] ?? ''
-    assert.equal(segmentCounts[0], 3, '评估请求默认拆成 3 段')
-    assert.match(p1, /_archive\/x9-work\/00-baseline\.md/)
-    assert.match(p1, /ignored_scope_files/)
-    assert.match(p1, /xuan-daemon 1\.6\.85/)
-    assert.ok(!p1.includes('\u0000'), 'binary files must not leak NUL bytes into the prompt')
-
-    // Turn 2: modifying the ignored file changes scopeFingerprint and triggers re-evaluation.
-    await writeFile(join(cwd, '_archive/x9-work/00-baseline.md'), '# Baseline\nxuan-daemon 1.6.85\nsha256: 05befeef full\n')
-    await attached.handler()
-    assert.equal(evalCount, 2, 'modifying an ignored scope file must advance scopeHash and re-evaluate')
-    const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.status, 'DONE')
-    // Respect .gitignore: ignored files must NOT be force-added into git HEAD.
-    const tracked = await run('git', ['ls-files', '_archive'], { cwd })
-    assert.equal(tracked.stdout.trim(), '', 'gitignored artifacts must stay untracked')
-  })
-
-  test('auditTurn drains consecutive tasks that already wrote completion claims in the same turn', async () => {
+  test('a turn audits exactly one task: the next row stays TODO until the next turn', async () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
       goal: 'g', acceptance: 'a', discipline: 'd',
@@ -2365,16 +1977,22 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a\n')
     await writeFile(join(cwd, 'b.ts'), 'b\n')
-    const notesT1 = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    const notesT2 = join(cwd, 'docs/guard', runId, 'tasks/T2/notes.md')
-    await writeFile(notesT1, `${await readFile(notesT1, 'utf8')}\n## 完成声明\nT1 done\n`)
-    await writeFile(notesT2, `${await readFile(notesT2, 'utf8')}\n## 完成声明\nT2 done\n`)
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    const read = async (): Promise<GuardState> =>
+      JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+
+    // v2 audits one task per turn (parallel > 1 is the only way to audit more),
+    // and it needs no completion claim: the probes decide.
     await attached.handler()
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    let state = await read()
     assert.equal(state.tasks[0]?.status, 'DONE')
+    assert.equal(state.tasks[1]?.status, 'TODO', 'the next task is not audited in the same turn')
+    assert.equal(state.tasks[2]?.status, 'TODO')
+
+    await attached.handler()
+    state = await read()
     assert.equal(state.tasks[1]?.status, 'DONE')
-    assert.equal(state.tasks[2]?.status, 'TODO', 'T3 has no completion claim so auditTurn stops before starting it')
+    assert.equal(state.tasks[2]?.status, 'TODO', 'T3 still waits for its own turn')
   })
 
   test('ignoredScopeExcerpt prioritizes the newest gitignored text artifacts over older alphabetically earlier files', async () => {
@@ -2429,128 +2047,9 @@ describe('goal-supervisor evaluator reliability and evidence', () => {
     )
   })
 
-  test('appending substantive notes after an insufficient verdict re-evaluates once and finishes', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 补证重评 | 测试清单齐全 | a.ts',
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-    })).runId
-    await writeFile(join(cwd, 'a.ts'), 'export const x = 1\n')
+  // 该行为已在 v2 删除：insufficient 判决已删除；notes 不再触发任何评估
 
-    let evalCount = 0
-    const base = deps(cwd, runId, {})
-    const sequenced = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name !== 'llm') return base.ctx.get(name)
-          return {
-            prepareCall: async () => ({
-              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-              stream: () => {
-                evalCount += 1
-                const verdict = evalCount === 1 ? 'insufficient' : 'pass'
-                return (async function* () {
-                  const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-                  const payload = JSON.stringify({
-                    goal_hash: state.goalHash, goal_alignment: 'aligned',
-                    verdict,
-                    criteria: [],
-                    violations: [],
-                    missing: verdict === 'pass' ? [] : ['需要测试清单'],
-                    correction: verdict === 'pass' ? '' : '补齐测试清单',
-                    next_action: 'continue',
-                  })
-                  yield { type: 'text-delta', index: 0, text: payload }
-                  yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-                })()
-              },
-            }),
-          }
-        },
-      },
-    }
-
-    const attached = await attachWithClaim(sequenced, cwd, runId)
-    // Turn 1: initial evaluation returns insufficient.
-    await attached.handler()
-    assert.equal(evalCount, 1)
-    assert.equal(attached.state.tasks[0]?.status, 'IN_PROGRESS')
-
-    // Adversarial: appending whitespace only must NOT re-evaluate.
-    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n   \n`, 'utf8')
-    await attached.handler()
-    assert.equal(evalCount, 1, 'whitespace-only notes append must not trigger re-evaluation')
-
-    // Positive: substantive evidence appended under the already-real declaration
-    // re-evaluates exactly once and finishes the task. (The template-only hold is
-    // covered by D2/D3, which attach without a synthetic claim.)
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}cargo test -- --list: 57 tests passed\n`, 'utf8')
-    await attached.handler()
-    assert.equal(evalCount, 2, 'substantive notes evidence after insufficient must trigger re-evaluation')
-    assert.equal(attached.state.tasks[0]?.status, 'DONE')
-    assert.equal(attached.state.tasks[0]?.declarationIssue, undefined)
-    assert.equal(attached.state.status, 'completed')
-
-    // Completed run also synchronizes run.json phase to 'completed' and refuses overwrite.
-    const metaAfterDone = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'run.json'), 'utf8')) as { phase: string }
-    assert.equal(metaAfterDone.phase, 'completed')
-
-    // Rolling back the completed run resets run.json phase back to 'running'.
-    const { rollbackRun } = await import('../../src/host/goal-supervisor/rollback')
-    const rolled = await rollbackRun({ cwd, runId })
-    assert.equal(rolled.ok, true)
-    const metaAfterRollback = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'run.json'), 'utf8')) as { phase: string }
-    assert.equal(metaAfterRollback.phase, 'running')
-  })
-
-  test('plain WIP notes on a task whose last attempt was not evaluated do not trigger premature evaluation', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 草稿笔记 | 文件存在 | a.ts',
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'heavy', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-    })).runId
-
-    let evalCount = 0
-    const base = deps(cwd, runId, {})
-    const counting = {
-      ...base,
-      ctx: {
-        get(name: string) {
-          if (name !== 'llm') return base.ctx.get(name)
-          return {
-            prepareCall: async () => ({
-              config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-              stream: () => {
-                evalCount += 1
-                return (async function* () {
-                  const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-                  const payload = JSON.stringify({
-                    goal_hash: state.goalHash, goal_alignment: 'aligned', verdict: 'pass', criteria: [], violations: [],
-                    missing: [], correction: '', next_action: 'continue',
-                  })
-                  yield { type: 'text-delta', index: 0, text: payload }
-                  yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
-                })()
-              },
-            }),
-          }
-        },
-      },
-    }
-    const attached = await attachWithClaim(counting, cwd, runId)
-    // Turn 1: probe fails (a.ts missing), so no evaluation runs.
-    await attached.handler()
-    assert.equal(evalCount, 0)
-    // Appending WIP notes while probe still fails must NOT trigger evaluation.
-    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}WIP: still investigating\n`, 'utf8')
-    await attached.handler()
-    assert.equal(evalCount, 0)
-  })
+  // 该行为已在 v2 删除：「评估次数」概念已删除；notes 不触发审计
 })
 
 describe('goal-supervisor settle and resume', () => {
@@ -2567,7 +2066,7 @@ describe('goal-supervisor settle and resume', () => {
       activeTaskIds: [],
       tasks: before.tasks.map(task => ({ ...task, status: 'DONE' })),
     }, null, 2), 'utf8')
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
     const meta = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'run.json'), 'utf8')) as { phase: string }
     assert.equal(meta.phase, 'completed', 'a finished ledger must not leave run.json phase stuck at running')
@@ -2643,80 +2142,6 @@ describe('goal-supervisor settle and resume', () => {
   })
 })
 
-describe('goal-supervisor witness image order', () => {
-  test('ignored screenshots are offered to the witness newest-first, not alphabetically', async () => {
-    const cwd = await repo()
-    await writeFile(join(cwd, '.gitignore'), 'shots/\n')
-    await mkdir(join(cwd, 'shots'), { recursive: true })
-    const now = Date.now()
-    const files = Array.from({ length: 6 }, (_, index) => `shot-${index}.png`)
-    for (const [index, name] of files.entries()) {
-      const path = join(cwd, 'shots', name)
-      await writeFile(path, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, index]))
-      const stamp = new Date(now - (files.length - index) * 60_000)
-      await utimes(path, stamp, stamp)
-    }
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 截图 | 截图已更新 | shots/**',
-      scopes: { T1: ['shots/**'] },
-      milestoneEvery: 100,
-      visual: { enabled: true },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'shots/shot-5.png' }, enabled: true }],
-    })).runId
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
-    await attached.handler()
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; images?: { path: string }[] })
-    const witness = events.filter(event => event.type === 'visual.witness').at(-1)
-    assert.ok(witness !== undefined, 'the witness ran for the screenshots')
-    const images = (witness.images ?? []).map(image => image.path)
-    assert.equal(images.length, 5, 'the witness reads at most five images')
-    assert.equal(images[0], 'shots/shot-5.png', 'the newest screenshot is offered first')
-    assert.ok(!images.includes('shots/shot-0.png'), 'the oldest alphabetical screenshot must not crowd out the newest')
-  })
-
-  test('git-visible screenshots are offered newest-first too, not in git-status order', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 截图 | 截图已更新 | shots/**',
-      scopes: { T1: ['shots/**'] },
-      milestoneEvery: 100,
-      visual: { enabled: true },
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'shots/shot-5.png' }, enabled: true }],
-    })).runId
-    // Written AFTER prepare: a pre-existing dirty file would be excluded from
-    // this task's changed set by the baseline.
-    await mkdir(join(cwd, 'shots'), { recursive: true })
-    const now = Date.now()
-    const files = Array.from({ length: 6 }, (_, index) => `shot-${index}.png`)
-    for (const [index, name] of files.entries()) {
-      const path = join(cwd, 'shots', name)
-      await writeFile(path, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, index]))
-      const stamp = new Date(now - (files.length - index) * 60_000)
-      await utimes(path, stamp, stamp)
-    }
-    const attached = await attachWithClaim(deps(cwd, runId, {}), cwd, runId)
-    await attached.handler()
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; images?: { path: string }[] })
-    const witness = events.filter(event => event.type === 'visual.witness').at(-1)
-    assert.ok(witness !== undefined, 'the witness ran for the git-visible screenshots')
-    const images = (witness.images ?? []).map(image => image.path)
-    assert.equal(images.length, 5, 'the witness reads at most five images')
-    assert.equal(images[0], 'shots/shot-5.png', 'the newest git-visible screenshot is offered first')
-    assert.ok(!images.includes('shots/shot-0.png'), 'the oldest git-visible screenshot must not crowd out the newest')
-  })
-
-  test('imageCandidates keeps git-visible changes ahead of the ignored recency order', () => {
-    assert.deepEqual(
-      imageCandidates(['src/a.png', 'README.md'], [{ path: 'shots/new.png' }, { path: 'shots/old.png' }]),
-      ['src/a.png', 'shots/new.png', 'shots/old.png'],
-    )
-    assert.deepEqual(imageCandidates(['a.ts'], []), [])
-  })
-})
 
 describe('goal-supervisor milestone gate', () => {
   /** A run whose first milestone review fails while later tasks are still open. */
@@ -2734,7 +2159,7 @@ describe('goal-supervisor milestone gate', () => {
       probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
-    const attached = await attachWithClaim(deps(cwd, runId, { reviewers }), cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, { reviewers }), cwd, runId)
     await attached.handler()
     return { cwd, runId, store: new GuardStore(join(cwd, 'docs/guard', runId)) }
   }
@@ -2963,6 +2388,64 @@ describe('goal-supervisor runtime config merge', () => {
     assert.equal(after.tasks[0]?.status, 'DONE')
   })
 
+  test('a rejected write keeps a human change that landed during the audit', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | docs/t1-report.md 存在 | src/**\nT2 | 二 | 文件存在 | docs/**',
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'src/a.ts' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src', 'a.ts'), 'a')
+    // T1's acceptance names an evidence file that is never written, so the audit
+    // ends in the REJECTED branch — the write that used to miss `mergeOptions`.
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: (state: GuardState) => unknown): Promise<GuardState | null> => {
+            const current = await target.readState()
+            if (current === null) return null
+            let base = current
+            if (!injected) {
+              injected = true
+              // A human pins a checkpoint on the SIBLING task while T1's audit is
+              // running. The rejected write must not write the stale sibling back.
+              base = {
+                ...current,
+                tasks: current.tasks.map(task => task.id === 'T2'
+                  ? { ...task, checkpointRef: 'guard/human/T2' }
+                  : task),
+                updatedAt: current.updatedAt + 1,
+              }
+              await target.update(base)
+            }
+            const applied = apply(base) as
+              | GuardState
+              | { readonly state: GuardState; readonly events?: readonly never[] }
+              | null
+            if (applied === null) return base
+            const next = 'state' in applied ? applied.state : applied
+            await target.update(next, 'state' in applied ? applied.events ?? [] : [])
+            return next
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+
+    const outcome = await auditTask({ ...deps(cwd, runId, {}), cwd, runId, store: racing }, 'T1')
+    assert.ok(outcome !== null)
+    const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.tasks.find(item => item.id === 'T1')?.status, 'IN_PROGRESS')
+    assert.equal(
+      after.tasks.find(item => item.id === 'T2')?.checkpointRef,
+      'guard/human/T2',
+      'the concurrent human change must survive the rejected ledger write',
+    )
+  })
+
   test('a vanished ledger aborts the pass write before any commit or tag', async () => {
     const cwd = await repo()
     const runId = await prepared(cwd)
@@ -3098,7 +2581,7 @@ describe('goal-supervisor audit turn and null ledgers', () => {
     }) as unknown as GuardStore
 
     let blocked = 0
-    await declareTasks(cwd, runId)
+    await noteProgress(cwd, runId)
     const outcome = await auditTurn({
       ...deps(cwd, runId, { reviewers: ['fail'], block: () => { blocked += 1 } }),
       cwd,
@@ -3110,149 +2593,64 @@ describe('goal-supervisor audit turn and null ledgers', () => {
   })
 })
 
-describe('task judge notes excerpt window', () => {
-  const notesExcerptOfPrompt = (prompt: string): string => {
-    const line = prompt.split('\n').find(item => item.includes('"candidate"'))
-    assert.ok(line !== undefined, 'the evidence segment carries the candidate')
-    const payload = JSON.parse(line) as { candidate?: { notes_excerpt?: string } }
-    return payload.candidate?.notes_excerpt ?? ''
-  }
 
-  test('a 5.4 KB declaration stays fully visible in the judge candidate', async () => {
-    const cwd = await repo()
-    const runId = await prepared(cwd)
-    await writeFile(join(cwd, 'a.ts'), 'ok')
-    // 1,800 Chinese characters are ~5,400 UTF-8 bytes: the old 1,200 B window
-    // cut this declaration, the 6,000 B window must keep it whole.
-    const declaration = `## 完成声明\n\n${'验'.repeat(1800)}\n声明尾部-可见`
-    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n${declaration}\n`, 'utf8')
-    let prompt = ''
-    const attached = await attachSupervisor({
-      ...deps(cwd, runId, { onEvalPrompt: (text) => { prompt = text } }), cwd, runId,
-    } as never)
-    await attached.handler()
-    const excerpt = notesExcerptOfPrompt(prompt)
-    assert.ok(excerpt.includes(declaration.trimEnd()), 'the whole ~5.4 KB declaration must reach the judge')
-    assert.ok(!excerpt.includes('省略'), 'a declaration inside the 6 KB window is never marked as cut')
-    assert.ok(Buffer.byteLength(excerpt, 'utf8') >= 5_400, `the excerpt carries the declaration, got ${Buffer.byteLength(excerpt, 'utf8')} B`)
-  })
-
-  test('a 100 KB notes.md is bounded with an omission marker instead of pasted whole', async () => {
-    const cwd = await repo()
-    const runId = await prepared(cwd)
-    await writeFile(join(cwd, 'a.ts'), 'ok')
-    const declaration = `## 完成声明\n\n${'证'.repeat(34000)}\n声明尾部-大文件`
-    const notesPath = join(cwd, 'docs/guard', runId, 'tasks/T1/notes.md')
-    await writeFile(notesPath, `${await readFile(notesPath, 'utf8')}\n${declaration}\n`, 'utf8')
-    let prompt = ''
-    const attached = await attachSupervisor({
-      ...deps(cwd, runId, { onEvalPrompt: (text) => { prompt = text } }), cwd, runId,
-    } as never)
-    await attached.handler()
-    const excerpt = notesExcerptOfPrompt(prompt)
-    const bytes = Buffer.byteLength(excerpt, 'utf8')
-    assert.ok(bytes <= 6_400, `notes excerpt must stay within 6,400 B, got ${bytes} B`)
-    assert.match(excerpt, /省略/, 'an over-budget excerpt says what it dropped')
-  })
-})
-
-describe('visual evidence requirement', () => {
-  const taskWith = (acceptance: string[]): Parameters<typeof needsVisualEvidence>[0] => ({
-    id: 'T1', title: '任务', status: 'IN_PROGRESS', scope: [], dependsOn: [], acceptance,
-    probes: [], requiredProbes: [], probeResults: {}, evidence: [], attempts: [],
-    scopeApprovedCount: 0, baselineDirty: {},
-  })
-
-  test('only visual acceptance lines make a task require a witness', () => {
-    assert.equal(needsVisualEvidence(taskWith(['文件存在', '单测通过'])), false)
-    assert.equal(needsVisualEvidence(taskWith(['截图里没有穿模'])), true)
-    assert.equal(needsVisualEvidence(taskWith(['有头 UAT 通过'])), true)
-    assert.equal(needsVisualEvidence(taskWith(['render matches the mockup'])), true)
-    // The union table also serves the pre-flight: a word only the pre-flight
-    // used to know must not become invisible on this side of the SSOT.
-    assert.equal(needsVisualEvidence(taskWith(['浏览器验收通过'])), true)
-    // `mock` inside a unit-test line is not a screenshot requirement: the old
-    // substring rule vetoed every "mock 数据" acceptance and made the task
-    // impossible to pass.
-    assert.equal(needsVisualEvidence(taskWith(['用 mock 数据跑单测'])), false)
-  })
-
-  test('a negated visual requirement is exempt, per clause', () => {
-    // Positive: the visual word is present and not negated.
-    assert.equal(needsVisualEvidence(taskWith(['截图里没有穿模'])), true)
-    // Negative: an explicit exemption is not a missing screenshot.
-    assert.equal(needsVisualEvidence(taskWith(['无需截图，逻辑单测通过即可'])), false)
-    assert.equal(needsVisualEvidence(taskWith(['不需要截图'])), false)
-    assert.equal(needsVisualEvidence(taskWith(['不涉及界面渲染'])), false)
-    assert.equal(needsVisualEvidence(taskWith(['without screenshots'])), false)
-    assert.equal(needsVisualEvidence(taskWith(['no screenshot required'])), false)
-    // Mixed: one clause is exempt, another still demands visual evidence.
-    assert.equal(needsVisualEvidence(taskWith(['无需截图，但有头 UAT 必须通过'])), true)
-  })
-
-  test('a disabled witness never vetoes a model pass, even when acceptance names UAT/render', async () => {
-    const cwd = await repo()
-    const runId = (await prepareGuardRun(cwd, {
-      goal: 'g', acceptance: 'a', discipline: 'd',
-      tasks: 'T1 | 渲染验收 | UAT 通过且 render 与设计稿一致',
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
-    })).runId
-    await writeFile(join(cwd, 'a.ts'), 'ok')
-    const attached = await attachWithClaim(deps(cwd, runId), cwd, runId)
-    await attached.handler()
-    const ledger = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    // Visual evidence is opt-in per run. When it is off, `runVisualWitness`
-    // returns undefined — that is "nothing was promised", not "the promised
-    // evidence is missing", so a pass must stand.
-    assert.equal(ledger.tasks[0]?.status, 'DONE')
-    assert.equal(ledger.status, 'completed')
-  })
-})
 
 
 // A supervised run must survive thousands of rounds without a human, and must
 // NOT burn them on a task that produces nothing. These tests pin both halves.
 describe('goal-supervisor long-run budget and idle convergence', () => {
-  test('a heavy-only task is not re-probed while nothing changes, and idle audits block instead of spinning', async () => {
+  test('the stall fuse pauses a task whose diff and probes never change', async () => {
     const cwd = await repo()
-    const runId = await preparedHeavy(cwd)
-    await writeFile(join(cwd, 'a.ts'), 'ok')
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 落盘 | 文件存在',
+      probes: [{ id: 'H1', taskId: 'T1', weight: 'heavy', spec: { kind: 'file_exists', path: 'missing.ts' }, enabled: true }],
+    })).runId
     const store = new GuardStore(join(cwd, 'docs/guard', runId))
-    const d = { ...deps(cwd, runId, { evaluate: 'fail' }), cwd, runId, store }
+    const d = { ...deps(cwd, runId, {}), cwd, runId, store }
+
+    for (let round = 0; round < STALL_LIMIT; round += 1) await auditTask(d, 'T1')
+    let state = await store.readState()
+    assert.equal(state?.tasks[0]?.status, 'IN_PROGRESS', 'a few identical rounds are not a loop yet')
+    assert.equal(state?.tasks[0]?.stall?.streak, STALL_LIMIT - 1)
 
     await auditTask(d, 'T1')
-    for (let i = 0; i < IDLE_STALL_LIMIT; i += 1) await auditTask(d, 'T1')
-
-    const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.status, 'BLOCKED', 'the idle task blocks instead of spinning forever')
-    assert.match(after.tasks[0]?.blocked?.reason ?? '', /完成声明/, 'the block names the missing declaration')
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8'))
-      .trim().split('\n').map(line => JSON.parse(line) as { type: string })
-    assert.equal(events.filter(event => event.type === 'probe.run').length, 1,
-      'the heavy probe ran exactly once: an unchanged task is never re-probed')
+    state = await store.readState()
+    assert.equal(state?.tasks[0]?.status, 'BLOCKED', 'an unchanged task blocks instead of spinning forever')
+    assert.match(state?.tasks[0]?.blocked?.reason ?? '', /打转/)
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(events.some(event => event.type === 'stall.paused'))
   })
 
-  test('a scope change resets the idle streak and re-runs the heavy probe', async () => {
+  test('one real change resets stall.streak before the fuse can fire', async () => {
     const cwd = await repo()
-    const runId = await preparedHeavy(cwd)
-    await writeFile(join(cwd, 'a.ts'), 'ok')
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 落盘 | 文件存在 | a.ts',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'H1', taskId: 'T1', weight: 'heavy', spec: { kind: 'file_exists', path: 'missing.ts' }, enabled: true }],
+    })).runId
     const store = new GuardStore(join(cwd, 'docs/guard', runId))
-    const d = { ...deps(cwd, runId, { evaluate: 'fail' }), cwd, runId, store }
+    const d = { ...deps(cwd, runId, {}), cwd, runId, store }
 
+    // Two identical audits: the streak grows to 1.
     await auditTask(d, 'T1')
     await auditTask(d, 'T1')
-    await auditTask(d, 'T1')
-    const stalled = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(stalled.tasks[0]?.idleStreak, 2, 'two idle audits accumulated')
+    const stalled = await store.readState()
+    assert.equal(stalled?.tasks[0]?.stall?.streak, 1, 'two identical audits accumulate one repeat')
+    const stalledHash = stalled?.tasks[0]?.stall?.diffHash
+    assert.equal(typeof stalledHash, 'string')
 
-    await writeFile(join(cwd, 'a.ts'), 'changed')
+    // A real change inside the declared scope is enough: the diff hash moves, so
+    // the streak drops back to zero even though the probe still fails.
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'a.ts'), 'real work\n')
     await auditTask(d, 'T1')
-    const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.idleStreak, undefined, 'real work clears the streak')
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8'))
-      .trim().split('\n').map(line => JSON.parse(line) as { type: string })
-    assert.equal(events.filter(event => event.type === 'probe.run').length, 2, 'the moved scope re-probes')
+    const after = await store.readState()
+    assert.equal(after?.tasks[0]?.status, 'IN_PROGRESS', 'the task stays open, it is not a loop')
+    assert.equal(after?.tasks[0]?.stall?.streak, 0, 'a changed byte resets the fuse')
+    assert.notEqual(after?.tasks[0]?.stall?.diffHash, stalledHash)
   })
 
   test('a progressing run rolls the host goal round budget forward', async () => {
@@ -3277,212 +2675,60 @@ describe('goal-supervisor long-run budget and idle convergence', () => {
     assert.equal(extended?.to, 3000)
   })
 
-  test('an idle-stalled run never earns a budget extension', async () => {
+  test('a paused run does not buy more rounds, while an active low-budget run does', async () => {
     const cwd = await repo()
-    const runId = await preparedHeavy(cwd)
-    await writeFile(join(cwd, 'a.ts'), 'ok')
-    const api = deps(cwd, runId, {
-      evaluate: 'fail',
-      goal: { phase: 'active', activation: 'armed', roundsStarted: 1900, maxGoalRounds: 2000 },
-    })
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 落盘 | 文件存在',
+      probes: [{ id: 'H1', taskId: 'T1', weight: 'heavy', spec: { kind: 'file_exists', path: 'missing.ts' }, enabled: true }],
+    })).runId
+    const api = deps(cwd, runId, { goal: { phase: 'active', activation: 'armed', roundsStarted: 1900, maxGoalRounds: 2000 } })
     const store = new GuardStore(join(cwd, 'docs/guard', runId))
     const d = { ...api, cwd, runId, store }
 
+    // The run is still active and the budget is nearly gone, so the roll-over is
+    // allowed: a long run must not die on the host's default cap.
     await auditTurn(d)
-    // The first audit really worked (it evaluated the task), so it may extend.
-    // What must never extend is the turn that follows it with nothing to do.
+    assert.ok(api.views.goalEdits.length >= 1, 'an active low-budget run rolls its cap forward')
+    const extended = api.views.goalEdits.at(-1)?.maxGoalRounds ?? 0
+    assert.equal(extended, 3000, 'the cap grows by one step')
+
+    // Drive identical rounds until the stall fuse pauses the run.
+    for (let round = 0; round < STALL_LIMIT + 2; round += 1) await auditTurn(d)
+    const paused = await store.readState()
+    assert.equal(paused?.status, 'blocked', 'the fuse pauses the run')
+
+    // From then on nothing may buy more rounds for it: a blocked run has no work
+    // to pay for, and a human decides whether it continues.
     api.views.goalEdits.length = 0
     await auditTurn(d)
-
-    const after = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(after.tasks[0]?.idleStreak, 1, 'the second turn is the idle one')
-    assert.equal(api.views.goalEdits.length, 0, 'spinning must not buy more rounds')
+    assert.equal(api.views.goalEdits.length, 0, 'a paused run must not buy more rounds')
   })
 })
 
-describe('goal-supervisor evidence visibility', () => {
-  test('a 10 KB README in the same scope cannot hide the acceptance-named file', async () => {
-    // The R5 regression: README sorts first, its diff alone exceeds the old
-    // 4000-byte budget, and six honest evaluations never saw config.rs.
+describe('goal-supervisor rejection is visible in the next message', () => {
+  // 该行为已在 v2 删除：任务级判官的证据窗口已删除
+
+  test('a deterministic rejection is recorded on the ledger and shown in the next navigation message', async () => {
     const cwd = await repo()
-    await mkdir(join(cwd, 'sim/src'), { recursive: true })
-    await writeFile(join(cwd, 'sim/README.md'), 'base\n')
-    await writeFile(join(cwd, 'sim/src/config.rs'), 'base\n')
-    await run('git', ['add', '.'], { cwd })
-    await run('git', ['commit', '-qm', 'sim base'], { cwd })
-    const { runId } = await prepareGuardRun(cwd, {
-      goal: '同步 v90', acceptance: 'config.rs 支持 v90', discipline: '只改 scope 内文件',
-      tasks: 'T1 | 同步 | config.rs 支持 v90 | sim',
-      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'sim/src/config.rs' }, enabled: true }],
-    })
-    await writeFile(join(cwd, 'sim/README.md'), `${'R'.repeat(10_488)}\n`)
-    await writeFile(join(cwd, 'sim/src/config.rs'), 'pub enum SizingProfile { V86, V89, V90 }\n// V90_SIZING_PROFILE\n')
-    await declareTasks(cwd, runId)
-
-    let prompt = ''
-    const attached = await attachSupervisor({
-      ...deps(cwd, runId, { onEvalPrompt: (text) => { prompt = text } }), cwd, runId,
-    } as never)
-    await attached.handler()
-
-    assert.ok(prompt.includes('V90_SIZING_PROFILE'), '验收点名的文件必须真的送到判官眼前')
-    assert.ok(prompt.includes('sim/src/config.rs'))
-    assert.ok(prompt.includes('"diff_stat"'), '完整改动形状必须可见')
-    assert.ok(prompt.includes('"diff_truncated"'), '被截断要在 payload 里显式说明')
-  })
-
-  test('an insufficient verdict is recorded on the ledger and shown in the next anchor', async () => {
-    const cwd = await repo()
-    const runId = await prepared(cwd)
-    await writeFile(join(cwd, 'a.ts'), 'ok')
-    const attached = await attachSupervisor({
-      ...deps(cwd, runId, { evaluate: 'insufficient', evalMissing: ['config.rs 的 diff 与行号'] }), cwd, runId,
-    } as never)
+    // The probe names a file nobody creates, so the acceptance rejects on check ③.
+    const runId = await prepared(cwd, 'missing.ts')
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
     await attached.handler()
 
     const ledger = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    const last = ledger.tasks[0]?.lastEval
-    assert.equal(last?.verdict, 'insufficient')
-    assert.deepEqual(last?.missing, ['config.rs 的 diff 与行号'])
-    assert.ok(last?.correction !== '')
-    const anchor = renderAnchor(ledger)
-    assert.match(anchor, /上次评估（T1）：insufficient/)
-    assert.match(anchor, /config\.rs 的 diff 与行号/, '下一次醒来必须知道缺什么')
+    const last = ledger.tasks[0]?.lastAcceptance
+    assert.equal(last?.passed, false)
+    assert.equal(last?.reason, '探针未全部通过')
+    assert.deepEqual(last?.missing, ['P1'], 'the probe id is what is missing')
+    const message = renderNavigation(ledger, 'rejected')
+    assert.match(message, /未通过（T1）：探针未全部通过/)
+    assert.match(message, /缺：P1/, '下一次醒来必须知道缺什么')
   })
 })
 
-describe('goal-supervisor progress judge semantics', () => {
-  test('an unverifiable verdict grants one more cycle instead of blocking', async () => {
-    // The R5 shape: the judge cannot tell spinning from "the evidence never
-    // arrived". Blocking on that guess is what turned a finished task into a
-    // 4-hour stall; the first unverifiable verdict must keep the task alive.
-    const cwd = await repo()
-    const runId = await prepared(cwd, 'missing.ts')
-    const fake = deps(cwd, runId, { evaluate: 'insufficient', progressSequence: ['unverifiable', 'spinning'] })
-    const attached = await attachWithClaim(fake, cwd, runId)
 
-    for (let index = 0; index < 3; index += 1) await attached.handler()
-    assert.equal(fake.views.progressCalls, 1)
-    let state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', '第一次无法判断不得阻塞')
-    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; verdict?: string })
-    assert.ok(events.some(event => event.type === 'progress.eval' && event.verdict === 'unverifiable'))
 
-    // One more cycle: a real spinning verdict still blocks.
-    for (let index = 0; index < 3; index += 1) await attached.handler()
-    assert.equal(fake.views.progressCalls, 2)
-    state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /打转/)
-  })
-
-  test('a second unverifiable verdict blocks with a reason that names the blindness', async () => {
-    const cwd = await repo()
-    const runId = await prepared(cwd, 'missing.ts')
-    const fake = deps(cwd, runId, { evaluate: 'insufficient', progressSequence: ['unverifiable'] })
-    const attached = await attachWithClaim(fake, cwd, runId)
-    for (let index = 0; index < 6; index += 1) await attached.handler()
-    assert.equal(fake.views.progressCalls, 2)
-    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.tasks[0]?.status, 'BLOCKED')
-    assert.match(state.tasks[0]?.blocked?.reason ?? '', /无法判断/)
-    assert.doesNotMatch(state.tasks[0]?.blocked?.reason ?? '', /同一思路打转/)
-  })
-})
-
-describe('goal-supervisor evaluator outage copy', () => {
-  test('a timeout names the switch that actually fixes it', () => {
-    // The R5 shape: three 120s timeouts blocked the task, and the card only said
-    // "check the model configuration" — the fix is a cheaper or different judge.
-    const hint = evaluatorBlockHint('评估器连续 3 次不可用：评估调用失败：调用超时（60s×2）（模型 dimagent-oauth/glm-5.3-flash）')
-    assert.match(hint.suffix, /评估回退/)
-    assert.match(hint.next, /降低评估等级|配置评估回退|换更快的评估模型/)
-    assert.match(hint.next, /继续运行/)
-  })
-
-  test('MAX_TOKENS keeps the lower-effort advice', () => {
-    const hint = evaluatorBlockHint('评估器连续 3 次不可用：评估调用失败：输出达到 maxTokens 上限（MAX_TOKENS）')
-    assert.match(hint.suffix, /降到 High/)
-    assert.match(hint.next, /降到 High/)
-  })
-
-  test('an empty response keeps the switch-model advice', () => {
-    const hint = evaluatorBlockHint('评估器连续 3 次不可用：模型未返回任何文本（EMPTY_RESPONSE）')
-    assert.match(hint.next, /换一个评估模型/)
-  })
-})
-
-describe('goal-supervisor loop passes deps.cwd as evaluator workspaceRoot', () => {
-  test('auditTurn lets the evaluator read files from deps.cwd even when agent.session.header.cwd points at another checkout', async () => {
-    const sourceRepo = await repo()
-    const worktreeRepo = await repo()
-    await writeFile(join(sourceRepo, 'a.ts'), 'export const STATE = "OLD_SOURCE_REPO"\n')
-    const runId = await prepared(worktreeRepo, 'a.ts')
-    await writeFile(join(worktreeRepo, 'a.ts'), 'export const STATE = "NEW_WORKTREE_REPO"\n')
-    const store = new GuardStore(join(worktreeRepo, 'docs/guard', runId))
-    const initial = await store.readState()
-    assert.ok(initial !== null)
-    const goalHash = initial.goalHash
-
-    let seenToolText = ''
-    const passReply = JSON.stringify({
-      goal_hash: goalHash, goal_alignment: 'aligned', verdict: 'pass',
-      criteria: [{ id: 'c1', status: 'met', why: 'ok' }],
-      violations: [], missing: [], correction: '', next_action: 'continue',
-    })
-    let callIndex = 0
-    const ctx = {
-      get(name: string) {
-        if (name !== 'llm') return undefined
-        return {
-          prepareCall: async () => ({
-            config: { provider: 'p', model: 'm', temperature: 0, maxTokens: 4000 },
-            stream: (options: { readonly messages?: readonly { readonly role?: string; readonly content?: readonly { readonly text?: string }[] }[] }) => {
-              const step = callIndex++
-              if (step === 1) {
-                seenToolText = (options.messages ?? [])
-                  .filter(m => m.role === 'tool')
-                  .map(m => (m.content ?? []).map(b => b.text ?? '').join(''))
-                  .join('\n')
-              }
-              const chunks = step === 0
-                ? [
-                  { type: 'block-start', index: 1, blockType: 'tool-call' },
-                  { type: 'tool-call-delta', index: 1, id: 'c1', name: 'read_file_range', argumentsDelta: '{"path":"a.ts","startLine":1,"endLine":5}' },
-                  { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'c1', name: 'read_file_range', arguments: '{"path":"a.ts","startLine":1,"endLine":5}' } },
-                  { type: 'finish', reason: { kind: 'tool-calls' } },
-                ]
-                : [
-                  { type: 'text-delta', index: 0, text: passReply },
-                  { type: 'block-end', index: 0, block: { type: 'text', text: passReply } },
-                  { type: 'finish', reason: { kind: 'stop' } },
-                ]
-              return (async function* () { for (const chunk of chunks) yield chunk })()
-            },
-          }),
-        }
-      },
-    }
-    const agent = {
-      id: 'sess-worktree',
-      model: { current: () => ({ provider: 'p', model: 'm' }) },
-      // Deliberately points at the SOURCE repo, just like a DSH worktree session header.
-      session: { header: { cwd: sourceRepo } },
-    }
-    const after = await auditTurn({
-      ctx: ctx as never,
-      agent: agent as never,
-      cwd: worktreeRepo,
-      runId,
-      store,
-    })
-    assert.ok(after !== null)
-    assert.match(seenToolText, /NEW_WORKTREE_REPO/, 'loop.ts 必须把 deps.cwd 传给 evaluateTask 作为 workspaceRoot')
-    assert.doesNotMatch(seenToolText, /OLD_SOURCE_REPO/, '判官绝不能读到源仓库的旧文件')
-    assert.equal(after.tasks[0]?.status, 'DONE')
-  })
-})
 
 describe('goal-supervisor loop: scope-approval skip (F4) & empty-stdout probe evidence (F5)', () => {
   test('F4: auto-approving a scope request on an unchanged workspace persists the widened scope without burning an evaluator attempt', async () => {
@@ -3656,5 +2902,319 @@ describe('goal-supervisor loop: scope-approval skip (F4) & empty-stdout probe ev
     const logText = await readFile(join(store.root, ev.path), 'utf8')
     assert.match(logText, /exit 0/, 'evidence log must contain exit status')
     assert.match(logText, /no stdout\/stderr/, 'evidence log must explicitly note empty output')
+  })
+})
+
+// Round-2 review P1-1/P1-2/P1-3: the completion gate is a SAFETY gate, so every
+// path that can write `completed` must re-run the review it skipped and must
+// decide on the ledger it finds UNDER the lock, not on an earlier snapshot.
+describe('goal-supervisor completion gate', () => {
+  /** Three tasks, `milestoneEvery: 3`, every probe satisfiable on disk. */
+  async function threeTaskRun(cwd: string): Promise<string> {
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 文件存在\nT2 | 二 | 文件存在\nT3 | 三 | 文件存在',
+      milestoneEvery: 3,
+      scopes: { T1: ['a.ts'], T2: ['b.ts'], T3: ['c.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+        { id: 'P3', taskId: 'T3', weight: 'light', spec: { kind: 'file_exists', path: 'c.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    await writeFile(join(cwd, 'c.ts'), 'c')
+    return runId
+  }
+
+  function tasksPathOf(cwd: string, runId: string): string {
+    return join(cwd, 'docs', 'guard', runId, 'tasks.json')
+  }
+
+  /**
+   * Reproduce a run whose last `finishTask` died between "last task DONE" and
+   * "milestone reviewed": every task is DONE, the ledger is still `active`, and
+   * no review report or `review.milestone` event exists.
+   */
+  async function markAllDoneWithoutReview(cwd: string, runId: string): Promise<void> {
+    const path = tasksPathOf(cwd, runId)
+    const state = JSON.parse(await readFile(path, 'utf8')) as GuardState
+    await writeFile(path, JSON.stringify({
+      ...state,
+      tasks: state.tasks.map(task => ({
+        ...task,
+        status: 'DONE',
+        probeResults: Object.fromEntries(task.requiredProbes.map(id => [id, { result: 'pass', at: 1 }])),
+      })),
+      activeTaskIds: [],
+      status: 'active',
+    }, null, 2), 'utf8')
+  }
+
+  /**
+   * Append raw ledger events, byte-for-byte what the loop writes.
+   *
+   * `milestoneReviewRecorded` is defined by ORDER, so a fixture must be able to
+   * reproduce "a verdict that a later `task.done`/`task.reopened` invalidated"
+   * — impossible through the public API, which never rewrites history.
+   */
+  async function appendLedgerEvents(
+    cwd: string,
+    runId: string,
+    events: readonly Record<string, unknown>[],
+  ): Promise<void> {
+    await mkdir(join(cwd, 'docs', 'guard', runId), { recursive: true })
+    await appendFile(
+      join(cwd, 'docs', 'guard', runId, 'state.jsonl'),
+      events.map(event => `${JSON.stringify(event)}\n`).join(''),
+      'utf8',
+    )
+  }
+
+  /** The three completions a fully DONE table must have recorded. */
+  function taskDoneEvents(): Record<string, unknown>[] {
+    return ['T1', 'T2', 'T3'].map((taskId, index) => ({
+      type: 'task.done', at: 1_700_000_000_000 + index, taskId, checkpointRef: `guard/g/T${String(index + 1)}`,
+    }))
+  }
+
+  /** A periodic (non-final) review verdict for round 1, as the loop appends it. */
+  function periodicReviewEvent(blocking: boolean): Record<string, unknown> {
+    return {
+      type: 'review.milestone',
+      at: 1_700_000_001_000,
+      round: 1,
+      verdict: blocking ? 'fail' : 'pass',
+      path: 'review/round-1.md',
+      severity: blocking ? 'blocking' : 'pass',
+      blocking,
+    }
+  }
+
+  test('P1-1: a resumed all-DONE run runs the MISSING milestone review before completing', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    const api = deps(cwd, runId, { reviewers: ['pass'] })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.ok(api.views.reviewerCalls > 0, 'the skipped round-1 review must actually run')
+    assert.equal(outcome?.status, 'completed', 'a passing review closes the run')
+    const report = await readFile(join(cwd, 'docs/guard', runId, 'review', 'round-1.md'), 'utf8')
+    assert.match(report, /结论：pass/, 'the resumed review writes the same round-1 report')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; round?: number })
+    assert.ok(events.some(event => event.type === 'review.milestone' && event.round === 1),
+      'the resumed review is auditable in state.jsonl')
+  })
+
+  test('P1-1-negative: a run whose milestone review already ran is not reviewed twice', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    // The review for round 1 really ran: its report is on disk AND its verdict is
+    // in the ledger AFTER the last `task.done`. Only the completion write was
+    // missing. A bare report file is deliberately NOT enough — see the P1 tests
+    // below, where the same file exists for a failed, a rolled-back, and a
+    // final-only history.
+    await mkdir(join(cwd, 'docs', 'guard', runId, 'review'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-1.md'), '# round 1\n结论：pass\n', 'utf8')
+    await appendLedgerEvents(cwd, runId, [...taskDoneEvents(), periodicReviewEvent(false)])
+    const api = deps(cwd, runId, { reviewers: ['pass'] })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.equal(api.views.reviewerCalls, 0, 'a recorded review is never paid for twice')
+    assert.equal(outcome?.status, 'completed')
+  })
+
+  test('P1-A: a FAILED milestone review plus its report is not a recorded pass', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    // The crash window: `review/round-1.md` was written and the blocking verdict
+    // was appended, then the process died before `persist(blocked)`.
+    await mkdir(join(cwd, 'docs', 'guard', runId, 'review'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-1.md'), '# round 1\n结论：fail\n', 'utf8')
+    await appendLedgerEvents(cwd, runId, [...taskDoneEvents(), periodicReviewEvent(true)])
+    const api = deps(cwd, runId, { reviewers: ['fail'], block: () => {} })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.ok(api.views.reviewerCalls > 0, 'a failed review must be re-run, never read back as a pass')
+    assert.notEqual(outcome?.status, 'completed', 'a failed review never completes the run')
+    assert.equal(outcome?.status, 'blocked', 'the re-run failing review blocks the run')
+  })
+
+  test('P1-B: a pass recorded before a human rollback and repair is stale', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    // pass → human rollback of T3 → T3 done again. The old report is still on
+    // disk and still says pass, but it describes the code BEFORE the repair.
+    await mkdir(join(cwd, 'docs', 'guard', runId, 'review'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-1.md'), '# round 1\n结论：pass\n', 'utf8')
+    await appendLedgerEvents(cwd, runId, [
+      ...taskDoneEvents(),
+      periodicReviewEvent(false),
+      { type: 'task.reopened', at: 1_700_000_002_000, taskId: 'T3', reason: '人工回滚' },
+      { type: 'task.done', at: 1_700_000_003_000, taskId: 'T3', checkpointRef: 'guard/g/T3' },
+    ])
+    const api = deps(cwd, runId, { reviewers: ['pass'] })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.ok(api.views.reviewerCalls > 0, 'the repaired code must be reviewed again')
+    assert.equal(outcome?.status, 'completed', 'a fresh passing review closes the run')
+  })
+
+  test('P1-C: a FINAL review does not answer for the periodic review of the same round', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    // `round-final-1` and periodic `round-1` both carry `round: 1` (the completed
+    // count), so only the `final` marker can keep them apart.
+    await mkdir(join(cwd, 'docs', 'guard', runId, 'review'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-final-1.md'), '# final\n结论：pass\n', 'utf8')
+    await appendLedgerEvents(cwd, runId, [
+      ...taskDoneEvents(),
+      {
+        type: 'review.milestone',
+        at: 1_700_000_001_000,
+        round: 1,
+        verdict: 'pass',
+        path: 'review/round-final-1.md',
+        severity: 'pass',
+        blocking: false,
+        final: true,
+      },
+    ])
+    const api = deps(cwd, runId, { reviewers: ['pass'] })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.ok(api.views.reviewerCalls > 0, 'the periodic round-1 review has not run yet')
+    assert.equal(outcome?.status, 'completed')
+  })
+
+  test('P1-C-negative: a final review WITHOUT the marker is still excluded by its path', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    // Ledgers written before the `final` field existed must be readable too.
+    await mkdir(join(cwd, 'docs', 'guard', runId, 'review'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-final-1.md'), '# final\n结论：pass\n', 'utf8')
+    await appendLedgerEvents(cwd, runId, [
+      ...taskDoneEvents(),
+      {
+        type: 'review.milestone',
+        at: 1_700_000_001_000,
+        round: 1,
+        verdict: 'pass',
+        path: 'review/round-final-1.md',
+        severity: 'pass',
+        blocking: false,
+      },
+    ])
+    const api = deps(cwd, runId, { reviewers: ['pass'] })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.ok(api.views.reviewerCalls > 0, 'a legacy final event is not a periodic review either')
+    assert.equal(outcome?.status, 'completed')
+  })
+
+  test('P1-1: the resumed review is a GATE — a failing panel blocks the run instead of completing it', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    const blocks: { code: string; message: string }[] = []
+    let completed = 0
+    const api = deps(cwd, runId, {
+      reviewers: ['fail'],
+      block: reason => { blocks.push(reason) },
+      complete: () => { completed += 1 },
+    })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.ok(api.views.reviewerCalls > 0, 'the review runs before any completion write')
+    assert.equal(outcome?.status, 'blocked')
+    assert.match(outcome?.goalBlocked ?? '', /里程碑审阅未通过（第 1 轮）/)
+    assert.equal(completed, 0, 'a failed review never completes the host goal')
+    const after = JSON.parse(await readFile(tasksPathOf(cwd, runId), 'utf8')) as GuardState
+    assert.equal(after.status, 'blocked', 'the ledger records the block, never `completed`')
+    assert.equal(blocks.length, 1)
+  })
+
+  test('P1-2: a rollback that lands before the completion write wins over it', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let completed = 0
+    let injected = false
+    // The completion gate decides inside the store lock: a rollback committed by
+    // another writer between this audit's snapshot and its lock must survive.
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: (state: GuardState) => unknown): Promise<GuardState | null> => {
+            if (!injected) {
+              injected = true
+              const current = await target.readState()
+              if (current !== null) {
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T3' ? { ...task, status: 'IN_PROGRESS' } : task),
+                })
+              }
+            }
+            return await target.mutate(apply as never)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    const api = deps(cwd, runId, { reviewers: ['pass'], complete: () => { completed += 1 } })
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store: racing })
+
+    assert.equal(outcome?.status, 'active', 'the gate must not overwrite the concurrent rollback')
+    assert.equal(outcome?.tasks.find(task => task.id === 'T3')?.status, 'IN_PROGRESS')
+    assert.equal(completed, 0, 'a run the rollback reopened never completes the host goal')
+    const after = await real.readState()
+    assert.equal(after?.status, 'active')
+    assert.equal(after?.tasks.find(task => task.id === 'T3')?.status, 'IN_PROGRESS')
+  })
+
+  test('P1-3: an empty task table is stuck, never completed', async () => {
+    const cwd = await repo()
+    const runId = await preparedTwo(cwd)
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+    await store.update({ ...initial, tasks: [], activeTaskIds: [] })
+    const blocks: { code: string; message: string }[] = []
+    let completed = 0
+    const api = deps(cwd, runId, { block: reason => { blocks.push(reason) }, complete: () => { completed += 1 } })
+
+    const outcome = await auditTask({ ...api, cwd, runId, store })
+
+    assert.equal(outcome?.status, 'blocked', 'an empty table cannot be `completed`')
+    assert.match(outcome?.goalBlocked ?? '', /任务表为空/)
+    assert.equal(completed, 0, 'nothing is completed for a run with no tasks')
+    const after = await store.readState()
+    assert.equal(after?.status, 'blocked')
+    assert.equal(blocks.length, 1)
   })
 })

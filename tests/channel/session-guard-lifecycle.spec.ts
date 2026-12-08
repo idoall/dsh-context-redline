@@ -2,8 +2,10 @@
 //
 // What this file pins, and why each assertion is worth a test:
 //   - a process restart re-fires `agent/created` for an L1 rule session; the
-//     frozen card, the Side-Eval controller, the executor-fallback listener and
-//     the closing pull-back must all come back from the plugin-data card alone;
+//     frozen card and the executor-fallback listener must come back from the
+//     plugin-data card alone. v2 deleted the Side-Eval controller and the
+//     turn-stopping pull-back, so an L1 mount is exactly { anchor, surface,
+//     agent, detach } plus the card and the goal-only tool guard;
 //   - `anchor.start` must persist that card AFTER the session exists, with a
 //     `goalHash` equal to `buildAnchorRecord`'s, so a later restart can match it;
 //   - an L2 run always wins over an L1 card for the same session id (one mount,
@@ -29,7 +31,7 @@ import { buildAnchorRecord, createRedlineAnchorStore } from '../../src/host/redl
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
-  SUPERVISOR_ANCHOR_STATE, attachedL1For, attachedSupervisorFor, forgetSessionAttachments,
+  attachedL1For, attachedSupervisorFor, forgetSessionAttachments,
   watchGoalSupervisors, watchSessionGuards,
 } from '../../src/host/goal-supervisor/attach'
 
@@ -176,7 +178,7 @@ async function writeL1Card(home: string, sessionId: string, cwd: string, overrid
 }
 
 describe('L1 cold start recovery (U15)', () => {
-  test('re-mounts the frozen card, Side-Eval, request-error and turn-stopping from the anchor card', async () => {
+  test('re-mounts the frozen card and the request-error listener from the anchor card', async () => {
     const home = await homeDir()
     const cwd = await workspaceDir()
     const sessionId = 'session-anchor-u15-l1'
@@ -190,16 +192,18 @@ describe('L1 cold start recovery (U15)', () => {
     assert.deepEqual({
       sections: agent.sections.length,
       contexts: agent.contexts.length,
-      sessionEvents: agent.hooks['session/event']?.length ?? 0,
       requestErrors: agent.hooks['agent/request-error']?.length ?? 0,
-      turnStopping: agent.hooks['agent/turn-stopping']?.length ?? 0,
     }, {
       sections: 1,
       contexts: 0,
-      sessionEvents: 1,
       requestErrors: 1,
-      turnStopping: 1,
     })
+    // v2 deleted the Side-Eval controller and its turn-stopping pull-back: an L1
+    // session must not pay for either of them.
+    assert.equal(agent.hooks['session/event'], undefined, 'no Side-Eval event listener')
+    assert.equal(agent.hooks['agent/turn-stopping'], undefined, 'no turn-stopping pull-back')
+    // The exported face is the four-field one; `controller` is gone.
+    assert.deepEqual(Object.keys(attachedL1For(sessionId) ?? {}).sort(), ['agent', 'anchor', 'detach', 'surface'])
     const card = agent.sections[0]!
     assert.equal(card.name, RUNTIME_ANCHOR_NAME)
     assert.equal(card.order, RUNTIME_ANCHOR_ORDER)
@@ -221,8 +225,9 @@ describe('L1 cold start recovery (U15)', () => {
     assert.equal(agent.sections.length, 0)
     assert.equal(agent.contexts.length, 1)
     assert.equal(agent.contexts[0]?.name, RUNTIME_ANCHOR_NAME)
+    assert.equal(agent.contexts[0]?.required, true, 'a historical host still gets the card as a required context')
     assert.match(textOf(agent.contexts[0]!), /^目标：/)
-    assert.equal(agent.hooks['session/event']?.length ?? 0, 1)
+    assert.equal(agent.hooks['session/event'], undefined, 'the context fallback installs no Side-Eval listener')
   })
 
   test('forgets the L1 listeners on agent/disposed', async () => {
@@ -236,7 +241,7 @@ describe('L1 cold start recovery (U15)', () => {
     await watcher.created[0]!({ agent: { id: sessionId, session: { header: { cwd } }, ctx: agent.ctx } })
     assert.equal(agent.offs.length, 0, 'nothing is released while the session lives')
     watcher.disposed[0]!({ agent: { id: sessionId } })
-    assert.deepEqual([...agent.offs].sort(), ['agent/request-error', 'agent/turn-stopping', 'section', 'session/event'])
+    assert.deepEqual([...agent.offs].sort(), ['agent/request-error', 'section'])
   })
 
   test('re-routes one failed model request and persists activeExecutor onto the card', async () => {
@@ -455,7 +460,8 @@ describe('L2 cold start regression and priority (U15)', () => {
     const live = { id: sessionId, session: { header: { cwd } }, ctx: agent.ctx }
     watchGoalSupervisors(watcher.ctx as never)
     await watcher.created[0]!({ agent: live })
-    assert.deepEqual(agent.contexts.map(item => item.name), [SUPERVISOR_ANCHOR_STATE])
+    // v2: the frozen card lives in the prompt section only; no per-step context.
+    assert.deepEqual(agent.contexts, [])
     assert.deepEqual(agent.sections.map(item => item.name), [RUNTIME_ANCHOR_NAME])
     assert.match(textOf(agent.sections[0]!), /^目标：把目标漂移修好/)
     assert.equal(agent.hooks['agent/turn-stopping']?.length ?? 0, 1)
@@ -483,8 +489,8 @@ describe('L2 cold start regression and priority (U15)', () => {
     await watcher.created[0]!({ agent: { id: sessionId, session: { header: { cwd } }, ctx: agent.ctx } })
     assert.equal(agent.sections.length, 1, 'exactly one frozen card')
     assert.match(textOf(agent.sections[0]!), /^目标：L2 的目标/)
-    assert.equal(agent.contexts.length, 1, 'only the L2 dynamic state block')
-    assert.equal(agent.hooks['session/event']?.length ?? 0, 1)
+    assert.deepEqual(agent.contexts, [], 'v2 has no per-step dynamic state block')
+    assert.equal(agent.hooks['session/event']?.length ?? 0, 1, 'the L2 audit owns the session events')
     assert.equal(agent.hooks['agent/request-error']?.length ?? 0, 1)
     assert.equal(agent.hooks['agent/turn-stopping']?.length ?? 0, 1)
     assert.ok(existsSync(cardPath), 'the L1 card is left untouched, not deleted')
@@ -587,10 +593,9 @@ describe('L1 first-creation runtime mount (U15 follow-up)', () => {
       sessionEvents: live.hooks['session/event']?.length ?? 0,
       requestErrors: live.hooks['agent/request-error']?.length ?? 0,
       turnStopping: live.hooks['agent/turn-stopping']?.length ?? 0,
-    }, { sessionEvents: 1, requestErrors: 1, turnStopping: 1 })
+    }, { sessionEvents: 0, requestErrors: 1, turnStopping: 0 }, 'v2 L1 mount = card + executor fallback only')
     const attached = attachedL1For(sessionId)
-    assert.ok(attached !== undefined, 'a SideEval controller is mounted for the brand-new L1 session')
-    assert.equal(attached.controller instanceof Object, true)
+    assert.ok(attached !== undefined, 'the L1 card is mounted for the brand-new L1 session')
     assert.equal(attached.surface, 'none', 'the carrier already declared the card as a runtime context')
     assert.deepEqual(live.sections, [], 'no second frozen-card section on first creation')
     assert.deepEqual(live.contexts, [], 'the runtime mount does not declare the card either')
@@ -627,7 +632,7 @@ describe('L1 first-creation runtime mount (U15 follow-up)', () => {
       sessionEvents: live.hooks['session/event']?.length ?? 0,
       requestErrors: live.hooks['agent/request-error']?.length ?? 0,
       turnStopping: live.hooks['agent/turn-stopping']?.length ?? 0,
-    }, { sessionEvents: 1, requestErrors: 1, turnStopping: 1 })
+    }, { sessionEvents: 0, requestErrors: 1, turnStopping: 0 }, 'v2 L1 mount = card + executor fallback only')
     assert.deepEqual(live.sections, [], 'the cold-start branch must not add a section after a live mount')
     forgetSessionAttachments(sessionId)
   })
