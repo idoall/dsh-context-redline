@@ -19,7 +19,7 @@ The source session log is append-only and is never rewritten or deleted. A delet
 - Never restart production `dsh web`; the user performs every production restart.
 - Do not commit, push, tag, publish, install, or change profile configuration without separate authorization.
 - Do not write a real session except through the user's confirmation dialog.
-- Do not run `scripts/clean-lib.mjs`; linked profiles require the built client bundle to remain present.
+- A linked profile loads the built client bundle from disk, so a bundle that is present must stay present. No script in this repository may delete it; the old `scripts/clean-lib.mjs` guard was removed together with the script, so do not cite it as a runnable check.
 - Preserve `LICENSE-Apache-2.0`, `NOTICE`, and `UPSTREAM.md`.
 - Read session content through `sessionQuery`; deprecated synchronous Session reads are forbidden for new code.
 - Editor prefill must use full durable text, never the shortened list preview.
@@ -55,24 +55,21 @@ This section adds a working protocol on top of the hard constraints above. It re
 3. **One single source of truth (SSOT 单一真相源).** Every number, string, path, or rule the task depends on has exactly one authoritative location. A value in two places is one fact plus a copy: derive it or delete it. Documentation under `docs/` is reference material, never a runtime constraint; when a doc disagrees with code or the run's frozen goal card, code and the frozen goal card win.
 4. **Positive and negative cases plus mutation evidence (正反例 + 变异证据).** Every new rule needs a passing case, a failing case that would catch the mistake, and evidence that a deliberate mutation of the implementation turns that assertion red. An assertion that survives the mutation is decoration, not a guard.
 5. **Dual-perspective review (双视角审查).** Review the finished change twice: from the requirement (does the delivered behavior match the user's words?) and from the implementation (what does the code do that the requirement never asked for?). Attach the probe that proves the second pass.
-6. **Split threshold for orchestration files.** A business-orchestration file above 1500 lines is registered as a split candidate in `docs/archive/18-problem-register.md` and scheduled as its own batch. Registration only: do not split business code in the batch that discovers the threshold, and never mix a split with a behavior change.
+6. **Split threshold for oversized files.** Every file under `src/` above 1500 lines is a split candidate. Judge it mechanically with `wc -l`; a file's role or type is not an exemption, because "business orchestration" has no checkable definition. Register it in `docs/archive/18-problem-register.md` and schedule it as its own batch. Registration only: do not split in the batch that discovers the threshold, and never mix a split with a behavior change.
 
 Read-only inspection has no call budget: `grep`, symbol search, and `node scripts/symbol-index.mjs <file>` may be run as often as needed to locate the real definitions. The symbol index is a TypeScript compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, `2` on a usage error. It never writes to the file it reads.
 
 ## Required verification
 
+`pnpm verify` is the one-command entry point: it runs `typecheck`, `lint`, `check-docs`, `namespace-contract`, `css-closure`, `i18n-orphans`, `build` and the four-project test run. That covers 8 of the 15 checks below, so run it first and then the rest — a green `pnpm verify` is not a green gate.
+
+Both test runs are required and neither substitutes for the other: `pnpm test` (and the same four projects inside `pnpm verify`) runs `edit`, `channel`, `client-logic` and `client-ui` only; the plain `vitest run` is what also executes the `host`, `spike` and `client` projects.
+
 ```bash
 pnpm install
-./node_modules/.bin/tsc --noEmit
-./node_modules/.bin/oxlint
-./node_modules/.bin/tsdown
-./node_modules/.bin/vitest run --project edit --project channel --project client-logic --project client-ui
+pnpm verify
 ./node_modules/.bin/vitest run
-node scripts/check-docs.mjs
 node scripts/check-workflows.mjs
-node scripts/namespace-contract.mjs
-node scripts/css-closure.mjs
-node scripts/i18n-orphans.mjs
 node scripts/check-package.mjs
 node demo/check-static.mjs
 node demo/check-runtime.mjs
@@ -92,7 +89,7 @@ dsh --profile web --dump-config
 - Implemented (V1): the deterministic, side-effect-free context diagnostic, evidence location, per-item local trim/keep/dismiss/undo, wiring into the existing manifest/confirmation path, the UI card, and the bilingual docs. The frozen scope and non-goals live in [the diagnostics contract](docs/19-context-diagnostics-v1.md); the historical C00–C20 checklist is archived in [docs/archive/20-context-diagnostics-execution.md](docs/archive/20-context-diagnostics-execution.md).
 - Boundaries that must not drift: diagnostics reads are side-effect free and only an explicit human choice persists a plugin-local decision; an unaccepted suggestion never changes delivery; a repeated row is not proof of deletability; `unknown` is never 0; the final confirmed text remains the only delivery authority; `dismiss` only hides a finding. No source-surface writes, model tools, LLM/embedding calls, automatic trimming, seed, rollover, or profile changes are involved.
 - A one-time development authorization does not authorize production restarts, real-session confirmation, installation, or release. Local automation is finished; production visual/manual acceptance is still outstanding and must not be reported as passing.
-- Preserve pre-existing uncommitted changes, including the carrier-seed spike. Do not revive removed historical docs or use stale comments as current product contracts.
+- Preserve pre-existing uncommitted changes you did not write. Do not revive removed historical docs or use stale comments as current product contracts.
 
 ## Current documentation
 
@@ -107,5 +104,8 @@ dsh --profile web --dump-config
 - `docs/17-goal-supervisor-design.md`: current supervised-run reference (frozen card, navigation message, deterministic task acceptance, milestone/final acceptance, stall fuse, restart = paused). The v3.1 history lives in `docs/archive/17-goal-supervisor-design-history.md`.
 - `docs/19-context-diagnostics-v1.md`: the context-diagnostics V1 contract.
 - `docs/25-file-layout-and-anti-drift-spec.md`: three-domain file layout reference (Domain A / Domain B / Domain C).
+- `docs/26-action-card-first.md`: the live backlog and decision record — Action Card first, panel cleanup deferred.
+- `docs/releases/`: per-version release notes (`v0.1.0`–`v0.10.0`), historical.
 - `docs/archive/README.md`: index of archived historical specs, execution logs, and the defect register (never runtime constraints).
+- `docs/archive/anti-drift-gates.md`: archived notes on the anti-drift gates.
 - `UPSTREAM.md`: provenance and Apache-2.0 modification record.
