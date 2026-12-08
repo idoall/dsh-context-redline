@@ -368,6 +368,16 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     execFallbackEffort, execFallbackIndex, models, visualEffort, visualIndex,
   ])
 
+  /** 预检结果清单的 DOM 句柄：拿到新结果后把它滚进可视区。 */
+  const checksRef = useRef<HTMLUListElement | null>(null)
+  /**
+   * 「这次结果是人为点出来的」标记。
+   *
+   * 卡片挂载时还会静默跑一次静态预检（autoChecks）；那次不该抢滚动条，
+   * 只有人点了「仅预检 / 预检并创建」才值得把结果送到眼前。
+   */
+  const askedByHuman = useRef(false)
+
   const launched = phase === 'launched'
   const dismissed = phase === DISMISSED_PHASE
   const launching = phase === 'launching'
@@ -399,8 +409,14 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     }
   }, [act, busy, closed, launching, payloadOf, remember, t])
 
-  const launch = useCallback(() => { void run('launch', true) }, [run])
-  const preflight = useCallback(() => { void run('preflight', true) }, [run])
+  const launch = useCallback(() => {
+    askedByHuman.current = true
+    void run('launch', true)
+  }, [run])
+  const preflight = useCallback(() => {
+    askedByHuman.current = true
+    void run('preflight', true)
+  }, [run])
   const dismiss = useCallback(() => { void run('dismiss', false) }, [run])
 
   const createdSessionId = data.sessionId
@@ -439,6 +455,24 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     ? `${t('handoff.evalModelHint')} ${t('handoff.effortSuggested', { effort: evalSuggested })}`
     : t('handoff.evalModelHint')
 
+  /**
+   * 新结果到达后把清单滚进可视区。
+   *
+   * 为什么需要：展开「展开细看」后，验收标准 / 任务表 / 探针 / 高级模型会把卡片拉得很长，
+   * 而操作按钮在最底部；清单若还留在顶部，人点完「仅预检」只会看到“按钮变了一下”，
+   * 那些红灯黄灯（比如「会话权限」）就永远在屏幕外。`block: 'nearest'` 让已经在视野里
+   * 的清单保持不动，不会造成跳动。
+   */
+  useEffect(() => {
+    if (!askedByHuman.current) return
+    if (busy !== null) return
+    const node = checksRef.current
+    if (node === null) return
+    if (typeof node.scrollIntoView !== 'function') return
+    node.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    askedByHuman.current = false
+  }, [busy, checkList.length, autoChecks.length, phase])
+
   // 本会话已有「已完成并合并」的督导运行：收成一行，只留标题、一行事实与「展开」。
   const collapsedLine = handoffCollapsedLineOf(priorRun)
   if (collapsed && !closed) {
@@ -458,6 +492,47 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       : h('p', { className: 'redline-handoff-collapsed-note' },
         t('handoff.collapsedMerged', { detail: collapsedLine })))
   }
+
+  /**
+   * 预检/点击结果的整块反馈：错误、过期提示、通过提示、逐条检查、红线说明。
+   *
+   * 只用已有 class，不新增样式钩子（CSS 闭包门禁要求每个 redline- 类都在样式里），
+   * 顺序保持「错误 → 过期 → 通过 → 检查清单 → 拦截说明」。
+   */
+  const preflightResult = [
+    displayError === null ? null : h('p', { className: 'redline-handoff-error', role: 'alert' }, displayError),
+
+    checksStale && shownChecks.length > 0 && !closed
+      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.checksStale'))
+      : null,
+
+    autoPassed && !closed
+      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.autoPreflightOk'))
+      : null,
+
+    shownChecks.length === 0 ? null : h('ul', {
+      className: 'redline-handoff-checks',
+      ref: checksRef,
+      'data-redline-handoff-checks': shownChecks.length,
+    },
+    shownChecks.map(check => h('li', {
+      key: check.id,
+      className: 'redline-handoff-check',
+      'data-redline-handoff-level': check.level,
+    },
+    h('span', { className: 'redline-handoff-check-dot', 'data-redline-handoff-level': check.level, 'aria-hidden': 'true' }),
+    h('span', { className: 'redline-handoff-check-body' },
+      h('span', { className: 'redline-handoff-check-title' }, check.title),
+      h('span', { className: 'redline-handoff-check-detail' }, check.detail),
+      check.fix === undefined ? null : h('span', { className: 'redline-handoff-check-fix' }, check.fix))))),
+
+    phase === 'preflight-failed' && redBlocked && !closed
+      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.blockedHint'))
+      : (autoIssues.length > 0 && !closed
+        ? h('p', { className: 'redline-handoff-note', role: 'note' },
+          t(autoHasRed ? 'handoff.autoPreflightBlocked' : 'handoff.autoPreflightWarn'))
+        : null),
+  ]
 
   return h('div', { className: 'redline-handoff', 'data-redline-handoff-phase': phase ?? 'new' },
     h('div', { className: 'redline-handoff-head' },
@@ -571,35 +646,6 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         onChange: (next) => { setVisualEnabled(next); markDirty() },
       })),
 
-    displayError === null ? null : h('p', { className: 'redline-handoff-error', role: 'alert' }, displayError),
-
-    checksStale && shownChecks.length > 0 && !closed
-      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.checksStale'))
-      : null,
-
-    autoPassed && !closed
-      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.autoPreflightOk'))
-      : null,
-
-    shownChecks.length === 0 ? null : h('ul', { className: 'redline-handoff-checks' },
-      shownChecks.map(check => h('li', {
-        key: check.id,
-        className: 'redline-handoff-check',
-        'data-redline-handoff-level': check.level,
-      },
-      h('span', { className: 'redline-handoff-check-dot', 'data-redline-handoff-level': check.level, 'aria-hidden': 'true' }),
-      h('span', { className: 'redline-handoff-check-body' },
-        h('span', { className: 'redline-handoff-check-title' }, check.title),
-        h('span', { className: 'redline-handoff-check-detail' }, check.detail),
-        check.fix === undefined ? null : h('span', { className: 'redline-handoff-check-fix' }, check.fix))))),
-
-    phase === 'preflight-failed' && redBlocked && !closed
-      ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.blockedHint'))
-      : (autoIssues.length > 0 && !closed
-        ? h('p', { className: 'redline-handoff-note', role: 'note' },
-          t(autoHasRed ? 'handoff.autoPreflightBlocked' : 'handoff.autoPreflightWarn'))
-        : null),
-
     expanded ? h('div', { className: 'redline-handoff-detail' },
       h('div', { className: 'redline-handoff-section-title' }, t('handoff.acceptance')),
       h('div', { className: 'redline-handoff-frozen' },
@@ -688,6 +734,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       recommendations?.notes === undefined
         ? null
         : h('p', { className: 'redline-handoff-note' }, t('handoff.cardNotes', { notes: recommendations.notes }))) : null,
+
+    // 预检结果贴着操作按钮渲染：展开「展开细看」后，验收标准/任务表/高级模型会把
+    // 顶部推得很远，若结果留在顶部，人点完「仅预检」根本看不到——这里让它出现在
+    // 按钮正上方，并在拿到新结果时自动滚到可见位置（见 scrollChecksIntoView）。
+    preflightResult,
 
     launched
       ? h('div', { className: 'redline-handoff-launched' },

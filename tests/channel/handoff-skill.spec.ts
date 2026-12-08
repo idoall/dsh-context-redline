@@ -678,3 +678,15 @@ describe('context handoff skill (slim card)', () => {
     assert.ok(!HANDOFF_SKILL_CONTENT.includes('exec/evalEffort'), 'abbreviated key names break strict parsing')
   })
 })
+
+// 真实事故：发车卡把「点『仅预检』按钮」写成了锚定会话的首条任务，那个会话没有界面，
+// 只能去源码里翻文案，白烧 60+ 次工具调用。技能文本必须把这条禁令写死，并给出可校验的问句。
+test('首条任务禁止写只有人能做的界面动作（锚定会话没有按钮可点）', () => {
+  assert.match(HANDOFF_SKILL_CONTENT, /首条任务只能写「锚定会话自己干得了的事」/)
+  assert.match(HANDOFF_SKILL_CONTENT, /点不了任何按钮/)
+  assert.match(HANDOFF_SKILL_CONTENT, /坏例子（本仓库真实事故）/)
+  assert.match(HANDOFF_SKILL_CONTENT, /好例子/)
+  assert.match(HANDOFF_SKILL_CONTENT, /一个只能读文件、写文件、跑探针的会话，能独立完成它吗/)
+  // 反例守卫：技能里不能再出现「让人点按钮」式的首条任务示范。
+  assert.doesNotMatch(HANDOFF_SKILL_CONTENT, /首条任务：.*点[『「]/)
+})

@@ -717,3 +717,73 @@ describe('supervised handoff card — repository rules', () => {
     assert.ok(entry.includes("import './styles/handoffActionCard.css'"))
   })
 })
+
+// ---------------------------------------------------------------------------
+// 展开后的预检反馈位置（用户实测反馈）
+//
+// 症状：展开「展开细看」后，验收标准 / 任务表 / 探针 / 高级模型会把卡片拉长，
+// 预检清单若留在顶部，点完「仅预检」时红黄灯全在屏幕外，等于没反馈。
+// 断言两件事：清单必须排在展开内容【之后】且紧贴操作按钮【之前】；拿到新结果后
+// 必须把它滚进可视区（只对人为点击，不让挂载时的静默预检抢滚动条）。
+// ---------------------------------------------------------------------------
+describe('supervised handoff card — preflight feedback placement', () => {
+  const checks = [
+    { id: 'permission.ledger', level: 'yellow' as const, title: '会话权限', detail: '台账在工作区外', fix: '勾选 danger-full-access' },
+  ]
+
+  test('the check list sits after the expanded details and right before the action buttons', async () => {
+    stubCatalog()
+    const view = await render(frameProps({
+      decision: { cardId: 'card-1', phase: 'preflight-ok', data: { checks } },
+    }))
+    const container = view.container
+    const list = query<HTMLElement>(container, '.redline-handoff-checks')
+    assert.ok(list !== null, 'the preflight list must render')
+    assert.match(text(list), /会话权限/)
+
+    // 展开后才有「高级模型」那一段：清单必须在它之后，否则展开就把结果顶出屏幕。
+    await click(queryAll<HTMLButtonElement>(container, 'button').find(button => button.textContent === '展开细看')!)
+    const detail = query<HTMLElement>(container, '.redline-handoff-detail')
+    assert.ok(detail !== null)
+    assert.equal(
+      (detail.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+      true,
+      'the list must come AFTER the expanded details',
+    )
+
+    const actions = query<HTMLElement>(container, '.redline-handoff-actions')
+    assert.ok(actions !== null)
+    assert.equal(
+      (list.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+      true,
+      'the list must come BEFORE the action row so it is visible when you click',
+    )
+  })
+
+  test('a human-triggered preflight scrolls the fresh result into view, the mount-time one does not', async () => {
+    stubCatalog()
+    const scrolled: string[] = []
+    Object.defineProperty(globalThis.Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: function scrollIntoView(this: Element) { scrolled.push(this.className) },
+    })
+    try {
+      const view = await render(frameProps({
+        decision: { cardId: 'card-1', phase: 'preflight-ok', data: { checks } },
+      }))
+      assert.deepEqual(scrolled, [], 'the silent mount-time preflight must not steal the scroll')
+
+      // 「仅预检」只在展开态提供：先展开，再点它（正是用户出问题的那个路径）。
+      await click(queryAll<HTMLButtonElement>(view.container, 'button').find(button => button.textContent === '展开细看')!)
+      const preflightOnly = queryAll<HTMLButtonElement>(view.container, 'button')
+        .find(button => button.textContent === '仅预检')
+      assert.ok(preflightOnly !== undefined)
+      await click(preflightOnly)
+      await until(() => scrolled.length > 0, 'a clicked preflight never scrolled its result into view')
+      assert.match(scrolled.at(-1) ?? '', /redline-handoff-checks/)
+    } finally {
+      delete (globalThis.Element.prototype as unknown as Record<string, unknown>).scrollIntoView
+    }
+  })
+})

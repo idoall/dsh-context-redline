@@ -15,6 +15,8 @@
 - **`activeSubagents` 不再泄漏**：改为 `name → childId`，正常完成/失败/取消/异常文案都清；`subagent-settled` 的 `senderSessionId`、`agent/disposed`（父会话匹配）与宿主注册表交叉核对三重兜底，死掉的子会话不能永久跳过 `auditTurn`。
 - **扩域协议可读**：`parseScopeRequest` 返回明确原因（缺字段/非法 JSON/路径越界/任务不匹配），最小合法样例与校验共用同一份常量；读不懂的申请文件记进 `state.jsonl` 并注入给主会话，不再静默丢弃。子会话护栏的破坏性 git 拦截不再误杀 heredoc 正文里的文档文字，`next-env.d.ts` / `*.tsbuildinfo` / `.next/` 这类生成物的 `git checkout --` 还原放行。
 - **证据路径单一真相源 + 说人话**：导航消息的证据目录改为从任务自己的验收声明派生（与验收器共用 `acceptancePathsOf`），没有点名文件时明说「不需要额外造证据」；主会话 / 子会话的提示与所有拒绝文案改成直白人话（主会话只规划、分派、审查、写笔记、提扩域；子会话只在允许路径内改代码、跑验证、复用同一个本地服务端口；扩域先报具体路径），每条拦截都回答「过没过 / 差哪一项 / 下一步唯一动作」。
+- **发车卡预检反馈不再被展开内容顶出屏幕**：错误 / 过期提示 / 通过提示 / 逐条检查 / 红线说明整块从卡片顶部移到「预检并创建」按钮正上方（展开态尤其明显），新结果到达时对清单 `scrollIntoView({ block: 'nearest' })`；只有人为点击「仅预检 / 预检并创建」才滚，挂载时的静默预检不抢滚动条。用例：DOM 顺序（展开内容之后、操作行之前）+ 滚动只发生在人为点击。
+- **交接技能新增「首条任务只能写锚定会话自己干得了的事」**：明写锚定会话没有界面、点不了按钮，把「点『仅预检』按钮」这类写法列为坏例子（本仓库真实事故），要求 UI 行为只进验收标准；并给出校验问句。用例断言该章节与坏/好例子必须在技能文本里。
 - **证据**：新增 `tests/channel/handoff-handover.spec.ts`（R2–R6 共 20 例，跨 `attachSupervisor` / `GuardStore` / `processScopeRequests` / `installSubagentGuard` 真实联动）；`redline-action-card-host.spec.ts` 增加 R1 权限透传与预检行；`guard-preflight.spec.ts` 增加 `permission.ledger`；`handoff-action-card.spec.tsx` / `child-card.spec.ts` 断言两侧共用同一常量。四门禁 lane 2253 例、全量 3578 例全绿。
 
 ### 复审 R1 修复（本批 · 4 P1 + 4 P2，`visual.ts` 未改）
