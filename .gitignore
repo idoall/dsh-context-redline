@@ -9,6 +9,9 @@ lib/
 *.tgz
 .playwright-cli/
 .playwright-mcp/
+# Accessibility-tree dumps (browser_snapshot output) are scratch captures, not
+# documentation: one landed in the repo root and must not be recommitted.
+/sidebar.md
 .dsh-code-index/
 # Serena's local project state (LSP config + onboarding memories). Machine-local:
 # `serena` regenerates it on first activation, and the memories are notes for one
