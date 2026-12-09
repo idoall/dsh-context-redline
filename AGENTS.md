@@ -78,6 +78,17 @@ Serena is a machine-local MCP server in REPL mode: the only agent-visible tools 
 - `.serena/memories/` is gitignored and machine-local: durable, team-facing knowledge
   belongs in `AGENTS.md` and `docs/`, never only in a memory.
 
+Serena is reached in three calls (no server install needed):
+
+```
+mcp__magpie__find_tools({ server: "serena" })
+mcp__magpie__call_tool({ name: "serena__initial_instructions" })   → 记住它给出的 session id
+mcp__magpie__call_tool({ name: "serena__activate_project", arguments: { project: "<cwd>", session: "<id>" } })
+```
+
+then symbol work via `serena__serena_repl`. Inside a `.agents/worktrees/<name>` checkout, activate
+that directory as its own project first — the root project's symbols do not cover it.
+
 ## Required verification
 
 `pnpm verify` is the one-command entry point: it runs `typecheck`, `lint`, `check-docs`, `namespace-contract`, `css-closure`, `i18n-orphans`, `build` and the four-project test run. That covers 8 of the 15 checks below, so run it first and then the rest — a green `pnpm verify` is not a green gate.
