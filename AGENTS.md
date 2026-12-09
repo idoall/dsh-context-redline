@@ -60,34 +60,36 @@ Read-only inspection has no call budget: `grep`, symbol search, and `node script
 
 ## Code navigation (Serena)
 
-Serena is a machine-local MCP server in REPL mode: the only agent-visible tools are
-`activate_project`, `initial_instructions` and `serena_repl`, so symbol work happens as
-`s.lsp.*` calls inside that REPL (its line numbers are 0-based, one off from the editor).
+Serena is an **optional** machine-local MCP server (often exposed behind a hub such as Magpie in REPL mode, where the only agent-visible tools are `activate_project`, `initial_instructions` and `serena_repl`, and symbol work runs as `s.lsp.*` with 0-based line numbers).
 
-- Prefer a semantic query over reading a whole file: `get_symbols_overview` → `find_symbol`
-  (`include_body=False` first) → read only the body that matters.
-- Before changing a symbol that `src/shared/**` exports, run `find_referencing_symbols` and
-  report the fan-out; a text rename in this repository always misses a half.
-- `rename_symbol` / `safe_delete_symbol` are reference-aware; prefer them over hand edits.
-- Serena only sees TypeScript: locale keys, CSS/Tailwind, `.mjs` scripts, docs and string
-  matches still belong to `grep` and `scripts/symbol-index.mjs`. Read-only inspection has no
-  call budget on either path.
-- The symbol view is hot (a file-system poll runs before every call), so no re-index step
-  exists after a code change. A stale view after a `tsconfig.json` `include` change or a
-  branch switch is fixed by `restart_language_server`, never by deleting `.serena/cache`.
-- `.serena/memories/` is gitignored and machine-local: durable, team-facing knowledge
-  belongs in `AGENTS.md` and `docs/`, never only in a memory.
+- **Capability check & fallback (public-plugin rule):** If Serena is available in the current session (direct MCP tools or via `mcp__magpie__call_tool`), prefer it for TypeScript symbol work. If Serena is **not** available in the user's environment, fall back directly to `grep`, `read`, and `node scripts/symbol-index.mjs <file>` with no error.
+- Prefer a semantic query over reading a whole file: `get_symbols_overview` → `find_symbol` (`include_body=False` first) → read only the body that matters.
+- **Shared-symbol fan-out acceptance:** Before changing any symbol that `src/shared/**` exports, report its cross-half reference fan-out (via `find_referencing_symbols` when Serena is available; otherwise via `grep` + `node scripts/symbol-index.mjs`). A text rename in this repository always misses a half.
+- `rename_symbol` / `safe_delete_symbol` are reference-aware; prefer them over hand edits when Serena is active.
+- Serena only sees TypeScript: locale keys, CSS/Tailwind, `.mjs` scripts, docs and string matches still belong to `grep` and `scripts/symbol-index.mjs`. Read-only inspection has no call budget on either path.
+- The symbol view is hot (a file-system poll runs before every call), so no re-index step exists after a code change. A stale view after a `tsconfig.json` `include` change or a branch switch is fixed by `restart_language_server`, never by deleting `.serena/cache`.
+- `.serena/memories/` is gitignored and machine-local: durable, team-facing knowledge belongs in `AGENTS.md` and `docs/`, never only in a memory.
 
-Serena is reached in three calls (no server install needed):
+One-call activation inside `run_code` (replaces three separate round-trips; also activates an isolated `.agents/worktrees/<name>` or `.guard-worktrees/*` checkout as its own project, and falls back cleanly when Serena is absent):
 
+```ts
+// Run once per session/worktree inside run_code:
+try {
+  const cwd = process.cwd();
+  const init = await tools.mcp__magpie__call_tool({ name: "serena__initial_instructions" });
+  const text = (init.content as { text?: string }[]).map(c => c.text ?? "").join("\n");
+  const session = text.match(/session[_ ]?id["':\s]+([a-f0-9-]+)/i)?.[1];
+  await tools.mcp__magpie__call_tool({
+    name: "serena__activate_project",
+    arguments: session ? { project: cwd, session } : { project: cwd },
+  });
+  inspect({ serenaReady: true, cwd, session });
+} catch {
+  inspect({ serenaReady: false, fallback: "grep + read + scripts/symbol-index.mjs" });
+}
 ```
-mcp__magpie__find_tools({ server: "serena" })
-mcp__magpie__call_tool({ name: "serena__initial_instructions" })   → 记住它给出的 session id
-mcp__magpie__call_tool({ name: "serena__activate_project", arguments: { project: "<cwd>", session: "<id>" } })
-```
 
-then symbol work via `serena__serena_repl`. Inside a `.agents/worktrees/<name>` checkout, activate
-that directory as its own project first — the root project's symbols do not cover it.
+Then run symbol queries via `serena__serena_repl` with that `session`. Inside any isolated worktree checkout, activate that worktree directory first — the root project's symbols do not cover it.
 
 ## Required verification
 

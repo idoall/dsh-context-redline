@@ -250,6 +250,20 @@ describe('context redline execution skill (slim hard rules)', () => {
     assert.ok(content.includes('不限制次数'), 'read-only search is explicitly uncapped')
   })
 
+  test('prefers Serena semantic navigation when available and falls back cleanly when absent', () => {
+    assert.match(content, /Serena/, 'the optional Serena semantic path is named')
+    assert.match(content, /若当前会话存在\s*Serena|存在\s*Serena[^。\n]{0,20}优先/, 'Serena is conditional on session availability')
+    assert.match(content, /worktree/, 'isolated worktree activation is called out')
+    assert.match(content, /引用扇出|扇出/, 'shared-symbol fan-out is part of the rule')
+    assert.match(content, /不存在|未安装/, 'missing Serena is handled explicitly')
+    assert.match(content, /回退|原有/, 'absent Serena falls back to the original path')
+    forbidden(
+      /必须安装\s*Serena|未安装\s*Serena[^。\n]{0,12}(?:阻断|报错|失败)/,
+      '必须安装 Serena，未安装 Serena 直接报错',
+      'Serena stays optional for third-party users and never blocks execution when absent',
+    )
+  })
+
   test('registers through an injected skills fiber and degrades silently', () => {
     const registered: { name: string; content: string }[] = []
     let dispose: (() => void) | undefined

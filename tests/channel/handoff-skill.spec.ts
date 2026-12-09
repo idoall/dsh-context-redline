@@ -398,6 +398,21 @@ describe('context handoff skill (slim card)', () => {
     }
   })
 
+  test('Step 1 prefers Serena when available and falls back cleanly when absent', () => {
+    assert.match(content, /Serena/, 'the optional Serena path is named in the handoff skill')
+    assert.match(content, /若当前会话存在\s*Serena|存在\s*Serena[^。\n]{0,20}优先/, 'Serena use is conditional on availability')
+    assert.match(content, /worktree/, 'worktree activation is noted')
+    assert.match(content, /扇出/, 'shared-symbol fan-out acceptance is noted')
+    assert.match(content, /不存在|未安装/, 'absent Serena is explicitly covered')
+    assert.match(content, /回退|原有/, 'absent Serena falls back to standard grep/read')
+    forbidden(
+      content,
+      /必须安装\s*Serena|未安装\s*Serena[^。\n]{0,12}(?:阻断|报错|失败)/,
+      '必须安装 Serena，未安装 Serena 则阻断',
+      'Serena must stay optional for third-party users',
+    )
+  })
+
   test('the retired heavyweight sections stay deleted', () => {
     // ① The L0/L1/L2 tier essay: one sentence replaces it, nothing more.
     for (const retired of [
