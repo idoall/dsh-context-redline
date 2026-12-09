@@ -58,6 +58,26 @@ This section adds a working protocol on top of the hard constraints above. It re
 
 Read-only inspection has no call budget: `grep`, symbol search, and `node scripts/symbol-index.mjs <file>` may be run as often as needed to locate the real definitions. The symbol index is a TypeScript compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, `2` on a usage error. It never writes to the file it reads.
 
+## Code navigation (Serena)
+
+Serena is a machine-local MCP server in REPL mode: the only agent-visible tools are
+`activate_project`, `initial_instructions` and `serena_repl`, so symbol work happens as
+`s.lsp.*` calls inside that REPL (its line numbers are 0-based, one off from the editor).
+
+- Prefer a semantic query over reading a whole file: `get_symbols_overview` → `find_symbol`
+  (`include_body=False` first) → read only the body that matters.
+- Before changing a symbol that `src/shared/**` exports, run `find_referencing_symbols` and
+  report the fan-out; a text rename in this repository always misses a half.
+- `rename_symbol` / `safe_delete_symbol` are reference-aware; prefer them over hand edits.
+- Serena only sees TypeScript: locale keys, CSS/Tailwind, `.mjs` scripts, docs and string
+  matches still belong to `grep` and `scripts/symbol-index.mjs`. Read-only inspection has no
+  call budget on either path.
+- The symbol view is hot (a file-system poll runs before every call), so no re-index step
+  exists after a code change. A stale view after a `tsconfig.json` `include` change or a
+  branch switch is fixed by `restart_language_server`, never by deleting `.serena/cache`.
+- `.serena/memories/` is gitignored and machine-local: durable, team-facing knowledge
+  belongs in `AGENTS.md` and `docs/`, never only in a memory.
+
 ## Required verification
 
 `pnpm verify` is the one-command entry point: it runs `typecheck`, `lint`, `check-docs`, `namespace-contract`, `css-closure`, `i18n-orphans`, `build` and the four-project test run. That covers 8 of the 15 checks below, so run it first and then the rest — a green `pnpm verify` is not a green gate.
