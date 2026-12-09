@@ -41,6 +41,7 @@ import {
   type SupervisedHandoffDetails,
 } from '../../shared/redline-action-card'
 import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../shared/redline-permission'
+import { strictModeDecisionOf } from '../../shared/redline-strict-mode'
 import { browserStorageOf, readModelPrefs, resolvePrefsAgainstCatalog, writeModelPrefs, type HandoffModelPrefs, type HandoffRoutePref } from '../actionCardPrefs'
 import { handoffCollapsedLineOf, handoffCollapsesForRun } from '../handoffCardCollapse'
 import type { Translate } from '../i18n'
@@ -200,9 +201,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [evalFallbackEffort, setEvalFallbackEffort] = useState('')
   const [visualIndex, setVisualIndex] = useState(-1)
   const [visualEffort, setVisualEffort] = useState('')
-  // Red line: strict is FALSE here, unconditionally. `recommendations.wantStrict`
-  // is never read — only the human's tick may turn it on.
-  const [strict, setStrict] = useState(false)
+  // 严格模式没有本地状态：判定只看卡片形状与是否用工作树（`docs/26` §十七），
+  // 所以它是一份派生值，跟着 `worktree` 勾选实时变化，界面上只读显示。
   const [worktree, setWorktree] = useState(recommendations?.wantWorktree === true)
   const [visualEnabled, setVisualEnabled] = useState(false)
   // 默认开：台账和证据文件都在代码工作区之外，只给工作区权限的会话在写第一条
@@ -324,8 +324,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     const evaluatorFallback = routeOf(models, evalFallbackIndex, evalFallbackEffort)
     const visual = routeOf(models, visualIndex, visualEffort)
     return {
-      // 四个显式开关：宿主会拒收缺少其中任何一个的载荷。
-      strict,
+      // 三个显式开关：宿主会拒收缺少其中任何一个的载荷。`strict` 不再发送 ——
+      // 严格模式由宿主按卡片形状判定，载荷里那个旧字段即使到了也会被忽略。
       useWorktree: worktree,
       visualEnabled,
       dangerFullAccess,
@@ -338,7 +338,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     }
   }, [
     editedProbes, evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackEffort,
-    dangerFullAccess, execFallbackIndex, execIndex, models, probesEdited, strict, visualEffort, visualEnabled,
+    dangerFullAccess, execFallbackIndex, execIndex, models, probesEdited, visualEffort, visualEnabled,
     visualIndex, worktree,
   ])
 
@@ -534,6 +534,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         : null),
   ]
 
+  // 严格模式判定（只读展示）：与宿主同一个函数、同一份输入，界面说的就是发车时会做的。
+  const strictMode = strictModeDecisionOf({ tasks: details.tasks, useWorktree: worktree })
+
   return h('div', { className: 'redline-handoff', 'data-redline-handoff-phase': phase ?? 'new' },
     h('div', { className: 'redline-handoff-head' },
       h('div', { className: 'redline-handoff-frame-summary' }, summary as never),
@@ -618,15 +621,17 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         disabled: controlsLocked,
         onChange: (next) => { setDangerFullAccess(next); markDirty() },
       }),
-      switchRow({
-        domPrefix,
-        id: 'strict',
-        label: t('handoff.strict'),
-        hint: t('handoff.strictHint'),
-        checked: strict,
-        disabled: controlsLocked,
-        onChange: (next) => { setStrict(next); markDirty() },
-      }),
+      // 严格模式不再是勾选框（`docs/26` §十七）：人判断不了什么时候该开，判定交给
+      // 宿主按卡片形状做。这里只把**结论**只读显示出来 —— 模式仍然不静默启动，
+      // 人看到的字与 `tasks.json` 里的 `enforcement` 出自同一个函数。
+      h('p', {
+        className: 'redline-handoff-note',
+        role: 'note',
+        id: `${domPrefix}-redline-handoff-strict-mode`,
+        'data-redline-strict-mode': strictMode.enforce ? 'enforce' : 'warn-only',
+      }, t(strictMode.enforce ? 'handoff.strictModeOn' : 'handoff.strictModeOff', {
+        why: t(`handoff.strictModeWhy.${strictMode.reason}`),
+      })),
       switchRow({
         domPrefix,
         id: 'worktree',

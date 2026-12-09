@@ -223,7 +223,10 @@ describe('supervised handoff card — collapsed body', () => {
     assert.equal(box.checked, true)
   })
 
-  test('C2 strict starts OFF even when the card recommends it; the worktree hint still applies', async () => {
+  test('C2 严格模式不再是勾选框：只读显示系统判定，结论跟着形状变', async () => {
+    // 单任务、无引入、不用工作树 → 仅警告；勾上工作树 → 严格模式。人不需要知道
+    // 「什么时候该开」，只需要看见系统判了什么（`docs/26` §十七）。
+    const single = { ...details, tasks: [details.tasks[0]], probes: [] }
     const props = frameProps({
       proposal: {
         cardId: 'card-1',
@@ -231,14 +234,23 @@ describe('supervised handoff card — collapsed body', () => {
         title: 't',
         brief: 'b',
         details: {
-          ...details,
-          recommendations: { wantStrict: true, wantWorktree: true, wantVisualWitness: true, executorEffort: 'high' },
+          ...single,
+          recommendations: { wantStrict: true, wantWorktree: false, wantVisualWitness: true, executorEffort: 'high' },
         } as unknown as Readonly<Record<string, unknown>>,
       },
     })
     const view = await render(props)
-    assert.equal(checkbox(view.container, 'strict').checked, false, 'a recommendation must never tick strict')
-    assert.equal(checkbox(view.container, 'worktree').checked, true, 'the recommended worktree is the default')
+    assert.equal(queryAll(view.container, '[id$="-redline-handoff-switch-strict"]').length, 0, '严格模式不再是勾选框')
+    const note = query<HTMLElement>(view.container, '[data-redline-strict-mode]')
+    assert.ok(note !== null)
+    assert.equal(note.dataset.redlineStrictMode, 'warn-only', '单任务、不用工作树 → 仅警告')
+    assert.match(text(note), /系统判定/, '模式不静默启动：结论必须写出来')
+    // 勾上工作树：同一条判定跟着形状走，文字当场变成严格模式。
+    await click(checkbox(view.container, 'worktree'))
+    const after = query<HTMLElement>(view.container, '[data-redline-strict-mode]')
+    assert.ok(after !== null)
+    assert.equal(after.dataset.redlineStrictMode, 'enforce', '用隔离工作树 → 严格模式')
+    assert.match(text(after), /严格模式/)
     assert.equal(checkbox(view.container, 'visual').checked, false, 'visual evidence is never pre-ticked')
   })
 
@@ -321,7 +333,7 @@ describe('supervised handoff card — actions and decisions', () => {
     assert.equal(calls.length, 1)
     assert.equal(calls[0]?.verb, 'launch')
     const payload = calls[0]?.payload ?? {}
-    assert.equal(payload.strict, false, 'strict is explicitly false, never omitted and never inferred')
+    assert.equal('strict' in payload, false, '严格模式不再由载荷决定，点击不再发送这个字段')
     assert.equal(payload.useWorktree, false)
     assert.equal(payload.visualEnabled, false)
     assert.equal(payload.dangerFullAccess, HANDOFF_DANGER_FULL_ACCESS_DEFAULT, 'the tick travels with the click')
@@ -467,13 +479,14 @@ describe('supervised handoff card — actions and decisions', () => {
       h(Card, frameProps({ proposal: { ...frameProps().proposal, cardId: 'card-second' } })),
     ))
     mounted.push(view)
-    const strictInputs = queryAll<HTMLInputElement>(view.container, '[id$="-redline-handoff-switch-strict"]')
-    assert.equal(strictInputs.length, 2)
-    assert.notEqual(strictInputs[0].id, strictInputs[1].id, 'sibling cards must never collide on DOM id')
-    const secondLabel = query<HTMLLabelElement>(view.container, `label[for="${strictInputs[1].id}"]`)
+    // 严格模式那条开关已经撤掉，用仍在的视觉取证开关验证 DOM id 隔离。
+    const visualInputs = queryAll<HTMLInputElement>(view.container, '[id$="-redline-handoff-switch-visual"]')
+    assert.equal(visualInputs.length, 2)
+    assert.notEqual(visualInputs[0].id, visualInputs[1].id, 'sibling cards must never collide on DOM id')
+    const secondLabel = query<HTMLLabelElement>(view.container, `label[for="${visualInputs[1].id}"]`)
     await click(secondLabel)
-    assert.equal(strictInputs[0].checked, false, 'clicking card 2 must not toggle card 1')
-    assert.equal(strictInputs[1].checked, true)
+    assert.equal(visualInputs[0].checked, false, 'clicking card 2 must not toggle card 1')
+    assert.equal(visualInputs[1].checked, true)
   })
 
   test('P1-6 suggested reasoning effort stays visible and is applied when picking a supporting model', async () => {

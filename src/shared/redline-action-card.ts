@@ -32,6 +32,7 @@ import {
   writeScopeOf,
   type CardPlanProblem,
 } from './redline-card-plan'
+import { strictModeDecisionOf, type StrictModeDecision } from './redline-strict-mode'
 
 /** The `action` value the model must write, and the kind the client registers. */
 export const SUPERVISED_HANDOFF_ACTION = 'dsh-context-redline:supervised-handoff'
@@ -134,13 +135,16 @@ export const supervisedHandoffProbeSchema = z.object({
  * The seven run options, reduced to what a model can honestly recommend without
  * inventing a provider: the two reasoning levels, the three switches, and one
  * sentence for the two fallback models. A recommendation is a HINT for the UI
- * defaults — `strict` is NEVER auto-enabled from here (the Host reads it from
- * the user's payload only).
+ * defaults, and never a mode switch: strict mode is decided by the host from the
+ * card's shape (`shared/redline-strict-mode`), so `wantStrict` below is
+ * **deprecated** — kept only so cards already in a session's history still
+ * render; nothing reads it.
  */
 export const supervisedHandoffRecommendationsSchema = z.object({
   executorEffort: z.string().trim().max(64).optional(),
   evaluatorEffort: z.string().trim().max(64).optional(),
   wantVisualWitness: z.boolean().optional(),
+  /** 已废弃、无人读取：只为历史卡片仍能通过 schema（`docs/26` §十七）。 */
   wantStrict: z.boolean().optional(),
   wantWorktree: z.boolean().optional(),
   notes: z.string().trim().max(2000).optional(),
@@ -202,8 +206,11 @@ export const supervisedHandoffRouteSchema = z.object({
 /**
  * `payload` — what the card's controls send on a click.
  *
- * `strict`、`useWorktree`、`visualEnabled` 与 `dangerFullAccess` 都是**必填**
- * 布尔量：「缺省」不等于「关」，漏掉一个就会带着人从没见过的模式静默启动。
+ * `useWorktree`、`visualEnabled` 与 `dangerFullAccess` 是**必填**布尔量：
+ * 「缺省」不等于「关」，漏掉一个就会带着人从没见过的模式静默启动。
+ * `strict` 自 `docs/26` §十七 起**不再由载荷决定**（严格模式由宿主按卡片形状
+ * 判定，见 `shared/redline-strict-mode`）。它仍然可选地被接收，只为让重启前
+ * 已经加载在浏览器里的旧卡片能点下去；值被**忽略**，`true` 也换不来 enforce。
  * `dangerFullAccess` 是决定宿主能否收到 `permissionPreset: 'danger-full-access'`
  * （与确认对话框发出的线上取值相同）的那个开关，字段一旦丢掉，一个长时间无人
  * 值守的运行就会在第一次审批处停住。`tasks` / `probes` 是可选的：未展开的卡片
@@ -216,7 +223,8 @@ export const supervisedHandoffPayloadSchema = z.object({
   evaluatorFallback: supervisedHandoffRouteSchema.optional(),
   visualEnabled: z.boolean(),
   visual: supervisedHandoffRouteSchema.optional(),
-  strict: z.boolean(),
+  /** 已废弃、被忽略：保留形状只为旧客户端能点下去（见上面的说明）。 */
+  strict: z.boolean().optional(),
   dangerFullAccess: z.boolean(),
   useWorktree: z.boolean(),
   worktreeFrom: z.string().trim().max(200).optional(),
@@ -236,7 +244,8 @@ export type SupervisedHandoffCard = z.infer<typeof supervisedHandoffCardSchema>
 export interface SupervisedHandoffPlan {
   readonly tasks: readonly SupervisedHandoffTask[]
   readonly probes: readonly SupervisedHandoffProbe[]
-  readonly strict: boolean
+  /** 严格模式判定：宿主照此下发 `enforcement`，卡片照此只读显示结论。 */
+  readonly strictMode: StrictModeDecision
   readonly useWorktree: boolean
   readonly visualEnabled: boolean
   /** 人做出的权限勾选；`permissionPresetOf` 把它转成线上取值。 */
@@ -391,11 +400,10 @@ export function supervisedHandoffPlanOf(
     plan: {
       tasks,
       probes,
-      // The ONLY source of strict / worktree: the human's explicit booleans.
-      // The payload schema already refuses anything that is not a real boolean,
-      // so `payload.strict` is true only when the click said `true` — a card's
-      // `recommendations.wantStrict` is never read here.
-      strict: payload.strict,
+      // 严格模式**不再**读 `payload.strict`（旧客户端的勾选）也不读卡片的
+      // `recommendations.wantStrict`：两者都是「人猜的风险」，而风险写在形状里。
+      // 判定只有一份（`shared/redline-strict-mode`），卡片与宿主各自取一次。
+      strictMode: strictModeDecisionOf({ tasks, useWorktree: payload.useWorktree }),
       useWorktree: payload.useWorktree,
       visualEnabled: payload.visualEnabled,
       dangerFullAccess: payload.dangerFullAccess,

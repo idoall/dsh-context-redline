@@ -286,20 +286,19 @@ describe('context handoff skill (slim card)', () => {
     )
   })
 
-  test('the seven run options are one-line decisions with a reason each', () => {
+  test('the six run options are one-line decisions with a reason each', () => {
     const block = content.split('| 选项 | 结论 | 理由 |')[1]?.split('\n\n')[0] ?? ''
-    assert.ok(block.length > 0, 'the seven-option decision table must exist')
+    assert.ok(block.length > 0, 'the decision table must exist')
     const rows = block
       .split('\n')
       .filter((line) => line.trim().startsWith('|') && !/^\|\s*-{3}/.test(line.trim()))
-    assert.equal(rows.length, 7, `the table must hold exactly seven option rows, found ${rows.length}`)
+    assert.equal(rows.length, 6, `the table must hold exactly six option rows, found ${rows.length}`)
     for (const label of [
       '独立评估模型',
       '评估回退模型',
       '对话执行模型',
       '执行回退模型',
       '视觉取证',
-      '严格模式',
       '独立 worktree',
     ]) {
       const row = rows.find((line) => line.includes(label))
@@ -310,6 +309,10 @@ describe('context handoff skill (slim card)', () => {
       assert.ok(cells[2].length > 4, `${label} needs a reason`)
       assert.ok(!cells[2].includes('。'), `${label}'s reason is one sentence, not a paragraph`)
     }
+    // 严格模式不是可选项（`docs/26` §十七）：判定由宿主按卡片形状做，所以既不能有
+    // 决策行，也不能留下「建议勾选」这类让人自己判断的写法。
+    assert.ok(!rows.some((line) => line.includes('严格模式')), '严格模式不是可选项，不该有决策行')
+    assert.ok(content.includes('严格模式由系统按卡片形状判定'), '技能必须写明严格模式由系统判定')
     for (const coverage of ['含推理等级', '不设置回退 / 不勾选也是结论，同样要写理由', '跨 provider']) {
       assert.ok(content.includes(coverage), `missing decision coverage ${coverage}`)
     }
@@ -691,8 +694,12 @@ describe('context handoff skill (slim card)', () => {
     const match = /recommendations\{([^}]+)\}/.exec(HANDOFF_SKILL_CONTENT)
     assert.ok(match !== null, 'the skill must list recommendations fields explicitly')
     const listed = match[1].split(',').map(name => name.trim()).filter(Boolean)
-    const schemaKeys = Object.keys(supervisedHandoffRecommendationsSchema.shape)
+    // `wantStrict` 已废弃（`docs/26` §十七）：它留在 schema 里只为让历史卡片仍能渲染，
+    // 技能**不得**再指示模型写它 —— 所以这里比的是「schema 减去废弃键」。
+    const deprecated = new Set(['wantStrict'])
+    const schemaKeys = Object.keys(supervisedHandoffRecommendationsSchema.shape).filter(key => !deprecated.has(key))
     assert.deepEqual([...listed].sort(), [...schemaKeys].sort(), 'every listed key must match the strict Zod schema verbatim')
+    assert.ok(!listed.includes('wantStrict'), 'wantStrict is deprecated: the skill must not instruct it')
     assert.ok(!HANDOFF_SKILL_CONTENT.includes('exec/evalEffort'), 'abbreviated key names break strict parsing')
   })
 })

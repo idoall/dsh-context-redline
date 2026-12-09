@@ -310,9 +310,10 @@ function prepareCallOf(
           }))),
       }),
     ...(reuseRunId === undefined ? {} : { runId: reuseRunId }),
-    // The human's explicit switches, and nothing else. `enforcement` is the ONLY
-    // strict input the host sees; a card recommendation never reaches this line.
-    ...(plan.strict ? { enforcement: 'enforce' as const } : {}),
+    // 严格模式由**形状**判定（`shared/redline-strict-mode`）：载荷里的旧 `strict`
+    // 与卡片的 `recommendations.wantStrict` 都不再是输入。卡片上只读显示的是同一个
+    // 判定值，所以「界面说严格」与「tasks.json 写 enforce」不可能不一致。
+    ...(plan.strictMode.enforce ? { enforcement: 'enforce' as const } : {}),
     ...(plan.useWorktree ? { worktree: true } : {}),
     ...(plan.useWorktree && plan.worktreeFrom !== undefined ? { worktreeFrom: plan.worktreeFrom } : {}),
     ...(plan.executor === undefined ? {} : { executor: plan.executor }),

@@ -4,6 +4,24 @@
 
 > 状态（2026-12-08 复核）：**已提交在本地 `dev`，未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**；本节下方各批注里写的「本轮未提交」是那批当时的记录。`package.json` 版本仍是 `0.10.0`。v4.0 的本地自动化门禁与逐卡证据以 [docs/22 第 7 节](<docs/archive/22-autonomous-guard-upgrade-execution.md>) 为准，v4.1 的证据以 [docs/24 第 7 节](<docs/archive/24-dsh-worktree-and-merge-execution.md>) 为准；生产 `dsh web` 重启与人工视觉/真机验收**尚未执行**，不得写成已通过。
 
+### 严格模式改系统判定（本批）
+
+> 判定表、行为格与变异证据见 [docs/26 第十七节](<docs/26-action-card-first.md>)。本批**未提交、未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+
+- **卡片撤掉「严格模式」勾选框**：人判断不了「什么时候该开严格模式」，同一个框在两种卡上意义相反——勾重了主会话连 `pwd` 都跑不了，勾轻了越界写入要到任务执行时才炸。现在判定交给宿主：含 `carryIn` 引入声明、任务数 ≥ 2、或用隔离工作树 → `enforce`；单任务且无引入、不用工作树 → `warn-only`。
+- **一处规则、两个消费者**：判定只有 `shared/redline-strict-mode` 的 `strictModeDecisionOf` 一份；宿主据此下发 `guard.prepare` 的 `enforcement`，卡片据同一函数只读显示「本次运行：严格模式（系统判定：多任务）」。模式仍然不静默启动，人看得见将要发生什么。
+- **旧输入不再有决定权**：`payload.strict` 与 `recommendations.wantStrict` 都不再被读取。前者留在 schema 里只为让重启前已加载在浏览器里的旧卡片能点下去（`true` 也换不来 enforce），后者留在 schema 里只为让历史卡片仍能渲染；新客户端点击不再发送 `strict`。
+- **技能不再建议严格模式**：交接技能的决策表由 7 行减到 6 行（严格模式不是可选项，没有「建议勾选」这回事），Action Card 的 `recommendations` 示例去掉 `wantStrict`。
+- **同步改写硬约束与文档**：`AGENTS.md` 的产品契约、`README.md` / `README.zh.md` 的卡片与「已知限制」、`docs/12-user-guide.md` 的决策表行数一并改成「由系统按卡片形状判定」。
+- **证据**：新增 `tests/channel/strict-mode-decision.spec.ts`（S1–S6）；`redline-action-card-schema.spec.ts` 增 S6b 并把计划用例改成「形状决定」；`redline-action-card-host.spec.ts` H5/H6 改成「载荷既不能加严也不能放松」；`handoff-action-card.spec.tsx` C2 改为断言无勾选框、只读结论随工作树勾选实时变化、点击载荷不含 `strict`。四个变异（判定恒假 / 宿主不读 / 卡片写死 / 载荷重新必填）各自让对应用例变红。
+- **已知边界**：确认框（旧面板）自己那个严格模式勾选仍然有效，本阶段不动面板 UI；面板退役时 `guard.prepare` 成为唯一判定点。
+### carryIn 预检八方向复跑脚本（本批）
+
+> 本批**未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+
+- **新增 `scripts/verify-carryin.sh`**：在临时 git 仓（`main` + `release` 两个分支）里复跑八个方向 —— 新增落点绿并标「发车后由 T1 引入」、落点在基线且内容不同红、基线同内容绿、同落点异源红、`--base release` 才红而不带时绿、基线拼写不同时红并点名真实拼写、非 git 目录退回磁盘比对判红、来源不存在红。断言退出码与关键文案，任何一条不符即退出 1；`lib/cli/guard-card-lint.js` 缺失时直接提示先 `pnpm run build`。
+- **为什么需要它**：carryIn 的判定分散在四个入口，单测守得住函数，守不住「真实仓库 + 真实 git 基线」上的结论；2026-12-09 那次 752 MB 白建检出就是「预检全绿、发车才炸」。脚本第一次运行就抓出夹具把「异内容」写成了「同内容」的错（b、g 两条假绿）。
+
 ### 督导全流程交接 7 项缺陷修复（本批）
 
 > 需求判定表与逐格正反例见 [evidence/handoff-handover/requirement-table.md](<evidence/handoff-handover/requirement-table.md>)。本批**已提交在本地 `dev`，未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。

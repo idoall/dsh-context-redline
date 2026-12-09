@@ -166,7 +166,7 @@ T5 | pnpm --filter web run verify:web
 - \`pnpm --filter <pkg> <script>\`：\`<pkg>\` 是过滤条件，脚本名照常从该子包的 \`package.json\` 核对。
 - 写域重叠的两个任务，如果确实是一前一后，就给后者写 \`dependsOn\`；**没有依赖**的并发写域重叠会被拦下。
 
-决策表（7 行，每项一句理由；不设置回退 / 不勾选也是结论，同样要写理由）：
+决策表（6 行，每项一句理由；不设置回退 / 不勾选也是结论，同样要写理由）：
 
 | 选项 | 结论 | 理由 |
 | --- | --- | --- |
@@ -175,7 +175,6 @@ T5 | pnpm --filter web run verify:web
 | 对话执行模型（含推理等级） | 保持默认；等级默认值 / high | 主干活模型，故障才回退 |
 | 执行回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 限流时留空会阻塞 |
 | 启用视觉取证 | 不勾选 / 勾选并指定多模态视觉模型 | 仅含截图 / 画面验收时勾 |
-| 严格模式 | 建议不勾选 / 建议勾选 | 需硬隔离才勾，首跑不勾 |
 | 独立 worktree | 建议勾选 / 建议不勾选 | 在共享池内建树，不动当前检出 |
 
 - 任务验收只做确定性核对：scope、证据文件、探针退出码、冒烟命令（如有）、冻结卡哈希；里程碑与最终收口由强模型从用户视角验收。
@@ -189,7 +188,7 @@ T5 | pnpm --filter web run verify:web
 
 ## 附 Action Card
 
-末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantStrict,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式只作建议；无卡片宿主按文本显示。
+末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
 
 ## 出卡前自检
 
