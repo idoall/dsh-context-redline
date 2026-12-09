@@ -175,8 +175,22 @@ function checksOf(raw: unknown): HandoffCheckSummary[] | null {
   return checks
 }
 
+/** 一条引入来源的指纹，按 `任务 + 来源 + 落点` 索引（F33）。 */
+interface CarryInDigestRow {
+  readonly taskId: string
+  readonly from: string
+  readonly path: string
+  readonly sha256: string
+}
+
 type PreflightOutcome =
-  | { readonly ok: true; readonly checks: HandoffCheckSummary[]; readonly elapsedMs: number }
+  | {
+    readonly ok: true
+    readonly checks: HandoffCheckSummary[]
+    readonly elapsedMs: number
+    /** 这次预检看到的来源指纹；发车时原样带回，用来证明来源没被改过。 */
+    readonly digests: readonly CarryInDigestRow[]
+  }
   | { readonly ok: false; readonly reason: string }
 
 /**
@@ -218,7 +232,49 @@ async function preflightOf(
   const checks = checksOf((report as { checks?: unknown }).checks)
   if (checks === null) return { ok: false, reason: 'the pre-flight answer is unreadable' }
   const elapsedMs = (report as { elapsedMs?: unknown }).elapsedMs
-  return { ok: true, checks, elapsedMs: typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) ? elapsedMs : 0 }
+  return {
+    ok: true,
+    checks,
+    elapsedMs: typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) ? elapsedMs : 0,
+    digests: digestsOf((report as { carryInDigests?: unknown }).carryInDigests),
+  }
+}
+
+/**
+ * 读回预检回答里的指纹。
+ *
+ * 形状不成立的行**静默丢弃**：预检与发车在同一次 `act` 里前后脚发生，丢一条指纹
+ * 只意味着这一条少了「来源没被改过」的证明，不该让整张卡发不出去。
+ */
+function digestsOf(raw: unknown): CarryInDigestRow[] {
+  if (!Array.isArray(raw)) return []
+  const rows: CarryInDigestRow[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue
+    const bag = item as Record<string, unknown>
+    if (typeof bag.taskId !== 'string' || bag.taskId.trim() === '') continue
+    if (typeof bag.from !== 'string' || bag.from.trim() === '') continue
+    if (typeof bag.path !== 'string' || bag.path.trim() === '') continue
+    if (typeof bag.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(bag.sha256)) continue
+    rows.push({ taskId: bag.taskId.trim(), from: bag.from.trim(), path: bag.path.trim(), sha256: bag.sha256 })
+  }
+  return rows
+}
+
+/**
+ * 这次预检给这条引入算出的指纹，或 `{}`（没有就整个字段省略，线上形状逐字不变）。
+ *
+ * 按 `任务 + 来源 + 落点` 三者匹配：只用来源路径会在两条任务引用同一个文件时
+ * 张冠李戴，而落点正是「同来源、不同落地位置」唯一能区分它们的东西。
+ */
+function digestForOf(
+  digests: readonly CarryInDigestRow[],
+  taskId: string,
+  from: string,
+  path: string,
+): { readonly sha256?: string } {
+  const hit = digests.find(row => row.taskId === taskId && row.from === from && row.path === path)
+  return hit === undefined ? {} : { sha256: hit.sha256 }
 }
 
 /** The `guard.prepare` call: the frozen card, exactly as the dialog freezes it. */
@@ -227,6 +283,7 @@ function prepareCallOf(
   details: SupervisedHandoffDetails,
   plan: NonNullable<Extract<ReturnType<typeof supervisedHandoffPlanOf>, { ok: true }>>['plan'],
   reuseRunId?: string,
+  digests: readonly CarryInDigestRow[] = [],
 ): RedlineCall {
   return {
     op: 'guard.prepare',
@@ -243,7 +300,14 @@ function prepareCallOf(
       ? {}
       : {
         carryIn: plan.tasks.flatMap(task => (task.carryIn ?? [])
-          .map(entry => ({ taskId: task.id, from: entry.from, path: entry.path }))),
+          .map(entry => ({
+            taskId: task.id,
+            from: entry.from,
+            path: entry.path,
+            // 这次预检看到的指纹原样带回：`guard.prepare` 用它证明「人确认之后
+            // 来源没被改过」，不一致就在建检出之前拒绝（F33）。
+            ...digestForOf(digests, task.id, entry.from, entry.path),
+          }))),
       }),
     ...(reuseRunId === undefined ? {} : { runId: reuseRunId }),
     // The human's explicit switches, and nothing else. `enforcement` is the ONLY
@@ -326,7 +390,10 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       const priorRunId = current?.phase === 'failed' && current.data?.useWorktree === plan.useWorktree
         ? textOf(current.data, 'runId')
         : undefined
-      const prepared = await guardPrepare({ ctx, call: prepareCallOf(agent.id, proposal.details, plan, priorRunId) })
+      const prepared = await guardPrepare({
+        ctx,
+        call: prepareCallOf(agent.id, proposal.details, plan, priorRunId, preflight.digests),
+      })
       if (!prepared.ok) {
         return recordOf(cards, agent, proposal, 'failed', {
           stage: 'prepare',

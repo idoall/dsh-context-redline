@@ -96,7 +96,17 @@ function carryInOf(raw: unknown): CarryInEntry[] | undefined | null {
     if (typeof bag.taskId !== 'string' || bag.taskId.trim() === '') return null
     if (typeof bag.from !== 'string' || bag.from.trim() === '') return null
     if (typeof bag.path !== 'string' || bag.path.trim() === '') return null
-    entries.push({ taskId: bag.taskId.trim(), from: bag.from.trim(), path: bag.path.trim() })
+    // 预检算出的来源指纹（F33）：给了就必须是 64 位小写十六进制。形状不对是调用
+    // 方的错 —— 把一条读不懂的指纹静默丢掉，等于把「来源没被改过」的证明降级成
+    // 「没检查」，而调用方还以为自己证明了。
+    const sha256 = bag.sha256
+    if (sha256 !== undefined && (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256))) return null
+    entries.push({
+      taskId: bag.taskId.trim(),
+      from: bag.from.trim(),
+      path: bag.path.trim(),
+      ...(sha256 === undefined ? {} : { sha256 }),
+    })
   }
   return entries
 }

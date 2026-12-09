@@ -29,6 +29,14 @@ export interface CarryInEntry {
   readonly taskId: string
   readonly from: string
   readonly path: string
+  /**
+   * 计划那一刻来源的 sha256（F2）。
+   *
+   * 只在**写计划**时算一次，落地时再算一次：两次不同就说明来源在「人确认了这张卡」
+   * 之后被改过，落地必须拒绝 —— 否则工作树里出现的是谁都没看过的那份内容。
+   * 旧计划（字段缺失）照旧按「没有锁」处理，历史 run 不受影响。
+   */
+  readonly sha256?: string
 }
 
 /** 落地记录（写进台账目录，不写进用户仓库）。 */
@@ -59,6 +67,8 @@ export interface CarryInPlan {
     readonly taskId: string
     readonly from: string
     readonly path: string
+    /** 计划那一刻的 sha256（F2）；旧计划没有这个字段。 */
+    readonly sha256?: string
   }[]
 }
 
@@ -68,11 +78,28 @@ export const CARRY_IN_PLAN_FILE = 'carry-in.json'
 /** 把引入计划写进台账目录（幂等覆盖，内容来自人确认过的卡）。 */
 export async function writeCarryInPlan(ledgerRoot: string, entries: readonly CarryInEntry[]): Promise<void> {
   if (entries.length === 0) return
+  // F2：计划落地之前先把来源的指纹记下来。这一步是**写**，所以只能发生在
+  // 「准备发车」这个动作里（预检是只读的，不许写任何东西）。
+  const entriesWithDigest = await Promise.all(entries.map(async (entry) => {
+    // 调用方给过指纹（预检算的、`prepareGuardRun` 已经核对过）就用它：台账记下的
+    // 必须是**人看到的那一份**，重算一次只会把「核对过的值」换成「此刻的值」，
+    // 中间那几微秒的改动就被洗白了（F33）。
+    if (entry.sha256 !== undefined) {
+      return { taskId: entry.taskId, from: entry.from, path: normalizeScopePath(entry.path), sha256: entry.sha256 }
+    }
+    const bytes = await readFile(entry.from).catch(() => null)
+    return {
+      taskId: entry.taskId,
+      from: entry.from,
+      path: normalizeScopePath(entry.path),
+      ...(bytes === null ? {} : { sha256: createHash('sha256').update(bytes).digest('hex') }),
+    }
+  }))
   const plan: CarryInPlan = {
     version: 1,
     at: Date.now(),
     landed: false,
-    entries: entries.map(entry => ({ taskId: entry.taskId, from: entry.from, path: normalizeScopePath(entry.path) })),
+    entries: entriesWithDigest,
   }
   await mkdir(ledgerRoot, { recursive: true })
   await writeFile(join(ledgerRoot, CARRY_IN_PLAN_FILE), `${JSON.stringify(plan, null, 2)}\n`, 'utf8')
@@ -103,6 +130,7 @@ export async function readCarryInPlan(ledgerRoot: string): Promise<CarryInPlan |
         taskId: bag.taskId.trim(),
         from: bag.from.trim(),
         path: normalizeScopePath(bag.path.trim()),
+        ...(typeof bag.sha256 === 'string' && bag.sha256.trim() !== '' ? { sha256: bag.sha256.trim() } : {}),
       })
     }
     // `landed` 必须读回来：重试的 `finalize` 看到它就不会二次落地（幂等），否则已经
@@ -335,6 +363,18 @@ export async function landCarryIn(input: {
   for (const [index, entry] of input.entries.entries()) {
     const source = await sourceBytesOf(entry.from)
     if ('reason' in source) throw new Error(source.reason)
+    // F2：计划里锁过的来源指纹必须与此刻读到的字节一致。不同就说明来源在「人确认
+    // 这张卡」之后被改过 —— 落下去的会是没人看过的那份内容，所以整批拒绝。
+    if (entry.sha256 !== undefined) {
+      const actual = createHash('sha256').update(source.bytes).digest('hex')
+      if (actual !== entry.sha256) {
+        throw new Error(
+          `引入来源「${entry.from}」在计划之后被改动过`
+            + `（计划 ${entry.sha256.slice(0, 8)} / 现在 ${actual.slice(0, 8)}）：`
+            + '落地只认人确认过的那份内容，请重新预检并重新发车',
+        )
+      }
+    }
     const destination = await destinationOf(input.runCwd, entry.path, source.bytes)
     if ('reason' in destination) throw new Error(destination.reason)
     prepared.push({

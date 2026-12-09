@@ -14,6 +14,8 @@
  * 全部只读：`stat` / `lstat` / `readFile`，不写、不跑探针。
  */
 
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, lstat, opendir, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -26,6 +28,8 @@ import {
   type CardPlanProbeView,
   type CardPlanTaskView,
 } from '../shared/redline-card-plan'
+import { normalizeScopePath } from '../shared/redline-scope'
+import { isSafeBaseBranchRef } from './dsh-worktree'
 
 /**
  * 探测不到任何证据时的**兜底**：按平台默认语义回答（F26）。
@@ -579,4 +583,378 @@ export async function carryInSourceProblemsOf(
     }
   }
   return problems
+}
+
+// ── 引入落点 vs 基线（F29 / F32） ──────────────────────────────────────────
+//
+// 运行目录是源仓基线的检出，所以「这条引入落地时会不会撞上一个已有文件」在
+// 发车前就是一条**确定的 git 事实**：基线里该路径存在且 blob 与来源不同 ⟹
+// 落地必然被拒（`carry-in.ts` 的「引入只做新增」）。
+//
+// 过去只判了来源可读与落点形状，这条事实要等检出建好、落地那一刻才炸：代价是
+// 一个 run 目录、一个 752 MB 的检出和一次白跑的预检（2026-12-09 实际发生）。
+//
+// 为什么用基线引用（`<ref>:<路径>`）而不是读源仓的工作区：检出的是提交，源仓里
+// 未提交的改动**不会**进去。读工作区会把「本地改了但没提交」当成基线内容，既可能
+// 漏判也可能误拦。
+//
+// 为什么基线引用必须由调用方给（F32）：`worktreeFrom` 选的是别的分支时，检出的是
+// **那个分支**，拿 `HEAD` 去问就是问错了对象 —— 预检看 HEAD、建树看分支，于是
+// 「预检绿、发车红」的老毛病换个理由重演。
+//
+// 为什么还要按大小写再找一遍（F32）：`git rev-parse <ref>:<路径>` 严格区分大小写，
+// 而运行目录所在的卷可能不区分。基线里是 `scripts/verify-web.mjs`、卡里写成
+// `scripts/Verify-Web.mjs` 时，精确查找会静默落空（退出码 1、stderr 为空），
+// 被读成「基线里没有」；真正落地时 `destinationOf` 按卷语义把它认成同一个文件并
+// 拒绝。所以精确落空后要按卷语义再找一次，命中的真实拼写就是基线里的那一个。
+
+const CARRY_IN_GIT_TIMEOUT_MS = 15_000
+
+interface GitProbeResult {
+  readonly code: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
+/**
+ * 一次只读 git 调用。`execFile` 按 argv 传参，不经过 shell。
+ *
+ * 环境变量是仓库里统一的那三个：不许交互、不许弹密码、输出按 C 语言环境。
+ */
+function gitProbeOf(cwd: string, args: readonly string[]): Promise<GitProbeResult> {
+  return new Promise((resolvePromise) => {
+    execFile('git', [...args], {
+      cwd,
+      timeout: CARRY_IN_GIT_TIMEOUT_MS,
+      maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true', LC_ALL: 'C' },
+    }, (error, stdout, stderr) => {
+      const code = error === null
+        ? 0
+        : typeof (error as { code?: unknown }).code === 'number'
+          ? (error as { code: number }).code
+          : 1
+      resolvePromise({ code, stdout, stderr })
+    })
+  })
+}
+
+/** 一条引入落点在基线里的三种确定结论，外加一种「问不出来」。 */
+export type CarryInLanding =
+  | { readonly kind: 'absent' }
+  /** 基线里有一模一样的字节；`baselinePath` 只在拼写与落点不同时出现。 */
+  | { readonly kind: 'same'; readonly baselinePath?: string }
+  | { readonly kind: 'conflict'; readonly base: string; readonly source: string; readonly baselinePath?: string }
+  | { readonly kind: 'unknown'; readonly detail: string }
+
+/**
+ * 没有 git 可问时的兜底：磁盘就是基线。
+ *
+ * 目标目录不是 git 仓时不存在「检出变换」，运行目录就是原目录，所以「落点会不会
+ * 撞上已有文件」仍然可判 —— 只是证据从 blob 换成了字节。
+ */
+async function carryInLandingOnDiskOf(baseCwd: string, normalized: string, from: string): Promise<CarryInLanding> {
+  const absolute = join(baseCwd, normalized)
+  const info = await lstat(absolute).catch(() => null)
+  if (info === null) return { kind: 'absent' }
+  if (!info.isFile()) {
+    return { kind: 'unknown', detail: `落点在磁盘上已存在且不是常规文件（${info.isDirectory() ? '目录' : '符号链接或特殊文件'}）` }
+  }
+  const [existing, incoming] = await Promise.all([
+    readFile(absolute).catch(() => null),
+    readFile(from).catch(() => null),
+  ])
+  if (existing === null || incoming === null) {
+    return { kind: 'unknown', detail: '落点或来源读不出来，无法比对内容' }
+  }
+  return existing.equals(incoming)
+    ? { kind: 'same' }
+    : { kind: 'conflict', base: createHash('sha256').update(existing).digest('hex'), source: createHash('sha256').update(incoming).digest('hex') }
+}
+
+/** 一次 `git ls-tree` 的三种结果：目录内容 / 这一级不是目录 / 问不出来。 */
+type TreeListing =
+  | { readonly kind: 'entries'; readonly entries: readonly { readonly name: string; readonly tree: boolean }[] }
+  | { readonly kind: 'notTree' }
+  | { readonly kind: 'unknown'; readonly detail: string }
+
+/**
+ * 列出基线里某个目录的直接子项（只读）。
+ *
+ * 用完整格式而不是 `--name-only`：只有带类型的输出才能区分「这是目录」和
+ * 「这是个文件」—— 把文件当目录继续往下找，会把一条永远落不了地的声明判成绿。
+ */
+async function treeListingOf(baseCwd: string, ref: string, dir: string): Promise<TreeListing> {
+  const target = dir === '' ? ref : `${ref}:${dir}`
+  const result = await gitProbeOf(baseCwd, ['ls-tree', '-z', target])
+  if (result.code !== 0) {
+    const stderr = result.stderr.trim()
+    if (/not a tree object/i.test(stderr)) return { kind: 'notTree' }
+    return { kind: 'unknown', detail: `基线目录「${target}」列不出来（${stderr.split('\n')[0] ?? 'git ls-tree 失败'}）` }
+  }
+  const entries: { name: string; tree: boolean }[] = []
+  for (const record of result.stdout.split('\u0000')) {
+    if (record === '') continue
+    // 记录形如 `<mode> <type> <object>\t<name>`。
+    const tab = record.indexOf('\t')
+    if (tab < 0) continue
+    const meta = record.slice(0, tab).split(' ')
+    entries.push({ name: record.slice(tab + 1), tree: meta[1] === 'tree' })
+  }
+  return { kind: 'entries', entries }
+}
+
+/**
+ * 按**卷的大小写语义**在基线里找这条落点的真实拼写（F32）。
+ *
+ * 逐级下降而不是整棵树拉一遍：大仓里 `ls-tree -r` 的输出可能是几十兆，而这条
+ * 检查每次发车只问一次；逐级只读的代价是路径深度那么多次小调用。
+ */
+async function resolveInRefIgnoringCase(
+  baseCwd: string,
+  ref: string,
+  normalized: string,
+): Promise<{ readonly kind: 'absent' } | { readonly kind: 'found'; readonly path: string } | { readonly kind: 'unknown'; readonly detail: string }> {
+  const segments = normalized.split('/').filter(segment => segment !== '' && segment !== '.')
+  const picked: string[] = []
+  for (const segment of segments) {
+    const dir = picked.join('/')
+    const listing = await treeListingOf(baseCwd, ref, dir)
+    if (listing.kind === 'unknown') return listing
+    // 上级是文件：这条落点永远写不进去（`destinationOf` 也会拒绝），不冒充「没有」。
+    if (listing.kind === 'notTree') {
+      return { kind: 'unknown', detail: `基线里的「${dir}」不是目录，落点不可能是它下面的路径` }
+    }
+    if (listing.entries.some(entry => entry.name === segment)) {
+      picked.push(segment)
+      continue
+    }
+    const lower = segment.toLowerCase()
+    const twins = listing.entries.filter(entry => entry.name.toLowerCase() === lower)
+    if (twins.length === 0) return { kind: 'absent' }
+    // 两条只差大小写的条目同时存在时，「按卷语义」本身就没有唯一答案。
+    if (twins.length > 1) {
+      return {
+        kind: 'unknown',
+        detail: `基线里「${dir === '' ? '' : dir + '/'}」下有多条只差大小写的条目`
+          + `（${twins.slice(0, 4).map(entry => entry.name).join('、')}），无法确定这条引入落在哪一个`,
+      }
+    }
+    picked.push(twins[0].name)
+  }
+  const resolved = picked.join('/')
+  // 最后一级必须是文件：基线里是个同名**目录**时，落地同样会被拒。
+  const parent = picked.slice(0, -1).join('/')
+  const finalListing = await treeListingOf(baseCwd, ref, parent)
+  if (finalListing.kind === 'entries') {
+    const entry = finalListing.entries.find(item => item.name === picked[picked.length - 1])
+    if (entry?.tree === true) {
+      return { kind: 'unknown', detail: `基线里的「${resolved}」是目录，落点必须是文件` }
+    }
+  }
+  return { kind: 'found', path: resolved }
+}
+
+/** 一条引入落点判定的全部输入。 */
+export interface CarryInLandingInput {
+  /** 源工作区（检出的仓库根）。 */
+  readonly baseCwd: string
+  /** 运行目录内的相对落点。 */
+  readonly path: string
+  /** 引入来源的绝对路径。 */
+  readonly from: string
+  /**
+   * 发车后的基线引用（`worktreeFrom` 指定的分支/提交/标签），缺省 `HEAD`。
+   *
+   * 必须是**本地**引用：远端跟踪分支要先 fetch 才存在，而这条检查是只读的。
+   */
+  readonly baseRef?: string
+  /**
+   * 运行目录所在的卷是否忽略文件名大小写。
+   *
+   * 来自 `caseInsensitiveFileSystemAt`（仓库里唯一的那份探测），缺省按「敏感」
+   * 处理：拿不到事实时宁可少拦一条，也不能凭平台猜（平台 ≠ 卷语义）。
+   */
+  readonly caseInsensitive?: boolean
+}
+
+/**
+ * 这条引入的落点在**发车后的运行目录**里会怎样。
+ */
+export async function carryInLandingOf(input: CarryInLandingInput): Promise<CarryInLanding> {
+  const normalized = normalizeScopePath(input.path)
+  // `<ref>:<路径>` 是 git 的修订语法，路径里的 `:` 会被当成分隔符，问出来的
+  // 就不是这个文件了。问不准就承认问不准，不拿猜测冒充结论。
+  if (normalized === '' || normalized.includes(':')) {
+    return { kind: 'unknown', detail: '落点含 git 修订语法里的分隔符，无法核对基线' }
+  }
+  const requested = input.baseRef === undefined ? '' : input.baseRef.trim()
+  const ref = requested === '' ? 'HEAD' : requested
+  // 这个值最终会进 `git rev-parse` 的参数位：形状不合法的引用一律不拿去问，
+  // 也不用「退回 HEAD」来假装问过了（那正是这条检查要防的错位）。
+  if (!isSafeBaseBranchRef(ref)) {
+    // `isSafeBaseBranchRef` 是类型谓词，false 分支里 `ref` 已被收窄成 `never`；
+    // 报错文案要的是**人写的那个值**，所以从入参重新取一次。
+    return { kind: 'unknown', detail: `基线引用「${requested === '' ? 'HEAD' : requested}」不是安全的本地引用，无法核对基线` }
+  }
+  // 先确认这个引用本身存在：解析不出来时「落点不存在」只是没问成，不是事实。
+  const resolvedRef = await gitProbeOf(input.baseCwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+  if (resolvedRef.code !== 0) {
+    const stderr = resolvedRef.stderr.trim()
+    if (/not a git repository|not a git work tree/i.test(stderr)) {
+      // 不是 git 仓时没有检出变换，磁盘就是基线（这类目标本来也走不了工作树模式）。
+      return await carryInLandingOnDiskOf(input.baseCwd, normalized, input.from)
+    }
+    return { kind: 'unknown', detail: `基线引用「${ref}」解析不出来（${stderr.split('\n')[0] ?? '不是本仓的本地引用'}）` }
+  }
+  const exact = await gitProbeOf(input.baseCwd, ['rev-parse', '--verify', '--quiet', `${ref}:${normalized}`])
+  let baselinePath = normalized
+  let baseSha = ''
+  if (exact.code === 0) {
+    baseSha = exact.stdout.trim()
+  } else {
+    // `--verify --quiet` 对「基线里没有这个路径」是**静默**失败（退出码 1、
+    // stderr 为空）；有 stderr 说明这一问根本没问成。
+    const stderr = exact.stderr.trim()
+    if (stderr !== '') {
+      if (/not a git repository|not a git work tree/i.test(stderr)) {
+        return await carryInLandingOnDiskOf(input.baseCwd, normalized, input.from)
+      }
+      return { kind: 'unknown', detail: `基线读不出来（${stderr.split('\n')[0] ?? stderr}）` }
+    }
+    if (input.caseInsensitive !== true) return { kind: 'absent' }
+    const resolved = await resolveInRefIgnoringCase(input.baseCwd, ref, normalized)
+    if (resolved.kind === 'unknown') return resolved
+    if (resolved.kind === 'absent') return { kind: 'absent' }
+    baselinePath = resolved.path
+    const again = await gitProbeOf(input.baseCwd, ['rev-parse', '--verify', '--quiet', `${ref}:${baselinePath}`])
+    if (again.code !== 0) {
+      return { kind: 'unknown', detail: `基线里「${baselinePath}」读不出 blob（大小写探测命中的条目已变化）` }
+    }
+    baseSha = again.stdout.trim()
+  }
+  if (baseSha === '') return { kind: 'unknown', detail: 'git 没有回答出基线 blob' }
+  const source = await gitProbeOf(input.baseCwd, ['hash-object', '--', input.from])
+  if (source.code !== 0) {
+    const stderr = source.stderr.trim()
+    return { kind: 'unknown', detail: `来源哈希算不出来（${stderr.split('\n')[0] ?? 'git hash-object 失败'}）` }
+  }
+  const sourceSha = source.stdout.trim()
+  if (sourceSha === '') return { kind: 'unknown', detail: 'git 没有回答出可比的 blob' }
+  const spelling = baselinePath === normalized ? {} : { baselinePath }
+  return baseSha === sourceSha
+    ? { kind: 'same', ...spelling }
+    : { kind: 'conflict', base: baseSha, source: sourceSha, ...spelling }
+}
+
+/** 一条引入的逐条结论：卡片预检用它把每条落点单独列出来（F4）。 */
+export interface CarryInLandingEntry {
+  readonly taskId: string
+  readonly path: string
+  readonly verdict: CarryInLanding
+}
+
+/** 一条引入来源的只读指纹（F33）：预检算出来，发车时用来证明来源没被改过。 */
+export interface CarryInDigest {
+  readonly taskId: string
+  readonly from: string
+  readonly path: string
+  readonly sha256: string
+}
+
+/** 引入落点判定的一次汇总：逐条结论 + 红灯问题 + 「问不出来」的说明。 */
+export interface CarryInLandingReport {
+  readonly entries: readonly CarryInLandingEntry[]
+  readonly problems: readonly CardLintProblem[]
+  readonly notes: readonly string[]
+}
+
+/** 一条引入落点判定的全部环境事实（调用方只读算一次，逐条复用）。 */
+export interface CarryInLandingContext {
+  readonly baseCwd: string
+  readonly baseRef?: string
+  readonly caseInsensitive?: boolean
+}
+
+/**
+ * 全部引入落点的基线判定 —— 自检 CLI、卡片预检、发车预检**共用这一份**。
+ *
+ * 冲突是红灯：落地时必然被拒，带病发车只会把计划问题推到检出建好之后才炸。
+ * 「问不出来」只进 `notes`，不升级成红灯：一个没有 git 的目标仓不能因为这条检查
+ * 而被判死（它本来也走不了工作树模式）。
+ */
+export async function carryInLandingReportOf(input: {
+  readonly tasks: readonly CardPlanTaskView[]
+} & CarryInLandingContext): Promise<CarryInLandingReport> {
+  const problems: CardLintProblem[] = []
+  const notes: string[] = []
+  const entries: CarryInLandingEntry[] = []
+  for (const task of input.tasks) {
+    for (const entry of task.carryIn ?? []) {
+      const from = entry.from.trim()
+      const path = entry.path.trim()
+      // 空值与非绝对来源由形状校验负责，这里不重复报同一个错。
+      if (from === '' || path === '' || !isAbsolute(from)) continue
+      const landing = await carryInLandingOf({
+        baseCwd: input.baseCwd,
+        path,
+        from,
+        ...(input.baseRef === undefined ? {} : { baseRef: input.baseRef }),
+        ...(input.caseInsensitive === undefined ? {} : { caseInsensitive: input.caseInsensitive }),
+      })
+      entries.push({ taskId: task.id, path: normalizeScopePath(path), verdict: landing })
+      // 基线里的拼写与落点不同时点名它：只说「已存在」会让人对着卡里那一行
+      // 反复检查，却看不出是大小写的问题。
+      const spelling = landing.kind === 'conflict' || landing.kind === 'same'
+        ? (landing.baselinePath === undefined ? '' : `（基线里的拼写是「${landing.baselinePath}」）`)
+        : ''
+      if (landing.kind === 'conflict') {
+        problems.push({
+          code: 'carryIn.landing.conflict',
+          level: 'red',
+          message: `任务 ${task.id} 的引入落点「${path}」在基线里已存在且内容不同`
+            + `（基线 ${landing.base.slice(0, 8)} / 来源 ${landing.source.slice(0, 8)}）${spelling}：`
+            + '引入只做新增，落点必须是基线里还没有的文件；要改基线里已有的文件，'
+            + '就把它写进该任务的 scope 就地改，或先把上一轮分支上的改动合进基线再发车',
+        })
+      } else if (landing.kind === 'unknown') {
+        notes.push(`任务 ${task.id} 的引入落点「${path}」无法核对基线：${landing.detail}`)
+      } else if (landing.kind === 'same' && landing.baselinePath !== undefined) {
+        notes.push(`任务 ${task.id} 的引入落点「${path}」按卷语义等于基线里的「${landing.baselinePath}」且内容相同`)
+      }
+    }
+  }
+  return { entries, problems, notes }
+}
+
+/**
+ * 全部引入来源的只读指纹（F33）—— 预检算一次，发车时用来证明「人确认之后来源没被改过」。
+ *
+ * 为什么在预检里算：预检是**只读**的，算哈希也是只读；把它放在发车那一步就晚了 ——
+ * 那时来源可能已经变了，而人以为落地的是自己看过的那份。指纹只进回答、不落盘，
+ * 所以预检仍然零副作用。
+ *
+ * 读不出来的来源在这里**静默跳过**：来源可读性由 `carryInSourceProblemsOf` 单独判，
+ * 同一个错误不在两条规则里各报一次。
+ */
+export async function carryInDigestsOf(
+  tasks: readonly CardPlanTaskView[],
+): Promise<CarryInDigest[]> {
+  const digests: CarryInDigest[] = []
+  for (const task of tasks) {
+    for (const entry of task.carryIn ?? []) {
+      const from = entry.from.trim()
+      const path = entry.path.trim()
+      if (from === '' || path === '' || !isAbsolute(from)) continue
+      const bytes = await readFile(from).catch(() => null)
+      if (bytes === null) continue
+      digests.push({
+        taskId: task.id,
+        from,
+        path: normalizeScopePath(path),
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      })
+    }
+  }
+  return digests
 }

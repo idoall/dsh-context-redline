@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { realpath } from 'node:fs/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { attachSupervisor, armSupervisorGoal } from './goal-supervisor/attach'
-import { finalizeDshWorktreeRun, markSetupFailed } from './goal-supervisor/create'
+import { carryInLandingRefusalOf, finalizeDshWorktreeRun, markSetupFailed } from './goal-supervisor/create'
 import { checkoutUsability, gitCommonDir } from './goal-supervisor/git'
 import { harnessHomeOf, locateRunRoot } from './goal-supervisor/run-location'
 import { GuardStore } from './goal-supervisor/store'
@@ -15,6 +15,7 @@ import {
   isDshCreatedWorktree,
   readSessionCreatedWorktrees,
   type DshCreatedWorktree,
+  type DshWorktreeServiceFace,
 } from './dsh-worktree'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { currentModelSelection, type RedlineModelAgent } from './redline-model-selection'
@@ -378,6 +379,30 @@ interface ReusableWorktreeInput {
 }
 
 /** A reused checkout, plus WHERE the proof came from — Step 5 depends on it. */
+/**
+ * 回收一个**本次调用刚建、零改动**的检出（F3）。
+ *
+ * 资格由宿主自己复核：仍是该仓的已注册检出、停在记录的分支上、`git status` 干净、
+ * 没有子模块。任何一条不满足就返回 `false` 并原样保留 —— 拿不到「删错」的机会。
+ * 分支不删（那是另一件事，写进失败原因让人自己处理）。
+ */
+export async function recycleCreatedWorktreeOf(
+  worktrees: DshWorktreeServiceFace,
+  created: DshCreatedWorktree,
+): Promise<boolean> {
+  if (typeof worktrees.removeCheckout !== 'function') return false
+  return await worktrees.removeCheckout(
+    {
+      path: created.path,
+      branch: created.branch,
+      baseCommit: created.baseCommit,
+      repositoryRoot: created.repositoryRoot,
+    },
+    undefined,
+    () => true,
+  )
+}
+
 interface ReusableDshWorktree {
   readonly created: DshCreatedWorktree
   /**
@@ -866,7 +891,29 @@ export function createRedlineSessionControl(
       // reported separately because Step 5 is owed on some reuses and not on
       // others (see `reusableDshWorktree`).
       let created = reusable?.created
+      // 这个检出是不是**本次调用**新建的：回收只对它成立（复用的检出可能带着
+      // 上一轮的产出，删掉就是毁数据）。
+      let createdByThisCall = false
       if (created === undefined) {
+        // ── Step 3c · 引入落点必须在建树之前就成立（F3）──────────────────
+        // 一条注定被拒的引入不该先花掉一个检出和一次依赖预热：2026-12-09 那次
+        // 失败留下了一个 752 MB 的工作树，而拒绝原因在发车前就是确定的事实。
+        // 判定用的是与自检 CLI / 卡片预检同一份 `card-lint`（R4），不是第二套规则。
+        // 内部错误按「问不出来」处理（继续走），因为最终判定仍在 finalize 落地那一刻。
+        if (guardRunId !== undefined) {
+          const refusal = await carryInLandingRefusalOf({
+            sourceCwd: headerCwd,
+            runId: guardRunId,
+            home,
+            // 判的必须是**这次真正要检出的那棵树**：`dshWorktree.from` 选了别的分支时，
+            // 拿 HEAD 去问会给出与落地不同的结论（F32）。
+            ...(dshWorktree.from === undefined || dshWorktree.from === '' ? {} : { baseRef: dshWorktree.from }),
+          }).catch(() => null)
+          if (refusal !== null) {
+            await markSetupFailedOf(headerCwd, guardRunId, 'worktree', refusal, home).catch(() => undefined)
+            return { ok: false, state: 'unknown', cause: `carry-in-landing-conflict:${refusal}` }
+          }
+        }
         // ── Step 4 · optional forge panel announcement (`docs/23` §4.1) ─────
         // Only the path that is about to REALLY create a checkout announces it;
         // a reused one is neither announced nor cancelled. The call is placed
@@ -898,6 +945,7 @@ export function createRedlineSessionControl(
           }
           return { ok: false, state: 'unknown', cause: `worktree-create-failed:${message}` }
         }
+        createdByThisCall = true
         // Deterministic zero-token warmup (project hook or offline deps); fail-open.
         await warmupWorktree(created.path, created.repositoryRoot)
       }
@@ -1019,8 +1067,18 @@ export function createRedlineSessionControl(
           await finalizeWorktreeOf({ home, runId: guardRunId, created })
         } catch (error) {
           const message = error instanceof Error ? error.message : 'worktree finalize failed'
-          await markSetupFailedOf(headerCwd, guardRunId, 'worktree', message, home).catch(() => undefined)
-          return { ok: false, state: 'unknown', cause: `worktree-finalize-failed:${message}` }
+          // F3：本次新建、零改动的检出不该留在盘上。宿主复核不过就保留并写明位置，
+          // 让人自己决定 —— 这里绝不 `rm -rf` 一个可能带着别人工作的目录。
+          const recycled = createdByThisCall
+            ? await recycleCreatedWorktreeOf(worktrees, created).catch(() => false)
+            : false
+          const note = createdByThisCall
+            ? (recycled
+              ? `；已回收本次新建的检出（分支 ${created.branch} 保留，可手动删除）`
+              : `；检出保留在 ${created.path}（分支 ${created.branch}），可手动删除`)
+            : ''
+          await markSetupFailedOf(headerCwd, guardRunId, 'worktree', message + note, home).catch(() => undefined)
+          return { ok: false, state: 'unknown', cause: `worktree-finalize-failed:${message}${note}` }
         }
       }
 

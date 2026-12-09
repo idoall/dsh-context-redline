@@ -12,8 +12,9 @@
  * (`phase: running`, or `sessionId` present) refuses to be overwritten.
  */
 
+import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { access, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { carrierContentFingerprint } from '../../shared/redline-carrier'
 import { parseGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
@@ -53,7 +54,7 @@ import {
   carryInShapeProblemsOf,
   type CardPlanTaskView,
 } from '../../shared/redline-card-plan'
-import { carryInSourceProblemsOf, caseInsensitiveFileSystemAt } from '../card-lint'
+import { carryInLandingReportOf, carryInSourceProblemsOf, caseInsensitiveFileSystemAt } from '../card-lint'
 
 export interface PrepareRunInput {
   readonly goal: string
@@ -421,6 +422,32 @@ async function originBranchOf(
 }
 
 /** Prepare the run directory. Throws a plain Error with a user-readable message. */
+/**
+ * 预检指纹与此刻的来源字节是否仍然一致（F33）。
+ *
+ * 只在调用方**给了**指纹时才判：老载荷（没有这个字段）保持历史行为 —— 那时的
+ * 「来源没被改过」由 `writeCarryInPlan` 在写计划那一刻锁定，保护的是准备发车到
+ * 落地这一段，不会因为缺少预检指纹就拒绝发车。
+ */
+async function staleCarryInDigestProblemsOf(entries: readonly CarryInEntry[]): Promise<string[]> {
+  const problems: string[] = []
+  for (const entry of entries) {
+    if (entry.sha256 === undefined) continue
+    const bytes = await readFile(entry.from).catch(() => null)
+    if (bytes === null) {
+      problems.push(`引入来源「${entry.from}」读不出来，无法确认它还是预检时的那份内容`)
+      continue
+    }
+    const actual = createHash('sha256').update(bytes).digest('hex')
+    if (actual === entry.sha256) continue
+    problems.push(
+      `引入来源「${entry.from}」在预检之后被改动过（预检 ${entry.sha256.slice(0, 8)} / 现在 ${actual.slice(0, 8)}）：`
+      + '发车只认人确认过的那份内容，请重新预检再发车',
+    )
+  }
+  return problems
+}
+
 export async function prepareGuardRun(cwd: string, input: PrepareRunInput): Promise<PreparedRun> {
   return await withPrepareLock(prepareLockKey(cwd), async () => await prepareGuardRunLocked(cwd, input))
 }
@@ -495,6 +522,13 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     const sourceProblems = await carryInSourceProblemsOf(views)
     if (sourceProblems.length > 0) {
       throw new Error(`carryIn is invalid: ${sourceProblems.map(problem => problem.message).join('; ')}`)
+    }
+    // 预检带回来的来源指纹（F33）：人看到的是那次预检时的字节，所以这一刻必须
+    // 还是同一份。不一致就在**任何写盘之前**停下 —— 否则落地的是谁都没看过的那份
+    // 内容，而且要到检出建好之后才会被发现。
+    const stale = await staleCarryInDigestProblemsOf(carryInEntries)
+    if (stale.length > 0) {
+      throw new Error(`carryIn is invalid: ${stale.join('; ')}`)
     }
   }
   const carryInByTask = new Map<string, string[]>()
@@ -1277,4 +1311,48 @@ export async function markSetupFailed(
   if (updated === null) return false
   await store.appendEvents([{ type: 'setup.failed', at: Date.now(), step, message: message.slice(0, 500) }])
   return true
+}
+
+/**
+ * 建检出**之前**的引入落点预判（F3）。
+ *
+ * `finalizeDshWorktreeRun` 里的落地是最终判定，但它在检出建好之后才跑：一条注定
+ * 被拒的引入会把一个 752 MB 的检出、一次依赖预热和一整轮预检一起浪费掉（2026-12-09
+ * 实测）。这里用**同一份**判定（`card-lint` 的 `carryInLandingReportOf`，与自检 CLI、
+ * 卡片预检共用）在建树前先问一次，红了就一个字节都不建。
+ *
+ * 返回 `null` 表示「可以继续」；字符串是给人看的拒绝原因。
+ */
+export async function carryInLandingRefusalOf(input: {
+  readonly sourceCwd: string
+  readonly runId: string
+  readonly home?: string | null
+  /**
+   * 这次发车真正的基线引用（`worktreeFrom`）。缺省 `HEAD`。
+   *
+   * 不给它就会重演「预检看 HEAD、建树看分支」的错位（F32）：判的必须是同一棵树。
+   */
+  readonly baseRef?: string
+}): Promise<string | null> {
+  const located = await locateRunRoot({ cwd: input.sourceCwd, runId: input.runId, home: input.home })
+  if (located === null) return null
+  const plan = await readCarryInPlan(located.root)
+  // 已经落地过（重试 / 恢复）就不再判：那时落点里的文件是本任务自己的产出，
+  // 再问一次基线只会把「我们自己刚写的文件」说成冲突。
+  if (plan === null || plan.landed || plan.entries.length === 0) return null
+  // 大小写语义在这一步也要跟着运行目录走：落地那一刻 `destinationOf` 用的就是
+  // 它，两处不一致会让「这里放行、那里拒绝」再次出现。
+  const caseFacts = await caseInsensitiveFileSystemAt(input.sourceCwd)
+  const report = await carryInLandingReportOf({
+    baseCwd: input.sourceCwd,
+    tasks: plan.entries.map(entry => ({
+      id: entry.taskId,
+      scope: [] as readonly string[],
+      carryIn: [{ from: entry.from, path: entry.path }],
+    })),
+    ...(input.baseRef === undefined || input.baseRef.trim() === '' ? {} : { baseRef: input.baseRef.trim() }),
+    caseInsensitive: caseFacts.caseInsensitive,
+  })
+  if (report.problems.length === 0) return null
+  return report.problems.map(problem => problem.message).join('；')
 }

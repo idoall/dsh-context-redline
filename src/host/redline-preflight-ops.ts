@@ -42,7 +42,16 @@ import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-su
 import type { GuardState } from './goal-supervisor/schema'
 import { DANGER_FULL_ACCESS, isDangerFullAccess } from '../shared/redline-permission'
 import { acceptanceScopeProblemsOf, cardPlanProblemsOf, type CardPlanTaskView } from '../shared/redline-card-plan'
-import { carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeTargetLintOf } from './card-lint'
+import {
+  carryInDigestsOf,
+  carryInLandingReportOf,
+  carryInSourceProblemsOf,
+  caseInsensitiveFileSystemAt,
+  probeTargetLintOf,
+  type CardLintProblem,
+  type CarryInLanding,
+  type CarryInLandingReport,
+} from './card-lint'
 
 // ── M5 · guard.preflight ────────────────────────────────────────────────────
 //
@@ -76,6 +85,18 @@ export interface PreflightReport {
   readonly ok: true
   readonly checks: readonly PreflightCheck[]
   readonly elapsedMs: number
+  /**
+   * 每条引入来源的只读指纹（F33）。
+   *
+   * 预检本身仍然零副作用：算哈希是读，指纹只进回答、不落盘。发车那一步把它带回来，
+   * 用来证明「人确认之后来源没被改过」—— 否则落地的是谁都没看过的那份内容。
+   */
+  readonly carryInDigests?: readonly {
+    readonly taskId: string
+    readonly from: string
+    readonly path: string
+    readonly sha256: string
+  }[]
 }
 
 interface PreflightRoute {
@@ -743,7 +764,26 @@ function isGitInternalScope(entry: string): boolean {
   return segments[0] === '.git'
 }
 
-async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[]): Promise<PreflightCheck> {
+/**
+ * 一条引入落点的状态词（F4）：每条单独标注，人才能看出是哪一条会出事。
+ *
+ * 过去只输出「N 条由 carryIn 在发车后引入」，把落点已在基线的那些并进「N 条
+ * scope 已存在」里 —— 2026-12-09 那次发车失败，出事的那一条正是这样被看漏的。
+ */
+function carryInLandingLabelOf(verdict: CarryInLanding): string {
+  switch (verdict.kind) {
+    case 'absent': return '发车后引入'
+    case 'same': return '与基线相同'
+    case 'conflict': return '与基线冲突'
+    default: return '无法核对基线'
+  }
+}
+
+async function preflightScopeCheck(
+  cwd: string,
+  tasks: readonly PreflightTask[],
+  landing?: CarryInLandingReport,
+): Promise<PreflightCheck> {
   const id = 'tasks.scope'
   const title = '任务 scope 路径'
   const entries = [...new Set(tasks.flatMap(task => task.scope))]
@@ -795,7 +835,9 @@ async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[])
       fix: '把这些 scope 改到真实目录下（或删掉这条路径）；新目录本身不需要预先创建',
     }
   }
-  if (fresh.length > 0 || introduced.length > 0) {
+  const carriedLines = (landing?.entries ?? []).map(entry => entry.path + '（' + carryInLandingLabelOf(entry.verdict) + '）')
+  const carriedConflict = (landing?.entries ?? []).some(entry => entry.verdict.kind === 'conflict')
+  if (fresh.length > 0 || introduced.length > 0 || carriedLines.length > 0) {
     // 只拼**有内容**的子句：只有引入路径、没有新建 scope 时，旧写法会输出
     // 「0 条 scope 还不存在，将在发车后新建……：（无）」，一句话自相矛盾，人看不懂
     // 该改什么。等级与判定不变，只是把这句话说完整。
@@ -804,10 +846,23 @@ async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[])
     if (fresh.length > 0) {
       parts.push(String(fresh.length) + ' 条将在发车后新建（若是拼写错误，请先改 scope）：' + fresh.join('、'))
     }
-    if (introduced.length > 0) {
+    if (carriedLines.length > 0) {
+      parts.push(String(carriedLines.length) + ' 条引入：' + carriedLines.join('、'))
+    } else if (introduced.length > 0) {
       parts.push(String(introduced.length) + ' 条由 carryIn 在发车后引入：' + introduced.join('、'))
     }
-    return { id, level: 'green', title, detail: parts.join('；') }
+    if ((landing?.notes.length ?? 0) > 0) parts.push(...(landing?.notes ?? []))
+    // 冲突本身由 `tasks.plan` 判红并给改法；这一行只负责把**每一条**列出来，
+    // 所以它升到黄（有人看得到）而不抢那条红灯的判定权。
+    return {
+      id,
+      level: carriedConflict ? 'yellow' : 'green',
+      title,
+      detail: parts.join('；'),
+      ...(carriedConflict
+        ? { fix: '把冲突的那条引入改成「写进该任务 scope 就地改」，或先把上一轮分支的改动合进基线再发车' }
+        : {}),
+    }
   }
   return { id, level: 'green', title, detail: String(entries.length) + ' 条 scope 路径都存在' }
 }
@@ -825,6 +880,8 @@ async function preflightPlanCheck(
   cwd: string,
   tasks: readonly PreflightTask[],
   probes: readonly PreflightProbe[],
+  landingProblems: readonly CardLintProblem[] = [],
+  injectedCaseFacts?: { readonly caseInsensitive: boolean; readonly source: string },
 ): Promise<PreflightCheck | null> {
   const views = cardPlanTasksOf(tasks)
   // 归属判定的两条门槛，都是「不许制造新误报」（`docs/26` F16）：
@@ -834,10 +891,10 @@ async function preflightPlanCheck(
   //   · 只有调用方**显式**给了 `probe.id` 的探针才参与归属判定。历史调用方只传
   //     cmd/args，`preflightRequestOf` 会把 id 回退成 `cmd`（例如 `node`），那
   //     不是任务 id，拿它判归属就会给一张本来没有问题的卡多出一条红灯。
-  // 大小写语义在**发起检出**（`cwd`，发车后的运行根通常就是它的工作树）上只读探出来：
-  // 按平台猜会把「macOS 上大小写敏感的卷」多拦一张卡，也会在「Linux 上大小写不敏感的
-  // 挂载」漏判并静默覆盖。探不到时函数自己退回平台默认，并标出来源。
-  const caseFacts = await caseInsensitiveFileSystemAt(cwd)
+  // 大小写语义在**发起检出**（`cwd`，发车后的运行根通常就是它的工作树）上只读
+  // 探一次，由调用方传进来：同一次预检里的引入落点判定用的必须是同一份事实，
+  // 两处各探一次就可能一个放行一个拒绝（F32）。
+  const caseFacts = injectedCaseFacts ?? await caseInsensitiveFileSystemAt(cwd)
   const planProblems = [
     // 探针表必须是真的那一份：`cardPlanProblemsOf` 里「探针指向不存在的任务」
     // （`probe.task.unknown`）只有在看得到探针时才判得出来。过去这里传空数组，
@@ -857,8 +914,12 @@ async function preflightPlanCheck(
     ...acceptanceScopeProblemsOf(views),
   ]
   const carryInProblems = await carryInSourceProblemsOf(views)
-  if (planProblems.length === 0 && carryInProblems.length === 0) return null
-  const messages = [...planProblems.map(problem => problem.message), ...carryInProblems.map(problem => problem.message)]
+  if (planProblems.length === 0 && carryInProblems.length === 0 && landingProblems.length === 0) return null
+  const messages = [
+    ...planProblems.map(problem => problem.message),
+    ...carryInProblems.map(problem => problem.message),
+    ...landingProblems.map(problem => problem.message),
+  ]
   return {
     id: 'tasks.plan',
     level: 'red',
@@ -1637,11 +1698,28 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
    */
   const ownerCwd = headerCwd ?? cwd
   const request = parsed.value
+  // 大小写语义与基线引用都只取一次，逐条引入判定与计划判定共用同一份事实：
+  //   · `worktreeFrom` 选了别的分支时，检出的是**那个分支**，拿 HEAD 去问就是问错
+  //     了对象（F32）；它已经由 `preflightWorktreeCheck` 判过存在性与形状，这里
+  //     原样复用，不另造一份「哪个分支算基线」的定义。
+  //   · 大小写语义来自仓库里唯一的那份只读探测。
+  const caseFacts = await caseInsensitiveFileSystemAt(cwd)
+  const baseRef = request.worktreeFrom === undefined || request.worktreeFrom.trim() === ''
+    ? undefined
+    : request.worktreeFrom.trim()
+  // 引入落点 vs 基线：只算一次，scope 行（逐条展示）与 plan 行（判红）共用。
+  // 每条两条 git 只读调用（`rev-parse --verify --quiet` + `hash-object`），不建任何东西。
+  const landing = await carryInLandingReportOf({
+    baseCwd: cwd,
+    tasks: cardPlanTasksOf(request.tasks),
+    ...(baseRef === undefined ? {} : { baseRef }),
+    caseInsensitive: caseFacts.caseInsensitive,
+  })
   const checks = await Promise.all([
     preflightModelCheck(ctx, 'models.evaluator', '评估模型', request.evaluator),
     preflightModelCheck(ctx, 'models.evaluator-fallback', '评估回退模型', request.evaluatorFallback),
     preflightProbeCheck(cwd, request.probes, request.tasks),
-    preflightScopeCheck(cwd, request.tasks),
+    preflightScopeCheck(cwd, request.tasks, landing),
     // Read-only git probes only (`rev-parse --verify`, `for-each-ref`): the whole
     // list stays side-effect free, which is what makes concurrent calls safe.
     preflightWorktreeCheck(ctx, cwd, request, ownerCwd),
@@ -1657,12 +1735,14 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
   if (permission !== null) checks.push(permission)
   // 计划一致性是**最后**追加的一行，而且只在真的有问题时出现：它回答的是“这张卡
   // 本身能不能成立”，与前面的现场状态（模型、目录、权限）不是一类东西。
-  const plan = await preflightPlanCheck(cwd, request.tasks, request.probes)
+  const plan = await preflightPlanCheck(cwd, request.tasks, request.probes, landing.problems, caseFacts)
   if (plan !== null) checks.push(plan)
+  const carryInDigests = await carryInDigestsOf(cardPlanTasksOf(request.tasks))
   const report: PreflightReport = {
     ok: true,
     checks,
     elapsedMs: Math.max(0, Date.now() - startedAt),
+    ...(carryInDigests.length === 0 ? {} : { carryInDigests }),
   }
   return redlineOk(report)
 }

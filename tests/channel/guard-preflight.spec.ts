@@ -18,6 +18,7 @@
 //     stays usable next to a custom harness home.
 
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
@@ -1730,8 +1731,9 @@ describe('F12 · tasks.scope 的文案：没有新建 scope 时不说「0 条…
       carryIn: [{ from: '/tmp/previous-checkout/verify.mjs', path: 'scripts/from-other.mjs' }],
     }])
     assert.equal(check.level, 'green', JSON.stringify(check))
-    assert.ok(check.detail.includes('由 carryIn 在发车后引入'), check.detail)
-    assert.ok(check.detail.includes('scripts/from-other.mjs'), check.detail)
+    // F4：每条引入单独列出并带状态词，不再只给一个总数。
+    assert.ok(check.detail.includes('1 条引入：'), check.detail)
+    assert.ok(check.detail.includes('scripts/from-other.mjs（发车后引入）'), check.detail)
     // 反例：旧的拼接会留下「0 条 scope 还不存在……（无）」这种自相矛盾的半句。
     assert.equal(check.detail.includes('（无）'), false, check.detail)
     assert.equal(check.detail.includes('0 条'), false, check.detail)
@@ -1912,5 +1914,205 @@ describe('F22 × F20 · 发车预检的落点冲突跟随本机大小写语义',
     }
     // 反例：大小写敏感平台（Linux）上这是两个文件，不许误判成冲突。
     assert.equal(plan, undefined, JSON.stringify(plan))
+  })
+})
+
+// ── F29 · 引入落点 vs 基线（2026-12-09 发车失败的直接原因） ────────────────
+//
+// 落地只做新增：落点在基线（发车后检出的那个提交）里已存在且内容不同时，发车
+// 必然在 worktree finalize 阶段被拒。这条事实在预检阶段就能判（`git rev-parse
+// --verify --quiet HEAD:<路径>` + `git hash-object <来源>`），过去却要等检出建好、
+// 一个 752 MB 的工作树留在盘上之后才炸。
+
+function gitIn(cwd: string, args: readonly string[]): void {
+  execFileSync('git', [...args], {
+    cwd,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'spec',
+      GIT_AUTHOR_EMAIL: 'spec@example.com',
+      GIT_COMMITTER_NAME: 'spec',
+      GIT_COMMITTER_EMAIL: 'spec@example.com',
+    },
+  })
+}
+
+/** 一个真的 git 仓：`apps/web/scripts/verify-web.mjs` 已被跟踪，内容由调用方给。 */
+function gitWorkspaceWithTrackedScript(content: string): string {
+  const cwd = mkdtempSync(join(tmpdir(), 'preflight-git-'))
+  workspaces.push(cwd)
+  gitIn(cwd, ['init', '--quiet'])
+  mkdirSync(join(cwd, 'apps', 'web', 'scripts'), { recursive: true })
+  writeFileSync(join(cwd, 'apps', 'web', 'scripts', 'verify-web.mjs'), content, 'utf8')
+  gitIn(cwd, ['add', '--', 'apps/web/scripts/verify-web.mjs'])
+  gitIn(cwd, ['-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'baseline'])
+  return cwd
+}
+
+/** 仓外的一个来源文件（上一轮工作树里的那个产物）。 */
+function sourceFile(content: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-src-'))
+  workspaces.push(dir)
+  const file = join(dir, 'carried.mjs')
+  writeFileSync(file, content, 'utf8')
+  return file
+}
+
+describe('F29 · 引入落点已在基线存在：预检判红，不再等检出建好才炸', () => {
+  test('落点在基线存在且内容不同 → tasks.plan 红，scope 行标「与基线冲突」', async () => {
+    const cwd = gitWorkspaceWithTrackedScript('baseline\n')
+    const from = sourceFile('carried\n')
+    const ops = await boot({ cwd })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{
+        id: 'T1',
+        scope: ['apps/web/scripts/verify-web.mjs'],
+        carryIn: [{ from, path: 'apps/web/scripts/verify-web.mjs' }],
+      }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = report.checks.find(check => check.id === 'tasks.plan')
+    assert.ok(plan !== undefined, JSON.stringify(report.checks.map(check => check.id)))
+    assert.equal(plan.level, 'red', JSON.stringify(plan))
+    assert.ok(plan.detail.includes('apps/web/scripts/verify-web.mjs'), plan.detail)
+    assert.ok(plan.detail.includes('已存在且内容不同'), plan.detail)
+    assert.ok((plan.fix ?? '').trim() !== '', '红灯必须给修复建议')
+    // F4：每条引入单独列出并带状态词，出事的那条不再被「scope 已存在」吞掉。
+    const scope = checkOf(report, 'tasks.scope')
+    assert.ok(scope.detail.includes('（与基线冲突）'), scope.detail)
+  })
+
+  test('落点内容与基线逐字相同 → 不判红（落地本来就允许）', async () => {
+    const cwd = gitWorkspaceWithTrackedScript('same bytes\n')
+    const from = sourceFile('same bytes\n')
+    const ops = await boot({ cwd })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{
+        id: 'T1',
+        scope: ['apps/web/scripts/verify-web.mjs'],
+        carryIn: [{ from, path: 'apps/web/scripts/verify-web.mjs' }],
+      }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(report.checks.some(check => check.id === 'tasks.plan'), false, JSON.stringify(report.checks))
+    assert.ok(checkOf(report, 'tasks.scope').detail.includes('（与基线相同）'), checkOf(report, 'tasks.scope').detail)
+  })
+
+  test('落点不在基线 → 绿，标注「发车后引入」', async () => {
+    const cwd = gitWorkspaceWithTrackedScript('baseline\n')
+    const from = sourceFile('brand new\n')
+    const ops = await boot({ cwd })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{
+        id: 'T1',
+        scope: ['evidence/T1/'],
+        carryIn: [{ from, path: 'apps/web/scripts/verify-home-redesign.mjs' }],
+      }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(report.checks.some(check => check.id === 'tasks.plan'), false, JSON.stringify(report.checks))
+    assert.ok(checkOf(report, 'tasks.scope').detail.includes('（发车后引入）'), checkOf(report, 'tasks.scope').detail)
+  })
+})
+
+// ── F32 · 基线引用与大小写语义要真的走到预检里 ────────────────────────────
+//
+// 单元用例只能证明判定函数本身对；这两条证明**接线**对：`worktreeFrom` 与卷的
+// 大小写事实必须真的传进那条判定，否则「预检看 HEAD、发车看分支」会换个理由重演。
+
+/** 一个真的 git 仓，并在 `branch` 上额外提交一个文件（不动调用方的检出分支）。 */
+function gitWorkspaceWithBranchFile(branch: string, path: string, content: string): string {
+  const cwd = mkdtempSync(join(tmpdir(), 'preflight-git-branch-'))
+  workspaces.push(cwd)
+  execFileSync('git', ['init', '--quiet'], { cwd })
+  writeFileSync(join(cwd, 'README.md'), 'base\n', 'utf8')
+  execFileSync('git', ['add', '--', 'README.md'], { cwd })
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'base'], { cwd })
+  const base = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, encoding: 'utf8' }).trim()
+  execFileSync('git', ['checkout', '-q', '-B', branch], { cwd })
+  mkdirSync(join(cwd, path, '..'), { recursive: true })
+  writeFileSync(join(cwd, path), content, 'utf8')
+  execFileSync('git', ['add', '--', path], { cwd })
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', `${branch}:${path}`], { cwd })
+  execFileSync('git', ['checkout', '-q', base], { cwd })
+  return cwd
+}
+
+describe('F32 · 预检按 worktreeFrom 指定的那棵树判引入落点', () => {
+  test('落点只在基础分支里存在且内容不同 → tasks.plan 红；不给 worktreeFrom 时不红', async () => {
+    const cwd = gitWorkspaceWithBranchFile('release', 'apps/web/scripts/verify-web.mjs', 'release-version\n')
+    const from = sourceFile('carried\n')
+    const ops = await boot({ cwd })
+    const tasks = [{
+      id: 'T1',
+      scope: ['apps/web/scripts/verify-web.mjs'],
+      carryIn: [{ from, path: 'apps/web/scripts/verify-web.mjs' }],
+    }]
+
+    // 不给 worktreeFrom：检出的是 HEAD，这个路径在 HEAD 里确实不存在。
+    const onHead = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks,
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(onHead.checks.some(check => check.id === 'tasks.plan'), false, JSON.stringify(onHead.checks.map(c => c.id)))
+
+    // 给了 worktreeFrom: 检出的就是那个分支 —— 它里面已经有这个文件，且内容不同。
+    const onRelease = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks,
+      worktree: true,
+      worktreeFrom: 'release',
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = onRelease.checks.find(check => check.id === 'tasks.plan')
+    assert.ok(plan !== undefined, JSON.stringify(onRelease.checks.map(check => check.id)))
+    assert.equal(plan.level, 'red', JSON.stringify(plan))
+    assert.ok(plan.detail.includes('apps/web/scripts/verify-web.mjs'), plan.detail)
+  })
+})
+
+describe('F32 · 卷的大小写事实要真的传进预检的落点判定', () => {
+  test('基线里是 Verify-Web.mjs、卡里写 verify-web.mjs：卷不敏感则红，敏感则绿', async () => {
+    const cwd = gitWorkspaceWithTrackedScript('baseline\n')
+    // 把文件改名成大小写不同的拼写，再提交（在敏感卷上这是两个不同文件，
+    // 所以用 `git mv -f` 走索引层，不依赖工作区的重命名语义）。
+    execFileSync('git', ['mv', 'apps/web/scripts/verify-web.mjs', 'apps/web/scripts/Verify-Web.mjs'], { cwd })
+    execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'rename case'], { cwd })
+    const from = sourceFile('carried\n')
+    const ops = await boot({ cwd })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{
+        id: 'T1',
+        scope: ['apps/web/scripts/verify-web.mjs'],
+        carryIn: [{ from, path: 'apps/web/scripts/verify-web.mjs' }],
+      }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = report.checks.find(check => check.id === 'tasks.plan')
+    const scope = checkOf(report, 'tasks.scope')
+    // 期望值来自磁盘事实（独立的只读取证），不是来自被测的探测函数。
+    if (await caseInsensitiveFactsAt(cwd)) {
+      assert.ok(plan !== undefined, JSON.stringify(report.checks.map(check => check.id)))
+      assert.equal(plan.level, 'red', JSON.stringify(plan))
+      // 报错要说出基线里的真实拼写，否则人对着卡里那一行反复检查也看不出是大小写。
+      assert.ok(plan.detail.includes('Verify-Web.mjs'), plan.detail)
+      assert.ok(scope.detail.includes('（与基线冲突）'), scope.detail)
+      return
+    }
+    // 反例：大小写敏感的卷上这是两个不同的文件，落点确实还不存在。
+    assert.equal(plan, undefined, JSON.stringify(report.checks.map(check => check.id)))
+    assert.ok(scope.detail.includes('（发车后引入）'), scope.detail)
   })
 })

@@ -25,7 +25,8 @@ import {
 } from '../shared/redline-card-plan'
 import { normalizeScopePath } from '../shared/redline-scope'
 import { CARD_FIELD_BUDGET } from '../shared/redline-card-budget'
-import { carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeLintOf } from '../host/card-lint'
+import { carryInLandingReportOf, carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeLintOf } from '../host/card-lint'
+import { isSafeBaseBranchRef } from '../host/dsh-worktree'
 import { shellishProbeArg } from '../host/goal-supervisor/probes'
 
 /** 一条卡就成了一句没人能兑现的承诺。清单短而字面：长到有歧义的禁用词清单，人人都会绕。 */
@@ -65,10 +66,17 @@ interface Options {
   json: boolean
   root: string
   budget: number | null
+  /**
+   * 发车后的基线引用（`worktreeFrom`），缺省 `HEAD`（F32）。
+   *
+   * 卡里写了 `worktreeFrom` 时，检出的是**那个分支**；拿 HEAD 去核对引入落点会
+   * 得出与落地不同的结论，所以这张卡的调用方必须能把同一个值传进来。
+   */
+  base: string | null
 }
 
 function parseArgs(argv: readonly string[]): Options {
-  const options: Options = { card: null, tasks: null, probes: null, json: false, root: process.cwd(), budget: null }
+  const options: Options = { card: null, tasks: null, probes: null, json: false, root: process.cwd(), budget: null, base: null }
   const positional: string[] = []
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? ''
@@ -76,7 +84,7 @@ function parseArgs(argv: readonly string[]): Options {
       options.json = true
       continue
     }
-    if (arg === '--card' || arg === '--tasks' || arg === '--probes' || arg === '--root' || arg === '--budget') {
+    if (arg === '--card' || arg === '--tasks' || arg === '--probes' || arg === '--root' || arg === '--budget' || arg === '--base') {
       const value = argv[index + 1] as string | undefined
       if (value === undefined || value.startsWith('--')) usage(`missing value for ${arg}`)
       index += 1
@@ -85,6 +93,11 @@ function parseArgs(argv: readonly string[]): Options {
         options.budget = Number(value)
       } else if (arg === '--root') {
         options.root = resolve(value)
+      } else if (arg === '--base') {
+        // 这个值会进 `git rev-parse` 的参数位：形状不合法就当用法错误，
+        // 绝不「退回 HEAD」假装问过了。
+        if (!isSafeBaseBranchRef(value)) usage('--base must be a local branch, tag or commit')
+        options.base = value
       } else {
         options[arg.slice(2) as 'card' | 'tasks' | 'probes'] = resolve(value)
       }
@@ -546,6 +559,16 @@ async function collect(options: Options): Promise<Collected> {
   for (const problem of await carryInSourceProblemsOf(planTasks)) {
     problems.push({ code: problem.code, message: problem.message })
   }
+  // 引入落点 vs 基线（F29）：落地只做新增，所以「落点在基线里已存在且内容不同」
+  // 在发车前就是一条确定的事实。三处共用 `card-lint` 里那一份判定（R4）。
+  const landing = await carryInLandingReportOf({
+    baseCwd: options.root,
+    tasks: planTasks,
+    ...(options.base === null ? {} : { baseRef: options.base }),
+    caseInsensitive: caseFacts.caseInsensitive,
+  })
+  for (const problem of landing.problems) problems.push({ code: problem.code, message: problem.message })
+  notes.push(...landing.notes)
   // 按**探针数量**判断，而不是按任务数量：只传 `--probes` 时任务表为空，但探针
   // 指向的脚本/工具照样必须解析 —— 过去这里被 `planTasks.length > 0` 挡住，一条
   // 指向不存在脚本的探针被静默放行，发车后才在任务执行时炸。
@@ -652,7 +675,7 @@ try {
     if (process.argv.includes('--json')) {
       process.stdout.write(`${JSON.stringify({ ok: false, problems: [{ code: 'usage', message: error.message }] })}\n`)
     }
-    console.error('usage: guard-card-lint [--card <path>] [--tasks <path>] [--probes <path>] [--root <dir>] [--budget <n>] [--json]')
+    console.error('usage: guard-card-lint [--card <path>] [--tasks <path>] [--probes <path>] [--root <dir>] [--base <ref>] [--budget <n>] [--json]')
     console.error(`  ${error.message}`)
     process.exit(2)
   }
