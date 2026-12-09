@@ -151,6 +151,8 @@ pnpm run build
 dsh plugin --profile web add "link:$(pwd)"
 ```
 
+`pnpm install` 会通过 `prepare` 钩子自己构建，所以被 gitignore 的 `lib/` 在克隆后不会缺（上面那行显式 `pnpm run build` 保留，因为改完 `src/` 还要再跑一次）。以 `link:` 装进 profile 时，pnpm 不会运行被链接包的任何脚本，所以源码改动仍然是「手动 `pnpm run build` + 重启」。
+
 安装或宿主代码更新后，由用户本人重启 `dsh web`。仅客户端改动构建后通常只需硬刷新。
 
 卸载：

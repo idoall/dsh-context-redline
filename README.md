@@ -151,6 +151,8 @@ pnpm run build
 dsh plugin --profile web add "link:$(pwd)"
 ```
 
+`pnpm install` builds on its own through the `prepare` hook, so the git-ignored `lib/` is never missing after a clone (the explicit `pnpm run build` above stays because you need it again after editing `src/`). A `link:` install into a profile runs no scripts of the linked package — pnpm skips them — so a source change is still `pnpm run build` plus a restart.
+
 The user must restart `dsh web` after installation or Host changes. A rebuilt Client-only change normally needs only a hard refresh.
 
 Remove:
