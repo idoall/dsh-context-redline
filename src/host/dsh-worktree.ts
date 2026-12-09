@@ -35,6 +35,18 @@ export interface DshCreateWorktreeRequest {
 export interface DshWorktreeServiceFace {
   create(agent: unknown, request?: DshCreateWorktreeRequest, signal?: AbortSignal): Promise<DshCreatedWorktree>
   enter?(agent: unknown, request: { readonly name: string }, signal?: AbortSignal): Promise<unknown>
+  /**
+   * 回收一个**本插件自己刚建、且零改动**的检出（F3）。
+   *
+   * 宿主自己做资格检查：必须仍是该仓的已注册检出、停在记录的分支上、`git status`
+   * 干净、没有子模块。任何一条不满足就返回 `false` 而不动盘 —— 所以调用方拿不到
+   * 「删错了」的机会。分支不会被删（那是另一件事，留给人工）。
+   */
+  removeCheckout?(
+    request: { readonly path: string; readonly branch: string; readonly baseCommit: string; readonly repositoryRoot: string },
+    signal: AbortSignal | undefined,
+    admit: () => boolean,
+  ): Promise<boolean>
 }
 
 /** The session-record type the host writes after a checkout was created. */
