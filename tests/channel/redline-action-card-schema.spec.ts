@@ -146,13 +146,25 @@ describe('supervised handoff payload schema', () => {
     assert.equal(supervisedHandoffPayloadSchema.safeParse(validPayload).success, true)
     // `dangerFullAccess` belongs in this list: "absent" must never read as "off",
     // or a card click silently launches a run that cannot write its own ledger.
-    for (const key of ['strict', 'useWorktree', 'visualEnabled', 'dangerFullAccess']) {
+    for (const key of ['useWorktree', 'visualEnabled', 'dangerFullAccess']) {
       const copy: Record<string, unknown> = { ...validPayload }
       delete copy[key]
       assert.equal(supervisedHandoffPayloadSchema.safeParse(copy).success, false, `missing ${key}`)
       assert.equal(supervisedHandoffPayloadSchema.safeParse({ ...validPayload, [key]: 'yes' }).success, false, `${key} as a string`)
       assert.equal(supervisedHandoffPayloadSchema.safeParse({ ...validPayload, [key]: 1 }).success, false, `${key} as a number`)
     }
+  })
+
+  test('S6b 严格模式不再由载荷决定：`strict` 可缺席，也可到场，但值没有决定权', () => {
+    // 旧客户端（重启前已经加载在浏览器里的那张卡）还会带上它，所以形状必须收；
+    // 收下之后不看它 —— 否则「人从没见过的模式」又会从这条旧字段漏回来。
+    const withoutStrict: Record<string, unknown> = { ...validPayload }
+    delete withoutStrict.strict
+    assert.equal(supervisedHandoffPayloadSchema.safeParse(withoutStrict).success, true, 'strict may be absent')
+    assert.equal(supervisedHandoffPayloadSchema.safeParse({ ...withoutStrict, strict: true }).success, true)
+    // 类型仍然要真：字符串/数字不是布尔，宁可拒收，别让 `'yes'` 被当成真。
+    assert.equal(supervisedHandoffPayloadSchema.safeParse({ ...validPayload, strict: 'yes' }).success, false)
+    assert.equal(supervisedHandoffPayloadSchema.safeParse({ ...validPayload, strict: 1 }).success, false)
   })
 
   test('S7 routes are validated field by field', () => {
@@ -232,26 +244,30 @@ describe('state machine and plan merge', () => {
     ])
   })
 
-  test('the plan takes strict and worktree from the click, never from the card', () => {
-    const details = supervisedHandoffDetailsSchema.parse({
+  test('the plan decides strict from the card shape, never from the click', () => {
+    // 单任务、无引入、不用工作树：载荷写 `strict: true`、卡片推荐 `wantStrict: true`，
+    // 两者都换不来 enforce —— 旧开关的残留值不许从这条缝里漏回来。
+    const single = supervisedHandoffDetailsSchema.parse({
       ...validDetails,
+      tasks: [validDetails.tasks[0]],
+      probes: [],
       recommendations: { wantStrict: true, wantWorktree: true, wantVisualWitness: true },
     })
-    const payload = supervisedHandoffPayloadSchema.parse({
-      strict: false, useWorktree: false, visualEnabled: false, dangerFullAccess: true,
-    })
-    const merged = supervisedHandoffPlanOf(details, payload)
-    assert.equal(merged.ok, true)
-    assert.equal(merged.ok && merged.plan.strict, false, 'a recommendation must never switch strict on')
-    assert.equal(merged.ok && merged.plan.useWorktree, false)
-    assert.equal(merged.ok && merged.plan.visualEnabled, false)
+    const singlePlan = supervisedHandoffPlanOf(single, supervisedHandoffPayloadSchema.parse({
+      strict: true, useWorktree: false, visualEnabled: false, dangerFullAccess: true,
+    }))
+    assert.equal(singlePlan.ok, true)
+    assert.equal(singlePlan.ok && singlePlan.plan.strictMode.enforce, false)
+    assert.equal(singlePlan.ok && singlePlan.plan.strictMode.reason, 'single-task')
+    assert.equal(singlePlan.ok && singlePlan.plan.useWorktree, false)
 
-    const on = supervisedHandoffPayloadSchema.parse({
-      strict: true, useWorktree: true, visualEnabled: true, dangerFullAccess: false,
-    })
-    const strictPlan = supervisedHandoffPlanOf(details, on)
-    assert.equal(strictPlan.ok && strictPlan.plan.strict, true)
-    assert.equal(strictPlan.ok && strictPlan.plan.useWorktree, true)
+    // 同一份详情加第二个任务：形状说严格就是严格，载荷写 `strict: false` 也放松不了。
+    const multiPlan = supervisedHandoffPlanOf(
+      supervisedHandoffDetailsSchema.parse({ ...validDetails, recommendations: undefined }),
+      supervisedHandoffPayloadSchema.parse({ strict: false, useWorktree: false, visualEnabled: false, dangerFullAccess: true }),
+    )
+    assert.equal(multiPlan.ok && multiPlan.plan.strictMode.enforce, true)
+    assert.equal(multiPlan.ok && multiPlan.plan.strictMode.reason, 'multi-task')
   })
 
   /**

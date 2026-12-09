@@ -418,13 +418,13 @@ describe('supervised handoff card — launch', () => {
     assert.ok(String(data.sessionId).startsWith('session-anchor-'), `deterministic anchored id, got ${String(data.sessionId)}`)
     assert.equal(typeof data.runId, 'string')
 
-    // The ledger is real, frozen from the card, and warn-only (strict was off).
+    // 台账是真的、从卡片冻结的；两个任务 → 系统判严格模式（`docs/26` §十七）。
     const runId = String(data.runId)
     const meta = metaOf(ops, runId)
     assert.equal(meta.guardTier, 'supervised')
     assert.equal(meta.phase, 'running')
     const state = stateOf(ops, runId)
-    assert.equal(state.enforcement, 'warn-only')
+    assert.equal(state.enforcement, 'enforce')
     assert.deepEqual((state.tasks as { id: string, scope: string[] }[]).map(task => task.id), ['T1', 'T2'])
     assert.deepEqual((state.tasks as { scope: string[] }[])[0]?.scope, ['src'])
 
@@ -437,22 +437,26 @@ describe('supervised handoff card — launch', () => {
     assert.equal(checks.some(check => check.level === 'red'), false)
   })
 
-  test('H6 strict comes from the click only — a card recommendation never enables it', async () => {
-    // The card recommends strict; the human did NOT tick it.
-    const recommended = detailsOf({ recommendations: { wantStrict: true, wantWorktree: true } })
+  test('H6 严格模式由卡片形状判定：载荷里的 strict 既不能加严也不能放松', async () => {
+    // 单任务、无引入、不用工作树 → 仅警告；载荷写 `strict: true` 也不改变。
+    const single = detailsOf({
+      tasks: [{ id: 'T1', title: '单任务切片', acceptance: ['CSV 文件存在'], scope: ['src'] }],
+      probes: [],
+      recommendations: { wantStrict: true, wantWorktree: true },
+    })
     const off = await boot()
-    const offResult = await act(off, 'launch', { strict: false, useWorktree: false, visualEnabled: false, dangerFullAccess: true }, { details: recommended })
+    const offResult = await act(off, 'launch', { strict: true, useWorktree: false, visualEnabled: false, dangerFullAccess: true }, { details: single })
     assert.equal(offResult.decision?.phase, 'launched')
     const offRun = String(offResult.decision?.data?.runId)
-    assert.equal(stateOf(off, offRun).enforcement, 'warn-only', 'a recommendation must never switch strict on')
+    assert.equal(stateOf(off, offRun).enforcement, 'warn-only', '旧载荷里的 strict 与卡片推荐都不再有决定权')
     assert.equal(metaOf(off, offRun).worktreeMode, undefined, 'a recommended worktree must never be created')
 
-    // The same card, with the human's explicit tick.
+    // 同一张卡加第二个任务 → enforce；载荷写 `strict: false` 也换不回仅警告。
     const on = await boot()
-    const onResult = await act(on, 'launch', { strict: true, useWorktree: false, visualEnabled: false, dangerFullAccess: true }, { details: recommended })
+    const onResult = await act(on, 'launch', { strict: false, useWorktree: false, visualEnabled: false, dangerFullAccess: true }, { details: detailsOf() })
     assert.equal(onResult.decision?.phase, 'launched')
     const onRun = String(onResult.decision?.data?.runId)
-    assert.equal(stateOf(on, onRun).enforcement, 'enforce', 'the explicit tick is the only way strict turns on')
+    assert.equal(stateOf(on, onRun).enforcement, 'enforce', '形状说严格就是严格，载荷放松无效')
   })
 
   test('H7 a launched card is idempotent: a second click creates no second session', async () => {

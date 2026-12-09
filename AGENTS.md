@@ -9,7 +9,7 @@
 3. opens a zero-history ordinary root session in the same workspace with the exact confirmed text and per-session model configuration, or creates an independent anchored conversation (first task + frozen goal/acceptance/discipline runtime snapshot) with no migration and no return;
 4. returns the task-bound result verbatim to the source session;
 5. freezes an opt-in goal card (goal/acceptance/discipline/task list hash) into an anchored conversation and shows it on a status card. The L1 guard is the frozen card in a prompt section plus one tool rule (no self-rewriting the goal): there is no independent evaluator, no per-step state block, no steering and no turn stopping;
-6. optionally supervises an anchored conversation (separate opt-in, never a default): the confirmed card freezes into a run directory whose `tasks.json` is the only source of truth, the plugin runs the task's probes itself and decides task acceptance deterministically (in-scope changes, non-empty evidence files, probe exit codes, smoke command, unchanged frozen-card hash), and a passing task is committed with exactly its declared paths and tagged `guard/<run-id>/<task>`. A strong model judges at milestone and final acceptance only, from the user's point of view, with unbounded read-only tools. Strict mode is an explicit per-run choice and is off unless the human ticks it.
+6. optionally supervises an anchored conversation (separate opt-in, never a default): the confirmed card freezes into a run directory whose `tasks.json` is the only source of truth, the plugin runs the task's probes itself and decides task acceptance deterministically (in-scope changes, non-empty evidence files, probe exit codes, smoke command, unchanged frozen-card hash), and a passing task is committed with exactly its declared paths and tagged `guard/<run-id>/<task>`. A strong model judges at milestone and final acceptance only, from the user's point of view, with unbounded read-only tools. Strict mode is decided by the host from the card's shape — a carry-in declaration, two or more tasks or an isolated worktree enforce it, a single plain task does not — never by a switch the human sets; the card only displays that verdict read-only.
 
 The source session log is append-only and is never rewritten or deleted. A deleted item means “do not migrate this item.”
 
@@ -75,6 +75,8 @@ node demo/check-runtime.mjs
 node scripts/check-release-ready.mjs
 node scripts/release-check.mjs
 pnpm pack --dry-run
+# carryIn 预检八方向（真实 git 仓；先 `pnpm run build`，脚本跑的是 `lib/` 产物）
+bash scripts/verify-carryin.sh
 ```
 
 For optional composition verification:

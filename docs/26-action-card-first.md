@@ -565,3 +565,51 @@ F28b 是改写，不增条数）。
   与 §十三 记录的是同一条已知边界。
 - 远端跟踪分支（`refs/remotes/...`）要先 fetch 才存在，而这条检查是只读的，所以
   `--base` / `worktreeFrom` 只接受本地引用。
+
+复跑：`bash scripts/verify-carryin.sh`（八个方向、真实 git 仓、跑 `lib/` 产物；任何一条
+不符即退出 1）。脚本里的「基线同内容」与「基线异内容」用两份来源文件区分，夹具自身
+写错就会让两条同时变绿 —— 这条脚本第一次跑就抓到过这种夹具错误。
+
+## 十七、严格模式改系统判定（2026-12-09）
+
+原来的勾选框让人自己判断「什么时候该开严格模式」——这件事人判断不了：同一个框在两
+张卡上意义完全不同，勾重了主会话连 `pwd` 都跑不了，勾轻了越界写入要到任务执行时才炸。
+本节把开关撤掉：判定放宿主，卡片只读显示结论。模式仍然不静默启动——人看得见
+「本次运行：严格模式（系统判定：多任务）」。
+
+### 17.1 判定表
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F34 | 单任务、无引入声明、不用隔离工作树 | `warn-only`：`tasks.json` 的 `enforcement` 为 `warn-only` |
+| F34 | 任务数 ≥ 2 | `enforce`，理由「多任务」 |
+| F34 | 任一任务带 `carryIn`（非空） | `enforce`，理由「引入」（优先级最高） |
+| F34 | 用隔离工作树 | `enforce`，理由「工作树」 |
+| F35 | 载荷带旧字段 `strict: true`，而形状判定为 `warn-only` | 仍 `warn-only`（人不能从已撤掉的控件加严） |
+| F35 | 载荷带 `strict: false`，而形状判定为 `enforce` | 仍 `enforce`（人不能放松） |
+| F35 | 载荷完全不带 `strict`（新客户端） | 正常发车，判定只由形状决定 |
+| F36 | 卡片渲染 | 没有 `*-switch-strict` 开关；有一行只读结论（`data-redline-strict-mode`），文案随工作树勾选实时变化 |
+| F37 | 点击载荷 | 不再包含 `strict` 键 |
+
+### 17.2 摆放（SSOT）
+
+判定只有一个纯函数：`shared/redline-strict-mode` 的 `strictModeDecisionOf`（输入只有
+「任务数组（含每条 `carryIn` 的条数）」与「是否用隔离工作树」）。宿主发车
+（`host/redline-action-card` → `guard.prepare` 的 `enforcement`）与卡片只读文案
+（`client/components/handoffActionCard`）各调一次。`payload.strict` 与
+`recommendations.wantStrict` 都**不再被读取**：前者留在 schema 里只为让重启前已加载
+在浏览器里的旧卡片能点下去，后者留在 schema 里只为让历史卡片仍能渲染。
+
+**过渡边界**：确认框（旧面板）自己那个「严格模式」勾选仍然有效——`docs/26` §二 决定
+本阶段不动面板 UI。面板退役时，`guard.prepare` 成为唯一判定点，那一处开关一并删除。
+
+### 17.3 变异证据（本轮实测）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M59 | 判定恒返回 `enforce: false` | `strict-mode-decision` S2 / S3 / S4（3 条） |
+| M60 | 宿主不再读 `plan.strictMode.enforce` | host H6（2 条） |
+| M61 | 卡片把结论写死成「仅警告」 | client C2（1 条） |
+| M62 | 载荷 schema 重新要求 `strict` 必填 | schema S6b（1 条） |
+
+
