@@ -5,6 +5,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join, parse } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const HANDOFF_SKILL_NAME = 'context-redline-handoff'
 
@@ -12,10 +15,65 @@ export const HANDOFF_SKILL_DESCRIPTION = 'Build both Context Redline handoff sha
 
 export const HANDOFF_SKILL_WHEN_TO_USE = 'Use when a conversation is long or drifting, when the user asks how to continue without losing the goal, before opening a fresh anchored conversation with Context Redline, or when the user asks about the supervised run, its task table, its probes, or its evaluator model.'
 
+/**
+ * 包根目录：从本模块自己的位置向上找带本包名的 `package.json`。
+ *
+ * 为什么要找而不是猜层级：构建后本文件在 `lib/`、开发时在 `src/host/`，两者的
+ * 相对层级不同；写死 `..` 会在其中一种形态下指到别处——而交接技能注入的必须是
+ * **真实存在**的绝对路径（`docs/26` 第 2 条）。
+ */
+function packageRootOf(): string | null {
+  let current = dirname(fileURLToPath(import.meta.url))
+  const { root } = parse(current)
+  for (;;) {
+    const manifest = join(current, 'package.json')
+    if (existsSync(manifest)) {
+      try {
+        const pkg = JSON.parse(readFileSync(manifest, 'utf8')) as { name?: unknown }
+        if (pkg.name === HANDOFF_SKILL_PACKAGE) return current
+      } catch {
+        // 读不出来的清单不是我们的根，继续向上。
+      }
+    }
+    if (current === root) return null
+    const parent = dirname(current)
+    if (parent === current) return null
+    current = parent
+  }
+}
+
+/** 本包在 npm 上的名字；也是判断“这是不是我的根”的唯一依据。 */
+const HANDOFF_SKILL_PACKAGE = 'dsh-context-redline'
+
+/**
+ * 出卡前自检 CLI 的**真实绝对路径**（`lib/cli/guard-card-lint.js`）。
+ *
+ * 它是随插件构建的产物，所以一张写给目标仓库的卡也能被检查；技能里绝不能写
+ * `scripts/guard-card-lint.mjs` —— 那个文件只存在于插件仓库自己身上。
+ *
+ * 没构建时返回**预期路径**而不是 `null`：提示里同时给出一句“先构建”，比让模型
+ * 面对一个空路径去猜要好。返回值永远是可展示的绝对路径。
+ */
+export function guardCardLintPath(): string {
+  const root = packageRootOf()
+  if (root === null) return join(process.cwd(), 'lib', 'cli', 'guard-card-lint.js')
+  return join(root, 'lib', 'cli', 'guard-card-lint.js')
+}
+
+/** 自检 CLI 是否真的构建出来了（技能提示里的“先构建”只在没构建时出现）。 */
+export function guardCardLintBuilt(): boolean {
+  return existsSync(guardCardLintPath())
+}
+
 // The body is the runtime rule only: it is pasted into `systemPrompt.context`,
 // never into a preset section or a tool definition. No length budget lives here
 // on purpose: what the card must contain is a structure (checklist, domains,
 // task table, probes, decisions, self-check), asserted from the live text.
+//
+// `{{CARD_LINT}}` 是自检 CLI 绝对路径的占位符：注册时用运行时解析出的真实路径
+// 替换（`handoffSkillContentOf`），模板本身不写死任何机器上的路径。
+export const CARD_LINT_PLACEHOLDER = '{{CARD_LINT}}'
+
 export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 
 用户说“接下来怎么继续 / 别跑偏 / 拆成目标、验收、纪律”时，用本卡压成可直接粘贴的交接卡。新建带规则的对话即督导运行。
@@ -84,6 +142,12 @@ export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 T1 | 基线实测 | evidence/baseline/ 有文件且含版本原文 | evidence/baseline/,docs/baseline.md
 \`\`\`
 
+**上一轮已有、这一轮要用的产物**（别的检出/工作树里的脚本、模板、数据）不要写进散文，
+写成该任务的 \`carryIn\`：\`tasks[].carryIn = [{ "from": "<来源文件绝对路径>", "path": "<运行目录内的相对落点>" }]\`。
+落点会自动计入该任务写域、发车后只读复制到运行目录、完工时可随任务提交；
+探针指向它就是「发车后由该任务引入」，不会被判成“脚本不存在”。
+来源必须是绝对路径、常规文件（不是符号链接）；落点不能含 \`..\`、不能是绝对路径、不能进 \`.git/\`。
+
 探针（\`任务ID | 命令\`；按空白切分、不经过 shell、逐 token，不写引号 / 管道 / 重定向）：
 中间任务挂轻量探针，收尾挂全量 build/回归。
 
@@ -92,7 +156,11 @@ T1 | pnpm exec tsc --noEmit
 T2 | pnpm exec oxlint
 T3 | pnpm exec vitest run tests/x.spec.ts
 T4 | node scripts/check-docs.mjs
+T5 | pnpm --filter web run verify:web
 \`\`\`
+
+- \`pnpm --filter <pkg> <script>\`：\`<pkg>\` 是过滤条件，脚本名照常从该子包的 \`package.json\` 核对。
+- 写域重叠的两个任务，如果确实是一前一后，就给后者写 \`dependsOn\`；**没有依赖**的并发写域重叠会被拦下。
 
 决策表（7 行，每项一句理由；不设置回退 / 不勾选也是结论，同样要写理由）：
 
@@ -110,7 +178,8 @@ T4 | node scripts/check-docs.mjs
 - 发车前只读预检（模型 / 探针 / scope）；红灯默认不发出。
 - 卡里只放摘要 + 改动路径 + 证据指针，不粘贴原始日志；原始输出留 \`evidence/\` 按指针引用。
 - 验收要离开对话也能判：写成文件在不在 / 命令退出码 / 报告含哪个字段，不写“体验良好”。
-- scope 与探针以发起会话的工作区为根；要改另一个仓库先切过去开新会话。
+- scope 与探针以**发车后的运行目录**为根判定（目标基线 ∪ carryIn 引入 ∪ 前置/本任务新建）；
+  要改另一个仓库先切过去开新会话；要搬另一个检出的既有文件，用 \`carryIn\`。
 - 工作树提交不会自动合回，须人工确认；擅自合并视为越界。
 - 交接卡只是运行时规则（\`systemPrompt.context\`）：不修改宿主系统提示词，也不修改工具定义。
 
@@ -120,7 +189,10 @@ T4 | node scripts/check-docs.mjs
 
 ## 出卡前自检
 
-- 机器自检：\`node scripts/guard-card-lint.mjs --card <卡文件>\` 退出码必须为 0；红灯按 \`--json\` 逐条改。
+- 机器自检：\`node ${CARD_LINT_PLACEHOLDER} --card <卡文件> --root <目标仓库>\` 退出码必须为 0；
+  红灯按 \`--json\` 逐条改。（这个路径随插件安装位置解析；若提示文件不存在，说明插件尚未构建，先在插件目录运行 \`pnpm run build\`。
+  也可以从 stdin 读卡，或 \`--tasks\` / \`--probes\`。）
+- 验收里点名的写入路径必须在该任务写域内；「只读参考 / 禁止修改 X」这类约束不算写入，不需要进写域。
 - 清单：正常路径 / 异常输入 / 兼容性 / 关键交互四类齐全，每类都有可观察结果，且已冻结进目标卡；缺类不出卡。
 - 实证：每条现状含路径 + 行号 + 退出码；歧义已问清，未确认项标「待确认」。
 - 切片：每片可单独观察，无按层横切；scope 互斥、探针不经 shell。
@@ -136,6 +208,16 @@ export interface HandoffSkillRegistration {
   readonly content: string
 }
 
+/**
+ * 把模板里的占位符换成运行时解析出的 CLI 绝对路径。
+ *
+ * 为什么不直接在模板里拼：模板是“卡应该长什么样”的冻结文案（测试逐条钉住），
+ * 路径是机器事实；两者混在一起，任何一次安装位置变化都会让文案跟着漂移。
+ */
+export function handoffSkillContentOf(lintPath: string): string {
+  return HANDOFF_SKILL_CONTENT.split(CARD_LINT_PLACEHOLDER).join(lintPath)
+}
+
 /** The exact runtime registration; exported so the gate can pin the copy. */
 export function handoffSkillRegistration(): HandoffSkillRegistration {
   return {
@@ -143,7 +225,7 @@ export function handoffSkillRegistration(): HandoffSkillRegistration {
     description: HANDOFF_SKILL_DESCRIPTION,
     whenToUse: HANDOFF_SKILL_WHEN_TO_USE,
     source: 'runtime',
-    content: HANDOFF_SKILL_CONTENT,
+    content: handoffSkillContentOf(guardCardLintPath()),
   }
 }
 

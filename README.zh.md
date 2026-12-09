@@ -119,7 +119,7 @@
 
 阶段 2 把防漂移规则从「靠肉眼」变成「可执行命令」。仍然只是本地自动化：没有发布、push、打 tag、安装，也**没有**重启生产 `dsh web`。行为格验收表见 [docs/17 §24](https://github.com/idoall/dsh-context-redline/blob/main/docs/archive/17-goal-supervisor-design-history.md)。
 
-- **两个只读快检脚本。** `node scripts/guard-card-lint.mjs` 检查交接卡：任务表 4 列、scope 必填且写域互斥、无顶层通配、探针不含 shell 语法且 `node`/`pnpm` 目标真实存在、禁用词；`node scripts/doc-drift-scan.mjs` 报告失效相对链接与未闭环 `TODO` / `TBD` 占位。两者都支持 `--json`、零写入，退出码 `0` 通过 / `1` 发现问题 / `2` 用法错误。
+- **两个只读快检脚本。** `node <插件>/lib/cli/guard-card-lint.js`（随插件构建，路径由交接技能注入）按**目标仓库**检查交接卡：任务表 4 列、scope 必填且无依赖的写域不得重叠、无顶层通配、探针不含 shell 语法且 `node`/`pnpm` 目标可解析、跨检出产物写进 `carryIn`、验收要求写入的路径必须在该任务写域内、禁用词；`node scripts/doc-drift-scan.mjs` 报告失效相对链接与未闭环 `TODO` / `TBD` 占位。两者都支持 `--json`、零写入，退出码 `0` 通过 / `1` 发现问题 / `2` 用法错误。
 - **可选产品场景验收矩阵。** 任务或 run 可声明 `gates`：每条绑定一个产品场景与一条已确认探针，并标明是否必选。`TASKS.md` 与状态摘要会输出「门禁矩阵：18/20 通过，距目标差距 2（未通过：G7、G12）」；已声明但没跑出结果的探针是 `unknown`，绝不算通过。没声明该字段的老台账逐字节保持原样。
 - **脚本化 Skill 与固定四行仪表盘。** 交接技能在出卡前先跑 `guard-card-lint`，并携带正常 / 异常 / 兼容 / 交互组合四类矩阵；执行期技能新增 M10（宣布完成前先跑两条快检）与固定四行轮次汇报：本轮完成、距目标差距、当前卡点、关键证据路径。
 

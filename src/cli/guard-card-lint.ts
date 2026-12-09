@@ -1,0 +1,660 @@
+#!/usr/bin/env node
+/**
+ * `guard-card-lint` —— 交接卡的自检 CLI，**随插件一起构建**（`lib/cli/guard-card-lint.js`）。
+ *
+ * 为什么不再是仓库里的一个 `.mjs` 脚本：那个脚本只能检查「本仓库里写的卡」，
+ * 而插件被装到别人家之后，那张卡属于**目标仓库**，脚本不在那儿。交接技能现在
+ * 注入运行时解析出的真实绝对路径（`handoff-skill.ts`），所以这张卡无论写在哪
+ * 都能被同一套规则检查。
+ *
+ * 为什么它是 CLI 而不是又一个库：判定规则全部来自
+ *   · `shared/redline-card-plan`（纯逻辑：写域、依赖、引入形状、验收写域、pnpm/node 目标）
+ *   · `host/card-lint`（环境事实：文件在不在、来源可不可读、脚本名在不在）
+ * 这三处（自检 CLI、卡片预检、发车预检）用的是同一份实现，结论不可能再互相矛盾。
+ *
+ * 退出码是契约：0 = 通过，1 = 有问题（每条带稳定 `code`），2 = 调用本身不对。
+ * 零写入、零命令执行（探针只做名字/路径解析，不跑）。
+ */
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import {
+  acceptanceScopeProblemsOf,
+  cardPlanProblemsOf,
+  type CardPlanProbeView,
+  type CardPlanTaskView,
+} from '../shared/redline-card-plan'
+import { normalizeScopePath } from '../shared/redline-scope'
+import { CARD_FIELD_BUDGET } from '../shared/redline-card-budget'
+import { carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeLintOf } from '../host/card-lint'
+import { shellishProbeArg } from '../host/goal-supervisor/probes'
+
+/** 一条卡就成了一句没人能兑现的承诺。清单短而字面：长到有歧义的禁用词清单，人人都会绕。 */
+export const FORBIDDEN_PHRASES = Object.freeze([
+  '自动合并',
+  '无需验收',
+  '不用测试',
+  '跳过验收',
+  '只测正常路径',
+  '大概可以',
+  '应该没问题',
+])
+
+/** 空白切分、不经 shell 的探针永远用不到的语法。 */
+const SHELL_SYNTAX = /["'`$|&;<>(){}\\]|~/
+const TASK_ID = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
+/** 只覆盖正常路径的验收不是矩阵。 */
+const SCENARIO_CLASSES = ['正常', '异常', '兼容', '交互']
+/** 矩阵目标至少要点名一个运行器能 exec 的命令。 */
+const KNOWN_COMMANDS = new Set([
+  'node', 'pnpm', 'pnpx', 'npm', 'npx', 'bun', 'deno',
+  'vitest', 'tsc', 'oxlint', 'tsdown', 'python', 'python3', 'cargo', 'go', 'make', 'bash', 'sh',
+])
+const PATH_LIKE = /\/|\.(?:mjs|cjs|js|ts|tsx|mts|cts)$/
+const FIELD_LABELS = ['首条任务', '目标', '验收标准', '执行纪律']
+
+class UsageError extends Error {}
+
+function usage(message: string): never {
+  throw new UsageError(message)
+}
+
+interface Options {
+  card: string | null
+  tasks: string | null
+  probes: string | null
+  json: boolean
+  root: string
+  budget: number | null
+}
+
+function parseArgs(argv: readonly string[]): Options {
+  const options: Options = { card: null, tasks: null, probes: null, json: false, root: process.cwd(), budget: null }
+  const positional: string[] = []
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index] ?? ''
+    if (arg === '--json') {
+      options.json = true
+      continue
+    }
+    if (arg === '--card' || arg === '--tasks' || arg === '--probes' || arg === '--root' || arg === '--budget') {
+      const value = argv[index + 1] as string | undefined
+      if (value === undefined || value.startsWith('--')) usage(`missing value for ${arg}`)
+      index += 1
+      if (arg === '--budget') {
+        if (!/^\d+$/.test(value) || Number(value) <= 0) usage('--budget must be a positive integer')
+        options.budget = Number(value)
+      } else if (arg === '--root') {
+        options.root = resolve(value)
+      } else {
+        options[arg.slice(2) as 'card' | 'tasks' | 'probes'] = resolve(value)
+      }
+      continue
+    }
+    if (arg === '-') {
+      positional.push('-')
+      continue
+    }
+    if (arg.startsWith('--')) usage(`unknown option ${arg}`)
+    positional.push(arg)
+  }
+  if (positional.length > 1) usage('at most one positional card path')
+  if (positional.length === 1 && positional[0] !== '-') {
+    if (options.card !== null || options.tasks !== null || options.probes !== null) {
+      usage('a positional card cannot be combined with --card/--tasks/--probes')
+    }
+    options.card = resolve(positional[0] ?? '')
+  }
+  if (options.card !== null && (options.tasks !== null || options.probes !== null)) {
+    usage('--card cannot be combined with --tasks/--probes')
+  }
+  return options
+}
+
+function readText(path: string): string {
+  try {
+    return readFileSync(path, 'utf8')
+  } catch {
+    usage(`cannot read ${path}`)
+  }
+}
+
+/** `marker` 之后的第一个围栏块，去掉首尾空行；任一缺失返回 `null`。 */
+function fencedAfter(text: string, marker: string): string | null {
+  const at = text.indexOf(marker)
+  if (at < 0) return null
+  const open = text.indexOf('```', at)
+  if (open < 0) return null
+  const bodyStart = text.indexOf('\n', open)
+  if (bodyStart < 0) return null
+  const close = text.indexOf('```', bodyStart)
+  if (close < 0) return null
+  return text.slice(bodyStart + 1, close).trim()
+}
+
+/**
+ * `action-card` 围栏里的 JSON（模型写卡时附的那一段），没有就是 `null`。
+ *
+ * 为什么必须按**行首围栏**匹配，而不是 `indexOf('action-card')`：卡正文里会出现
+ * 这个字样（模型会照抄技能里「在末尾附 `action-card` JSON 块」那句），从正文那一
+ * 处开始截取就会把后面的围栏当成开围栏，`JSON.parse` 失败 → 返回 `null` → CLI 退回
+ * Markdown 表 → **丢掉全部 `carryIn`**，把一张合法的卡判红（已本地复现）。
+ * 行首围栏是唯一不会与正文撞车的锚点。
+ */
+function actionCardJsonOf(text: string): Record<string, unknown> | null {
+  // 围栏本身是 ` ```action-card `：`action-card` 在开头那三个反引号**之后**，
+  // 所以不能复用 `fencedAfter`（它找的是 marker 之后的第一个围栏）。
+  const match = /^[ \t]*```action-card[^\n]*\n([\s\S]*?)\n```/m.exec(text)
+  if (match === null) return null
+  const body = match[1].trim()
+  try {
+    const parsed: unknown = JSON.parse(body)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null
+  } catch {
+    return null
+  }
+}
+
+interface Row {
+  readonly text: string
+  readonly line: number
+}
+
+function rowsOf(text: string | null): Row[] {
+  if (text === null) return []
+  return text
+    .split(/\r?\n/)
+    .map((line, index) => ({ text: line.trim(), line: index + 1 }))
+    .filter(row => row.text !== '' && !row.text.startsWith('#'))
+}
+
+/** Markdown 行去掉首尾竖线；普通行的末尾竖线仍是分隔符。 */
+function splitCells(line: string): string[] {
+  const body = line.startsWith('|') ? line.replace(/^\|/, '').replace(/\|$/, '') : line
+  return body.split('|').map(cell => cell.trim())
+}
+
+interface CliProblem {
+  readonly code: string
+  readonly line?: number
+  readonly message: string
+}
+
+interface ParsedTasks {
+  readonly problems: CliProblem[]
+  readonly tasks: CardPlanTaskView[]
+  readonly ids: Set<string>
+}
+
+function parseTasks(text: string | null): ParsedTasks {
+  const problems: CliProblem[] = []
+  const tasks: CardPlanTaskView[] = []
+  const ids = new Set<string>()
+  for (const row of rowsOf(text)) {
+    if (/^任务ID\b/.test(row.text)) continue
+    const cells = splitCells(row.text)
+    if (cells.length < 4 || cells.length > 5) {
+      problems.push({
+        code: 'task.columns',
+        line: row.line,
+        message: `第 ${row.line} 行需要 4 列（任务ID | 标题 | 验收 | scope），可带第 5 列依赖；实际 ${cells.length} 列：${row.text.slice(0, 60)}`,
+      })
+      continue
+    }
+    const id = cells[0] ?? ''
+    if (!TASK_ID.test(id)) {
+      problems.push({ code: 'task.id', line: row.line, message: `第 ${row.line} 行的任务 ID「${id}」不合法` })
+      continue
+    }
+    if (ids.has(id)) {
+      problems.push({ code: 'task.id.duplicate', line: row.line, message: `第 ${row.line} 行的任务 ID「${id}」重复：两行会被折叠成一个任务` })
+      continue
+    }
+    ids.add(id)
+    const scopeCell = cells[3] ?? ''
+    const scope = scopeCell.split(/[,，]/).map(entry => entry.trim()).filter(entry => entry !== '').map(normalizeScopePath)
+    if (scope.length === 0) {
+      problems.push({ code: 'task.scope.required', line: row.line, message: `第 ${row.line} 行（${id}）的 scope 为空：写域必须显式声明` })
+    }
+    const depends = cells.length > 4
+      ? (cells[4] ?? '').split(/[,，]/).map(entry => entry.trim()).filter(entry => entry !== '')
+      : []
+    tasks.push({
+      id,
+      acceptance: (cells[2] ?? '').split(/[;；]\s*/).map(item => item.trim()).filter(item => item !== ''),
+      scope,
+      ...(depends.length === 0 ? {} : { dependsOn: depends }),
+    })
+  }
+  return { problems, tasks, ids }
+}
+
+interface ParsedProbes {
+  readonly problems: CliProblem[]
+  readonly probes: CardPlanProbeView[]
+  readonly commands: string[]
+}
+
+function parseProbes(text: string | null, taskIds: Set<string> | null): ParsedProbes {
+  const problems: CliProblem[] = []
+  const probes: CardPlanProbeView[] = []
+  const commands: string[] = []
+  for (const row of rowsOf(text)) {
+    if (/^任务ID\b/.test(row.text)) continue
+    const separator = row.text.indexOf('|')
+    if (separator < 0) {
+      problems.push({ code: 'probe.columns', line: row.line, message: `第 ${row.line} 行需要「任务ID | 命令」：${row.text.slice(0, 60)}` })
+      continue
+    }
+    const id = row.text.slice(0, separator).trim()
+    const command = row.text.slice(separator + 1).trim()
+    if (!TASK_ID.test(id)) {
+      problems.push({ code: 'probe.id', line: row.line, message: `第 ${row.line} 行的任务 ID「${id}」不合法` })
+      continue
+    }
+    if (taskIds !== null && !taskIds.has(id)) {
+      problems.push({ code: 'probe.task.unknown', line: row.line, message: `第 ${row.line} 行（${id}）的探针指向不在任务表中的任务` })
+      continue
+    }
+    if (command === '') {
+      problems.push({ code: 'probe.empty', line: row.line, message: `第 ${row.line} 行（${id}）的探针命令为空` })
+      continue
+    }
+    // shell 形状与执行器同一条规则（`shellishProbeArg`），不在这里再写一份。
+    const argv = command.trim().split(/\s+/)
+    const flagged = shellishProbeArg(argv.slice(1))
+    if (SHELL_SYNTAX.test(command) || flagged !== null) {
+      problems.push({ code: 'probe.shell', line: row.line, message: `第 ${row.line} 行（${id}）的探针需要 shell 语法（引号/管道/重定向/变量）：${command}` })
+      continue
+    }
+    probes.push({ taskId: id, command })
+    commands.push(command)
+  }
+  return { problems, probes, commands }
+}
+
+/** 四个字段的卡块，按字面标签切分。 */
+function parseFields(text: string): Record<string, string> {
+  const values: Record<string, string> = {}
+  let current: string | null = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    const label = FIELD_LABELS.find(candidate => line.startsWith(`${candidate}：`) || line.startsWith(`${candidate}:`))
+    if (label !== undefined) {
+      current = label
+      values[label] = line.slice(label.length + 1).trim()
+      continue
+    }
+    if (current !== null) values[current] = `${values[current] ?? ''} ${line}`.trim()
+  }
+  return values
+}
+
+/** 矩阵目标必须点到一个运行器能 exec 的命令。 */
+function matrixTargetProblem(target: string): CliProblem | null {
+  if (SHELL_SYNTAX.test(target)) {
+    return { code: 'card.matrix.shell', message: `的探针/命令需要 shell 语法：${target}` }
+  }
+  const head = target.trim().split(/\s+/)[0] ?? ''
+  if (!KNOWN_COMMANDS.has(head) && !head.includes('/') && !PATH_LIKE.test(head)) {
+    return { code: 'card.matrix.target', message: `的对应探针/命令不是可执行命令：${target}` }
+  }
+  return null
+}
+
+function parseScenarios(text: string): { problems: CliProblem[]; rows: number } {
+  const problems: CliProblem[] = []
+  const seen = new Set<string>()
+  let rows = 0
+  for (const row of rowsOf(text)) {
+    if (row.text.startsWith('类别')) continue
+    const cells = splitCells(row.text)
+    if (cells.length < 3) {
+      problems.push({ code: 'card.matrix.columns', line: row.line, message: `第 ${row.line} 行需要「类别 | 场景 | 探针或命令」：${row.text.slice(0, 60)}` })
+      continue
+    }
+    const category = cells[0] ?? ''
+    const matched = SCENARIO_CLASSES.find(candidate => category.includes(candidate))
+    if (matched === undefined) {
+      problems.push({ code: 'card.matrix.category', line: row.line, message: `第 ${row.line} 行的类别「${category}」不是正常/异常/兼容/交互组合之一` })
+      continue
+    }
+    if ((cells[1] ?? '') === '') {
+      problems.push({ code: 'card.matrix.scenario', line: row.line, message: `第 ${row.line} 行（${category}）没有场景描述` })
+      continue
+    }
+    // 命令里的 `|` 会把行切成多格：把中间拼回去，shell 检查才看得到真命令。
+    const target = (cells.length >= 4 ? cells.slice(2, -1) : cells.slice(2)).join('|').trim()
+    if (target === '') {
+      problems.push({ code: 'card.matrix.target', line: row.line, message: `第 ${row.line} 行（${category}）没有对应探针或测试命令` })
+      continue
+    }
+    const targetProblem = matrixTargetProblem(target)
+    if (targetProblem !== null) {
+      problems.push({ ...targetProblem, line: row.line, message: `第 ${row.line} 行（${category}）${targetProblem.message}` })
+      continue
+    }
+    seen.add(matched)
+    rows += 1
+  }
+  const missing = SCENARIO_CLASSES.filter(category => !seen.has(category))
+  if (missing.length > 0) {
+    problems.push({
+      code: 'card.scenarios',
+      message: `产品场景矩阵缺少类别：${missing.join('、')}（正常 / 异常 / 兼容 / 交互组合至少各一条）`,
+    })
+  }
+  return { problems, rows }
+}
+
+/** `action-card` JSON 计划的解析结果：能用的任务 + 解析中发现的问题。 */
+interface ParsedPlan {
+  readonly tasks: CardPlanTaskView[]
+  readonly problems: CliProblem[]
+}
+
+/** 一个字段是不是「全是字符串的数组」；不是就返回 `null`（`undefined` 也算不是）。 */
+function stringArrayOf(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null
+  const out: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') return null
+    out.push(entry)
+  }
+  return out
+}
+
+/**
+ * 一个字段是不是形状正确的 `carryIn` 数组；不是就返回 `null`。
+ *
+ * `from` / `path` 一律取 `.trim()` 之后的值（F24）：schema
+ * （`supervisedHandoffCarryInSchema`）、发车预检（`preflightRequestOf`）与发车引导
+ * （`carryInOf`）都这么做，这里若把原始串放进结果，手写 `" /abs/x "` 这种 JSON 时
+ * 同一条声明就会被当成两条不同来源 —— 自检 CLI 与其余入口对同一张卡给出不同结论。
+ * 这里的任务 id 不来自本字段（`carryIn` 条目只有 `from`/`path`），任务 id 在上层
+ * 已经 trim 过。
+ */
+function carryInArrayOf(value: unknown): { from: string; path: string }[] | null {
+  if (!Array.isArray(value)) return null
+  const out: { from: string; path: string }[] = []
+  for (const entry of value) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null
+    const shaped = entry as Record<string, unknown>
+    if (typeof shaped.from !== 'string' || shaped.from.trim() === '') return null
+    if (typeof shaped.path !== 'string' || shaped.path.trim() === '') return null
+    out.push({ from: shaped.from.trim(), path: shaped.path.trim() })
+  }
+  return out
+}
+
+/**
+ * `action-card` JSON 里的计划（携带 carryIn 的那一份）。
+ *
+ * 为什么畸形任务行必须报出来而不是 `continue` 丢掉（F21）：这份 JSON 是发车时要
+ * **冻结**的计划，也是 `carryIn` 唯一的结构化位置。旧实现把解析不了的行静默跳过，
+ * 于是「Markdown 表两个任务、JSON 计划只剩一个」的卡会被当成一份完整的计划去判，
+ * 后续结论可能把真问题判绿。现在每一行都必须是完整的（`id` 与非空字符串数组
+ * `scope` 是必需的，其余字段出现时形状也必须对），否则产出 `card.plan.invalid`
+ * 并点名是第几个任务 —— 宁可不发车，也不许用一份比卡更少的计划做判定。
+ *
+ * 返回 `null` 只表示「这段 JSON 里根本没有任务计划」（例如迁移卡那种 `action-card`
+ * 块）：那时退回 Markdown 表，历史卡的行为逐字不变。
+ */
+function planFromActionCard(json: Record<string, unknown> | null): ParsedPlan | null {
+  if (json === null) return null
+  const details = json.details
+  if (details === null || typeof details !== 'object' || Array.isArray(details)) return null
+  const tasks = (details as { tasks?: unknown }).tasks
+  if (!Array.isArray(tasks)) return null
+  const problems: CliProblem[] = []
+  const out: CardPlanTaskView[] = []
+  for (const [index, item] of tasks.entries()) {
+    const position = index + 1
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      problems.push({
+        code: 'card.plan.invalid',
+        message: `action-card 计划里第 ${position} 个任务不是对象：${JSON.stringify(item).slice(0, 80)}`,
+      })
+      continue
+    }
+    const bag = item as Record<string, unknown>
+    const rawId = bag.id
+    if (typeof rawId !== 'string' || rawId.trim() === '') {
+      problems.push({
+        code: 'card.plan.invalid',
+        message: `action-card 计划里第 ${position} 个任务没有 id（或 id 不是非空字符串），这一行无法参与判定`,
+      })
+      continue
+    }
+    const id = rawId.trim()
+    const scope = stringArrayOf(bag.scope)
+    if (scope === null) {
+      problems.push({
+        code: 'card.plan.invalid',
+        message: `action-card 计划里第 ${position} 个任务（${id}）的 scope 不是字符串数组：写域判不出来，这一行无法参与判定`,
+      })
+      continue
+    }
+    // 以下字段出现时才校验：缺省是「没写」，不是「写错」。写成错的类型会被静默
+    // 丢成空数组，正是这条缺陷要堵的漏报。
+    const acceptance = bag.acceptance === undefined ? [] : stringArrayOf(bag.acceptance)
+    if (acceptance === null) {
+      problems.push({
+        code: 'card.plan.invalid',
+        message: `action-card 计划里第 ${position} 个任务（${id}）的 acceptance 不是字符串数组`,
+      })
+      continue
+    }
+    const dependsOn = bag.dependsOn === undefined ? [] : stringArrayOf(bag.dependsOn)
+    if (dependsOn === null) {
+      problems.push({
+        code: 'card.plan.invalid',
+        message: `action-card 计划里第 ${position} 个任务（${id}）的 dependsOn 不是字符串数组`,
+      })
+      continue
+    }
+    const carryIn = bag.carryIn === undefined ? [] : carryInArrayOf(bag.carryIn)
+    if (carryIn === null) {
+      problems.push({
+        code: 'card.plan.invalid',
+        message: `action-card 计划里第 ${position} 个任务（${id}）的 carryIn 条目形状不对（每条都要有字符串 from 与 path）`,
+      })
+      continue
+    }
+    out.push({
+      id,
+      acceptance,
+      scope: scope.map(normalizeScopePath),
+      ...(dependsOn.length === 0 ? {} : { dependsOn }),
+      ...(carryIn.length === 0 ? {} : { carryIn }),
+    })
+  }
+  return { tasks: out, problems }
+}
+
+interface Collected {
+  readonly problems: CliProblem[]
+  readonly notes: string[]
+  readonly checks: { readonly tasks: number; readonly probes: number; readonly fields: number; readonly scenarios: number }
+  readonly budget: number
+}
+
+async function collect(options: Options): Promise<Collected> {
+  const problems: CliProblem[] = []
+  const notes: string[] = []
+  let tasksText: string | null = null
+  let probesText: string | null = null
+  let fieldsText: string | null = null
+  let matrixText: string | null = null
+  let cardMode = false
+  let whole = ''
+
+  if (options.card !== null) {
+    cardMode = true
+    whole = readText(options.card)
+    tasksText = fencedAfter(whole, '任务表') ?? fencedAfter(whole, '任务ID | 标题')
+    probesText = fencedAfter(whole, '任务ID | 命令') ?? fencedAfter(whole, '探针（')
+    fieldsText = fencedAfter(whole, '## 四个字段')
+    matrixText = fencedAfter(whole, '## 产品场景矩阵')
+  } else if (options.tasks !== null || options.probes !== null) {
+    tasksText = options.tasks === null ? null : readText(options.tasks)
+    probesText = options.probes === null ? null : readText(options.probes)
+    whole = [tasksText ?? '', probesText ?? ''].join('\n')
+  } else {
+    cardMode = true
+    if (process.stdin.isTTY) usage('no card on stdin; pass a file path, --tasks/--probes, or pipe the card')
+    whole = readFileSync(0, 'utf8')
+    tasksText = fencedAfter(whole, '任务表') ?? fencedAfter(whole, '任务ID | 标题')
+    probesText = fencedAfter(whole, '任务ID | 命令') ?? fencedAfter(whole, '探针（')
+    fieldsText = fencedAfter(whole, '## 四个字段')
+    matrixText = fencedAfter(whole, '## 产品场景矩阵')
+  }
+
+  const parsedTasks = parseTasks(tasksText)
+  problems.push(...parsedTasks.problems)
+  const taskIds = tasksText === null ? null : parsedTasks.ids
+  const parsedProbes = parseProbes(probesText, taskIds)
+  problems.push(...parsedProbes.problems)
+
+  // 计划级判定：有 `action-card` JSON 时以它为准（那是要冻结的计划，也是 carryIn
+  // 唯一的结构化位置）；没有 JSON 时退回任务表，历史卡的行为逐字不变。JSON 里
+  // 解析不了的任务行先报 `card.plan.invalid`：残缺的计划不许拿去判绿（F21）。
+  const parsedPlan = planFromActionCard(actionCardJsonOf(whole))
+  if (parsedPlan !== null) problems.push(...parsedPlan.problems)
+  const planTasks = parsedPlan?.tasks ?? parsedTasks.tasks
+  // 没有任何任务时，「探针指向不存在的任务」无从判定：任务表缺失本身已经是一条
+  // 独立问题（`card.tasks.missing` / `task.table.empty`），再叠一条只会把「没有表」
+  // 说成「表里没有这个任务」。探针的存在性解析照旧进行（见下面的 `probeLintOf`）。
+  const planProbes = planTasks.length === 0 ? [] : parsedProbes.probes
+  // 引入落点冲突（F22）必须在这里就报：同一张卡在自检 CLI、卡片预检、发车预检
+  // 三处必须给出同一个结论（R4），而落点冲突过去只在落地入口与发车引导上判，
+  // 于是卡里写了 `dependsOn` 时 CLI 会把「两个任务引到同一个落点」判绿。
+  // 大小写语义来自全仓唯一的那个辅助函数：在 `--root`（模型实际要跑的目录）上只读
+  // 探出来，探不到才退回平台默认。不在这里写第二份平台表达式 —— 平台不等于卷语义，
+  // 按平台猜会把「macOS 上大小写敏感的卷」多拦一张卡，也会在「Linux 上大小写不敏感的
+  // 挂载」漏判并静默覆盖。
+  const caseFacts = await caseInsensitiveFileSystemAt(options.root)
+  for (const problem of cardPlanProblemsOf(planTasks, planProbes, {
+    caseInsensitive: caseFacts.caseInsensitive,
+  })) {
+    problems.push({ code: problem.code, message: problem.message })
+  }
+  for (const problem of acceptanceScopeProblemsOf(planTasks)) {
+    problems.push({ code: problem.code, message: problem.message })
+  }
+  for (const problem of await carryInSourceProblemsOf(planTasks)) {
+    problems.push({ code: problem.code, message: problem.message })
+  }
+  // 按**探针数量**判断，而不是按任务数量：只传 `--probes` 时任务表为空，但探针
+  // 指向的脚本/工具照样必须解析 —— 过去这里被 `planTasks.length > 0` 挡住，一条
+  // 指向不存在脚本的探针被静默放行，发车后才在任务执行时炸。
+  if (parsedProbes.probes.length > 0) {
+    const linted = await probeLintOf({ root: options.root, tasks: planTasks, probes: parsedProbes.probes })
+    for (const problem of linted.problems) problems.push({ code: problem.code, message: problem.message })
+    notes.push(...linted.notes)
+  }
+
+  if (cardMode) {
+    if (tasksText === null || parsedTasks.tasks.length === 0) {
+      problems.push({ code: 'card.tasks.missing', message: '交接卡缺少任务表（或表里没有任何有效任务）' })
+    }
+    if (probesText === null || parsedProbes.probes.length === 0) {
+      problems.push({ code: 'card.probes.missing', message: '交接卡缺少探针（或没有任何有效探针）' })
+    }
+    if (fieldsText === null) {
+      problems.push({ code: 'card.fields.missing', message: '交接卡缺少「四个字段」块' })
+    }
+  } else {
+    if (tasksText !== null && parsedTasks.tasks.length === 0) {
+      problems.push({ code: 'task.table.empty', message: '任务表文件里没有任何有效任务' })
+    }
+    if (probesText !== null && parsedProbes.probes.length === 0) {
+      problems.push({ code: 'probe.list.empty', message: '探针文件里没有任何有效探针' })
+    }
+  }
+
+  const fields = fieldsText === null ? {} : parseFields(fieldsText)
+  const fieldCount = Object.keys(fields).length
+  if (fieldsText !== null && fieldCount === 0) {
+    problems.push({ code: 'card.fields', message: '「四个字段」块存在，但没有可识别的 首条任务/目标/验收标准/执行纪律' })
+  }
+  if (fieldsText !== null) {
+    const missingFields = FIELD_LABELS.filter(label => (fields[label] ?? '').trim() === '')
+    if (missingFields.length > 0) {
+      problems.push({ code: 'card.fields.missing', message: `四个字段缺少：${missingFields.join('、')}` })
+    }
+  }
+
+  let budget = options.budget
+  // 预算来自**编译期常量**，不读目标仓库的文档：`docs/` 不随 npm 包发布，别人的
+  // 仓库里也没有这份文档，而交接技能注入的命令只给 `--card` 与 `--root`。旧实现
+  // 读不到文档就报 `budget.unknown` 退出 1，等于插件装到别家仓库后自检永远过不去。
+  if (budget === null) budget = CARD_FIELD_BUDGET
+  for (const [label, value] of Object.entries(fields)) {
+    if (value.length > budget) {
+      problems.push({ code: 'card.field-budget', message: `「${label}」有 ${value.length} 字符，超过 ${budget} 字符上限` })
+    }
+  }
+
+  let scenarios = 0
+  if (cardMode) {
+    if (matrixText === null) {
+      problems.push({ code: 'card.scenarios', message: '交接卡缺少「产品场景矩阵」：至少声明正常 / 异常 / 兼容 / 交互组合四类' })
+    } else {
+      const parsed = parseScenarios(matrixText)
+      problems.push(...parsed.problems)
+      scenarios = parsed.rows
+    }
+  }
+
+  for (const phrase of FORBIDDEN_PHRASES) {
+    if (whole.includes(phrase)) problems.push({ code: 'card.forbidden', message: `交接卡含禁用词「${phrase}」` })
+  }
+
+  return {
+    problems,
+    notes,
+    checks: { tasks: parsedTasks.tasks.length, probes: parsedProbes.probes.length, fields: fieldCount, scenarios },
+    budget,
+  }
+}
+
+async function main(): Promise<void> {
+  const options = parseArgs(process.argv.slice(2))
+  const result = await collect(options)
+  const ok = result.problems.length === 0
+  if (options.json) {
+    process.stdout.write(`${JSON.stringify({
+      ok,
+      budget: result.budget,
+      checks: result.checks,
+      problems: result.problems,
+      notes: result.notes,
+    })}\n`)
+  } else if (ok) {
+    console.log(`✅ 交接卡检查通过（${result.checks.tasks} 个任务、${result.checks.probes} 条探针、${result.checks.fields} 个字段）`)
+    for (const note of result.notes) console.log(`  · ${note}`)
+  } else {
+    console.log(`❌ 交接卡检查发现 ${result.problems.length} 个问题：`)
+    for (const problem of result.problems) {
+      const where = problem.line === undefined ? '' : `（第 ${problem.line} 行）`
+      console.log(`  · [${problem.code}]${where} ${problem.message}`)
+    }
+  }
+  process.exit(ok ? 0 : 1)
+}
+
+try {
+  await main()
+} catch (error) {
+  if (error instanceof UsageError) {
+    if (process.argv.includes('--json')) {
+      process.stdout.write(`${JSON.stringify({ ok: false, problems: [{ code: 'usage', message: error.message }] })}\n`)
+    }
+    console.error('usage: guard-card-lint [--card <path>] [--tasks <path>] [--probes <path>] [--root <dir>] [--budget <n>] [--json]')
+    console.error(`  ${error.message}`)
+    process.exit(2)
+  }
+  throw error
+}

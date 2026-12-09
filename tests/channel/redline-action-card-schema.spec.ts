@@ -224,9 +224,11 @@ describe('state machine and plan merge', () => {
     assert.deepEqual(handoffPreflightProbesOf(parsed.probes), [
       { id: 'T1', cmd: 'pnpm', args: ['exec', 'tsc', '--noEmit'] },
     ])
+    // 每条验收都随任务行一起送去预检：验收写域一致性（docs/26 R3）只在这份文本上判，
+    // 少传一个字段就等于让那条规则在预检里永远沉默。
     assert.deepEqual(handoffPreflightTasksOf(parsed.tasks), [
-      { id: 'T1', scope: ['evidence/baseline', 'docs/baseline.md'] },
-      { id: 'T2', scope: ['src'], dependsOn: ['T1'] },
+      { id: 'T1', acceptance: 'evidence/baseline/ 有文件', scope: ['evidence/baseline', 'docs/baseline.md'] },
+      { id: 'T2', acceptance: '命令退出码为 0', scope: ['src'], dependsOn: ['T1'] },
     ])
   })
 
@@ -252,6 +254,131 @@ describe('state machine and plan merge', () => {
     assert.equal(strictPlan.ok && strictPlan.plan.useWorktree, true)
   })
 
+  /**
+   * 点击载荷里的 tasks 会静默丢掉 `carryIn`（`docs/26` B1/B10）。
+   *
+   * 卡片界面**不编辑**引入声明：它回传的 `tasks` 只有 id/title/acceptance/scope。
+   * 如果「人改过的计划」就是 `payload.tasks` 本身，那么一次普通的展开+点击就会把
+   * 全部 `carryIn` 丢掉 —— 预检照样通过（探针只在「引入」这一支才被放行），发车后
+   * 却什么都不落地。所以按任务 id 从卡片自己的计划里把 `carryIn` 回填。
+   */
+  test('a click that carries its own tasks keeps the card carryIn, by task id', () => {
+    const carryIn = [{ from: '/tmp/previous-checkout/verify.mjs', path: 'scripts/verify.mjs' }]
+    const details = supervisedHandoffDetailsSchema.parse({
+      ...validDetails,
+      tasks: [{ ...validDetails.tasks[0], carryIn }, validDetails.tasks[1]],
+    })
+    const payload = supervisedHandoffPayloadSchema.parse({
+      strict: false,
+      useWorktree: true,
+      visualEnabled: false,
+      dangerFullAccess: false,
+      // 界面回传的形状：没有 carryIn（它是一个只读声明，不是可编辑字段）。
+      tasks: details.tasks.map(task => ({
+        id: task.id,
+        title: task.title,
+        acceptance: task.acceptance,
+        scope: task.scope,
+        ...(task.dependsOn === undefined ? {} : { dependsOn: task.dependsOn }),
+      })),
+    })
+    const merged = supervisedHandoffPlanOf(details, payload)
+    assert.equal(merged.ok, true, merged.ok ? '' : merged.reason)
+    const planTasks = merged.ok ? merged.plan.tasks : []
+    assert.deepEqual(planTasks.find(task => task.id === 'T1')?.carryIn, carryIn)
+    // 第四列是写域：引入路径必须在里面（B1）。
+    const table = handoffTaskTableOf(planTasks)
+    assert.ok(table.includes('scripts/verify.mjs'), table)
+  })
+
+  test('a payload task the card never declared carries no carryIn', () => {
+    // 反例：按 id 回填不能变成「按位置猜」—— 卡里没有的 id 就是没有引入声明。
+    const details = supervisedHandoffDetailsSchema.parse({
+      ...validDetails,
+      tasks: [{
+        ...validDetails.tasks[0],
+        carryIn: [{ from: '/tmp/previous-checkout/verify.mjs', path: 'scripts/verify.mjs' }],
+      }, validDetails.tasks[1]],
+    })
+    const payload = supervisedHandoffPayloadSchema.parse({
+      strict: false,
+      useWorktree: true,
+      visualEnabled: false,
+      dangerFullAccess: false,
+      tasks: [
+        { id: 'T1', title: '基线实测', acceptance: ['evidence/baseline/ 有文件'], scope: ['evidence/baseline/'] },
+        { id: 'T2', title: '门禁全绿', acceptance: ['命令退出码为 0'], scope: ['src/'] },
+        { id: 'T3', title: '新增一列', acceptance: ['evidence/t3.md 存在'], scope: ['evidence/t3/'] },
+      ],
+    })
+    const merged = supervisedHandoffPlanOf(details, payload)
+    assert.equal(merged.ok, true, merged.ok ? '' : merged.reason)
+    const planTasks = merged.ok ? merged.plan.tasks : []
+    assert.deepEqual(planTasks.find(task => task.id === 'T1')?.carryIn, [
+      { from: '/tmp/previous-checkout/verify.mjs', path: 'scripts/verify.mjs' },
+    ], '卡里声明过的 id 仍然带进入声明')
+    assert.equal(planTasks.find(task => task.id === 'T3')?.carryIn, undefined, '卡里没有的 id 不带任何声明')
+  })
+
+  /**
+   * F17（第三轮复审）：载荷**显式**给了 `carryIn` 时，人的意图优先。
+   *
+   * 当前界面不编辑引入声明，但 schema 允许这份载荷带 `carryIn`（包括 `[]` ——
+   * 「这一轮不要引入它」）。旧实现无条件用卡片的值覆盖载荷里的值，于是人明确
+   * 表达的「不要引入」被静默丢掉，卡片又把它带回来。回填只该发生在**载荷省略**
+   * 这个字段的时候。
+   */
+  test('a payload that explicitly says `carryIn: []` is respected, not overwritten by the card', () => {
+    const carryIn = [{ from: '/tmp/previous-checkout/verify.mjs', path: 'scripts/verify.mjs' }]
+    const details = supervisedHandoffDetailsSchema.parse({
+      ...validDetails,
+      tasks: [{ ...validDetails.tasks[0], carryIn }, validDetails.tasks[1]],
+    })
+    const payload = supervisedHandoffPayloadSchema.parse({
+      strict: false,
+      useWorktree: true,
+      visualEnabled: false,
+      dangerFullAccess: false,
+      tasks: [
+        // 显式的空数组 = 这条任务这轮不引入任何东西。
+        { id: 'T1', title: '基线实测', acceptance: ['evidence/baseline/ 有文件'], scope: ['evidence/baseline/'], carryIn: [] },
+        { id: 'T2', title: '门禁全绿', acceptance: ['命令退出码为 0'], scope: ['src/'], dependsOn: ['T1'] },
+      ],
+    })
+    const merged = supervisedHandoffPlanOf(details, payload)
+    assert.equal(merged.ok, true, merged.ok ? '' : merged.reason)
+    const planTasks = merged.ok ? merged.plan.tasks : []
+    // 断言的是**可观察的后果**（这一轮没有要引入的东西），不是某个键在不在：
+    // `carryIn: []` 与「没有 carryIn」在运行期是同一件事，也同样是人的意图。
+    assert.deepEqual(planTasks.find(task => task.id === 'T1')?.carryIn ?? [], [], '人显式说不要引入，就不能被卡片覆盖回来')
+    // 写域（第四列）同样不得再出现那条引入路径。
+    const table = handoffTaskTableOf(planTasks)
+    assert.equal(table.includes('scripts/verify.mjs'), false, table)
+  })
+
+  test('an omitted carryIn is still restored from the card（反例：别把回填整个关掉）', () => {
+    const carryIn = [{ from: '/tmp/previous-checkout/verify.mjs', path: 'scripts/verify.mjs' }]
+    const details = supervisedHandoffDetailsSchema.parse({
+      ...validDetails,
+      tasks: [{ ...validDetails.tasks[0], carryIn }, validDetails.tasks[1]],
+    })
+    const payload = supervisedHandoffPayloadSchema.parse({
+      strict: false,
+      useWorktree: true,
+      visualEnabled: false,
+      dangerFullAccess: false,
+      tasks: [
+        { id: 'T1', title: '基线实测', acceptance: ['evidence/baseline/ 有文件'], scope: ['evidence/baseline/'] },
+        { id: 'T2', title: '门禁全绿', acceptance: ['命令退出码为 0'], scope: ['src/'], dependsOn: ['T1'] },
+      ],
+    })
+    const merged = supervisedHandoffPlanOf(details, payload)
+    assert.equal(merged.ok, true, merged.ok ? '' : merged.reason)
+    const planTasks = merged.ok ? merged.plan.tasks : []
+    assert.deepEqual(planTasks.find(task => task.id === 'T1')?.carryIn, carryIn)
+    assert.ok(handoffTaskTableOf(planTasks).includes('scripts/verify.mjs'))
+  })
+
   test('an edited plan is re-checked as a pair', () => {
     const details = supervisedHandoffDetailsSchema.parse(validDetails)
     // Dropping T1 leaves the card's probe naming a task that no longer exists.
@@ -265,5 +392,49 @@ describe('state machine and plan merge', () => {
     const merged = supervisedHandoffPlanOf(details, payload)
     assert.equal(merged.ok, false)
     assert.match(merged.ok ? '' : merged.reason, /T1/)
+  })
+})
+
+/**
+ * F22（第四轮复审）：落点冲突必须在卡片 schema 上就失败。
+ *
+ * 卡片呈现给用户那一刻（R5）计划性的红灯根本不该存在。同一条判定（纯函数只有
+ * 一份）也接进了 schema 的 `superRefine`：一张「两个任务把不同来源引到同一个落点」
+ * 的卡在展示前就被拒，不会等到人点「创建」才被发车预检拦下。
+ *
+ * 浏览器侧不读 `process.platform`，所以这里**不传** `caseInsensitive`，按大小写
+ * 敏感比较 —— 只判两边路径字面相同的落点（平台无关的那一半）。
+ */
+describe('F22 · 落点冲突在卡片 schema 上就失败', () => {
+  /** 两个任务把不同来源引到同一个 / 不同的落点；T2 依赖 T1，豁免写域重叠。 */
+  const conflictTasks = (sameDestination: boolean) => [
+    {
+      ...validDetails.tasks[0],
+      scope: ['evidence/T1/'],
+      carryIn: [{ from: '/tmp/previous-checkout/a.mjs', path: 'scripts/shared.mjs' }],
+    },
+    {
+      ...validDetails.tasks[1],
+      scope: ['evidence/T2/'],
+      dependsOn: ['T1'],
+      carryIn: [{
+        from: '/tmp/previous-checkout/b.mjs',
+        path: sameDestination ? 'scripts/shared.mjs' : 'scripts/other.mjs',
+      }],
+    },
+  ]
+
+  test('同落点异源 → safeParse 失败，issue 文案含冲突并点名两个任务', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({ tasks: conflictTasks(true) }))
+    assert.equal(parsed.success, false, '出卡前就该拒绝，不能等到发车')
+    const messages = parsed.success ? [] : parsed.error.issues.map(issue => issue.message)
+    const found = messages.filter(message => message.includes('被两条引入声明指向同一个位置'))
+    assert.equal(found.length, 1, messages.join(' | '))
+    assert.ok(found[0]?.includes('T1') && found[0]?.includes('T2'), found[0])
+  })
+
+  test('反例：不同落点 → 通过', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({ tasks: conflictTasks(false) }))
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
   })
 })

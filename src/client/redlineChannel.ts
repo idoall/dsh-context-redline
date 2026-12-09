@@ -1196,6 +1196,20 @@ export interface GuardPreflightInput {
     readonly id?: string
     readonly scope: readonly string[]
     readonly dependsOn?: readonly string[]
+    /**
+     * 显式「引入既有产物」声明（`docs/26` R1）。
+     *
+     * 必须转发：卡片挂载时用 `handoffPreflightTasksOf(details.tasks)` 自动预检，
+     * 少传这一个字段，探针指向「上一轮引入」的脚本就会被判成不存在（卡片一上来
+     * 就是红灯），写域提示也会说「由 T1 新建」而不是「发车后由 T1 引入」——
+     * 完全不同的运行期事实（`docs/26` F14/R4/R5）。
+     */
+    readonly carryIn?: readonly { readonly from: string; readonly path: string }[]
+    /**
+     * 该任务的验收原文：验收写域一致性（R3）就在这份文本上判。
+     * 少传它等于让那条规则在卡片预检里永远沉默。
+     */
+    readonly acceptance?: string
   }[]
   readonly probes: readonly { readonly id?: string; readonly cmd: string; readonly args: readonly string[] }[]
   readonly evaluator?: PreflightRoute
@@ -1284,6 +1298,12 @@ export async function preflight(
       ...(task.id === undefined ? {} : { id: task.id }),
       scope: [...task.scope],
       ...(task.dependsOn === undefined || task.dependsOn.length === 0 ? {} : { dependsOn: [...task.dependsOn] }),
+      // 两个可选字段只在**有值**时透传：无值时键根本不出现，老调用方的载荷逐字节
+      // 不变（新增字段不许改变任何历史请求的形状）。
+      ...(task.carryIn === undefined
+        ? {}
+        : { carryIn: task.carryIn.map(entry => ({ from: entry.from, path: entry.path })) }),
+      ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }),
     })),
     probes: input.probes.map(probe => ({
       ...(probe.id === undefined ? {} : { id: probe.id }),

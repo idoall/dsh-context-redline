@@ -36,6 +36,7 @@
     "lib/client.js",
     "lib/client.js.map",
     "lib/index.js",
+    "lib/cli/guard-card-lint.js",
     "lib/index.d.ts",
     "cordis.patch.yml",
     "README.md",

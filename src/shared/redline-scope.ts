@@ -94,3 +94,92 @@ export function isSafeScopePath(path: unknown): path is string {
   if (normalized.split('/').includes('..')) return false
   return true
 }
+
+/* ------------------------------------------------------------------------- *
+ * Matching and overlap (PURE MOVE out of `host/goal-supervisor/git.ts`)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * True when one workspace-relative path matches one declared scope glob.
+ *
+ * `git.ts` re-exports this name, so every existing caller keeps its import and
+ * there is exactly ONE definition: the Action Card schema, the card self-check
+ * CLI and the supervisor's own audit must never disagree about whether a path
+ * is inside a scope. Nothing here touches the filesystem, which is what lets the
+ * browser half (the card body) and the CLI (a plain node process) share it.
+ */
+export function matchesGlob(path: string, glob: string): boolean {
+  const normalized = normalizeScopePath(glob)
+  if (normalized === '' || normalized === '.') return true
+  const escaped = normalized
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    // `**/` spans zero or more directories: `src/**/*.ts` must match `src/a.ts`.
+    .replace(/\*\*\//g, '\u0001')
+    .replace(/\*\*/g, '\u0000')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]')
+    .replace(/\u0001/g, '(?:.*/)?')
+    .replace(/\u0000/g, '.*')
+  // A pattern that already names a file suffix must not also accept `x.ts/sub`.
+  // A dot DIRECTORY (`.github`, `v1.0`) is not a suffix: only a final segment that
+  // looks like `name.ext` counts, so `src/v1.0` still matches below itself.
+  const last = normalized.split('/').at(-1) ?? ''
+  const suffix = /^[^./][^/]*\.[A-Za-z0-9]+$/.test(last)
+  const branches = /[^/]$/.test(escaped) && suffix ? '' : '(?:/.*)?'
+  const pattern = `^${escaped}${branches}$`
+  return new RegExp(pattern).test(path)
+}
+
+/** True when `path` is covered by any of the declared scopes (an empty scope matches everything). */
+export function pathInScope(path: string, scope: readonly string[]): boolean {
+  return scope.length === 0 || scope.some(glob => matchesGlob(path, glob))
+}
+
+/* Scope-overlap helpers shared by the batch selector and the scope adjudicator. */
+
+const GLOB_CHARS = /[*?]/
+
+function hasGlob(value: string): boolean {
+  return GLOB_CHARS.test(value)
+}
+
+/**
+ * Everything before the first wildcard, trimmed to its directory.
+ *
+ * ONE definition, because three callers depend on the same answer: the overlap
+ * test (`globsOverlap`), the gitignored-scope snapshot, and the visual witness's
+ * on-disk scope walk. A second copy would let the witness look somewhere the
+ * other two never do.
+ */
+export function staticPrefix(glob: string): string {
+  const index = glob.search(GLOB_CHARS)
+  if (index < 0) return glob
+  const prefix = glob.slice(0, index)
+  const slash = prefix.lastIndexOf('/')
+  return slash < 0 ? '' : prefix.slice(0, slash)
+}
+
+/**
+ * Conservative overlap test between two declared scopes.
+ *
+ * A literal path that contains another is an overlap; a wildcard overlaps when
+ * the static directory prefixes share a root, which is the only safe answer
+ * without expanding the glob against a live tree.
+ */
+export function globsOverlap(left: string, right: string): boolean {
+  const a = normalizeScopePath(left)
+  const b = normalizeScopePath(right)
+  if (a === '' || b === '' || a === '.' || b === '.') return true
+  if (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return true
+  if (!hasGlob(a) && !hasGlob(b)) return false
+  const sa = staticPrefix(a)
+  const sb = staticPrefix(b)
+  if (sa === '' || sb === '') return true
+  return sa === sb || sa.startsWith(`${sb}/`) || sb.startsWith(`${sa}/`)
+}
+
+/** True when any two entries of the two declared scopes can reach the same path. */
+export function scopesOverlap(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length === 0 || right.length === 0) return true
+  return left.some(a => right.some(b => globsOverlap(a, b)))
+}

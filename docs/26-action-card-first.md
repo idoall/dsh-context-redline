@@ -42,8 +42,406 @@
 | R5 | 出卡给用户时 | 计划性问题一律不出现；只出现现场状态（模型、目录、权限） |
 | R6 | 面板相关代码 | 本阶段不改动、不删除 |
 
+### 4.1 本阶段的行为格（每格一行，都是可观察结果）
+
+| 格 | 输入 / 状态 | 期望结果 | 观察方式 |
+|---|---|---|---|
+| B1 | 卡里 `carryIn: [{from: <绝对源文件>, path: <相对路径>}]` | `path` 自动进入该任务写域；冻结进 `tasks.json` 的 scope 含它 | 读 `tasks.json` 的 `scope`；CLI `--json` 通过 |
+| B2 | 探针 `node <path>` 且 `path` 只存在于 `carryIn` | 黄/绿行的说明是「发车后由对应任务引入」，不是红 | 预检 `checks[].level` 与 `detail` |
+| B3 | `from` 不可读 / 是符号链接 / `path` 含 `..`、绝对路径或 `.git/` | 自检 CLI 退出 1；预检红灯；`guard.prepare` 拒绝 | 三处各自的返回值 |
+| B4 | 走 worktree 的计划发车后 | 文件真实出现在新运行目录的 `path`，内容与来源逐字节相同，且属于该任务可提交范围 | 发车后读运行目录文件 + `git status` |
+| B5 | 探针 `pnpm --filter <pkg> <script>` | `<pkg>` 绝不被当成脚本名；脚本归属该子包的 `package.json` 时按子包判定 | 预检绿行；CLI `--json` 无 `probe.script.missing` |
+| B6 | T2 依赖 T1，T2 写 `evidence/T4/ux-behavior/`，T1 写 `evidence/T4/` | 父子目录不判写域冲突（有明确前置依赖） | CLI 与预检都无 overlap 问题 |
+| B7 | T1、T2 无依赖关系且写域重叠 | 三处一致判红/拦截 | CLI 退出 1；预检红灯 |
+| B8 | 验收写「产出 `evidence/x/r.md`」但该路径不在写域 | 判红并点名该路径 | CLI `acceptance.outside-scope`；预检红灯 |
+| B9 | 验收写「只读参考 `docs/y.md`」「禁止修改 `src/z.ts`」 | 不报错（只读豁免），且不得要求进写域 | CLI 退出 0；预检绿 |
+| B10 | 同一张卡删掉 `carryIn` 声明 | 自检 CLI、卡片预检、发车预检三处一致判红 | 三处退出码/等级 |
+
+**R2 的落地口径**：判定路径与脚本存在性时，基线 = 目标基线（发起检出可读的事实）∪ 显式引入（`carryIn`）∪ 前置/本任务写域（发车后新建）。三者都不覆盖才是红；缺任何一项都会被误报。
+
 ## 五、验收用例（先写，后改）
 
 **接管型计划必须一次通过**：构造一张「T1 从别的检出引入两个脚本并运行其中一条」的卡，断言
 出卡前自检通过、发车预检通过、T1 的写域包含这两个脚本路径；反向用例：把引入声明删掉后，
 同一张卡必须被判红。两个方向都要有，否则改完不知道有没有改对。
+
+## 六、变异证据（2026-12-08，逐条改坏实现 → 测试变红 → 还原变绿）
+
+每条都是**故意改坏实现**，跑 `tests/channel/action-card-carry-in.spec.ts`，确认对应用例变红后还原。
+
+| 变异 | 改坏什么 | 结果 |
+|---|---|---|
+| M1 | `writeScopeOf` 不再并入 `carryIn` 落点 | B1 红（冻结写域里没有引入路径） |
+| M2 | `guard.prepare` 跳过引入落地 | B4 红（运行目录里没有文件）、B3 红 |
+| M3 | pnpm 全局 flag 的取值不再跳过（`--filter web` 把 `web` 当脚本名） | B1/B2 红、B9 红 |
+| M4 | 写域重叠忽略前置依赖（父子目录一律判冲突） | B6 红（有依赖的父子目录被误判） |
+| M5 | 去掉「只读参考 / 禁止修改」豁免 | B9 红（约束被读成授权） |
+| M6 | 探针不再识别 `carryIn`（落进“由任务新建”分支） | B1/B2 红（不再说“发车后由引入”） |
+
+注意：CLI 是**构建产物**，改 `src` 后必须 `pnpm run build` 再跑，否则测的是旧产物。M6 第一次没变红正是踩了这个坑，改完流程后变红。
+
+## 七、复审缺陷修复（R1 轮，2026-12-09）
+
+一轮独立只读复审在第四节的判定表上又发现若干「规则成立、实现不成立」的缺口。它们不新增行为格，只是让 R1–R6 / B1–B10 在真实调用路径上真的成立。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F1 | 运行目录里某个父级是指向外部目录的符号链接 | 落点校验拒绝，且运行目录**外**一个目录都不建；任一条目失败时前面条目的目录也不留 |
+| F1 | 发车前重试，落点已经是同一份内容 | 允许（幂等）；内容不同则拒绝覆盖 |
+| F2 | 目标仓库没有 `docs/13-context-migration.md` | 自检 CLI 用编译期常量做字段预算，退出 0，不再出现 `budget.unknown` |
+| F3 | 探针 `pnpm --filter @scope/pkg run <script>` | 包名按工作区包解析（读 `node_modules/@scope/pkg/package.json`），不当路径 |
+| F3 | 探针 `pnpx <tool>` | 只解析可执行文件，记一条「依赖装好后解析」的说明，不判红 |
+| F4 | 来源 `chmod 000` | 自检 CLI、发车预检、发车引导三处一致拒绝（`lstat` 之外还要 `access(R_OK)`） |
+| F4 | 同一任务两个相同落点 | 三处一致拒（形状校验只有 `shared/redline-card-plan` 那一份） |
+| F5 | 落地写盘 | 台账 `bytes`/`sha256` 与真正写进文件的字节是**同一份**内存字节 |
+| F6 | 卡正文先出现 `action-card` 字样，真正的 JSON 块在末尾 | 仍读出 `carryIn`（按行首围栏定位），CLI 绿且有「引入」说明 |
+| F7 | `worktreeMode:'dsh'` + `carryIn`，`finalize` 重试 | 第一次落地且 `carry-in.json` 为 `landed:true`；第二次不覆盖文件、不抛错，落点不在 `baselineDirty` |
+| F8 | 只传 `--probes`（无 `--tasks`） | 探针照样解析：缺失的 `node` 脚本判红 |
+| F9 | `carryInPathCoveredOf` | 死代码，已删 |
+| F10 | 点击载荷自带 `tasks`（界面不编辑 `carryIn`） | 按任务 id 从卡片回填 `carryIn`，第四列写域仍含引入路径 |
+| F11 | 探针点名不存在的任务 | 发车预检也在 `tasks.plan` 判红（与 CLI 同一结论） |
+| F12 | 只有引入路径、没有新建 scope | `tasks.scope` 不出现「0 条……（无）」的半句，等级不变 |
+
+### 7.1 变异证据（本轮）
+
+每条都是**故意改坏实现** → 对应用例变红 → 还原变绿。
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M7 | `destinationOf` 恢复「先 `mkdir(dirname)` 再校验」 | 落点父级是外部符号链接：运行目录外出现了 `evil/` |
+| M8 | 去掉预校验、边校验边落地 | 第 2 条不成立时第 1 条的 `fresh/` 已存在 |
+| M9 | `finalize` 忽略 `landed` 且不剔除落点 | 第二次 `finalize` 把任务自己的修改覆盖回来源内容；落点出现在 `baselineDirty` |
+| M10 | CLI 恢复 `indexOf('action-card')` | 正文先提一次 `action-card` 的卡丢掉 `carryIn`，判红 |
+| M11 | `filteredPackageDir` 恢复「含 `/` 即路径」 | `--filter @fx/web run nonexistent-script` 被判绿 |
+| M12 | 探针存在性判定恢复 `planTasks.length > 0` | 只传 `--probes` 时缺失脚本被判绿 |
+
+## 八、复审缺陷修复（R2 轮，2026-12-09）
+
+第二轮独立只读复审在第七轮修复之上又发现六个「规则成立、实现不成立」的缺口。它们同样
+不新增行为格：F13/F15 让 B3/B4 在**落地入口自己**成立，F14 让 R4/R5 在**卡片首次展示**
+时就成立，F16 守住「不得制造新误报」，F17 守住「人的显式意图不被静默覆盖」，F18 只改
+一句文案（等级不变）。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F13 | `landCarryIn` 的落点写成 `/tmp/x.mjs`、`C:/x.mjs`、`\\\\server\\share\\x.mjs` | 一律拒绝（形状判定用 `shared/redline-scope` 的 `isSafeScopePath`）；运行目录外一个文件/目录都不建；落点用 `join(realRoot, …segments)` 拼，再用 `relative(realRoot, dest)` 兜底 |
+| F13 | 被手改过的 `carry-in.json`（绝对落点） | `finalizeDshWorktreeRun` 拒绝，越界文件不出现（落地入口不能只信任发车时的入参） |
+| F14 | 卡片挂载时自动预检（`handoffPreflightTasksOf` 含 `carryIn`/`acceptance`） | 通道原样转发这两个字段（仅在**有值时**出现该键）；缺 `carryIn` 会让「发车后由 T1 引入」变成红灯，缺 `acceptance` 会让 R3 在卡片预检里沉默 |
+| F15 | 两条声明落点相同但来源不同 | 预校验拒绝，零写入（不许静默覆写、不许写出与事实矛盾的台账） |
+| F15 | 落点相同且来源**逐字节相同** | 去重后只写一次，台账只留一条（幂等重复不是冲突） |
+| F15 | 落点 `a` 与 `a/b` 互为祖先（两个方向） | 预校验拒绝，零写入（不许 `mkdir` 报 `ENOTDIR` 时留下前一条的半成品） |
+| F15 | 父目录 `chmod 000`（`lstat` 返回 `EACCES`） | 只有 `ENOENT` 才算「不存在」；`EACCES` 一律拒绝并指名路径、说明「无法确认能不能写」，不许拖到写盘中途才炸 |
+| F16 | 只传 `probes` 不传 `tasks`（历史载荷） | 不出现 `tasks.plan` 行（与自检 CLI 的 `planTasks.length === 0` 同一口径） |
+| F16 | 探针省略 `id`（只有 cmd/args）+ 任务表存在 | 不因归属判红（回退成 `cmd` 的值不是任务 id）；显式 `id: 'T9'` 仍红且点名 T9 |
+| F17 | 点击载荷**显式**给 `carryIn`（包括 `[]`） | 人的意图优先，不再被卡片按 id 覆盖；载荷省略该字段时才回填 |
+| F18 | 探针绿行同时含「引入」「新建」「依赖装好后解析」 | 前缀改成中性表述「其中 N 项将在发车后解析：」，每条说明仍分别说清是引入还是新建，等级不变 |
+
+### 8.1 变异证据（本轮）
+
+每条都是**故意改坏实现** → 对应用例变红 → 还原变绿。
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M13 | `destinationOf` 恢复「只拦 `''`/`..`」且用 `resolve(realRoot, …)` 拼落点 | F13 绝对落点（三种形状）红；「篡改的 `carry-in.json` 在 finalize 被拒」红（外部落点真的出现了） |
+| M14 | `landCarryIn` 跳过条目之间的冲突判定 | F15 同落点不同来源 / 去重 / `a` 与 `a/b` / 发车引导 四条红 |
+| M15 | `lstat` 把一切错误当「不存在」 | F15 `chmod 000` 红（错误变成写盘中途的 `EACCES: permission denied, open …`） |
+| M16 | `preflightPlanCheck` 恢复「无条件用 `probe.id` 判归属」 | F16-1、F16-3 红（多出一条「任务表里没有 node」）；F16-2 仍绿（反例控制，不是变异目标） |
+| M17 | `carryInRestoredOf` 去掉「载荷显式给了就返回」 | F17 红（`carryIn: []` 被卡片覆盖回来） |
+| M18 | 绿行前缀恢复「由对应任务引入或新建」 | F18 红 |
+| M14b | 通道恢复「只保留 id/scope/dependsOn」 | F14 红（发出去的请求体里没有 `carryIn`/`acceptance`） |
+
+> 上一节 F15 里「落点相同且来源**逐字节相同** → 去重」这一行已被 F19 收紧：
+> 去重只认**完全相同的声明**（`from` 与落点都相同）。详见第九节。
+
+## 九、复审缺陷修复（R3 轮，2026-12-09）
+
+第三轮复审只剩 F19/F20 两条，外加一条本轮新增的潜在漏报 F21。三条都不新增行为格：
+F19 让「跨条目冲突」在**发车前**成立，F20 让同一条判定在大小写不敏感的磁盘上成立，
+F21 让「JSON 计划比卡少一行」不再被判绿。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F19 | `worktreeMode:'dsh'` + 两条声明落点相同、来源不同 | `guard.prepare` 在写任何文件之前拒绝（`carryIn is invalid: …被两条引入声明指向同一个位置…`）；不写 `carry-in.json`、不建 `.guard/worktrees`、不建 `guard/*` 分支 |
+| F19 | 两条声明的 `from` 与落点都相同 | 视为同一条声明：去重，只落地一次、台账只留一条（幂等重复不是冲突） |
+| F19 | 落点相同但来源不同（哪怕两份内容此刻逐字节相同） | 一律拒绝；不再按「字节相同」放行 |
+| F20 | macOS / Windows（大小写不敏感）上 `scripts/A.mjs` 与 `scripts/a.mjs` 来自两条不同来源 | 判为同一个落点 → 拒绝 |
+| F20 | 大小写敏感的平台（Linux） | `A.mjs` 与 `a.mjs` 是两个文件：不判冲突，两条都能落地 |
+| F21 | `action-card` JSON 里某任务缺 `id`、`scope` 不是字符串数组、`carryIn` 条目形状不对 | CLI 退出 1，问题码 `card.plan.invalid`，并点名是第几个任务；正常卡行为不变 |
+
+摆放（SSOT）：冲突判定只有一个纯函数（`shared/redline-card-plan` 的
+`carryInConflictVerdictOf`；`carryInEntryConflictProblemsOf` 是它的薄壳），落地入口
+与发车引导各调一次；「运行目录是否忽略大小写」只有一个辅助函数（`host/card-lint`；
+第七轮起改为在运行目录上只读探测，见 §十三），各调用点各取一次，不各写一遍表达式。
+
+### 9.1 变异证据（本轮）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M19 | `prepareGuardRun` 不再调冲突判定 | F19「dsh 模式在发车前拒绝」红（`Missing expected rejection`） |
+| M20 | 同落点一律当重复（不看来源） | F19 纯函数「同落点异源」、F15 两条落地用例、F20 两条红（5 条） |
+| M21 | 忽略 `caseInsensitive`（恒按大小写敏感比较） | F20 纯函数用例与 F20 落地用例红 |
+| M22 | CLI 把 `card.plan.invalid` 静默吞掉 | F21 三条（缺 `id` / `scope` 类型 / `carryIn` 形状）红 |
+
+## 十、复审缺陷修复（R4 轮，2026-12-09）
+
+第四轮复审只剩一条：上一轮把「落点冲突」（同落点不同来源 / `a` 与 `a/b` 互为祖先）
+抽成了纯函数，但只接在**落地入口**（`landCarryIn`）与**发车引导**（`prepareGuardRun`）
+上。于是卡里显式写了 `dependsOn` 时，写域重叠被「有前后依赖的父子目录不算冲突」
+（B6）豁免，「两个任务把不同来源引到同一个落点」在自检 CLI 与卡片预检里是绿的，
+要到发车才被拒 —— 违反 R4（三处结论一致）与 R5（计划红灯不出卡）。本条不新增行为格。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F22 | 卡里 T2 依赖 T1（写域重叠被豁免），两个任务把**不同来源**引到**同一个落点** | 自检 CLI 退出 1、问题码 `carryIn.path.conflict`；`guard.preflight` 出 `tasks.plan` 红灯；卡片 schema `safeParse` 失败；`guard.prepare` 抛同一句错。四处点名两个任务与那一条落点 |
+| F22 | 反例：两个任务引到**不同**落点 | 三处都绿（不许靠恒红「通过」） |
+| F22 | 仅大小写不同的两个落点（`scripts/A.mjs` / `scripts/a.mjs`） | CLI 与预检跟随**运行目录**的大小写语义（`host/card-lint` 的 `caseInsensitiveFileSystemAt` 只读探测，探不到才退回平台默认；§十三 取代了本行最初「按平台保守判断」的说法，全仓唯一）；卡片 schema 不传该选项（浏览器侧读不到磁盘），按大小写敏感判 |
+
+摆放（SSOT）：冲突判定仍然只有一个纯函数 `carryInConflictVerdictOf`
+（`carryInEntryConflictProblemsOf` 是它的薄壳）。`cardPlanProblemsOf` 现在多一个可选
+`options`，把它的结果并进计划级问题；CLI 与发车预检各传一次本机大小写事实，卡片
+schema 不传。落地入口与发车引导原有那两处调用不动 —— 三处说的是同一件事、同一个码。
+
+### 10.1 变异证据（本轮）
+
+每个变异都是**故意改坏实现** → 对应用例变红 → 还原变绿。
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M23 | `cardPlanProblemsOf` 不再合并落点冲突 | F22 纯函数 2 条、schema 1 条、CLI 1 条、预检 1 条（5 条） |
+| M24a | 自检 CLI 不传 `caseInsensitive` | CLI「仅大小写不同…跟随本机语义」红 |
+| M24b | 发车预检不传 `caseInsensitive` | 预检「跟随本机大小写语义」红 |
+| M25 | 纯函数把 `options` 丢掉（恒按大小写敏感） | 纯函数大小写用例 + CLI + 预检三条红 |
+
+## 十一、复审残留修复（R5 轮，2026-12-09）
+
+第四轮复审（第十节）的结论是 P0=0/P1=0/P2=0/P3=0，另记了两条不构成缺陷级别的
+residual。用户要求这两条也清掉。两条都不新增行为格：F23 让「同一任务」这个维度上的
+结论也满足 R4/R5（同一件事只报一条、文案说清怎么改），F24 让自检 CLI 的判等口径与
+其余入口一致。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F23 | 同一任务、同落点、**同来源** | 恰好一条 `carryIn.path.duplicate`，文案说「写了两遍……删掉一行即可」；没有 `carryIn.path.conflict` |
+| F23 | 同一任务、同落点、**异来源** | 恰好一条 `carryIn.path.duplicate`，点名两个来源，说「留一条，或改落点」；没有 `carryIn.path.conflict`，也没有「任务 T1 与 T1」这种自指 |
+| F23 | 跨任务、同落点、异来源 | 仍只报一条 `carryIn.path.conflict`，点名两个任务（原语义逐字不变） |
+| F23 | 反例：两个任务各自不同落点 | 一条问题都没有 |
+| F23 | **同一任务**里 `a` 与 `a/b` 互为祖先 | 仍报一条 `carryIn.path.conflict`（祖先是落地会半途失败，不是重复行），文案不再自指 |
+| F24 | 两条声明的 `from` 仅首尾空白不同、落点相同 | 视为同一条声明：去重，不报冲突；落地只写一次 |
+| F24 | 自检 CLI 的 `from`/`path` 带首尾空白 | 与 schema / 发车预检 / 发车引导同口径（`.trim()`）：真实存在的绝对来源不被判「不存在」，同一份来源不因排版空白变成两条不同来源 |
+| F24 | `from` 全是空白 | `card.plan.invalid`，不静默通过 |
+
+摆放（SSOT）：同一任务的落点重复只有一个判定（`carryInShapeProblemsOf`，同码
+`carryIn.path.duplicate`）；冲突判定（`carryInConflictVerdictOf`）跳过同一任务的
+**同落点**配对，但保留同一任务的**祖先**配对与跨任务的全部配对。落地入口
+（`landCarryIn`）不信任入参：它复用形状校验里那一个码，在零写入之前拒绝同任务重复
+（`carry-in.json` 可以被手改，且 `landCarryIn` 是导出 API）。
+
+### 11.1 变异证据（本轮）
+
+每个变异都是**故意改坏实现** → 对应用例变红 → 还原变绿。
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M26 | 冲突判定不再跳过同任务配对 | F23 纯函数「异来源」、F23 三处入口端到端（2 条） |
+| M27 | 重复文案退回一句通用的「声明引入两次」 | F23 纯函数两条、F23 落地入口、F23 端到端，以及 §七 B3「同一任务里两个相同落点」（5 条） |
+| M28 | 落地入口不再判同任务重复 | F23「落地入口……拒绝且零写入」（后一条真的覆盖了前一条） |
+| M29 | 冲突判定按原始串比较/输出 `from` | F24 的两条纯函数用例 |
+| M30 | 只让自检 CLI 不 `.trim()`（纯函数仍去空白） | 不变红：F24.2 已在纯函数里规范化，CLI 那处是边界规范化 |
+| M30b | CLI 与纯函数**都**不 `.trim()` | F24「同一份来源只差首尾空白……无 `carryIn.path.conflict`」红 |
+
+## 十二、回归修复（R6 轮，2026-12-09）
+
+第十一节（R5 轮）为了让「同一任务」也只报一条，让冲突判定跳过同一任务的配对，
+但漏掉了另一半：形状校验不接收大小写事实，它的 `seen` 用的是**区分大小写**的
+规范化落点。于是 macOS / Windows 上同一任务里的 `scripts/A.mjs` 与 `scripts/a.mjs`
+两道门同时放行：自检 CLI 退出 0、`guard.preflight` 绿、`prepareGuardRun` 放行，
+落地时后一条在同一个文件上静默覆盖前一条，台账留下两条互相矛盾的来源/哈希。
+本条不新增行为格，只是让 F20 在**同一任务**这个维度上也成立；F25b 是第五轮留下的
+一条 residual（只影响文案准不准，不改变任何安全判定）。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F25 | 同一任务、两个落点仅大小写不同、本机大小写不敏感 | 恰好一条 `carryIn.path.duplicate`，文案同时点出两个实际落点并说明本机视为同一个文件；没有 `carryIn.path.conflict`，也没有「任务 T1 与 T1」这种自指 |
+| F25 | 自检 CLI / `guard.preflight`（本机 macOS） | 同一张卡：CLI 退出 1 且只有一条 `carryIn.path.duplicate`；`tasks.plan` 红灯且含同一句文案 |
+| F25 | `guard.prepare` | 建运行目录之前拒绝（`carryIn is invalid: …引入两次…`），零写入 |
+| F25 | `landCarryIn` | 读任何来源字节之前拒绝（`引入声明重复：…引入两次…`），两个落点都不存在、台账不写 |
+| F25 | 反例：两个落点不同（不只差大小写） | CLI 退出 0、预检无红灯 |
+| F25 | 大小写敏感的平台（Linux） | `A.mjs` 与 `a.mjs` 是两个文件：零问题，两条都能落地 |
+| F25b | 手改的 `carry-in.json` 里 `from` / `path` / `taskId` 带首尾空白 | 读入即按写入侧口径（`.trim()`，`path` 再规范化）：真实存在的绝对来源照常落地，不再被报成「不是绝对路径」 |
+| F25b | `from` 全是空白 | 明确拒绝（`来源「」不是绝对路径`），不静默通过 |
+
+摆放（SSOT）：落点比较仍然只有 `conflictKeyOf` 一份规则，形状校验
+（`carryInShapeProblemsOf`）与冲突判定（`carryInConflictVerdictOf`）共用；「运行目录
+是否忽略大小写」仍然只有 `host/card-lint` 的 `caseInsensitiveFileSystemAt` 一份 ——
+第七轮起它在运行目录上只读探测，探不到才退回平台默认（`platformCaseInsensitiveDefault`，
+§十三），不再是「按平台保守判断」。`prepareGuardRun`、`guard.preflight` / 自检 CLI、
+`landCarryIn`（含它自己的同任务重复检查）各取一次。卡片 schema 仍不传这个选项
+（浏览器侧读不到磁盘）。
+
+### 12.1 变异证据（本轮）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M31 | 形状校验的落点键不再折叠大小写（`key = normalized`） | F25 纯函数、F25 预检+CLI、F25 落地入口、F25 发车引导（4 条） |
+| M32 | `cardPlanProblemsOf` 不再把 `options` 透传给形状校验 | F25 纯函数、F25 预检+CLI（2 条） |
+| M33 | `prepareGuardRun` 的形状校验不传 `caseInsensitive` | F25 发车引导（1 条；落地入口那道门仍会拒绝，但报的不是发车前那道门的文案） |
+| M34 | 落地入口的重复检查恒按大小写敏感 | F25 落地入口（1 条） |
+| M35 | `readCarryInPlan` 不去空白 | F25b 两条 |
+
+## 十三、按磁盘事实判定大小写语义（R7 轮，2026-12-09）
+
+第九到十二轮一直用 `process.platform` 猜「本机是否忽略大小写」。那个假设对**默认
+配置**成立，对**卷**不成立：macOS 上可以挂大小写敏感的 APFS 卷（猜「不敏感」→ 多拦
+一张本来能跑的卡），Linux 上可以挂大小写不敏感的 exFAT/NTFS/网络盘（猜「敏感」→
+漏判，落地时后一条在同一个文件上静默覆盖前一条）。本轮把事实来源换成**运行目录上的
+只读探测**，探不到才退回平台默认，并把来源明确标出来。F26 不新增判定规则，只换
+「事实从哪来」。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F26 | 大小写**敏感**的卷（APFS case-sensitive / ext4）上 `scripts/A.mjs` 与 `scripts/a.mjs` | 探测出 `caseInsensitive: false`：两条都是合法声明，CLI 退出 0、预检无红灯、落地两条都写 |
+| F26 | 大小写**不敏感**的卷（APFS 默认 / exFAT / NTFS / 网络盘） | 探测出 `true`：判同一个落点 —— CLI 退出 1、预检 `tasks.plan` 红、发车前拒绝、落地零写入 |
+| F26 | 运行目录里一个含 ASCII 字母的条目都没有 | 退一步探运行目录**自己的目录名**（父目录里必然有它这一条） |
+| F26 | 两种探测都判不出来 | `{ caseInsensitive: platformCaseInsensitiveDefault(), source: 'platform-default' }`：明确标成「猜的」，不静默编一个值 |
+| F26 | 探测过程 | 只 `opendir` / `lstat` / `realpath`：不建文件、不写、不删；探测前后目录内容逐项相同 |
+| F26 | `ino` 一律为 0 的文件系统（部分网络/容器盘） | `ino` 相等**不算证据**；退回目录名字清单（同目录里只差大小写的条目是一条还是两条） |
+| F26 | 四个入口（`guard.preflight`、自检 CLI、`prepareGuardRun`、`landCarryIn`） | 读同一份探测结果；把探测换成桩，入口跟着变（不是写死 `true`/`false`） |
+| F26 | 自检 CLI 的 `--root` 是真实子进程 | 进程内替换探测不可行（契约如此）：它的接线由「结论必须等于磁盘事实」的端到端用例守，桩证据覆盖其余三个入口（已知边界） |
+
+摆放（SSOT）：唯一实现是 `host/card-lint` 的 `caseInsensitiveFileSystemAt(root, deps?)`，
+`deps` 只用于测试注入；`platformCaseInsensitiveDefault()` 只做探测不到时的兜底 ——
+全仓「平台判断」只剩这一处。四个入口各取一次：预检用 `cwd`（发起检出）、自检 CLI 用
+`--root`、`landCarryIn` 用 `runCwd`；`prepareGuardRun` 在**工作树建好之前**就要判完
+（F19 要求零写入），那时 `runCwd = worktreePath ?? cwd` 还是 `cwd`，两种工作树模式都在
+同一卷上建树，所以用发起检出代理运行目录 —— 这层代理关系写进了代码注释。
+
+**与 §十 / §十二 的取代关系**：§十 的 F22 行与 §十二 的摆放段里「按平台保守判断 /
+按 `process.platform`」的说法自本轮起作废，以本节为准；其余结论（报哪个码、文案、
+零写入、同任务重复只报一条）逐字不变。
+
+**已知边界**（代码注释里同样写明）：
+- 只探运行目录：同一挂载点内的子目录共享语义；运行目录**之下**再挂一个语义不同的
+  嵌套挂载点时，本结论对它不成立。
+- 运行目录既没有含字母的条目、自己的目录名也没有字母时，只能退回平台默认（`source`
+  字段会如实标出 `platform-default`，不冒充探测结果）。
+
+### 13.1 变异证据（本轮）
+
+每个变异都是**故意改坏实现** → 对应用例变红 → 还原变绿（`case-insensitive-probe.spec.ts`
+9 条 + `case-insensitive-wiring.spec.ts` 3 条，实测记录见下）。
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M36 | 探测恒返回平台默认（`platformCaseInsensitiveDefault()`） | 探测 4 条：`ENOENT` 判敏感、`ino` 为 0 的两条、无条目兜底 |
+| M37 | 兜底时静默返回 `false` 并把来源标成 `probed` | 「没有任何可探测条目 → platform-default」 |
+| M38 | inode 比较去掉 `ino !== 0`（`0 === 0` 也当同一个文件） | 「`ino` 为 0 且两种拼写都解析得动：用目录里的名字清单裁决」 |
+| M39 | 两条 `realpath` 不相等就判「敏感」（把 macOS 的回显当成证据） | R7 顺序（`realpath` 在前）下：「同 inode（realpath 回显各自拼写，就像 macOS）」「`ino` 为 0 且两种拼写……」；R9 起第 6 步真的被执行到，守卫改为 §14.2 的两条第 6 步用例 |
+| M40 | 不跳过不含 ASCII 字母的条目名 | 「没有任何可探测条目 → platform-default」 |
+| M41 | 跳过「退回运行目录自己的目录名」那一步 | 「空目录：退一步用运行目录自己的名字探测」（`source` 不再是 `probed`） |
+| M42 | `guard.preflight` 改回平台判断 | 接线用例「桩说不敏感 → `tasks.plan` 判红；桩说敏感 → 同一张卡放行」 |
+
+**`realpath` 在这套判定里是「正向证据」，不是唯一判据**（与最初方案不同，原因如下，
+实测同一台机器、同一个文件）：
+
+```
+fs/promises.realpath('aLPHA.TXT') -> …/Alpha.txt    ← 异步 API 规范化成磁盘上的拼写
+fs.realpathSync('aLPHA.TXT')      -> …/aLPHA.TXT    ← 同步 API 原样回显输入拼写
+ino 相同，dev 相同：同一个文件
+```
+
+也就是说「两条 `realpath` 相等」可以**证明**同一个文件，但「不相等」**证明不了**大小写
+敏感 —— 那只是某个 API/内核版本的实现细节。把「不相等」当敏感，会在某种实现上把每一
+张卡都放行（静默覆盖）。R7 的判定顺序是：
+
+1. 翻转拼写 `realpath` 报 `ENOENT` → 敏感（硬证据，不依赖 inode 语义，也不依赖
+   `realpath` 会不会改写拼写）；
+2. 两条 `realpath` 逐字相同 → 不敏感（正向证据，APFS 上通常到此为止）；
+3. `dev` 相同且 `ino` **非 0** 且相等 → 不敏感（`ino === 0` 一律不当证据）；
+4. `ino` 不可用 → 数目录里只差大小写的条目：一条 → 不敏感，两条 → 敏感；
+5. 以上都判不出来 → 换下一个候选条目，全都不行才退回平台默认并标出来源。
+
+M39 就是把「两条 `realpath` 不相等」当敏感的变异：桩用例变红，而真实磁盘用例在本机
+仍绿（因为本机异步 `realpath` 确实会规范化）—— 这正是「只有真实磁盘用例不够、
+必须有桩用例」的原因。
+
+**这套顺序在 R8 被 F27 推翻**（第 1 步先用 `realpath` 正是漏洞的来源：它跟随软链），
+以 §十四 为准；本节其余结论（只探运行目录、来源字段、只读、`ino` 不可信）逐字不变。
+
+## 十四、原条目与软链都不是证据（R8 轮，2026-12-09）
+
+R7 的判定把 `realpath(翻转拼写)` 放在最前面，于是三类可观察的误判：
+
+1. **断软链**（`Broken.txt -> 不存在`）在大小写不敏感的卷上，两种拼写 `lstat` 得到同一
+   条，但 `realpath` 会跟随链接、报 `ENOENT` → 返回 `{ caseInsensitive: false,
+   source: 'probed' }` 这个**伪造的探测结论**，`scripts/A.mjs` / `scripts/a.mjs` 被放行
+   并静默覆盖；
+2. **运行目录不存在**时 `opendir` 失败，退回探 `basename(root)`，同样 `realpath` 报
+   `ENOENT` → 伪造 `probed:false`，正确结果是 `platform-default`（探不到）；
+3. 大小写**敏感**的卷上 `Alpha` 与软链 `aLPHA -> Alpha`：两条 `realpath` 相等 → 误判
+   同一个文件，把合法卡错拦。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F27 | 原条目 `lstat` 失败（任何原因，含运行目录不存在） | 这个候选**不下结论**，换下一个；全部候选都不行才 `platform-default` |
+| F27 | 原条目在、翻转拼写 `lstat` 报 `ENOENT` | 敏感（硬证据）；其他错误（`EACCES`…）换下一个候选 |
+| F27 | 任一侧是符号链接（含断软链） | 跳过该候选：软链既会伪造「同一个文件」，也会伪造「解析失败」 |
+| F27 | 都不是软链、`dev` 相同且 `ino` 非 0 且相等 / 不等 | 不敏感 / 敏感 |
+| F27 | `ino` 为 0 | 数目录里只差大小写的条目：1 条 → 不敏感，2 条 → 敏感 |
+| F27 | 第 5 步之后 | `realpath` 只做正向加固（两条逐字相同 → 不敏感）；**不得**再用「不相等 ⇒ 敏感」 |
+| F27b | `Dir.close()` 返回 Promise | `closeQuietly` 是 async 并 `await`；二次关闭的 `ERR_DIR_CLOSED` 被捕获，不漏成 unhandled rejection |
+| F27c | 桩用 `path.includes('Locked')`（区分大小写）区分 EACCES | 改为大小写不敏感匹配，并让第二个候选给出可区分结论 + 断言它真的被探测过 |
+
+### 14.1 变异证据（本轮）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M43 | `closeQuietly` 里 `await handle.close()` 改回 `void handle.close()` | 「close() reject（Node 的 `ERR_DIR_CLOSED`）不漏成 unhandled rejection」 |
+| M44 | 删掉「任一侧是软链就跳过」 | 三条软链用例（断软链兜底、`aLPHA -> Alpha` 别名、唯一候选是别名对） |
+| M45 | 原条目 `lstat` 失败就判敏感 | 「运行目录不存在 → platform-default」「EACCES 换候选」 |
+| M46 | `EACCES` 当成敏感（`originalStat.code === 'EACCES' ? false : null`） | 两条 EACCES 用例：一条栽在「Beta 必须被真的问过」，一条栽在期望值 |
+| —（基线） | R7 的实现整体（`realpath` 在前、无软链隔离） | 7 条：断软链 ×2、运行目录不存在、软链别名 ×2、`ino` 为 0 的旧断言、F27b 关闭 |
+
+`case-insensitive-probe.spec.ts` 本轮 16 条（R7 的 9 条 + 新增 7 条；R9 补到 19 条，见
+§14.2），`case-insensitive-wiring.spec.ts` 3 条不变。探测仍然只用 `opendir` / `lstat` /
+`realpath`：不建文件、不写、不删。
+
+**已知边界（F27 的代价，如实记录）**：运行目录**自身**是软链、且目录里一个含字母的条目
+都没有时，退一步的「探它自己的目录名」按同一条软链规则被跳过 → 退回平台默认
+（`source: 'platform-default'`，不冒充探测结果）。运行目录里有正常条目时不受影响。
+
+### 14.2 第九轮补的守卫（F28，2026-12-09）
+
+第九轮复审只修三处**守卫**，判定规则一个字没改：
+
+1. **第 6 步 `realpath` 零覆盖**。全部桩用例都在第 1–5 步就拿到结论，于是「把第 6 步
+   改成『两条不相等 ⇒ 敏感』」这套变异在旧用例下**全绿** —— M39 实际上没有守卫。
+   本轮补两条真的走到第 6 步的用例（前置：`ino === 0` 且第 5 步的第二次 `opendir`
+   读不动），一条守正向（两条逐字相同 → 不敏感），一条守反面（两条不相等**不是**
+   证据，只能 `platform-default`）。
+2. **旧的 `ino === 0` 用例是空壳**。它的期望值 `probed: true` 在 `0 === 0` 下**也**
+   成立，所以删掉 `ino !== 0` 守卫它照样绿。本轮把它改成用**副作用**断言：结论只能
+   来自第 5 步的目录清单，因此目录流必须被打开**两次**（第 1 次喂条目，第 2 次数
+   名字）；守卫一删，第 4 步带着 `0 === 0` 提前返回，只剩 1 次。
+3. **目录流迭代未降级**。`handle.read()` 是裸调：网络盘断连 / 并发删目录让它中途抛
+   `EIO`/`ENOENT` 时，`caseInsensitiveFileSystemAt` 会 reject 并打断
+   `guard.preflight` / `landCarryIn` / `prepareGuardRun`。现在两处 `read()` 都包进
+   `probeCall`：读不动只说明「这一趟问不出来」，返回 `null` 交给上层降级；
+   `finally` 里的 `await closeQuietly` 不变（降级不是泄漏句柄的理由）。
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F28a | `ino === 0`、第 5 步的 `opendir` 读不动、两条 `realpath` 逐字相同 | `{ caseInsensitive: true, source: 'probed' }`，且两条 `realpath` 都真的被问过 |
+| F28a | 同上，但两条 `realpath` 原样回显（不相等） | **不做**敏感结论：跳过该候选（`null`）或最终 `{ platformCaseInsensitiveDefault(), source: 'platform-default' }`；`source` 不许是 `probed` |
+| F28b | `ino` 全为 0、目录里只有 1 条只差大小写的名字、`realpath(翻转拼写)` 报 `ENOENT` | 真事实只能来自第 5 步的清单：目录流被打开 **≥ 2** 次（`0 === 0` 也给出 `true`，值抓不住这条守卫） |
+| F28c | 目录流的第一次 `read()` 抛 `EIO` | 不抛异常；结论 `platform-default`；打开过的句柄仍被 `closeQuietly` 关闭 |
+
+#### 变异证据（本轮实测）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M38（重验） | 删掉 `if (left.ino !== 0 && right.ino !== 0)` 这条守卫（`0 === 0` 也算同一个文件） | 「`ino` 为 0 时绝不退回 inode 比较」：栽在 `opened.count` 只有 1 次；「`ino` 为 0 且两种拼写都解析得动」：栽在 `twoTwins` 的期望值 |
+| M39（现行顺序） | 第 6 步改成「两条 `realpath` 不相等 ⇒ 返回敏感」 | 「两条 realpath 原样回显（不相等）→ 绝不是「敏感」，只能 platform-default」 |
+| M47 | 把 `probeDirectoryEntries` 里的 `await probeCall(handle.read())` 改回裸调 `await handle.read()` | 「第一次 read() 抛 EIO → 不抛异常、结论 platform-default、句柄仍被关闭」（`Error: EIO` 逃出探测） |
+
+`case-insensitive-probe.spec.ts` 由此 19 条（R8 的 16 条 + F28a 两条 + F28c 一条；
+F28b 是改写，不增条数）。
