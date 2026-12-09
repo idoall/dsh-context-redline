@@ -25,6 +25,7 @@ import {
 } from '../shared/redline-card-plan'
 import { normalizeScopePath } from '../shared/redline-scope'
 import { CARD_FIELD_BUDGET } from '../shared/redline-card-budget'
+import { supervisedHandoffCardSchema } from '../shared/redline-action-card'
 import { carryInLandingReportOf, carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeLintOf } from '../host/card-lint'
 import { isSafeBaseBranchRef } from '../host/dsh-worktree'
 import { shellishProbeArg } from '../host/goal-supervisor/probes'
@@ -63,6 +64,15 @@ interface Options {
   card: string | null
   tasks: string | null
   probes: string | null
+  /**
+   * 只验一张**已经写好的** `action-card` JSON（语法 + 完整 schema）。
+   *
+   * 为什么需要：宿主对解析失败的块是**静默丢弃**的（`dsh-action-cards` 的
+   * `parsedJson` catch 后返回 undefined，`cardFieldsOf` 跳过非法块，不报错也不回灌
+   * 给模型）。2026-12-09 有一张卡少一个 `}`，被同一个会话连着写错两次，谁都没被告知。
+   * 这条模式让「先验再贴」成为一条可执行的命令，而不是一句劝告。
+   */
+  jsonCard: string | null
   json: boolean
   root: string
   budget: number | null
@@ -76,7 +86,10 @@ interface Options {
 }
 
 function parseArgs(argv: readonly string[]): Options {
-  const options: Options = { card: null, tasks: null, probes: null, json: false, root: process.cwd(), budget: null, base: null }
+  const options: Options = {
+    card: null, tasks: null, probes: null, jsonCard: null,
+    json: false, root: process.cwd(), budget: null, base: null,
+  }
   const positional: string[] = []
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? ''
@@ -84,7 +97,7 @@ function parseArgs(argv: readonly string[]): Options {
       options.json = true
       continue
     }
-    if (arg === '--card' || arg === '--tasks' || arg === '--probes' || arg === '--root' || arg === '--budget' || arg === '--base') {
+    if (arg === '--card' || arg === '--tasks' || arg === '--probes' || arg === '--json-card' || arg === '--root' || arg === '--budget' || arg === '--base') {
       const value = argv[index + 1] as string | undefined
       if (value === undefined || value.startsWith('--')) usage(`missing value for ${arg}`)
       index += 1
@@ -98,6 +111,8 @@ function parseArgs(argv: readonly string[]): Options {
         // 绝不「退回 HEAD」假装问过了。
         if (!isSafeBaseBranchRef(value)) usage('--base must be a local branch, tag or commit')
         options.base = value
+      } else if (arg === '--json-card') {
+        options.jsonCard = resolve(value)
       } else {
         options[arg.slice(2) as 'card' | 'tasks' | 'probes'] = resolve(value)
       }
@@ -112,13 +127,16 @@ function parseArgs(argv: readonly string[]): Options {
   }
   if (positional.length > 1) usage('at most one positional card path')
   if (positional.length === 1 && positional[0] !== '-') {
-    if (options.card !== null || options.tasks !== null || options.probes !== null) {
-      usage('a positional card cannot be combined with --card/--tasks/--probes')
+    if (options.card !== null || options.tasks !== null || options.probes !== null || options.jsonCard !== null) {
+      usage('a positional card cannot be combined with --card/--tasks/--probes/--json-card')
     }
     options.card = resolve(positional[0] ?? '')
   }
   if (options.card !== null && (options.tasks !== null || options.probes !== null)) {
     usage('--card cannot be combined with --tasks/--probes')
+  }
+  if (options.jsonCard !== null && (options.card !== null || options.tasks !== null || options.probes !== null)) {
+    usage('--json-card cannot be combined with --card/--tasks/--probes')
   }
   return options
 }
@@ -188,7 +206,87 @@ function splitCells(line: string): string[] {
   return body.split('|').map(cell => cell.trim())
 }
 
+/**
+ * 从一段文本里取出要验的 JSON：有 ```action-card 围栏就取围栏内，没有就当整段是 JSON。
+ * 为什么要认围栏：模型贴的是整块，落盘的文件常常也带着围栏；两种写法都要能验。
+ */
+function actionCardJsonTextOf(text: string): string {
+  const marker = '```action-card'
+  const at = text.indexOf(marker)
+  if (at < 0) return text.trim()
+  const bodyStart = text.indexOf('\n', at)
+  if (bodyStart < 0) return ''
+  const close = text.indexOf('```', bodyStart)
+  return (close < 0 ? text.slice(bodyStart + 1) : text.slice(bodyStart + 1, close)).trim()
+}
+
+/**
+ * JSON 语法错误要报出**行列与附近内容**：模型改错需要知道差在哪一个字符。
+ * `JSON.parse` 的报错里带 `position N`，换算成行列后再截一段上下文。
+ */
+function jsonSyntaxProblem(text: string, error: unknown): CliProblem {
+  const message = error instanceof Error ? error.message : String(error)
+  const match = /position (\d+)/.exec(message)
+  if (match === null) return { code: 'card.json.syntax', message: `不是合法 JSON：${message}` }
+  const position = Math.min(Number(match[1]), text.length)
+  const before = text.slice(0, position)
+  const line = before.split('\n').length
+  const column = position - before.lastIndexOf('\n')
+  const lineText = text.split('\n')[line - 1] ?? ''
+  const from = Math.max(0, column - 60)
+  const excerpt = lineText.slice(from, from + 160)
+  return {
+    code: 'card.json.syntax',
+    line,
+    message: `不是合法 JSON（第 ${line} 行第 ${column} 列）：${message}；附近内容：${excerpt}`,
+  }
+}
+
+interface JsonCardOutcome {
+  readonly problems: readonly CliProblem[]
+  readonly notes: readonly string[]
+  readonly tasks: number
+  readonly probes: number
+}
+
+/**
+ * `--json-card`：语法 + `supervisedHandoffCardSchema` 一次验完。
+ *
+ * 为什么是完整 schema 而不是 `JSON.parse` 就够了：宿主那边有两道门 —— `cardFieldsSchema`
+ * （块形状）与插件 kind 的 `details` schema（计划本身）。任何一道不过，卡片都会被
+ * 静默降级成文本，所以这里两道一起验，验过就等于「贴出去会渲染」。
+ */
+function validateJsonCard(path: string): JsonCardOutcome {
+  const text = actionCardJsonTextOf(readText(path))
+  if (text === '') {
+    return { problems: [{ code: 'card.json.empty', message: `${path} 里没有可解析的 JSON` }], notes: [], tasks: 0, probes: 0 }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    return { problems: [jsonSyntaxProblem(text, error)], notes: [], tasks: 0, probes: 0 }
+  }
+  const result = supervisedHandoffCardSchema.safeParse(parsed)
+  if (!result.success) {
+    // 最多报 12 条：一张卡错到第 13 条时，人需要的是先改前面的，不是一份更长的清单。
+    const problems = result.error.issues.slice(0, 12).map(issue => ({
+      code: 'card.json.schema',
+      message: `${issue.path.length === 0 ? '（根）' : issue.path.join('.')}：${issue.message}`,
+    }))
+    return { problems, notes: [], tasks: 0, probes: 0 }
+  }
+  const details = result.data.details
+  return {
+    problems: [],
+    notes: ['语法与 schema 都通过：宿主会把它渲染成 Action Card。'],
+    tasks: details.tasks.length,
+    probes: details.probes.length,
+  }
+}
+
 interface CliProblem {
+
   readonly code: string
   readonly line?: number
   readonly message: string
@@ -645,6 +743,29 @@ async function collect(options: Options): Promise<Collected> {
 
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2))
+  // `--json-card` 是一条独立的路径：只验一张已经写好的卡，不做正文/预算/探针那一套。
+  if (options.jsonCard !== null) {
+    const outcome = validateJsonCard(options.jsonCard)
+    const ok = outcome.problems.length === 0
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify({
+        ok,
+        checks: { tasks: outcome.tasks, probes: outcome.probes, fields: 0, scenarios: 0 },
+        problems: outcome.problems,
+        notes: outcome.notes,
+      })}\n`)
+    } else if (ok) {
+      console.log(`✅ Action Card JSON 通过（${outcome.tasks} 个任务、${outcome.probes} 条探针）`)
+      for (const note of outcome.notes) console.log(`  · ${note}`)
+    } else {
+      console.log(`❌ Action Card JSON 有 ${outcome.problems.length} 个问题：`)
+      for (const problem of outcome.problems) {
+        const where = problem.line === undefined ? '' : `（第 ${problem.line} 行）`
+        console.log(`  · [${problem.code}]${where} ${problem.message}`)
+      }
+    }
+    process.exit(ok ? 0 : 1)
+  }
   const result = await collect(options)
   const ok = result.problems.length === 0
   if (options.json) {
@@ -675,7 +796,7 @@ try {
     if (process.argv.includes('--json')) {
       process.stdout.write(`${JSON.stringify({ ok: false, problems: [{ code: 'usage', message: error.message }] })}\n`)
     }
-    console.error('usage: guard-card-lint [--card <path>] [--tasks <path>] [--probes <path>] [--root <dir>] [--base <ref>] [--budget <n>] [--json]')
+    console.error('usage: guard-card-lint [--card <path>] [--tasks <path>] [--probes <path>] [--json-card <path>] [--root <dir>] [--base <ref>] [--budget <n>] [--json]')
     console.error(`  ${error.message}`)
     process.exit(2)
   }

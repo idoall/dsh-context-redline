@@ -984,3 +984,81 @@ describe('guard-card-lint · 引入声明首尾空白与其余入口同口径（
     assert.ok(codes(result).includes('card.plan.invalid'), codes(result).join(','))
   })
 })
+
+/**
+ * `--json-card`：只验一张已经写好的 action-card JSON（`docs/26` §十八）。
+ *
+ * 为什么单独一条：宿主对解析失败的块是**静默丢弃**的，模型拿不到任何纠错信号。
+ * 2026-12-09 有一张卡少一个 `}`，被同一个会话连着写错两次。这条模式把「先验再贴」
+ * 变成一条可执行的命令：语法（带行列）与完整 schema（含计划级判定）一起验。
+ */
+describe('guard-card-lint --json-card（先验再贴）', () => {
+  const validCard = (): string => JSON.stringify({
+    action: 'dsh-context-redline:supervised-handoff',
+    title: '导出切片',
+    brief: '一条可观察的端到端切片',
+    details: {
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '把导出功能做成可验证的一条切片',
+      acceptance: 'node scripts/ok.mjs 退出 0',
+      discipline: '证据真实；不扩范围',
+      tasks: [{ id: 'T1', title: '导出切片', acceptance: ['CSV 文件存在'], scope: ['src/export'] }],
+      probes: [{ taskId: 'T1', command: 'node scripts/ok.mjs' }],
+    },
+  })
+
+  test('合法 JSON 通过，并报出任务与探针条数', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.json')
+    await writeFile(file, validCard(), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+    const parsed = report(result)
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.checks.tasks, 1)
+    assert.equal(parsed.checks.probes, 1)
+  })
+
+  test('围栏块（整块贴进回答的形态）同样能验', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    await writeFile(file, '```action-card\n' + validCard() + '\n```\n', 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+  })
+
+  test('少一个右花括号：报语法错误，带行列与附近内容', async () => {
+    const root = await fixture()
+    const file = join(root, 'broken.json')
+    const text = validCard()
+    await writeFile(file, text.slice(0, -1), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const problem = report(result).problems[0]
+    assert.equal(problem?.code, 'card.json.syntax')
+    assert.match(problem?.message ?? '', /第 1 行第 \d+ 列/)
+    assert.match(problem?.message ?? '', /附近内容/)
+  })
+
+  test('语法对但 schema 不对：报 card.json.schema 并点名字段', async () => {
+    const root = await fixture()
+    const file = join(root, 'schema.json')
+    const broken = JSON.parse(validCard()) as { details: { tasks: { scope: string[] }[] } }
+    broken.details.tasks[0]!.scope = []
+    await writeFile(file, JSON.stringify(broken), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const problems = report(result).problems
+    assert.ok(problems.some(problem => problem.code === 'card.json.schema'), problems.map(problem => problem.code).join(','))
+    assert.ok(problems.some(problem => problem.message.includes('details.tasks.0.scope')), problems.map(problem => problem.message).join(' | '))
+  })
+
+  test('与 --card 互斥：调用本身不对是 2', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.json')
+    await writeFile(file, validCard(), 'utf8')
+    const result = await run(['--json-card', file, '--card', file])
+    assert.equal(result.code, 2, result.stdout)
+  })
+})
+

@@ -190,8 +190,13 @@ T5 | pnpm --filter web run verify:web
 
 末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
 
+**贴进回答之前必须自检这一段 JSON**：先写到临时文件，跑 \`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\`，退出码 0 才贴。宿主对解析失败的块是**静默丢弃**的（不报错、不通知你），少一个 \`}\` 就等于没出卡 —— 2026-12-09 一张卡因此被同一个会话连写两次都没人知道。
+
 ## 出卡前自检
 
+- Action Card JSON 自检：\`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\` 退出码必须为 0。
+  报 \`card.json.syntax\` 会给出行号、列号与附近内容，照着补；报 \`card.json.schema\` 是字段形状不对（键名、类型、计划冲突）。
+  宿主对非法 JSON **静默丢弃整块**，所以这一步不是可选的：不验就等于赌自己没写错括号。
 - 机器自检：\`node ${CARD_LINT_PLACEHOLDER} --card <卡文件> --root <目标仓库>\` 退出码必须为 0；
   红灯按 \`--json\` 逐条改。（这个路径随插件安装位置解析；若提示文件不存在，说明插件尚未构建，先在插件目录运行 \`pnpm run build\`。
   也可以从 stdin 读卡，或 \`--tasks\` / \`--probes\`。）
