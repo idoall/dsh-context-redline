@@ -702,6 +702,16 @@ describe('context handoff skill (slim card)', () => {
     assert.ok(!listed.includes('wantStrict'), 'wantStrict is deprecated: the skill must not instruct it')
     assert.ok(!HANDOFF_SKILL_CONTENT.includes('exec/evalEffort'), 'abbreviated key names break strict parsing')
   })
+
+  test('Action Card 的 JSON 必须先自检再贴（宿主对非法 JSON 静默丢弃）', () => {
+    // 2026-12-09：一张少一个 `}` 的卡被同一个会话连写两次，宿主静默降级成文本。
+    // 技能必须给出可执行的命令，而不是一句「请检查 JSON」。
+    // 断言命令的完整形态而不是子串：`--json-cardX` 也能通过 `includes('--json-card')`，
+    // 那样的断言是装饰（M65 第一次就没变红）。
+    assert.ok(HANDOFF_SKILL_CONTENT.includes('--json-card <json文件>'), '技能必须给出 --json-card <json文件> 自检命令')
+    assert.ok(HANDOFF_SKILL_CONTENT.includes('静默丢弃'), '技能必须写明宿主对非法 JSON 静默丢弃')
+    assert.ok(HANDOFF_SKILL_CONTENT.includes('退出码必须为 0'), '自检必须是硬要求，不是建议')
+  })
 })
 
 // 真实事故：发车卡把「点『仅预检』按钮」写成了锚定会话的首条任务，那个会话没有界面，

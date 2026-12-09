@@ -613,3 +613,46 @@ F28b 是改写，不增条数）。
 | M62 | 载荷 schema 重新要求 `strict` 必填 | schema S6b（1 条） |
 
 
+
+## 十八、卡片 JSON 必须先验再贴（2026-12-09）
+
+宿主对 `action-card` 块的解析是**静默**的：`dsh-action-cards` 的 `parsedJson` 解析失败返回
+`undefined`，`cardFieldsOf` 跳过非法块 —— 不报错，也不回灌给模型。2026-12-09 有一个会话把
+同一张卡连着写了两次，两次都少一个 `}`（`{` 16 个、`}` 15 个），谁都没被告知，卡片就这样
+消失成了普通文本。
+
+本节把「先验再贴」做成一条可执行的命令，而不是一句劝告。
+
+### 18.1 判定表
+
+| 编号 | 场景 / 状态 | 期望（可观察） |
+|---|---|---|
+| F38 | `node <cli> --json-card <file>`，合法 JSON 且通过 `supervisedHandoffCardSchema` | 退出 0，报任务数与探针数 |
+| F38 | 同上，但文件里是整块 fenced `action-card` | 同样退出 0（两种写法都能验） |
+| F38 | 少一个 `}` / 多余的 `,` | 退出 1，`card.json.syntax`，文案给出行号、列号与附近内容 |
+| F38 | 语法对、schema 不对（如 `scope: []`） | 退出 1，`card.json.schema`，点名 `details.tasks.0.scope` |
+| F38 | `--json-card` 与 `--card` / `--tasks` / `--probes` 同时给 | 退出 2（调用本身不对） |
+| F39 | 交接技能的「出卡前自检」 | 必须给出 `--json-card <json文件>` 且写明「退出码必须为 0」 |
+| F39 | 技能正文 | 必须写明宿主对非法 JSON「静默丢弃」 |
+
+### 18.2 摆放（SSOT）
+
+- 校验实现只有一处：`src/cli/guard-card-lint.ts` 的 `validateJsonCard`；把 JSON 报错换算成
+  行列的只有 `jsonSyntaxProblem`。
+- schema 用的是宿主与客户端共用的那一份：`shared/redline-action-card` 的
+  `supervisedHandoffCardSchema`（含 `details` 的 `superRefine`：计划级冲突、写域、引入形状）。
+  「验过能贴」= 宿主那两道门（`cardFieldsSchema` + kind 的 `details`）都过得去。
+
+### 18.3 变异证据（本轮实测）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| M63 | 只 `JSON.parse`、跳过 schema | `--json-card` 的 schema 用例 |
+| M64 | 语法错误只回原始 message，不算行列 | 语法用例（`第 1 行第 N 列` / `附近内容`） |
+| M65 | 技能里的 `--json-card` 改名 | 技能要求用例 |
+
+**M65 第一次没有变红**：断言写的是 `includes('--json-card')`，而变异成 `--json-cardX` 之后
+仍然包含这个子串。改成断言完整命令形态（`--json-card <json文件>`）才变红。这条记在这里，
+是因为「能通过变异的断言是装饰」。
+
+

@@ -15,6 +15,15 @@
 - **同步改写硬约束与文档**：`AGENTS.md` 的产品契约、`README.md` / `README.zh.md` 的卡片与「已知限制」、`docs/12-user-guide.md` 的决策表行数一并改成「由系统按卡片形状判定」。
 - **证据**：新增 `tests/channel/strict-mode-decision.spec.ts`（S1–S6）；`redline-action-card-schema.spec.ts` 增 S6b 并把计划用例改成「形状决定」；`redline-action-card-host.spec.ts` H5/H6 改成「载荷既不能加严也不能放松」；`handoff-action-card.spec.tsx` C2 改为断言无勾选框、只读结论随工作树勾选实时变化、点击载荷不含 `strict`。四个变异（判定恒假 / 宿主不读 / 卡片写死 / 载荷重新必填）各自让对应用例变红。
 - **已知边界**：确认框（旧面板）自己那个严格模式勾选仍然有效，本阶段不动面板 UI；面板退役时 `guard.prepare` 成为唯一判定点。
+### 卡片 JSON 先验再贴（本批）
+
+> 判定表、SSOT 与变异证据见 [docs/26 第十八节](<docs/26-action-card-first.md>)。本批**未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+
+- **`guard-card-lint --json-card <file>`**：只验一张已经写好的 `action-card` JSON —— 语法（行列 + 附近内容）与完整 `supervisedHandoffCardSchema`（含计划级冲突、写域、引入形状）一次过。退出码仍是契约：0 通过 / 1 有问题 / 2 调用不对；与 `--card`、`--tasks`、`--probes` 互斥。
+- **为什么需要**：宿主 `dsh-action-cards` 的 `parsedJson` 解析失败返回 `undefined`、`cardFieldsOf` 直接跳过非法块，**不报错、不回灌模型**。2026-12-09 有一个会话把同一张卡连写两次，两次都少一个 `}`，卡片就这样静默消失。这条模式让「先验再贴」成为命令而不是劝告。
+- **技能同步收紧**：交接技能在「附 Action Card」与「出卡前自检」两处都写明——先把 JSON 落盘、跑 `--json-card`、退出码 0 才贴，并写明宿主对非法 JSON 静默丢弃。
+- **证据**：`guard-card-lint.spec.ts` 新增 5 例（合法 / 围栏 / 少括号 / schema 不符 / 与 `--card` 互斥），`handoff-skill.spec.ts` 新增 1 例断言技能必须给出完整命令与「静默丢弃」。三个变异各自变红：M63 跳过 schema、M64 不报行列、M65 技能去掉命令。
+- **一处诚实记录**：M65 第一次没变红——断言写成了 `includes('--json-card')`，变异成 `--json-cardX` 仍然包含该子串；改成断言完整命令形态后才变红。能通过变异的断言是装饰。
 ### carryIn 预检八方向复跑脚本（本批）
 
 > 本批**未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
