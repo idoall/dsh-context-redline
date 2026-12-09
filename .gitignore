@@ -10,6 +10,10 @@ lib/
 .playwright-cli/
 .playwright-mcp/
 .dsh-code-index/
+# Serena's local project state (LSP config + onboarding memories). Machine-local:
+# `serena` regenerates it on first activation, and the memories are notes for one
+# developer's agent, not deliverables of this package.
+.serena/
 coverage/
 # Local pnpm content-addressable store (opt-in --store-dir); machine cache, never source.
 .pnpm-store/
