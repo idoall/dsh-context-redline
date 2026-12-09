@@ -12,7 +12,7 @@ import { constants } from 'node:fs'
 import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { normalizeScopePath } from '../../shared/redline-scope'
+import { normalizeScopePath, pathInScope, staticPrefix } from '../../shared/redline-scope'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
 import { warmupWorktree } from '../worktree-warmup'
 import { sanitizeRefSegment } from './run-id'
@@ -1229,79 +1229,13 @@ export async function matchesTaskBaseline(
 export { normalizeScopePath } from '../../shared/redline-scope'
 
 /** A glob matcher sufficient for scope declarations (`*`, `?`, `**`). */
-export function matchesGlob(path: string, glob: string): boolean {
-  const normalized = normalizeScopePath(glob)
-  if (normalized === '' || normalized === '.') return true
-  const escaped = normalized
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    // `**/` spans zero or more directories: `src/**/*.ts` must match `src/a.ts`.
-    .replace(/\*\*\//g, '\u0001')
-    .replace(/\*\*/g, '\u0000')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '[^/]')
-    .replace(/\u0001/g, '(?:.*/)?')
-    .replace(/\u0000/g, '.*')
-  // A pattern that already names a file suffix must not also accept `x.ts/sub`.
-  // A dot DIRECTORY (`.github`, `v1.0`) is not a suffix: only a final segment that
-  // looks like `name.ext` counts, so `src/v1.0` still matches below itself.
-  const last = normalized.split('/').at(-1) ?? ''
-  const suffix = /^[^./][^/]*\.[A-Za-z0-9]+$/.test(last)
-  const branches = /[^/]$/.test(escaped) && suffix ? '' : '(?:/.*)?'
-  const pattern = `^${escaped}${branches}$`
-  return new RegExp(pattern).test(path)
-}
-
-export function pathInScope(path: string, scope: readonly string[]): boolean {
-  return scope.length === 0 || scope.some(glob => matchesGlob(path, glob))
-}
-
-/* Scope-overlap helpers shared by the batch selector and the scope adjudicator. */
-
-const GLOB_CHARS = /[*?]/
-
-function hasGlob(value: string): boolean {
-  return GLOB_CHARS.test(value)
-}
-
 /**
- * Everything before the first wildcard, trimmed to its directory.
- *
- * ONE definition, because three callers depend on the same answer: the overlap
- * test (`globsOverlap`), the gitignored-scope snapshot, and the visual witness's
- * on-disk scope walk. A second copy would let the witness look somewhere the
- * other two never do.
+ * Scope matching and overlap are PURE rules shared by the supervisor, the Action
+ * Card schema and the card self-check CLI, so their definitions live in
+ * `shared/redline-scope` (one source of truth) and are re-exported here to keep
+ * every historical import of this module byte-identical.
  */
-export function staticPrefix(glob: string): string {
-  const index = glob.search(GLOB_CHARS)
-  if (index < 0) return glob
-  const prefix = glob.slice(0, index)
-  const slash = prefix.lastIndexOf('/')
-  return slash < 0 ? '' : prefix.slice(0, slash)
-}
-
-/**
- * Conservative overlap test between two declared scopes.
- *
- * A literal path that contains another is an overlap; a wildcard overlaps when
- * the static directory prefixes share a root, which is the only safe answer
- * without expanding the glob against a live tree.
- */
-export function globsOverlap(left: string, right: string): boolean {
-  const a = normalizeScopePath(left)
-  const b = normalizeScopePath(right)
-  if (a === '' || b === '' || a === '.' || b === '.') return true
-  if (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return true
-  if (!hasGlob(a) && !hasGlob(b)) return false
-  const sa = staticPrefix(a)
-  const sb = staticPrefix(b)
-  if (sa === '' || sb === '') return true
-  return sa === sb || sa.startsWith(`${sb}/`) || sb.startsWith(`${sa}/`)
-}
-
-export function scopesOverlap(left: readonly string[], right: readonly string[]): boolean {
-  if (left.length === 0 || right.length === 0) return true
-  return left.some(a => right.some(b => globsOverlap(a, b)))
-}
+export { globsOverlap, matchesGlob, pathInScope, scopesOverlap, staticPrefix } from '../../shared/redline-scope'
 
 export interface CommitResult {
   readonly created: boolean

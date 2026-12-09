@@ -15,7 +15,7 @@ import assert from 'node:assert/strict'
 import { afterEach, describe, test } from 'vitest'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
-import { dropDraft, listDrafts, planAnchor, planChild, readCarrierModels, readRow, saveDraft, startAnchor, startChild } from '../../src/client/redlineChannel'
+import { dropDraft, listDrafts, planAnchor, planChild, preflight, readCarrierModels, readRow, saveDraft, startAnchor, startChild } from '../../src/client/redlineChannel'
 
 interface Call { url: string, init: RequestInit | undefined }
 
@@ -287,5 +287,61 @@ describe('T4 · L0 工作树意图的线路层', () => {
     for (const key of ['worktree', 'worktreeFrom', 'guardTier', 'guardRunId']) {
       assert.equal(key in start, false, `${key} must stay absent on the legacy shape`)
     }
+  })
+})
+
+// ── F14（第三轮复审）：预检转发不许静默剥掉字段 ─────────────────────────────
+//
+// R4/R5：同一条计划在任何入口被判定，结论必须一致；卡片第一次展示给用户时，
+// 计划性问题一律不该出现。`handoffActionCard.tsx` 挂载时把
+// `handoffPreflightTasksOf(details.tasks)`（含 `carryIn` / `acceptance`）交给
+// `preflightGuard`，而通道曾经只保留 id/scope/dependsOn：
+//
+//   · 少了 `carryIn` → 探针指向「上一轮引入」的脚本被当成不存在，卡片一上来就是红灯；
+//     写域提示也会说「由 T1 新建」，而不是「发车后由 T1 引入」（完全不同的运行期事实）；
+//   · 少了 `acceptance` → 验收写域一致性（R3）在卡片预检里永远沉默。
+//
+// 这条测试断言的是**真正发出去的请求体**：有值时透传，无值时键根本不出现
+// （老调用方的载荷必须逐字节不变）。
+describe('F14 · 卡片预检的请求体透传 carryIn / acceptance', () => {
+  const report = { ok: true as const, checks: [], elapsedMs: 1 }
+
+  test('有值时原样透传，且顺序与内容都不变', async () => {
+    stubFetch(() => envelope(report))
+    const answer = await preflight('s1', {
+      tasks: [
+        {
+          id: 'T1',
+          scope: ['apps/web/src'],
+          carryIn: [{ from: '/tmp/previous-checkout/verify-home-redesign.mjs', path: 'apps/web/scripts/verify-home-redesign.mjs' }],
+          acceptance: 'evidence/T1/done.txt 存在；props 探针退出 0',
+        },
+      ],
+      probes: [],
+      acceptance: '全部验收通过',
+    })
+    assert.equal(answer.ok, true, JSON.stringify(answer))
+    const body = bodyOf(calls[0]!)
+    assert.equal(body.op, 'guard.preflight')
+    assert.deepEqual(body.tasks, [{
+      id: 'T1',
+      scope: ['apps/web/src'],
+      carryIn: [{ from: '/tmp/previous-checkout/verify-home-redesign.mjs', path: 'apps/web/scripts/verify-home-redesign.mjs' }],
+      acceptance: 'evidence/T1/done.txt 存在；props 探针退出 0',
+    }])
+  })
+
+  test('反例：没有这两个字段时请求体里不出现这两个键（老载荷逐字节不变）', async () => {
+    stubFetch(() => envelope(report))
+    await preflight('s1', {
+      tasks: [{ id: 'T1', scope: ['apps/web/src'] }],
+      probes: [{ id: 'T1', cmd: 'node', args: ['x.mjs'] }],
+      acceptance: '全部验收通过',
+    })
+    const body = bodyOf(calls[0]!)
+    const task = (body.tasks as Record<string, unknown>[])[0]!
+    assert.deepEqual(task, { id: 'T1', scope: ['apps/web/src'] })
+    assert.equal('carryIn' in task, false, 'carryIn 无值时不出现')
+    assert.equal('acceptance' in task, false, 'acceptance 无值时不出现')
   })
 })

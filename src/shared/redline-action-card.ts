@@ -26,7 +26,12 @@
  */
 
 import { z } from 'zod'
-import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './redline-scope'
+import {
+  acceptanceScopeProblemsOf,
+  cardPlanProblemsOf,
+  writeScopeOf,
+  type CardPlanProblem,
+} from './redline-card-plan'
 
 /** The `action` value the model must write, and the kind the client registers. */
 export const SUPERVISED_HANDOFF_ACTION = 'dsh-context-redline:supervised-handoff'
@@ -86,6 +91,20 @@ const SHELL_HINT = /[|&;<>$`"'\r\n]/
 
 const textSchema = (max: number) => z.string().trim().min(1).max(max)
 
+/**
+ * 一条「引入既有产物」声明（`docs/26` R1/B1）。
+ *
+ * 为什么必须结构化：真实事故里「把上一轮工作树里的两个脚本搬进来」只写在散文
+ * 里，校验器看不见，只能看到「这个脚本不存在」并判红。`from` 是来源文件的绝对
+ * 路径（跨工作树只有绝对路径不含歧义），`path` 是运行目录里的落点，会被自动计入
+ * 该任务的写域。合法性（绝对来源、无 `..`、无 `.git/`、来源可读）在
+ * `shared/redline-card-plan` 与 `host/card-lint` 里判，这里只描述形状。
+ */
+export const supervisedHandoffCarryInSchema = z.object({
+  from: z.string().trim().min(1).max(1000),
+  path: z.string().trim().min(1).max(300),
+}).strict()
+
 /** One row of the task table, as the model writes it. */
 export const supervisedHandoffTaskSchema = z.object({
   id: z.string().trim().regex(TASK_ID, 'task id must look like T1'),
@@ -99,6 +118,8 @@ export const supervisedHandoffTaskSchema = z.object({
     message: 'a scope entry may not contain | or , (it is one cell of the row)',
   })).min(1).max(50),
   dependsOn: z.array(z.string().trim().regex(TASK_ID, 'a dependency must be a task id')).max(20).optional(),
+  /** 引入既有产物：落点自动进入本任务写域，发车后真实复制到运行目录。 */
+  carryIn: z.array(supervisedHandoffCarryInSchema).max(50).optional(),
 }).strict()
 
 /** One deterministic probe: `T1 | pnpm exec tsc --noEmit`. */
@@ -136,8 +157,11 @@ export const supervisedHandoffDetailsSchema = z.object({
   probes: z.array(supervisedHandoffProbeSchema).max(MAX_PROBES),
   recommendations: supervisedHandoffRecommendationsSchema.optional(),
 }).strict().superRefine((value, ctx) => {
+  // 计划级问题只有一份判定（`shared/redline-card-plan`）：重复 ID、悬空探针/依赖、
+  // 不安全或整仓 scope、引入形状、无依赖的写域重叠、验收点名越界路径，全在这里
+  // 一次判完。卡片预检、发车预检与自检 CLI 调同一个函数，结论不可能再互相矛盾。
   for (const problem of handoffPlanProblemsOf(value.tasks, value.probes)) {
-    ctx.addIssue({ code: 'custom', message: problem })
+    ctx.addIssue({ code: 'custom', message: problem.message })
   }
 }).superRefine((value, ctx) => {
   for (const problem of handoffTableProblemsOf(value.tasks)) {
@@ -225,31 +249,24 @@ export interface SupervisedHandoffPlan {
   readonly worktreeFrom?: string
 }
 
-/** Cross-field problems of a task/probe pair, as readable sentences. */
+/**
+ * Cross-field problems of a task/probe pair, as readable sentences.
+ *
+ * 判定本身**不在**这里：它就是 `shared/redline-card-plan` 的
+ * `cardPlanProblemsOf` + `acceptanceScopeProblemsOf`（三处入口共用的一份）。
+ * 这个薄包装只负责把问题收成一个数组，绝不再写第二套规则。
+ *
+ * 为什么**不传** `caseInsensitive`：这个包装也跑在浏览器里（卡体挂在页面上），
+ * 而浏览器侧读不到磁盘（探测的是运行目录）。所以这里只判与磁盘无关的那一半 ——
+ * 落点字面相同的冲突（跨任务/跨条目），大小写只差一点的落点交给 host 侧（预检与
+ * 自检 CLI 都取 `caseInsensitiveFileSystemAt()` 的结果）。宁可少拦一种在浏览器里
+ * 判不了的写法，也不在这里复制一份探测：那份事实只有一个来源。
+ */
 function handoffPlanProblemsOf(
   tasks: readonly SupervisedHandoffTask[],
   probes: readonly SupervisedHandoffProbe[],
-): string[] {
-  const problems: string[] = []
-  const ids = new Set<string>()
-  for (const task of tasks) {
-    if (ids.has(task.id)) problems.push(`task id ${task.id} appears twice`)
-    ids.add(task.id)
-  }
-  for (const probe of probes) {
-    if (!ids.has(probe.taskId)) problems.push(`probe "${probe.command}" names task ${probe.taskId}, which is not in the task table`)
-  }
-  for (const task of tasks) {
-    for (const dependency of task.dependsOn ?? []) {
-      if (!ids.has(dependency)) problems.push(`task ${task.id} depends on ${dependency}, which is not in the task table`)
-    }
-    for (const entry of task.scope) {
-      const normalized = normalizeScopePath(entry)
-      if (!isSafeScopePath(normalized)) problems.push(`task ${task.id} declares an unsafe scope: ${entry}`)
-      else if (isBroadScopePath(normalized)) problems.push(`task ${task.id} declares a whole-workspace scope: ${entry}`)
-    }
-  }
-  return problems
+): CardPlanProblem[] {
+  return [...cardPlanProblemsOf(tasks, probes), ...acceptanceScopeProblemsOf(tasks)]
 }
 
 /** Row-level problems of the serialized table (the Host's row grammar). */
@@ -274,7 +291,9 @@ export function handoffTaskTableOf(tasks: readonly SupervisedHandoffTask[]): str
       task.id,
       task.title,
       task.acceptance.join(';'),
-      task.scope.map(entry => normalizeScopePath(entry)).join(','),
+      // 第四列是**写域**，不是“手写的 scope 清单”：引入的路径必须在这里，否则
+      // 运行期它既不可提交、也不在写域里（`docs/26` R1/B1）。
+      writeScopeOf(task).join(','),
     ]
     const dependsOn = (task.dependsOn ?? []).filter(dependency => dependency !== '')
     return (dependsOn.length === 0 ? cells : [...cells, dependsOn.join(',')]).join(' | ')
@@ -325,11 +344,21 @@ export function handoffPreflightProbesOf(
 /** The pre-flight task rows: plan scope + dependencies, no titles needed. */
 export function handoffPreflightTasksOf(
   tasks: readonly SupervisedHandoffTask[],
-): { readonly id: string; readonly scope: readonly string[]; readonly dependsOn?: readonly string[] }[] {
+): {
+  readonly id: string
+  readonly acceptance: string
+  readonly scope: readonly string[]
+  readonly dependsOn?: readonly string[]
+  readonly carryIn?: readonly { readonly from: string; readonly path: string }[]
+}[] {
   return tasks.map(task => ({
     id: task.id,
-    scope: task.scope.map(entry => normalizeScopePath(entry)),
+    // 每条验收都带上：验收写域一致性（R3）就在这份文本上判，少传一个字段就等于
+    // 让那条规则在预检里永远沉默。
+    acceptance: task.acceptance.join('；'),
+    scope: writeScopeOf(task),
     ...(task.dependsOn === undefined || task.dependsOn.length === 0 ? {} : { dependsOn: [...task.dependsOn] }),
+    ...(task.carryIn === undefined ? {} : { carryIn: task.carryIn.map(entry => ({ from: entry.from, path: entry.path })) }),
   }))
 }
 
@@ -339,14 +368,23 @@ export function handoffPreflightTasksOf(
  * The human's edit wins (`payload.tasks` / `payload.probes`), then the merged
  * pair is re-checked as a pair — an edited probe that names a deleted task is a
  * refusal, never a run with a dead probe.
+ *
+ * 例外只有一条：`carryIn` 在载荷**省略**这个字段时从**卡片**回填（按任务 id）。
+ * 卡片界面不编辑引入声明（回传的行只有 id/title/acceptance/scope），如果照搬
+ * `payload.tasks`，一次普通的展开 + 点击就会把全部引入声明丢掉 —— 预检照样通过，
+ * 发车后什么都不落地。反过来：载荷**显式**给了 `carryIn`（schema 允许，包括 `[]`
+ * 表示「这条这轮不要引入」）时，人的意图优先，绝不能被卡片静默覆盖（`docs/26` F17）。
  */
 export function supervisedHandoffPlanOf(
   details: SupervisedHandoffDetails,
   payload: SupervisedHandoffPayload,
 ): { readonly ok: true; readonly plan: SupervisedHandoffPlan } | { readonly ok: false; readonly reason: string } {
-  const tasks = payload.tasks ?? details.tasks
+  const tasks = payload.tasks === undefined ? details.tasks : carryInRestoredOf(payload.tasks, details.tasks)
   const probes = payload.probes ?? details.probes
-  const problems = [...handoffPlanProblemsOf(tasks, probes), ...handoffTableProblemsOf(tasks)]
+  const problems = [
+    ...handoffPlanProblemsOf(tasks, probes).map(problem => problem.message),
+    ...handoffTableProblemsOf(tasks),
+  ]
   if (problems.length > 0) return { ok: false, reason: problems.join('; ') }
   return {
     ok: true,
@@ -371,6 +409,28 @@ export function supervisedHandoffPlanOf(
         : { worktreeFrom: payload.worktreeFrom }),
     },
   }
+}
+
+/**
+ * 把卡片里的 `carryIn` 按**任务 id** 回填到点击载荷的计划行上。
+ *
+ * 按 id 而不是按位置：载荷可能增删过任务，位置对不上就会把一条引入声明挂到别的
+ * 任务上；id 不存在就**不带**，绝不为一个卡里没有的任务凭空发明声明。
+ *
+ * 只回填「载荷省略了 `carryIn`」的情况：载荷显式给了 `carryIn`（包括 `[]`）就是
+ * 人明确表达过的意图，覆盖它等于把人说的话丢掉（`docs/26` F17）。
+ */
+function carryInRestoredOf(
+  tasks: readonly SupervisedHandoffTask[],
+  cardTasks: readonly SupervisedHandoffTask[],
+): readonly SupervisedHandoffTask[] {
+  const byId = new Map(cardTasks.map(task => [task.id, task]))
+  return tasks.map((task) => {
+    if (task.carryIn !== undefined) return task
+    const declared = byId.get(task.id)?.carryIn
+    if (declared === undefined || declared.length === 0) return task
+    return { ...task, carryIn: declared }
+  })
 }
 
 /** The compact summary a decision records (and a card shows), from a pre-flight report. */

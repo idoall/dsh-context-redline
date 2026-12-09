@@ -47,6 +47,13 @@ import { shellishProbeArg } from './probes'
 import { resolveGateDeclarations } from './gates'
 import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { GuardStore } from './store'
+import { landCarryIn, readCarryInPlan, writeCarryInPlan, type CarryInEntry } from './carry-in'
+import {
+  carryInEntryConflictProblemsOf,
+  carryInShapeProblemsOf,
+  type CardPlanTaskView,
+} from '../../shared/redline-card-plan'
+import { carryInSourceProblemsOf, caseInsensitiveFileSystemAt } from '../card-lint'
 
 export interface PrepareRunInput {
   readonly goal: string
@@ -116,6 +123,13 @@ export interface PrepareRunInput {
    * 升级要消灭的失败模式）。
    */
   readonly guardTier?: GuardTier
+  /**
+   * 显式「引入既有产物」（`docs/26` R1/B1/B4）：把来源文件只读复制到运行目录。
+   *
+   * 落点会自动并入该任务的 scope：否则运行期它既不可提交、也不在写域里，
+   * 「落地」就成了一个半成品。来源与落点的合法性在第一次写盘之前校验。
+   */
+  readonly carryIn?: readonly CarryInEntry[]
 }
 
 /** Canonical hash over the frozen goal card and task table. */
@@ -428,17 +442,82 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   }
   const parsedTable = parseSupervisorTable(input.tasks, input.scopes)
   if (!parsedTable.ok) throw new Error(`task table is invalid: ${parsedTable.reason}`)
+  // 引入声明在**第一次写盘之前**校验并并入写域：写域里没有它，文件落地后既不能
+  // 进受控提交，也不受 scope 保护；形状不合法则整张卡根本不发车（docs/26 B3）。
+  const carryInEntries = input.carryIn ?? []
+  if (carryInEntries.length > 0) {
+    const taskIds = new Set(parsedTable.tasks.map(task => task.id))
+    const orphan = carryInEntries.find(entry => !taskIds.has(entry.taskId))
+    if (orphan !== undefined) {
+      throw new Error(`carryIn is invalid: 引入声明的任务「${orphan.taskId}」不在任务表中`)
+    }
+    // 形状校验只有**一份**（`shared/redline-card-plan`）：把每条声明挂回它自己的
+    // 任务再把任务交给它，于是“落点重复”这类规则不必在这里再复制一遍（过去复制
+    // 过，而且已经漂移：副本里没有重复落点判定）。
+    // 大小写语义跟着唯一的事实来源走（与下面那次冲突判定、与落地入口同一个来源）：
+    // 在忽略大小写的运行目录里，同一任务声明的 `scripts/A.mjs` 与 `scripts/a.mjs`
+    // 是同一个文件。只在冲突判定那边传这个选项是不够的 —— 冲突判定跳过同一任务的
+    // 配对，这一对只能由形状校验拦住（F25）。
+    const views: CardPlanTaskView[] = parsedTable.tasks.map(task => ({
+      id: task.id,
+      scope: task.scope,
+      carryIn: carryInEntries
+        .filter(entry => entry.taskId === task.id)
+        .map(entry => ({ from: entry.from, path: entry.path })),
+    }))
+    // 「运行目录的文件名比较是否忽略大小写」只取一次：形状校验与下面的冲突判定说的是
+    // 同一件事，取两遍就会漂移成一个放行一个拒绝。
+    //
+    // 为什么探的是 `cwd` 而不是 `runCwd`：这两道门必须在**任何写盘之前**判完（F19），
+    // 而运行目录（新建的工作树）要到后面才被创建 —— 那一刻它还不存在，探不到任何
+    // 东西。`runCwd = worktreePath ?? cwd`，所以「工作树还没建」时它就是
+    // `cwd`；两种工作树模式（plugin / dsh）都在**同一个卷**上建树（dsh 模式的宿主
+    // 也一样，它把工作树放在运行目录的同一磁盘上），因此用发起检出 `cwd` 的大小写
+    // 语义代理运行目录是成立的。已知边界：跨卷建树或运行目录下再挂一个语义不同的
+    // 嵌套挂载点时，这个代理不成立（`docs/26` §十三 记录在案）。
+    const caseInsensitive = (await caseInsensitiveFileSystemAt(cwd)).caseInsensitive
+    const shapeProblems = views.flatMap(view => carryInShapeProblemsOf(view, { caseInsensitive }))
+    if (shapeProblems.length > 0) {
+      throw new Error(`carryIn is invalid: ${shapeProblems.map(problem => problem.message).join('; ')}`)
+    }
+    // 条目**之间**的冲突（同一个落点不同来源、`a` 与 `a/b` 互为祖先）必须在发车前
+    // 判完：`worktreeMode:'dsh'` 这里只写 `carry-in.json`、不落地，冲突若留到
+    // `finalizeDshWorktreeRun` 才由落地入口发现，宿主已经建好工作树与分支了 ——
+    // 零写入但失败得太晚（F19）。判定只有一份纯函数，落地入口调的也是它。
+    const conflictProblems = carryInEntryConflictProblemsOf(carryInEntries, { caseInsensitive })
+    if (conflictProblems.length > 0) {
+      throw new Error(`carryIn is invalid: ${conflictProblems.map(problem => problem.message).join('; ')}`)
+    }
+    // 来源可读性在**建工作树之前**证明：否则一次失败的落地会留下一个建了一半的
+    // 运行目录和一条 `guard/<runId>` 分支（`carry-in` 只在复制前才失败）。
+    // 判定只有一份实现（`host/card-lint`）：CLI、卡片预检、发车预检与这里的结论
+    // 不可能再互相矛盾。
+    const sourceProblems = await carryInSourceProblemsOf(views)
+    if (sourceProblems.length > 0) {
+      throw new Error(`carryIn is invalid: ${sourceProblems.map(problem => problem.message).join('; ')}`)
+    }
+  }
+  const carryInByTask = new Map<string, string[]>()
+  for (const entry of carryInEntries) {
+    const list = carryInByTask.get(entry.taskId) ?? []
+    list.push(normalizeScopePath(entry.path))
+    carryInByTask.set(entry.taskId, list)
+  }
+  const tasksWithCarryIn: GuardTask[] = parsedTable.tasks.map((task) => {
+    const extra = carryInByTask.get(task.id) ?? []
+    return extra.length === 0 ? task : { ...task, scope: [...new Set([...task.scope, ...extra])] }
+  })
   const parallel = clampParallel(input.parallel)
   // In sequential mode (parallel=1), a four-column table with no explicit
   // dependency column describes an ordered milestone pipeline: chain each row
   // on the previous task so a blocked earlier milestone cannot be silently
   // bypassed. Explicit column 5 (including `-`) or parallel>1 stays verbatim.
   const tasks: GuardTask[] = parallel === 1 && !parsedTable.explicitDependsOn
-    ? parsedTable.tasks.map((task, index) => {
-      const previous = index > 0 ? parsedTable.tasks.at(index - 1) : undefined
+    ? tasksWithCarryIn.map((task, index) => {
+      const previous = index > 0 ? tasksWithCarryIn.at(index - 1) : undefined
       return previous === undefined ? task : { ...task, dependsOn: [previous.id] }
     })
-    : parsedTable.tasks
+    : tasksWithCarryIn
   const routeOf = (raw: ModelRoute | undefined): ModelRoute | undefined => {
     if (raw === undefined) return undefined
     const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
@@ -662,6 +741,14 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   // recomputes it inside the new checkout, so no source dirt is ever blamed on
   // a task working in a fresh tree.
   const baselineDirty = await dirtyHashes(runCwd, guardDirRelOf(mode, runId))
+  // 引入的产物在**基线快照之后**落地：它因此算“本任务带来的改动”，完工时能按
+  // 声明路径进受控提交（若在基线之前落地，它会被当成“发车前就脏的”文件而永远
+  // 留在未跟踪状态）。`'dsh'` 模式的运行目录此刻还不存在——宿主稍后创建——所以
+  // 只记下计划，由 `finalizeDshWorktreeRun` 在检出就绪后真正复制。
+  if (carryInEntries.length > 0) {
+    if (dshWorktree) await writeCarryInPlan(root, carryInEntries)
+    else await landCarryIn({ runCwd, ledgerRoot: root, entries: carryInEntries })
+  }
   const baselineEntries = Object.keys(baselineDirty).length
   // Keep small baselines mirrored onto each task for backwards compatibility
   // with legacy readers; store large baselines only once on `state.baselineDirty`
@@ -965,9 +1052,28 @@ export async function finalizeDshWorktreeRun(input: FinalizeDshWorktreeInput): P
   // A MOVE, not a recomputation: the branch this run came from was frozen at
   // prepare, and finalize is only learning where the host put the checkout.
   const originBranch = frozenText(state.worktree.originBranch)
+  // `'dsh'` 模式的运行目录到这里才真正存在（`docs/26` R2/B4）：把发车前记下的
+  // 引入计划落到新检出里。基线已在上面算完，所以这些文件属于任务自己的改动。
+  //
+  // 幂等：`control.start` 会重试，重试时计划已经是 `landed:true`。再落地一次会覆盖
+  // 任务在这之后对同一文件的修改（引入只做新增，绝不覆盖），也会让这些文件重新进入
+  // 重算的基线。所以只有 `landed === false` 才落地。
+  const carryInPlan = await readCarryInPlan(store.root)
+  const carryInPaths = new Set(carryInPlan === null
+    ? []
+    : carryInPlan.entries.map(entry => normalizeScopePath(entry.path)))
   // The clean checkout is the truth: `''` excludes nothing, because there is no
   // ledger inside it.
-  const baselineDirty = await dirtyHashes(input.created.path, '')
+  //
+  // 这些落点是**本任务自己的改动**，不是“发车前就脏的文件”：重试时它们已经在检出
+  // 里，`dirtyHashes` 会把它们算进基线，完工提交于是不再把引入算作本任务的产出。
+  // 无论本次是否落地都要剔除（所以是**先**过滤、**后**落地）。
+  const baselineDirty: Record<string, string> = Object.fromEntries(
+    Object.entries(await dirtyHashes(input.created.path, '')).filter(([path]) => !carryInPaths.has(path)),
+  )
+  if (carryInPlan !== null && !carryInPlan.landed && carryInPlan.entries.length > 0) {
+    await landCarryIn({ runCwd: input.created.path, ledgerRoot: store.root, entries: carryInPlan.entries })
+  }
   const baselineEntries = Object.keys(baselineDirty).length
   const perTaskBaseline = baselineEntries <= 50 ? baselineDirty : {}
   const { baselineDirty: _previousBaseline, ...stateWithoutBaseline } = state

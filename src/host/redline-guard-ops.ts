@@ -39,6 +39,7 @@ import type { SupervisorSummary } from '../shared/redline-supervisor'
 import { redlineOk, type RedlineCall, type RedlineEnvelope } from '../shared/redline-route'
 import type { AnchorDraft } from '../shared/redline-anchor'
 import { prepareGuardRun, type PrepareRunInput } from './goal-supervisor/create'
+import type { CarryInEntry } from './goal-supervisor/carry-in'
 import type { GateSpec } from './goal-supervisor/schema'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf } from './dsh-worktree'
@@ -79,6 +80,27 @@ function evaluatorOf(
   }
 }
 
+/**
+ * `carryIn` 的线上形状：`[{ taskId, from, path }]`。
+ *
+ * `undefined` = 这张卡没有引入（历史载荷逐字不变）；`null` = 形状非法（调用方的
+ * 错）；数组 = 交给 `prepareGuardRun` 做真正的合法性判定。
+ */
+function carryInOf(raw: unknown): CarryInEntry[] | undefined | null {
+  if (raw === undefined || raw === null) return undefined
+  if (!Array.isArray(raw)) return null
+  const entries: CarryInEntry[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return null
+    const bag = item as Record<string, unknown>
+    if (typeof bag.taskId !== 'string' || bag.taskId.trim() === '') return null
+    if (typeof bag.from !== 'string' || bag.from.trim() === '') return null
+    if (typeof bag.path !== 'string' || bag.path.trim() === '') return null
+    entries.push({ taskId: bag.taskId.trim(), from: bag.from.trim(), path: bag.path.trim() })
+  }
+  return entries
+}
+
 /** Read the supervisor-prepare fields; `null` means unusable. */
 function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
   const tasks = typeof call.tasks === 'string' ? call.tasks : ''
@@ -106,6 +128,11 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
   if (executorFallback === null) return null
   const visual = visualOf(call.visual)
   if (visual === null) return null
+  // 引入既有产物（`docs/26` R1）：线上形状是扁平的 `{taskId, from, path}` 数组。
+  // 形状不对是调用方的错（bad-request）；声明内容是否成立由 `prepareGuardRun`
+  // 在第一次写盘之前判，错误原样带回，不折叠成一句泛泛的“字段非法”。
+  const carryIn = carryInOf(call.carryIn)
+  if (carryIn === null) return null
   // Which provider owns the checkout (`docs/23` §4.2 item 4). Only the two real
   // values are forwarded: anything else is a version skew or a hand-written
   // call, and silently picking one would give the run a layout nobody chose.
@@ -134,6 +161,7 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
     ...(call.worktree === true ? { worktree: true } : {}),
     ...(worktreeMode === undefined ? {} : { worktreeMode }),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
+    ...(carryIn === undefined ? {} : { carryIn }),
   }
 }
 

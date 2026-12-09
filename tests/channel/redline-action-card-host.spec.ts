@@ -349,6 +349,51 @@ describe('supervised handoff card — preflight', () => {
     assert.match(red.detail, /找不到命令/)
     assert.equal(existsSync(pluginDataRunsRoot(ops.home)), false)
   })
+
+  /**
+   * H9/H10 —— 卡片自己的预检 verb（docs/26 R4 的“三处之一”）。
+   *
+   * 真实事故：T1 从另一个检出引入验收脚本，并把其中一个当探针。带 `carryIn` 时
+   * 卡片预检必须记 `preflight-ok`；把声明删掉，同一张卡必须记 `preflight-failed`
+   * 并保留那条红灯。这里走的是注册进 `actionCards` 的真实 kind，不是库函数。
+   */
+  test('H9 a carry-in card passes the card pre-flight and names the introduction', async () => {
+    const ops = await boot()
+    const source = mkdtempSync(join(tmpdir(), 'card-carry-'))
+    workspaces.push(source)
+    const script = join(source, 'verify-home-redesign.mjs')
+    writeFileSync(script, "console.log('ok')\n")
+    const details = detailsOf({
+      tasks: [{
+        id: 'T1',
+        title: '接管验收入口',
+        acceptance: ['探针退出 0'],
+        // 写域里没有 apps/web/scripts：这条路径只能靠 carryIn 进入写域。
+        scope: ['src'],
+        carryIn: [{ from: script, path: 'apps/web/scripts/verify-home-redesign.mjs' }],
+      }],
+      probes: [{ taskId: 'T1', command: 'node apps/web/scripts/verify-home-redesign.mjs' }],
+    })
+    const result = await act(ops, 'preflight', PAYLOAD, { details })
+    assert.equal(result.decision?.phase, 'preflight-ok', JSON.stringify(result.decision?.data))
+    const checks = result.decision?.data?.checks as { id: string, level: string, detail: string }[]
+    assert.equal(checks.some(check => check.level === 'red'), false, JSON.stringify(checks))
+    const probeRow = checks.find(check => check.id === 'probes.commands')
+    assert.ok(probeRow !== undefined)
+    assert.ok(probeRow.detail.includes('发车后由 T1 引入'), probeRow.detail)
+  })
+
+  test('H10 the same card without carryIn is recorded as preflight-failed', async () => {
+    const ops = await boot()
+    const details = detailsOf({
+      tasks: [{ id: 'T1', title: '接管验收入口', acceptance: ['探针退出 0'], scope: ['src'] }],
+      probes: [{ taskId: 'T1', command: 'node apps/web/scripts/verify-home-redesign.mjs' }],
+    })
+    const result = await act(ops, 'preflight', PAYLOAD, { details })
+    assert.equal(result.decision?.phase, 'preflight-failed')
+    const checks = result.decision?.data?.checks as { id: string, level: string }[]
+    assert.ok(checks.some(check => check.id === 'probes.commands' && check.level === 'red'), JSON.stringify(checks))
+  })
 })
 
 describe('supervised handoff card — launch', () => {

@@ -13,9 +13,9 @@
  * `checks`, never as an RPC failure (`ok` stays true), and the whole list is
  * read-only by construction — which is what makes concurrent calls safe.
  */
-import { access, readFile, realpath, stat } from 'node:fs/promises'
+import { access, realpath, stat } from 'node:fs/promises'
 import { constants, type Stats } from 'node:fs'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   dshHomeOf,
@@ -31,7 +31,7 @@ import { REDLINE_ERROR } from '../shared/redline-errors'
 import { redlineOk, type RedlineCall } from '../shared/redline-route'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
-import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, matchesGlob, repoFacts } from './goal-supervisor/git'
+import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
 import {
   acceptanceNeedsVisualEvidence, locateRunRoot, pluginDataRunRoot, pluginDataRunsRoot, VISUAL_EVIDENCE_TERMS,
 } from './goal-supervisor/run-location'
@@ -41,6 +41,8 @@ import { GuardStore } from './goal-supervisor/store'
 import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-supervisor/scope'
 import type { GuardState } from './goal-supervisor/schema'
 import { DANGER_FULL_ACCESS, isDangerFullAccess } from '../shared/redline-permission'
+import { acceptanceScopeProblemsOf, cardPlanProblemsOf, type CardPlanTaskView } from '../shared/redline-card-plan'
+import { carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeTargetLintOf } from './card-lint'
 
 // ── M5 · guard.preflight ────────────────────────────────────────────────────
 //
@@ -82,13 +84,33 @@ interface PreflightRoute {
   readonly reasoningEffort?: string
 }
 
-interface PreflightProbe { readonly id: string; readonly cmd: string; readonly args: readonly string[] }
+interface PreflightProbe {
+  /**
+   * 探针归属的任务 id：调用方显式给了就用它，否则回退成 `cmd`（只为**文案**可读）。
+   *
+   * 回退值不是任务 id，所以必须能区分出来（{@link PreflightProbe.idGiven}）：
+   * 拿 `node` 去任务表里找归属，会凭空多出一条「探针指向任务 node，但任务表里
+   * 没有这个任务」的红灯（`docs/26` F16）。
+   */
+  readonly id: string
+  /** 调用方是否**显式**提供了 `id`；回退出来的 `cmd` 不算。 */
+  readonly idGiven: boolean
+  readonly cmd: string
+  readonly args: readonly string[]
+}
 
 interface PreflightTask {
   readonly id?: string
   readonly scope: readonly string[]
   /** Optional predecessor task ids (5th column), used to tell planned probe scripts from typos. */
   readonly dependsOn?: readonly string[]
+  /**
+   * 显式「引入既有产物」（`docs/26` R1）。
+   *
+   * 预检必须看见它：探针指向一个只存在于别的工作树的脚本时，正确的结论是
+   * 「发车后由该任务引入」，而不是「脚本不存在」。落点同时计入该任务写域。
+   */
+  readonly carryIn?: readonly { readonly from: string; readonly path: string }[]
   /**
    * Optional per-task criterion (additive, T5 B4).
    *
@@ -214,10 +236,32 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
       }
       dependsOn = bag.dependsOn.map(dep => dep.trim()).filter(dep => dep !== '')
     }
+    // 引入声明：形状错误是**调用方**的错（结构化 bad-request）；声明内容是否
+    // 成立（来源可读、路径越界、.git/）是计划问题，留给下面的红灯判定。
+    let carryIn: { from: string; path: string }[] | undefined
+    if (bag.carryIn !== undefined && bag.carryIn !== null) {
+      if (!Array.isArray(bag.carryIn)) {
+        return { ok: false, message: 'task ' + (typeof bag.id === 'string' ? bag.id : '?') + ' carryIn must be an array' }
+      }
+      const entries: { from: string; path: string }[] = []
+      for (const entry of bag.carryIn) {
+        if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+          return { ok: false, message: 'each carryIn entry must be { from, path }' }
+        }
+        const shaped = entry as Record<string, unknown>
+        if (typeof shaped.from !== 'string' || shaped.from.trim() === ''
+          || typeof shaped.path !== 'string' || shaped.path.trim() === '') {
+          return { ok: false, message: 'each carryIn entry needs a non-empty from and path' }
+        }
+        entries.push({ from: shaped.from.trim(), path: shaped.path.trim() })
+      }
+      if (entries.length > 0) carryIn = entries
+    }
     tasks.push({
       ...(typeof bag.id === 'string' ? { id: bag.id } : {}),
       scope,
       ...(dependsOn !== undefined && dependsOn.length > 0 ? { dependsOn } : {}),
+      ...(carryIn === undefined ? {} : { carryIn }),
       ...(typeof bag.acceptance === 'string' ? { acceptance: bag.acceptance } : {}),
     })
   }
@@ -240,6 +284,7 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
     }
     probes.push({
       id: typeof bag.id === 'string' && bag.id.trim() !== '' ? bag.id.trim() : cmd,
+      idGiven: typeof bag.id === 'string' && bag.id.trim() !== '',
       cmd,
       args: Array.isArray(bag.args) ? bag.args : [],
     })
@@ -501,114 +546,21 @@ function shellOperatorOf(argument: string): string | null {
   return null
 }
 
-/** A script file the pre-flight can resolve by stat, in one place. */
-const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?)$/
-/** node flags whose VALUE is not a script path (`-e code`, `--loader tsx`, …). */
-const NODE_VALUE_FLAGS = new Set([
-  '-e', '--eval', '-p', '--print', '-r', '--require', '--loader', '--experimental-loader', '--import',
-])
 /**
- * pnpm subcommands that are not script names.
+ * 预检任务行 → 纯逻辑判定模块的任务视图。
  *
- * `pnpm test` is pnpm's own alias, not a lookup that can be "missing", and
- * `exec`/`install`/`add` never read `scripts` at all — flagging them would block
- * a correct card.
+ * 为什么要有这层映射：预检的入参是**线上载荷**（id 可缺、acceptance 是单串），
+ * 而判定规则只认一种形状。把“载荷怎么长”与“规则怎么判”分开，规则才能被三处
+ * （自检 CLI、卡片预检、发车预检）共用而不各写一套适配。
  */
-const PNPM_SUBCOMMANDS = new Set([
-  'add', 'audit', 'bin', 'config', 'create', 'dedupe', 'deploy', 'dlx', 'doctor', 'env', 'exec', 'fetch',
-  'help', 'i', 'import', 'init', 'install', 'licenses', 'link', 'list', 'ls', 'outdated', 'pack', 'patch',
-  'patch-commit', 'prune', 'publish', 'rb', 'rebuild', 'remove', 'rm', 'root', 'run', 'run-script',
-  'server', 'setup', 'store', 't', 'test', 'un', 'uninstall', 'unlink', 'up', 'update', 'upgrade',
-  'view', 'why',
-])
-
-/** `node <script>`: the script token, or `null` when the command has no script. */
-function nodeScriptOf(args: readonly string[]): string | null {
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index] ?? ''
-    if (argument.startsWith('-')) {
-      if (NODE_VALUE_FLAGS.has(argument)) index += 1
-      continue
-    }
-    return SCRIPT_FILE.test(argument) ? argument : null
-  }
-  return null
-}
-
-/** `pnpm run <name>` / `pnpm <name>`: the script name, or `null` for a subcommand. */
-function pnpmScriptOf(args: readonly string[]): string | null {
-  const first = args[0] ?? ''
-  if (first === 'run' || first === 'run-script') {
-    const name = args[1] ?? ''
-    return name === '' || name.startsWith('-') ? null : name
-  }
-  if (first === '' || first.startsWith('-') || PNPM_SUBCOMMANDS.has(first)) return null
-  return first
-}
-
-type PackageScripts =
-  | { readonly ok: true; readonly names: readonly string[] }
-  | { readonly ok: false; readonly why: 'missing' | 'invalid' }
-
-/** The `scripts` keys of the run directory's manifest. Read-only; never executes. */
-async function packageScriptsOf(cwd: string): Promise<PackageScripts> {
-  let text: string
-  try {
-    text = await readFile(join(cwd, 'package.json'), 'utf8')
-  } catch {
-    return { ok: false, why: 'missing' }
-  }
-  try {
-    const bag = JSON.parse(text) as { scripts?: unknown }
-    const scripts = bag.scripts
-    if (scripts === null || typeof scripts !== 'object' || Array.isArray(scripts)) {
-      return { ok: true, names: [] }
-    }
-    return { ok: true, names: Object.keys(scripts) }
-  } catch {
-    return { ok: false, why: 'invalid' }
-  }
-}
-
-/**
- * If a missing `node` probe script is covered by its own task's scope or any
- * transitive predecessor task's scope, return the creating task id; otherwise
- * `null`. Empty scopes, broad wildcards, and paths outside `cwd` never match.
- */
-function plannedProbeScriptOwner(
-  cwd: string,
-  script: string,
-  probeId: string,
-  tasks: readonly PreflightTask[],
-): string | null {
-  const abs = isAbsolute(script) ? script : resolve(cwd, script)
-  const rel = relative(cwd, abs).replace(/\\/g, '/')
-  if (rel === '' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null
-
-  const byId = new Map<string, PreflightTask>()
-  for (const task of tasks) {
-    if (typeof task.id === 'string' && task.id.trim() !== '') byId.set(task.id.trim(), task)
-  }
-  const start = byId.get(probeId)
-  if (start === undefined) return null
-
-  const queue: PreflightTask[] = [start]
-  const visited = new Set<string>([probeId])
-  while (queue.length > 0) {
-    const current = queue.shift()
-    if (current === undefined) break
-    const ownerId = typeof current.id === 'string' && current.id.trim() !== '' ? current.id.trim() : probeId
-    if (current.scope.some(glob => !isBroadScopePath(glob) && matchesGlob(rel, glob))) {
-      return ownerId
-    }
-    for (const dep of current.dependsOn ?? []) {
-      if (visited.has(dep)) continue
-      visited.add(dep)
-      const pred = byId.get(dep)
-      if (pred !== undefined) queue.push(pred)
-    }
-  }
-  return null
+function cardPlanTasksOf(tasks: readonly PreflightTask[]): CardPlanTaskView[] {
+  return tasks.map((task, index) => ({
+    id: typeof task.id === 'string' && task.id.trim() !== '' ? task.id.trim() : `#${String(index + 1)}`,
+    acceptance: task.acceptance === undefined ? [] : [task.acceptance],
+    scope: task.scope,
+    ...(task.dependsOn === undefined ? {} : { dependsOn: task.dependsOn }),
+    ...(task.carryIn === undefined ? {} : { carryIn: task.carryIn }),
+  }))
 }
 
 async function preflightProbeCheck(
@@ -666,44 +618,26 @@ async function preflightProbeCheck(
     }
   }
 
-  // ── the script a probe names must exist (T5 A3/A4) ────────────────────────
-  // `node scripts/x.mjs` and `pnpm run <name>` are the two shapes whose failure
-  // is fully decidable before the run: the script file, or the `scripts` key, is
-  // either there or it is not. Only paths are resolved here — nothing is run.
+  // ── 脚本 / 脚本名 / 引入 / 计划新建（T5 A3/A4 + docs/26 R1/R2） ────────────
+  // 「按发车后运行目录的基线判定」在这里落地：基线 = 目标基线（发起检出可读的
+  // 事实）∪ 显式引入（carryIn）∪ 前置/本任务写域（发车后新建）。三者都不覆盖
+  // 才是红。判定本身与自检 CLI 共用 `host/card-lint`，所以「同一条探针」在任何
+  // 入口都不会得出两种结论。
+  const views = cardPlanTasksOf(tasks)
   const broken: string[] = []
   const planned: string[] = []
   const unreadable: string[] = []
-  let manifest: PackageScripts | undefined
   for (const probe of probes) {
-    const name = basename(probe.cmd)
-    if (name === 'node' || name === 'nodejs') {
-      const script = nodeScriptOf(probe.args)
-      if (script === null) continue
-      const found = await statsOrNull(isAbsolute(script) ? script : resolve(cwd, script))
-      if (found === null || !found.isFile()) {
-        const owner = plannedProbeScriptOwner(cwd, script, probe.id, tasks)
-        if (owner !== null) {
-          planned.push('探针 ' + probe.id + ' → ' + script + '（由 ' + owner + ' 新建）')
-        } else {
-          broken.push('探针 ' + probe.id + ' 指向的脚本「' + script + '」不存在（按运行目录解析后找不到）')
-        }
-      }
-      continue
+    const target = await probeTargetLintOf({
+      root: cwd,
+      tasks: views,
+      probe: { taskId: probe.id, command: [probe.cmd, ...probe.args].join(' ') },
+    })
+    for (const problem of target.problems) {
+      if (problem.level === 'red') broken.push(problem.message)
+      else unreadable.push(problem.message)
     }
-    if (name !== 'pnpm') continue
-    const script = pnpmScriptOf(probe.args)
-    if (script === null) continue
-    manifest ??= await packageScriptsOf(cwd)
-    if (!manifest.ok) {
-      unreadable.push('探针 ' + probe.id + ' 要跑 pnpm 脚本「' + script + '」，但'
-        + (manifest.why === 'missing' ? '源仓没有 package.json' : '源仓的 package.json 不是合法 JSON')
-        + '，无法核对这个脚本名')
-      continue
-    }
-    if (!manifest.names.includes(script)) {
-      broken.push('探针 ' + probe.id + ' 要跑的 pnpm 脚本「' + script + '」不在 package.json 的 scripts 里'
-        + (manifest.names.length === 0 ? '' : '（现有：' + manifest.names.slice(0, 8).join('、') + '）'))
-    }
+    if (target.note !== undefined) planned.push(target.note)
   }
   if (broken.length > 0) {
     return {
@@ -711,7 +645,8 @@ async function preflightProbeCheck(
       level: 'red',
       title,
       detail: broken.join('；') + '；该任务永远无法通过自己的探针',
-      fix: '把脚本路径/脚本名改成真实存在的那个（node 探针写相对运行目录的路径，pnpm 探针写 package.json 的 scripts 键名），或删掉这个探针',
+      fix: '把脚本路径/脚本名改成真实存在的那个（node 探针写相对运行目录的路径，pnpm 探针写 package.json 的 scripts 键名）；'
+        + '要引入上一轮的产物，就在该任务上声明 carryIn: [{ from: <绝对源文件>, path: <运行目录落点> }]',
     }
   }
   if (unreadable.length > 0) {
@@ -738,8 +673,12 @@ async function preflightProbeCheck(
       id,
       level: 'green',
       title,
+      // 前缀是中性表述（`docs/26` F18）：`planned` 里三件事本来就说得很清楚 ——
+      // 「发车后由 T1 引入」「由 T2 新建」「pnpx 目标在依赖装好后解析」。把它们
+      // 一起套进「由对应任务引入或新建」一个前缀，会让 `pnpx` / `pnpm exec` 那一条
+      // 读起来像「有个任务要新建它」，语义别扭且容易误导人改错卡。等级不变。
       detail: String(probes.length) + ' 个探针命令已通过解析；其中 ' + String(planned.length)
-        + ' 个脚本将在发车后由对应任务新建（若是拼写错误，请先改探针或 scope）：' + planned.join('、'),
+        + ' 项将在发车后解析（若是拼写错误，请先改探针或 scope）：' + planned.join('、'),
     }
   }
   return { id, level: 'green', title, detail: String(probes.length) + ' 个探针命令都能在 probeEnv() 下解析' }
@@ -836,9 +775,14 @@ async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[])
   const present: string[] = []
   const fresh: string[] = []
   const blocked: string[] = []
+  // 引入的落点不属于“还不存在”的猜测：它由 `carryIn` 在发车后**确定**落地
+  // （`docs/26` R1/R2）。单独记一组，人看详情就知道这条路径为什么不必现在就有。
+  const carried = new Set(tasks.flatMap(task => (task.carryIn ?? []).map(entry => normalizeScopePath(entry.path))))
+  const introduced: string[] = []
   for (const entry of entries) {
     const state = await scopePathStateOf(cwd, entry)
     if (state.kind === 'blocked') blocked.push(entry + '（上级 ' + state.at + ' 是文件）')
+    else if (state.kind === 'new' && carried.has(normalizeScopePath(entry))) introduced.push(entry)
     else if (state.kind === 'new') fresh.push(entry)
     else present.push(entry)
   }
@@ -851,14 +795,80 @@ async function preflightScopeCheck(cwd: string, tasks: readonly PreflightTask[])
       fix: '把这些 scope 改到真实目录下（或删掉这条路径）；新目录本身不需要预先创建',
     }
   }
-  if (fresh.length > 0) {
-    const detail = present.length === 0
-      ? String(fresh.length) + ' 条 scope 还不存在，将在发车后新建（若是拼写错误，请先改 scope）：' + fresh.join('、')
-      : String(present.length) + ' 条 scope 已存在；' + String(fresh.length)
-        + ' 条将在发车后新建（若是拼写错误，请先改 scope）：' + fresh.join('、')
-    return { id, level: 'green', title, detail }
+  if (fresh.length > 0 || introduced.length > 0) {
+    // 只拼**有内容**的子句：只有引入路径、没有新建 scope 时，旧写法会输出
+    // 「0 条 scope 还不存在，将在发车后新建……：（无）」，一句话自相矛盾，人看不懂
+    // 该改什么。等级与判定不变，只是把这句话说完整。
+    const parts: string[] = []
+    if (present.length > 0) parts.push(String(present.length) + ' 条 scope 已存在')
+    if (fresh.length > 0) {
+      parts.push(String(fresh.length) + ' 条将在发车后新建（若是拼写错误，请先改 scope）：' + fresh.join('、'))
+    }
+    if (introduced.length > 0) {
+      parts.push(String(introduced.length) + ' 条由 carryIn 在发车后引入：' + introduced.join('、'))
+    }
+    return { id, level: 'green', title, detail: parts.join('；') }
   }
   return { id, level: 'green', title, detail: String(entries.length) + ' 条 scope 路径都存在' }
+}
+
+/**
+ * 计划级红灯（`docs/26` R3/R4/B3/B7/B8）：写域重叠、验收点名越界、引入声明不成立。
+ *
+ * 为什么必须在**发车前**是红灯：这些错误在运行期才暴露时，代价是一整轮对话、一个
+ * 已建好的工作树和一个已经烧掉的模型判官。带病卡片根本不该发车。
+ *
+ * 为什么只在有问题时追加这一行：没有计划问题就是**没有问题**，多一行“计划没问题”
+ * 的绿字是噪音，也会破坏历史载荷的七/八行契约（`guard-preflight.spec.ts`）。
+ */
+async function preflightPlanCheck(
+  cwd: string,
+  tasks: readonly PreflightTask[],
+  probes: readonly PreflightProbe[],
+): Promise<PreflightCheck | null> {
+  const views = cardPlanTasksOf(tasks)
+  // 归属判定的两条门槛，都是「不许制造新误报」（`docs/26` F16）：
+  //   · 任务表为空时，探针归属无从判定 —— 任务表缺失本身是另一个问题，再叠一条
+  //     「表里没有这个任务」只会把「没有表」说成「没这个任务」。自检 CLI 也是在
+  //     `planTasks.length === 0` 时跳过归属判定，这里与它对齐；
+  //   · 只有调用方**显式**给了 `probe.id` 的探针才参与归属判定。历史调用方只传
+  //     cmd/args，`preflightRequestOf` 会把 id 回退成 `cmd`（例如 `node`），那
+  //     不是任务 id，拿它判归属就会给一张本来没有问题的卡多出一条红灯。
+  // 大小写语义在**发起检出**（`cwd`，发车后的运行根通常就是它的工作树）上只读探出来：
+  // 按平台猜会把「macOS 上大小写敏感的卷」多拦一张卡，也会在「Linux 上大小写不敏感的
+  // 挂载」漏判并静默覆盖。探不到时函数自己退回平台默认，并标出来源。
+  const caseFacts = await caseInsensitiveFileSystemAt(cwd)
+  const planProblems = [
+    // 探针表必须是真的那一份：`cardPlanProblemsOf` 里「探针指向不存在的任务」
+    // （`probe.task.unknown`）只有在看得到探针时才判得出来。过去这里传空数组，
+    // 于是自检 CLI 会报、发车预检却沉默（违反 R4 的「同一结论」）。预检的探针 id
+    // 就是它归属的任务 id（`handoffPreflightProbesOf`）。
+    ...cardPlanProblemsOf(
+      views,
+      tasks.length === 0
+        ? []
+        : probes
+          .filter(probe => probe.idGiven)
+          .map(probe => ({ taskId: probe.id, command: [probe.cmd, ...probe.args].join(' ') })),
+      // 引入落点冲突（F22）跟着运行目录的大小写语义判：与 `landCarryIn` /
+      // `prepareGuardRun` 用的是同一个辅助函数，三处不可能一个拒绝一个放行。
+      { caseInsensitive: caseFacts.caseInsensitive },
+    ),
+    ...acceptanceScopeProblemsOf(views),
+  ]
+  const carryInProblems = await carryInSourceProblemsOf(views)
+  if (planProblems.length === 0 && carryInProblems.length === 0) return null
+  const messages = [...planProblems.map(problem => problem.message), ...carryInProblems.map(problem => problem.message)]
+  return {
+    id: 'tasks.plan',
+    level: 'red',
+    title: '计划一致性',
+    detail: messages.join('；') + '；带病发车只会把计划问题推到任务执行时才炸，先改卡',
+    // 修复建议必须**可执行**：每条红灯旁边都得有能点掉它的做法，否则这行红灯只是
+    // 拦人。落点冲突（F22）单独说清楚：同一个落点只能被一条声明占用。
+    fix: '改卡片计划：写域重叠的任务加 dependsOn（或拆开目录）、验收点名要写的路径放进该任务 scope、'
+      + '引入声明写绝对来源路径且落点在写域内、同一个引入落点只留给一条声明（或换成不互相包含的目录）',
+  }
 }
 
 function preflightVisualRule(request: PreflightRequest): PreflightCheck {
@@ -1645,6 +1655,10 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
   // 又没打开时，第一次写台账就要人批一次。只在问题成立时才追加这一行。
   const permission = preflightPermissionCheck(ctx, request)
   if (permission !== null) checks.push(permission)
+  // 计划一致性是**最后**追加的一行，而且只在真的有问题时出现：它回答的是“这张卡
+  // 本身能不能成立”，与前面的现场状态（模型、目录、权限）不是一类东西。
+  const plan = await preflightPlanCheck(cwd, request.tasks, request.probes)
+  if (plan !== null) checks.push(plan)
   const report: PreflightReport = {
     ok: true,
     checks,

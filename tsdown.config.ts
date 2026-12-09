@@ -320,4 +320,22 @@ export default defineConfig([
       footer: 'return module.exports; } });',
     },
   },
+  {
+    // 自检 CLI：**随插件一起构建**，这样一张写给目标仓库的卡也能被同一套规则检查
+    // （docs/26 R4）。独立配置而不是并进 Host 入口，是因为它要一个可被 `node`
+    // 直接执行的独立文件，且不需要 dts；`clean:false` 保证它不会删掉 Host 产物。
+    name: `${pkg.name}/guard-card-lint`,
+    entry: { 'cli/guard-card-lint': 'src/cli/guard-card-lint.ts' },
+    outDir: 'lib',
+    format: ['esm'],
+    platform: 'node',
+    target: 'es2024',
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+    deps: {
+      neverBundle: isProductionDependency,
+      alwaysBundle: (specifier: string) => !isBuiltin(specifier) && !isProductionDependency(specifier),
+    },
+  },
 ])

@@ -591,6 +591,102 @@ describe('dsh worktree prepare (W03)', () => {
     assert.equal(events.filter(event => event.type === 'worktree.created').length, 2)
   })
 
+  /**
+   * `docs/26` B4 在 `'dsh'` 模式下的幂等要求。
+   *
+   * `'dsh'` 运行在发车时还没有运行目录，引入计划只能先记账，由
+   * `finalizeDshWorktreeRun` 在宿主建出检出后真正落地。`control.start` 会重试
+   * （第二次 finalize 是受支持的路径），所以这里钉住三件事：
+   *   1. 第一次 finalize 真的把文件落进新检出，`carry-in.json` 是 `landed:true`；
+   *   2. 第二次 finalize 不覆盖任务在此之后对同一文件的修改（引入只做新增）；
+   *   3. 无论本次是否落地，这些已声明的落点都必须从重算的 `baselineDirty` 里剔除：
+   *      它们是**本任务自己的改动**，不是发车前就脏的文件；留在基线里，完工提交时
+   *      就不再算本任务的产出。
+   */
+  test('a dsh run with carryIn lands once, and a retried finalize keeps the paths out of the baseline', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    // 来源在检出之外：上一轮工作树里的成果。
+    const other = await tempRoot('dsh-carry-source-')
+    const source = join(other, 'verify.mjs')
+    await writeFile(source, "console.log('landed ok')\n")
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      tasks: 'T1 | 接管脚本 | evidence/T1/done.txt 存在 | evidence/T1/',
+      carryIn: [{ taskId: 'T1', from: source, path: 'scripts/verify.mjs' }],
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-carry-in',
+    })
+    const created = await createHostWorktree(cwd, prepared.runId)
+
+    await finalizeDshWorktreeRun({ home, runId: prepared.runId, created })
+    const landedPath = join(created.path, 'scripts', 'verify.mjs')
+    assert.equal(await readFile(landedPath, 'utf8'), await readFile(source, 'utf8'))
+    assert.equal((await readJson<{ landed: boolean }>(join(prepared.root, 'carry-in.json'))).landed, true)
+
+    // 任务在发车后自己改了这份文件：重试不得把它覆盖回来源内容。
+    await writeFile(landedPath, "console.log('task edit')\n")
+    const second = await finalizeDshWorktreeRun({ home, runId: prepared.runId, created })
+    assert.equal(await readFile(landedPath, 'utf8'), "console.log('task edit')\n", '引入只做新增，重试不得覆盖任务自己的修改')
+    assert.equal((await readJson<{ landed: boolean }>(join(second.root, 'carry-in.json'))).landed, true)
+
+    const state = await stateOf(second.root)
+    assert.equal('scripts/verify.mjs' in (state.baselineDirty ?? {}), false, '引入的落点不是发车前就脏的文件')
+    for (const task of state.tasks) {
+      assert.equal('scripts/verify.mjs' in (task.baselineDirty ?? {}), false, `${task.id}: 同上`)
+    }
+  })
+
+  /**
+   * `docs/26` F25b：手改过的 `carry-in.json` 里 `from` / `path` / `taskId` 带首尾空白。
+   *
+   * 落地入口读的是磁盘上的计划，人完全可能直接改它。过去读回来的是原始串：冲突
+   * 判定 `.trim()` 过、`sourceBytesOf` 却按原样读，于是真实存在的绝对来源被报成
+   * 「不是绝对路径」。去空白不改变任何安全判定（该越界的仍然越界），只让"落地 / 报错
+   * 说得对不对"这件事与写入侧同口径。
+   */
+  test('a hand-edited carry-in.json with padded fields still lands the trimmed path (F25b)', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const other = await tempRoot('dsh-carry-padded-')
+    const source = join(other, 'padded.mjs')
+    await writeFile(source, "console.log('padded ok')\n")
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      tasks: 'T1 | 接管脚本 | evidence/T1/done.txt 存在 | evidence/T1/',
+      carryIn: [{ taskId: 'T1', from: source, path: 'scripts/padded.mjs' }],
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-carry-padded',
+    })
+
+    // 人直接改了台账里的计划：三个字段都带排版空白。
+    const planPath = join(prepared.root, 'carry-in.json')
+    const plan = await readJson<{ version: number; at: number }>(planPath)
+    await writeFile(planPath, JSON.stringify({
+      ...plan,
+      entries: [{ taskId: ' T1 ', from: ` ${source} `, path: ' scripts/padded.mjs ' }],
+    }, null, 2), 'utf8')
+
+    const created = await createHostWorktree(cwd, prepared.runId)
+    await finalizeDshWorktreeRun({ home, runId: prepared.runId, created })
+
+    // 按**去空白后**的路径落地，内容与来源逐字节相同；台账里记的也是去空白后的值。
+    assert.equal(
+      await readFile(join(created.path, 'scripts', 'padded.mjs'), 'utf8'),
+      await readFile(source, 'utf8'),
+    )
+    const record = await readJson<{ landed: boolean; entries: { taskId: string; from: string; path: string }[] }>(planPath)
+    assert.equal(record.landed, true)
+    assert.deepEqual(
+      record.entries.map(entry => [entry.taskId, entry.from, entry.path]),
+      [['T1', source, 'scripts/padded.mjs']],
+    )
+  })
+
   test('records a worktree setup failure through markSetupFailed', async () => {
     const cwd = await gitRepo()
     const home = await tempRoot('dsh-home-')
@@ -860,5 +956,115 @@ describe('runStoreFor 归属门（plugin-data 不得命中无 owner 台账）', 
 
     const state = await stateOf(prepared.root)
     assert.equal(state.activeExecutor?.provider, 'p8', '文件自己的位置就是归属证明')
+  })
+})
+
+/**
+ * F13（第三轮复审）：落点边界必须由落地入口**自己**成立。
+ *
+ * `'dsh'` 模式的引入计划是磁盘上的一个 JSON（`carry-in.json`），`finalize` 在一个
+ * 完全不同的时刻（宿主建出检出之后）才读它。这份文件可以被手改、可以被一次崩溃
+ * 留在旧版本上，所以「落点必须在运行目录内」不能只在 `guard.prepare` 的入参上成立：
+ * 读回来的东西同样要过安检。
+ */
+describe('F13 · 被篡改的引入计划（绝对落点）在 finalize 被拒且不越界写', () => {
+  test('绝对落点：finalize 拒绝，运行目录之外一个文件都不出现', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const other = await tempRoot('dsh-carry-source-')
+    const source = join(other, 'verify.mjs')
+    await writeFile(source, "console.log('landed ok')\n")
+    // 运行目录之外的落点：合法可写、此刻不存在，越界时它会真的出现在这里。
+    const escaped = join(other, 'escaped-outside.mjs')
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      tasks: 'T1 | 接管脚本 | evidence/T1/done.txt 存在 | evidence/T1/',
+      carryIn: [{ taskId: 'T1', from: source, path: 'scripts/verify.mjs' }],
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+      runId: '20261129-dsh-carry-tamper',
+    })
+    const created = await createHostWorktree(cwd, prepared.runId)
+
+    // 篡改计划：把落点换成一条绝对路径（模拟手改过的台账 / 旧版本写的文件）。
+    const planPath = join(prepared.root, 'carry-in.json')
+    const plan = await readJson<{ entries: { taskId: string; from: string; path: string }[] }>(planPath)
+    assert.equal(plan.entries.length, 1)
+    plan.entries[0]!.path = escaped
+    await writeFile(planPath, JSON.stringify({ ...plan, landed: false }, null, 2))
+
+    await assert.rejects(
+      finalizeDshWorktreeRun({ home, runId: prepared.runId, created }),
+      /相对路径/,
+    )
+    assert.equal(existsSync(escaped), false, '绝对落点不得在运行目录之外落盘')
+    assert.equal(existsSync(join(created.path, 'scripts', 'verify.mjs')), false, '被拒绝的落地不得留下任何文件')
+  })
+})
+
+/**
+ * F19：`dsh` 模式下跨条目的 `carryIn` 冲突必须在**发车前**拒绝。
+ *
+ * 为什么这条要单独测：`dsh` 模式在 prepare 时只写 `carry-in.json`、不落地，冲突
+ * 判定过去只活在落地入口（`landCarryIn`）里，于是冲突要等宿主建完工作树与分支、
+ * 进 `finalize` 才被拒。结论对，但失败得太晚：人已经拿到一个「已发车」的运行。
+ * 现在判定是一个纯函数，prepare 在写任何文件之前就调用它。
+ */
+describe('F19 · dsh 模式在发车前拒绝跨条目落点冲突', () => {
+  test('同落点异源 → 发车前拒绝，且不写 carry-in.json、不建工作树、不建分支', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const other = await tempRoot('dsh-carry-source-')
+    const first = join(other, 'first.mjs')
+    const second = join(other, 'second.mjs')
+    await writeFile(first, "console.log('first')\n")
+    await writeFile(second, "console.log('second')\n")
+    await assert.rejects(
+      prepareGuardRun(cwd, {
+        ...card,
+        tasks: 'T1 | 引入 A | evidence/T1/done.txt 存在 | evidence/T1/\nT2 | 引入 B | evidence/T2/done.txt 存在 | evidence/T2/',
+        carryIn: [
+          { taskId: 'T1', from: first, path: 'scripts/a.mjs' },
+          // 同一个落点、另一个来源：两张卡各自都能通过单条校验，冲突只在条目之间。
+          { taskId: 'T2', from: second, path: 'scripts/a.mjs' },
+        ],
+        worktree: true,
+        worktreeMode: 'dsh',
+        dshHome: home,
+        runId: '20261209-dsh-conflict',
+      }),
+      /carryIn is invalid[\s\S]*被两条引入声明指向同一个位置/,
+    )
+    // 一个文件都不该留下：台账目录（含 carry-in.json）压根没建。
+    assert.equal(existsSync(pluginDataRunRoot(home, '20261209-dsh-conflict')), false, '被拒绝的发车不得留下台账目录')
+    assert.equal(existsSync(join(cwd, '.guard', 'worktrees')), false, '插件不得自己建工作树')
+    assert.equal(existsSync(join(cwd, '.guard')), false)
+    assert.equal((await run('git', ['branch', '--list', 'guard/*'], { cwd })).stdout.trim(), '', '不得建分支')
+  })
+
+  test('反例：合法的多条引入（不同落点）在 dsh 模式下照常写进计划', async () => {
+    const cwd = await gitRepo()
+    const home = await tempRoot('dsh-home-')
+    const other = await tempRoot('dsh-carry-source-')
+    const first = join(other, 'first.mjs')
+    const second = join(other, 'second.mjs')
+    await writeFile(first, "console.log('first')\n")
+    await writeFile(second, "console.log('second')\n")
+    const prepared = await prepareGuardRun(cwd, {
+      ...card,
+      tasks: 'T1 | 引入两个脚本 | evidence/T1/done.txt 存在 | evidence/T1/',
+      carryIn: [
+        { taskId: 'T1', from: first, path: 'scripts/first.mjs' },
+        { taskId: 'T1', from: second, path: 'scripts/second.mjs' },
+      ],
+      worktree: true,
+      worktreeMode: 'dsh',
+      dshHome: home,
+    })
+    const plan = await readJson<{ landed: boolean; entries: { path: string }[] }>(join(prepared.root, 'carry-in.json'))
+    assert.equal(plan.landed, false, 'dsh 模式发车时还没有运行目录，只能先记账')
+    assert.deepEqual(plan.entries.map(entry => entry.path).sort(), ['scripts/first.mjs', 'scripts/second.mjs'])
+    assert.equal(existsSync(join(cwd, '.guard', 'worktrees')), false, 'dsh 模式仍然不建自己的工作树')
   })
 })

@@ -237,6 +237,14 @@ function prepareCallOf(
     discipline: details.discipline,
     tasks: handoffTaskTableOf(plan.tasks),
     probes: handoffProbeDefsOf(plan.probes),
+    // 引入既有产物：线上是扁平数组，任务归属在这里拼回去。落点已在第四列写域里，
+    // 所以「预检放行」与「发车后真的落地」是同一条声明（docs/26 R1/B1/B4）。
+    ...(plan.tasks.every(task => (task.carryIn ?? []).length === 0)
+      ? {}
+      : {
+        carryIn: plan.tasks.flatMap(task => (task.carryIn ?? [])
+          .map(entry => ({ taskId: task.id, from: entry.from, path: entry.path }))),
+      }),
     ...(reuseRunId === undefined ? {} : { runId: reuseRunId }),
     // The human's explicit switches, and nothing else. `enforcement` is the ONLY
     // strict input the host sees; a card recommendation never reaches this line.

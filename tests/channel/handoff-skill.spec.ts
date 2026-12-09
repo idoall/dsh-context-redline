@@ -21,6 +21,8 @@ import { describe, test } from 'vitest'
 import {
   HANDOFF_SKILL_CONTENT,
   HANDOFF_SKILL_NAME,
+  guardCardLintPath,
+  handoffSkillContentOf,
   handoffSkillRegistration,
   registerHandoffSkill,
 } from '../../src/host/handoff-skill'
@@ -330,7 +332,17 @@ describe('context handoff skill (slim card)', () => {
     }
     // The self-check is machine-run before the eye pass: the lint is the
     // contract, and a red report is fixed one finding at a time.
-    assert.match(section, /node scripts\/guard-card-lint\.mjs/, 'the self-check runs the card lint')
+    // 自检 CLI 随插件构建，技能里必须是**运行时解析出的真实绝对路径**，不是仓库里
+    // 那个只存在于插件自己身上的 `scripts/guard-card-lint.mjs`（docs/26 第 2 条）。
+    // 模板里是占位符；注册正文里是替换后的绝对路径。两者都要钉住。
+    assert.match(section, /\{\{CARD_LINT\}\}/, 'the template keeps the path as one placeholder')
+    assert.match(section, /--root/, 'the lint is told which repository the card targets')
+    assert.ok(!section.includes('scripts/guard-card-lint.mjs'), 'the target-repo script path is retired')
+    assert.match(
+      handoffSkillRegistration().content,
+      /node \/[^\s`]+lib\/cli\/guard-card-lint\.js/,
+      'the registered skill body carries the built CLI absolute path',
+    )
     assert.match(section, /退出码必须为 0/, 'a non-zero lint blocks the card')
     assert.match(section, /--json/, 'the red path is fixed from the JSON report')
     assert.ok(!section.includes('逐项打勾，缺一项不出卡'), 'the prose-only self-check is retired')
@@ -474,7 +486,13 @@ describe('context handoff skill (slim card)', () => {
     assert.ok(skill.description.length > 20)
     assert.ok(!/Goal Guard/.test(skill.description + skill.whenToUse), 'legacy Goal Guard is gone')
     assert.deepEqual(Object.keys(skill), ['name', 'description', 'whenToUse', 'source', 'content'])
-    assert.equal(skill.content, HANDOFF_SKILL_CONTENT, 'the registered body is the live constant')
+    // 注册正文 = 模板 + 运行时解析出的 CLI 绝对路径；两者必须是同一次替换的结果，
+    // 模板里残留的 `{{CARD_LINT}}` 绝不能被模型看到。
+    const lintPath = guardCardLintPath()
+    assert.equal(skill.content, handoffSkillContentOf(lintPath), 'the registered body is the live template with the resolved path')
+    assert.ok(skill.content.includes(lintPath), 'the registered body carries the real absolute lint path')
+    assert.ok(!skill.content.includes('{{CARD_LINT}}'), 'no placeholder may reach the model')
+    assert.equal(handoffSkillContentOf('/abs/gone.js'), HANDOFF_SKILL_CONTENT.split('{{CARD_LINT}}').join('/abs/gone.js'))
   })
 
 

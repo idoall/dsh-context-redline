@@ -26,6 +26,7 @@ import { join } from 'node:path'
 import { afterEach, describe, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SessionStore, { createSession } from '../helpers/session-store'
+import { caseInsensitiveFactsAt } from '../helpers/case-sensitivity-facts'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
@@ -1519,11 +1520,13 @@ describe('T5-B4 · per-task acceptance（additive 可选字段）', () => {
 
   test('B4b 旧客户端（完全不传 tasks[].acceptance）→ 不新增告警，仍是七行', async () => {
     const ops = await boot()
+    // 两个任务的写域故意**不重叠**：本格的被测量是“没给 acceptance 就不要多出一行”，
+    // 不是写域规则；重叠并发写域现在会（正确地）多出一行 `tasks.plan`（docs/26 B7）。
     const report = value(await ops.call({
       op: 'guard.preflight',
       sessionId: ops.sessionId,
       acceptance: '所有任务 DONE',
-      tasks: [{ id: 'T1', scope: ['src'] }, { id: 'T2', scope: ['src'] }],
+      tasks: [{ id: 'T1', scope: ['src'] }, { id: 'T2', scope: ['docs'] }],
     })) as unknown as PreflightReport
     assert.equal(report.checks.some(check => check.id === 'rules.acceptance'), false,
       '没提供该字段就不许告警：' + JSON.stringify(report.checks.map(check => check.id)))
@@ -1676,5 +1679,238 @@ describe('guard.preflight · permission.ledger (R1)', () => {
     const refusal = answer.ok ? undefined : answer.error as { code?: string; message?: string }
     assert.equal(refusal?.code, REDLINE_ERROR.badRequest)
     assert.match(refusal?.message ?? '', /danger-full-access/)
+  })
+})
+
+// ── 复审缺陷 R1 轮（F11 / F12）：发车预检与自检 CLI 同一套结论 ──────────────
+//
+// R4：同一条计划在任何入口被判定，结论必须一致。这两条都是「同一个错误在 CLI
+// 会报、在预检却沉默」的漏报，以及一条让人看不懂的文案。
+
+describe('F11 · 探针点名不存在的任务：预检与 CLI 一致判红', () => {
+  test('红灯落在 tasks.plan 上，并点名那个任务', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
+      // 探针的 id 就是它归属的任务 id；T9 不在任务表里。
+      probes: [{ id: 'T9', cmd: 'node', args: ['-e', '0'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = report.checks.find(check => check.id === 'tasks.plan')
+    assert.ok(plan !== undefined, JSON.stringify(report.checks.map(check => check.id)))
+    assert.equal(plan.level, 'red')
+    assert.ok(plan.detail.includes('T9'), plan.detail)
+    assert.ok((plan.fix ?? '').trim() !== '', '红灯必须给修复建议')
+  })
+
+  test('探针指向真实任务时不多出这一行（反例：不能靠恒红来「通过」）', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '落盘', scope: ['src/**'] }],
+      probes: [{ id: 'T1', cmd: 'node', args: ['-e', '0'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(report.checks.some(check => check.id === 'tasks.plan'), false, JSON.stringify(report.checks))
+  })
+})
+
+describe('F12 · tasks.scope 的文案：没有新建 scope 时不说「0 条…（无）」', () => {
+  test('只有引入路径时，只说被引入的那一条', async () => {
+    const ops = await boot()
+    // 落点此刻不存在，但它由 carryIn 在发车后**确定**引入，不属于“将要新建”的猜测。
+    const check = await scopeCheckOf(ops, [{
+      id: 'T1',
+      scope: ['scripts/from-other.mjs'],
+      carryIn: [{ from: '/tmp/previous-checkout/verify.mjs', path: 'scripts/from-other.mjs' }],
+    }])
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.ok(check.detail.includes('由 carryIn 在发车后引入'), check.detail)
+    assert.ok(check.detail.includes('scripts/from-other.mjs'), check.detail)
+    // 反例：旧的拼接会留下「0 条 scope 还不存在……（无）」这种自相矛盾的半句。
+    assert.equal(check.detail.includes('（无）'), false, check.detail)
+    assert.equal(check.detail.includes('0 条'), false, check.detail)
+  })
+
+  test('既没有新建也没有引入时，仍是原来那句「都存在」', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const check = await scopeCheckOf(ops, [{ id: 'T1', scope: ['src/**'] }])
+    assert.equal(check.level, 'green', JSON.stringify(check))
+    assert.equal(check.detail, '1 条 scope 路径都存在')
+  })
+})
+
+// ── F16（第三轮复审）：没有任务表 / 探针没显式给 id 时不许误报 `tasks.plan` ──
+//
+// 判定表（`docs/26` §八 F16）：
+//
+//   F16-1 只传 `probes`（历史载荷，没有任务表）→ **不出现** `tasks.plan` 行。
+//         任务表缺失本身是另一个问题；再叠一条「表里没有这个任务」等于把
+//         「没有表」说成「表里没这个任务」。
+//   F16-2 任务表在 + 探针**显式** `id: 'T9'` → 红且点名 T9（与自检 CLI 同一结论）。
+//   F16-3 探针省略 `id`（只有 cmd/args）→ 不因「归属」判红：回退值 `cmd` 不是任务 id。
+//
+// 三个方向都对，才说明这次修的是误报，而不是把一条规则关掉。
+describe('F16 · 没有任务表 / 探针没显式给 id 时不误报 tasks.plan', () => {
+  test('F16-1 只传 probes（历史载荷）→ 不出现 tasks.plan 行', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      probes: [{ cmd: 'node', args: ['-e', '0'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(
+      report.checks.some(check => check.id === 'tasks.plan'),
+      false,
+      JSON.stringify(report.checks.map(check => check.id)),
+    )
+  })
+
+  test('F16-2 任务表在 + 探针显式 id 指向不存在的任务 → 红且点名（反例：不许恒绿）', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', scope: ['src/**'] }],
+      probes: [{ id: 'T9', cmd: 'node', args: ['-e', '0'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = checkOf(report, 'tasks.plan')
+    assert.equal(plan.level, 'red')
+    assert.ok(plan.detail.includes('T9'), plan.detail)
+  })
+
+  test('F16-3 探针省略 id（只有 cmd/args）+ 任务表在 → 不因归属判红', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', scope: ['src/**'] }],
+      // 老调用方：探针只有 cmd/args。回退出来的 id 是 `node`，它不是任务 id。
+      probes: [{ cmd: 'node', args: ['-e', '0'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(
+      report.checks.some(check => check.id === 'tasks.plan'),
+      false,
+      JSON.stringify(report.checks.map(check => check.id)),
+    )
+  })
+})
+
+// ── F22（第四轮复审）：落点冲突必须在发车预检里就是红灯 ─────────────────────
+//
+// 卡里显式写了 `dependsOn` 时，写域重叠被「有前后依赖的父子目录不算冲突」豁免；
+// 于是「两个任务把不同来源引到同一个落点」过去在预检里是绿的，要到 `guard.prepare`
+// 才被拒。同一条判定（纯函数只有一份）现在也接进了 `tasks.plan`，三处结论一致。
+describe('F22 · 落点冲突在发车预检里就是红灯', () => {
+  /** 一张 T2 依赖 T1 的卡：写域重叠被依赖豁免，只剩「同落点异源」这一条变量。 */
+  function planTasks(cwd: string, sameDestination: boolean): Record<string, unknown>[] {
+    mkdirSync(join(cwd, 'prev'), { recursive: true })
+    writeFileSync(join(cwd, 'prev', 'a.mjs'), "console.log('a')\n", 'utf8')
+    writeFileSync(join(cwd, 'prev', 'b.mjs'), "console.log('b')\n", 'utf8')
+    return [
+      {
+        id: 'T1',
+        scope: ['evidence/T1/'],
+        carryIn: [{ from: join(cwd, 'prev', 'a.mjs'), path: 'scripts/shared.mjs' }],
+      },
+      {
+        id: 'T2',
+        scope: ['evidence/T2/'],
+        dependsOn: ['T1'],
+        carryIn: [{
+          from: join(cwd, 'prev', 'b.mjs'),
+          path: sameDestination ? 'scripts/shared.mjs' : 'scripts/other.mjs',
+        }],
+      },
+    ]
+  }
+
+  test('同落点异源 → tasks.plan 红灯并含冲突文案、点名两个任务', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: planTasks(ops.cwd, true),
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = checkOf(report, 'tasks.plan')
+    assert.equal(plan.level, 'red', JSON.stringify(plan))
+    assert.ok(plan.detail.includes('被两条引入声明指向同一个位置'), plan.detail)
+    assert.ok(plan.detail.includes('T1') && plan.detail.includes('T2'), plan.detail)
+    // 红灯必须带一条**能照着做**的修复建议：只说「有冲突」等于拦人。
+    assert.ok((plan.fix ?? '').includes('同一个引入落点只留给一条声明'), plan.fix ?? '')
+  })
+
+  test('反例：不同落点 → 不出现 tasks.plan 行（不能靠恒红「通过」）', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: planTasks(ops.cwd, false),
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(
+      report.checks.some(check => check.id === 'tasks.plan'),
+      false,
+      JSON.stringify(report.checks.map(check => check.id)),
+    )
+  })
+})
+
+/**
+ * F22 × F20：仅大小写不同的两个落点，预检必须跟随**本机**的大小写语义。
+ *
+ * 上面那条用例只覆盖「落点字面相同」，不会因为预检少传 `caseInsensitive` 而变红；
+ * 于是「预检真的把唯一那个辅助函数接上了」没人守。期望值取自**磁盘取证 helper**
+ * （`tests/helpers/case-sensitivity-facts.ts`：直接问磁盘「翻转拼写是否解析到同一个
+ * `dev + ino`」），它与被测的 `host/card-lint` 的 `caseInsensitiveFileSystemAt()`
+ * 是两条独立路线 —— 拿被测函数当期望值等于把实现抄一遍。规则本身由纯函数用例用
+ * 显式 true/false 判死。
+ */
+describe('F22 × F20 · 发车预检的落点冲突跟随本机大小写语义', () => {
+  test('macOS/Windows 在 tasks.plan 判红，大小写敏感平台不出现该行', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'prev'), { recursive: true })
+    writeFileSync(join(ops.cwd, 'prev', 'a.mjs'), "console.log('a')\n", 'utf8')
+    writeFileSync(join(ops.cwd, 'prev', 'b.mjs'), "console.log('b')\n", 'utf8')
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [
+        {
+          id: 'T1',
+          scope: ['evidence/T1/'],
+          carryIn: [{ from: join(ops.cwd, 'prev', 'a.mjs'), path: 'scripts/A.mjs' }],
+        },
+        {
+          id: 'T2',
+          scope: ['evidence/T2/'],
+          dependsOn: ['T1'],
+          carryIn: [{ from: join(ops.cwd, 'prev', 'b.mjs'), path: 'scripts/a.mjs' }],
+        },
+      ],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = report.checks.find(check => check.id === 'tasks.plan')
+    // 期望值来自磁盘事实（独立的 lstat 取证），不是来自被测的探测函数。
+    if (await caseInsensitiveFactsAt(ops.cwd)) {
+      assert.ok(plan !== undefined, JSON.stringify(report.checks.map(check => check.id)))
+      assert.equal(plan.level, 'red', JSON.stringify(plan))
+      assert.ok(plan.detail.includes('被两条引入声明指向同一个位置'), plan.detail)
+      return
+    }
+    // 反例：大小写敏感平台（Linux）上这是两个文件，不许误判成冲突。
+    assert.equal(plan, undefined, JSON.stringify(plan))
   })
 })
