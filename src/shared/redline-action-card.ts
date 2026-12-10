@@ -29,8 +29,10 @@ import { z } from 'zod'
 import {
   acceptanceScopeProblemsOf,
   cardPlanProblemsOf,
+  SUPERVISED_HANDOFF_TASK_KINDS,
   writeScopeOf,
   type CardPlanProblem,
+  type SupervisedHandoffTaskKind,
 } from './redline-card-plan'
 import { strictModeDecisionOf, type StrictModeDecision } from './redline-strict-mode'
 
@@ -106,6 +108,21 @@ export const supervisedHandoffCarryInSchema = z.object({
   path: z.string().trim().min(1).max(300),
 }).strict()
 
+/**
+ * 任务类型（kind）的词表与读法：唯一一份在 `shared/redline-card-plan`。
+ *
+ * 为什么不在这里定义：计划判定（`cardPlanProblemsOf`）要读同一个词表，而本文件是
+ * 它的下游 —— 词表放在下游、判定放在上游，import 就会绕成环。所以词表跟着判定走，
+ * 这里只原样再导出：卡片 schema、自检 CLI、台账与验收判定仍然从同一个名字读同一份值。
+ */
+export {
+  DEFAULT_TASK_KIND,
+  SUPERVISED_HANDOFF_TASK_KINDS,
+  isTaskKindOf,
+  taskKindOf,
+} from './redline-card-plan'
+export type { SupervisedHandoffTaskKind } from './redline-card-plan'
+
 /** One row of the task table, as the model writes it. */
 export const supervisedHandoffTaskSchema = z.object({
   id: z.string().trim().regex(TASK_ID, 'task id must look like T1'),
@@ -119,6 +136,17 @@ export const supervisedHandoffTaskSchema = z.object({
     message: 'a scope entry may not contain | or , (it is one cell of the row)',
   })).min(1).max(50),
   dependsOn: z.array(z.string().trim().regex(TASK_ID, 'a dependency must be a task id')).max(20).optional(),
+  /**
+   * 这条任务该产出什么：`behavior` 改行为、`refactor` 只重构不改行为、
+   * `docs` 只写文档与证据。
+   *
+   * **可选、且不设默认值**（不是 `.default('behavior')`）：缺省=behavior 是读台账时
+   * 的判定（{@link taskKindOf}），不是写进 JSON 的一个键。这样一张没写 kind 的旧卡
+   * 发出去的 `guard.prepare` 入参与改动前逐字相同，冻结哈希也不会因为多了个键而变。
+   */
+  kind: z.enum(SUPERVISED_HANDOFF_TASK_KINDS, {
+    error: `kind 只能是 ${SUPERVISED_HANDOFF_TASK_KINDS.join('、')}：behavior 改行为，refactor 只重构不改行为，docs 只写文档与证据`,
+  }).optional(),
   /** 引入既有产物：落点自动进入本任务写域，发车后真实复制到运行目录。 */
   carryIn: z.array(supervisedHandoffCarryInSchema).max(50).optional(),
 }).strict()
@@ -350,7 +378,13 @@ export function handoffPreflightProbesOf(
   return handoffProbeDefsOf(probes).map(def => ({ id: def.taskId, cmd: def.spec.cmd, args: def.spec.args }))
 }
 
-/** The pre-flight task rows: plan scope + dependencies, no titles needed. */
+/**
+ * The pre-flight task rows: plan scope + dependencies + declared kind, no titles needed.
+ *
+ * `kind` 必须转发：发车预检要在 `tasks.plan` 判「声明 refactor 的任务有没有探针」，
+ * 而它只看得到这份载荷。少传这一个字段，同一条规则在自检 CLI 会报、在预检却沉默
+ * （R4 的「同一结论」就断了）。缺字段时**不出这个键**，历史载荷逐字不变。
+ */
 export function handoffPreflightTasksOf(
   tasks: readonly SupervisedHandoffTask[],
 ): {
@@ -359,6 +393,7 @@ export function handoffPreflightTasksOf(
   readonly scope: readonly string[]
   readonly dependsOn?: readonly string[]
   readonly carryIn?: readonly { readonly from: string; readonly path: string }[]
+  readonly kind?: SupervisedHandoffTaskKind
 }[] {
   return tasks.map(task => ({
     id: task.id,
@@ -368,6 +403,7 @@ export function handoffPreflightTasksOf(
     scope: writeScopeOf(task),
     ...(task.dependsOn === undefined || task.dependsOn.length === 0 ? {} : { dependsOn: [...task.dependsOn] }),
     ...(task.carryIn === undefined ? {} : { carryIn: task.carryIn.map(entry => ({ from: entry.from, path: entry.path })) }),
+    ...(task.kind === undefined ? {} : { kind: task.kind }),
   }))
 }
 

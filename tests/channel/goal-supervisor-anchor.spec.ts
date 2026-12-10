@@ -7,9 +7,9 @@ import { afterEach, describe, test } from 'vitest'
 import {
   evidenceDirOf, evidenceDirsOf, evidenceRootFilesOf, frozenCardText, renderNavigation,
 } from '../../src/host/goal-supervisor/anchor'
-import { acceptancePathsOf } from '../../src/host/goal-supervisor/loop'
+import { acceptancePathsOf, taskAcceptanceOf, type TaskAcceptance } from '../../src/host/goal-supervisor/loop'
 import { GUARD_SCHEMA_VERSION, type GuardState, type GuardTask } from '../../src/host/goal-supervisor/schema'
-import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import { guardHashOf, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   attachSupervisor, forgetSessionAttachments, supervisorRoundOverrideText,
 } from '../../src/host/goal-supervisor/attach'
@@ -106,6 +106,17 @@ describe('goal-supervisor navigation message', () => {
     assert.match(text, /下一步：把这一件交给子会话去做/)
   })
 
+  test('H3 导航消息带上非 behavior 的类型；behavior 与旧台账逐字不变', () => {
+    const legacy = renderNavigation(state(), 'switch')
+    const behavior = renderNavigation(state({ tasks: [taskOf({ kind: 'behavior' })] }), 'switch')
+    assert.equal(behavior, legacy, 'behavior 是缺省读法，不许多出内容')
+    const docs = renderNavigation(state({ tasks: [taskOf({ kind: 'docs' })] }), 'switch')
+    assert.match(docs, /当前任务：T1 \| 状态落盘 \| 类型：docs（只写文档与证据，改动只能是 \.md 或落在 evidence\/ 里）/)
+    const parallel = renderNavigation(state({ tasks: [taskOf({ id: 'T1', kind: 'docs' }), taskOf({ id: 'T2', title: '收尾' })], activeTaskIds: ['T1', 'T2'], parallel: 2 }), 'switch')
+    assert.match(parallel, /- T1 \| 状态落盘 \| 类型：docs（只写文档与证据，改动只能是 \.md 或落在 evidence\/ 里） \| 允许改：/)
+    assert.match(parallel, /- T2 \| 收尾 \| 允许改：/, 'behavior 任务不带类型段')
+  })
+
   test('a task switch points at the evidence the acceptance NAMES, plus the notes file', () => {
     const ledger = state({
       tasks: [taskOf({ acceptance: ['导出报告落在 evidence/T1/report.json', 'pnpm test 退出码 0'] })],
@@ -152,6 +163,207 @@ describe('goal-supervisor navigation message', () => {
     assert.match(text, /当前任务：T1/)
     assert.ok(!text.includes('没过（'), 'nothing failed, so no rejection line is invented')
     assert.match(text, /下一步：让子会话只补上面「差这一项」/)
+  })
+
+  // ── W3（review-1 P3-6）· 不许叫模型「去补」它多改的路径 ────────────────────
+  // 判定表：
+  //   W3a 只写证据被打回 → 导航只显示「只改了 evidence/…」这类原因，不出现「只补这一项」
+  //   W3b docs 越界 → 同上并点名路径
+  // 这两类失败没有「还没做的项」，改法写在 reason 里；`missing` 为空时导航只显示 reason。
+  /**
+   * 打回状态由**真正的判定**产生，而不是手写一份 lastAcceptance：否则「把违规路径
+   * 塞回 missing」这个变异不会被这条用例抓到（渲染层看不出 missing 是怎么来的）。
+   */
+  async function rejectionOf(
+    kind: GuardTask['kind'],
+    changed: readonly string[],
+  ): Promise<{ readonly text: string; readonly missing: readonly string[] }> {
+    const base = state({
+      tasks: [taskOf({
+        ...(kind === undefined ? {} : { kind }),
+        probes: [],
+        requiredProbes: [],
+      })],
+    })
+    const task = base.tasks[0]!
+    const acceptance = await taskAcceptanceOf({
+      cwd: tmpdir(),
+      runRoot: join(tmpdir(), 'guard-nav-run'),
+      state: base,
+      task,
+      probes: [],
+      results: {},
+      outsideScope: [],
+      changed,
+    })
+    assert.equal(acceptance.passed, false)
+    const rejected = {
+      ...base,
+      tasks: [{
+        ...task,
+        lastAcceptance: { passed: false, reason: acceptance.reason, missing: acceptance.missing, at: 1 },
+      }],
+    }
+    return { text: renderNavigation(rejected, 'rejected'), missing: acceptance.missing }
+  }
+
+  test('W3a 只写证据被打回：导航只显示原因，不叫模型去补它刚写完的文件', async () => {
+    const { text, missing } = await rejectionOf('behavior', ['evidence/t1/report.md'])
+    assert.deepEqual(missing, [], '多写的路径不是「还差」的项')
+    assert.match(text, /没过（T1）：只改了 evidence\//)
+    assert.match(text, /怎么改/)
+    assert.doesNotMatch(text, /差这一项/, text)
+    assert.doesNotMatch(text, /只补/, text)
+    assert.doesNotMatch(text, /evidence\/t1\/report\.md/, text)
+  })
+
+  test('W3b docs 越界被打回：导航只显示原因并点名路径，不叫模型去补多改的文件', async () => {
+    const { text, missing } = await rejectionOf('docs', ['scripts/x.mjs'])
+    assert.deepEqual(missing, [], '多改的路径不是「还差」的项')
+    assert.match(text, /没过（T1）：声明与事实不符/)
+    assert.match(text, /scripts\/x\.mjs/)
+    assert.doesNotMatch(text, /差这一项/, text)
+    assert.doesNotMatch(text, /只补/, text)
+  })
+
+  // ── S2（review-2 新发现 4 + review-3 T1/T3 + review-4 W1）· 「只能发车人修」按事实说 ──
+  // 判定表：
+  //   S2a 手改冻结卡 → 导航不出现那串哈希、不出现「差这一项 / 只补」，也不承诺停机；
+  //       下一步是通用那句「等发车人处理」，原因逐字在紧邻的「没过」行里（W1c）。
+  //       探针文件读不到/形状不对这两类走同一句（见 loop spec 的 W1a/W1b）。
+  //   S2b 混合批次（一条 docs 越界 + 一条只写证据）→ 两条各拿自己那句下一步。
+  //   S2b2 混合批次（一条真缺证据 + 一条 docs 越界）→ 只有真缺的那条说「只补这一项」；
+  //       多条时「差这一项」带任务前缀，单条时逐字不变。
+  //   S2c 真的缺证据文件 → 仍旧「差这一项」+「只补上面差这一项」（反例）。
+
+  /** 打回记录由真正的判定产生，`missing` 与「只能由发车人处理」这一事实都从判定里带出来。 */
+  function rejectedOf(base: GuardState, task: GuardTask, acceptance: TaskAcceptance): GuardState {
+    return {
+      ...base,
+      tasks: [{
+        ...task,
+        lastAcceptance: {
+          passed: false,
+          reason: acceptance.reason,
+          missing: acceptance.missing,
+          ...(acceptance.humanOnly === true ? { humanOnly: true } : {}),
+          at: 1,
+        },
+      }],
+    }
+  }
+
+  test('S2a 手改冻结卡：导航不出现哈希串，也不叫它「只补这一项」', async () => {
+    const frozen = {
+      goal: '把目标漂移修好',
+      acceptance: '所有任务 DONE',
+      discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 状态落盘 | 文件存在；测试通过 | src/host/goal-supervisor',
+    }
+    const base = state({
+      goal: '被人手改过的目标',
+      goalHash: guardHashOf(frozen),
+      taskTable: frozen.tasks,
+      tasks: [taskOf({ probes: [], requiredProbes: [] })],
+    })
+    const task = base.tasks[0]!
+    const acceptance = await taskAcceptanceOf({
+      cwd: await workspaceDir(),
+      runRoot: join(tmpdir(), 'guard-nav-run'),
+      state: base,
+      task,
+      probes: [],
+      results: {},
+      outsideScope: [],
+      changed: ['src/host/goal-supervisor/loop.ts'],
+    })
+    assert.equal(acceptance.passed, false)
+    assert.deepEqual(acceptance.missing, [], '冻结卡不是「还差这一项」')
+    const text = renderNavigation(rejectedOf(base, task, acceptance), 'rejected')
+    assert.match(text, /没过（T1）：冻结目标卡哈希已变/)
+    assert.match(text, /冻结卡被改动，这条任务按卡无法通过验收/)
+    assert.ok(!text.includes(base.goalHash), '64 位哈希不是待办项，导航里不许出现')
+    assert.doesNotMatch(text, /差这一项/)
+    assert.doesNotMatch(text, /只补/)
+    // 没有任何代码真的停机：这句只许陈述「按卡过不了验收」（review-3 T1）。
+    assert.doesNotMatch(text, /已停/, '导航不许承诺停机')
+    // 这一句不点具体原因：走到这一位的三类事实（卡被改动 / 探针文件读不到 / 形状不对）
+    // 各有自己的「没过」行，写死其中一类就会对另外两类说错话（review-4 W1）。
+    assert.match(text, /^下一步：这条打回不是子会话能补的，等发车人处理（按上面「没过」那条说的做），处理完再继续。$/m)
+    assert.doesNotMatch(text, /下一步：冻结卡被改动/, '通用句不许再只对「卡被改动」这一类成立')
+  })
+
+  /** 一批里两条不同的打回，每条都由真实判定造出来。 */
+  async function mixedBatchOf(
+    specs: readonly { readonly task: GuardTask; readonly changed: readonly string[] }[],
+  ): Promise<string> {
+    const cwd = await workspaceDir()
+    const base = state({ tasks: specs.map(spec => spec.task), activeTaskIds: specs.map(spec => spec.task.id), parallel: specs.length })
+    const rejected: GuardTask[] = []
+    for (const spec of specs) {
+      const acceptance = await taskAcceptanceOf({
+        cwd,
+        runRoot: join(tmpdir(), 'guard-nav-run'),
+        state: base,
+        task: spec.task,
+        probes: [],
+        results: {},
+        outsideScope: [],
+        changed: spec.changed,
+      })
+      assert.equal(acceptance.passed, false, `${spec.task.id} 应当判红`)
+      rejected.push(rejectedOf(base, spec.task, acceptance).tasks[0]!)
+    }
+    return renderNavigation({ ...base, tasks: rejected }, 'rejected')
+  }
+
+  test('S2b 混合批次（docs 越界 + 只写证据）：两条各拿自己那句下一步', async () => {
+    const text = await mixedBatchOf([
+      { task: taskOf({ id: 'T1', kind: 'docs', probes: [], requiredProbes: [] }), changed: ['scripts/x.mjs'] },
+      { task: taskOf({ id: 'T2', title: '写报告', probes: [], requiredProbes: [] }), changed: ['evidence/t2/report.md'] },
+    ])
+    assert.match(text, /没过（T1）：声明与事实不符/)
+    assert.match(text, /没过（T2）：只改了 evidence\//)
+    assert.match(text, /下一步（T1）：让子会话按上面 T1 那条「没过」的原因改/)
+    assert.match(text, /下一步（T2）：让子会话按上面 T2 那条「没过」的原因改/)
+    assert.equal(text.match(/下一步/g)?.length, 2, '每条打回各拿自己那句，不是整批一句')
+    assert.doesNotMatch(text, /差这一项/)
+    assert.doesNotMatch(text, /只补/)
+  })
+
+  test('S2d 一批两条都只能由发车人处理：各带任务前缀，不重复同一句', async () => {
+    // humanOnly 的三类打回（卡被改 / 探针读不到 / 形状不对）共用同一句「下一步」。
+    // 多条时若不点名，读卡的人只看得到两句一模一样的话，不知道哪句对应哪条任务。
+    const text = await mixedBatchOf([
+      { task: taskOf({ id: 'T1', probes: ['p1'], requiredProbes: [] }), changed: ['src/a.ts'] },
+      { task: taskOf({ id: 'T2', title: '二', probes: ['p2'], requiredProbes: [] }), changed: ['src/b.ts'] },
+    ])
+    assert.match(text, /^下一步（T1）：这条打回不是子会话能补的/m)
+    assert.match(text, /^下一步（T2）：这条打回不是子会话能补的/m)
+    assert.equal(text.match(/下一步/g)?.length, 2, '两条各一句，不许整批重复同一句')
+  })
+  test('S2b2 混合批次（真缺证据 + docs 越界）：只有真缺的那条说「只补这一项」', async () => {
+    const text = await mixedBatchOf([
+      { task: taskOf({ id: 'T1', acceptance: ['报告落在 evidence/t1/report.json'], probes: [], requiredProbes: [] }), changed: ['src/a.ts'] },
+      { task: taskOf({ id: 'T2', title: '写文档', kind: 'docs', probes: [], requiredProbes: [] }), changed: ['scripts/x.mjs'] },
+    ])
+    // 多条打回时这一行也带任务前缀，否则它和上一行的「没过」靠上下文定界（review-3 T3）。
+    assert.match(text, /^（T1）差这一项：evidence\/t1\/report\.json$/m)
+    assert.match(text, /下一步（T1）：让子会话只补上面 T1 那条「差这一项」/)
+    assert.match(text, /下一步（T2）：让子会话按上面 T2 那条「没过」的原因改/)
+    const t2Step = text.split('\n').find(line => line.startsWith('下一步（T2）')) ?? ''
+    assert.doesNotMatch(t2Step, /只补/, `T2 那条没有「还没做的项」，不许收到相反的下一步：${t2Step}`)
+  })
+
+  test('S2c 真的缺证据文件：仍旧「差这一项」+「只补上面差这一项」', async () => {
+    const text = await mixedBatchOf([
+      { task: taskOf({ acceptance: ['报告落在 evidence/t1/report.json'], probes: [], requiredProbes: [] }), changed: ['src/a.ts'] },
+    ])
+    // 单条打回：这一行与旧导航逐字相同，不许多出任务前缀（review-3 T3）。
+    assert.match(text, /^差这一项：evidence\/t1\/report\.json$/m)
+    assert.doesNotMatch(text, /（T1）差这一项/)
+    assert.match(text, /下一步：让子会话只补上面「差这一项」/)
+    assert.doesNotMatch(text, /冻结卡|无法通过验收/, '真缺失不许被说成卡被改动')
   })
 
   test('says so plainly when there is no task in flight', () => {

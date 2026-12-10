@@ -9,7 +9,7 @@
 3. opens a zero-history ordinary root session in the same workspace with the exact confirmed text and per-session model configuration, or creates an independent anchored conversation (first task + frozen goal/acceptance/discipline runtime snapshot) with no migration and no return;
 4. returns the task-bound result verbatim to the source session;
 5. freezes an opt-in goal card (goal/acceptance/discipline/task list hash) into an anchored conversation and shows it on a status card. The L1 guard is the frozen card in a prompt section plus one tool rule (no self-rewriting the goal): there is no independent evaluator, no per-step state block, no steering and no turn stopping;
-6. optionally supervises an anchored conversation (separate opt-in, never a default): the confirmed card freezes into a run directory whose `tasks.json` is the only source of truth, the plugin runs the task's probes itself and decides task acceptance deterministically (in-scope changes, non-empty evidence files, probe exit codes, smoke command, unchanged frozen-card hash), and a passing task is committed with exactly its declared paths and tagged `guard/<run-id>/<task>`. A strong model judges at milestone and final acceptance only, from the user's point of view, with unbounded read-only tools. Strict mode is decided by the host from the card's shape — a carry-in declaration, two or more tasks or an isolated worktree enforce it, a single plain task does not — never by a switch the human sets; the card only displays that verdict read-only.
+6. optionally supervises an anchored conversation (separate opt-in, never a default): the confirmed card freezes into a run directory whose `tasks.json` is the only source of truth, the plugin runs the task's probes itself and decides task acceptance deterministically (in-scope changes, non-empty evidence files, probe exit codes, smoke command, unchanged frozen-card hash, and at least one real change outside `evidence/` — a `kind:docs` task whose every change is a `.md` file or lives under `evidence/`), and a passing task is committed with exactly its declared paths and tagged `guard/<run-id>/<task>`. A strong model judges at milestone and final acceptance only, from the user's point of view, with unbounded read-only tools. Strict mode is decided by the host from the card's shape — a carry-in declaration, two or more tasks or an isolated worktree enforce it, a single plain task does not — never by a switch the human sets; the card only displays that verdict read-only.
 
 The source session log is append-only and is never rewritten or deleted. A deleted item means “do not migrate this item.”
 
@@ -45,6 +45,8 @@ The source session log is append-only and is never rewritten or deleted. A delet
 - Keep host and client error details observable; do not collapse actionable failures into generic copy.
 - When implementation and documentation disagree, the repository behavior and the user's latest instruction win; update both English and Chinese README files together.
 - Stop automation while waiting for user visual/manual acceptance. Do not create continuation goals merely to poll for a user action.
+- Before quoting a past incident in this repository as evidence, re-read the matching section of [docs/26](docs/26-action-card-first.md) (e.g. §十五) and its root cause, and quote the failure mode it actually records — the 2026-12-10 discussion mis-attributed the same root cause twice from memory.
+- User-facing replies open with one plain-language conclusion and only then the mechanism; explain each term the first time it appears; end a long answer with a one-column `只看这一列` table that says what to look at.
 
 ## Developer anti-drift protocol
 
@@ -56,17 +58,17 @@ This section adds a working protocol on top of the hard constraints above. It re
 4. **Positive and negative cases plus mutation evidence (正反例 + 变异证据).** Every new rule needs a passing case, a failing case that would catch the mistake, and evidence that a deliberate mutation of the implementation turns that assertion red. An assertion that survives the mutation is decoration, not a guard.
 5. **Dual-perspective review (双视角审查).** Review the finished change twice: from the requirement (does the delivered behavior match the user's words?) and from the implementation (what does the code do that the requirement never asked for?). Attach the probe that proves the second pass.
 
-Read-only inspection has no call budget: `grep`, symbol search, and `node scripts/symbol-index.mjs <file>` may be run as often as needed to locate the real definitions. The symbol index is a TypeScript compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, `2` on a usage error. It never writes to the file it reads.
+Read-only inspection has no call budget: `grep`, `read` and symbol search may be run as often as needed to locate the real definitions. `node scripts/symbol-index.mjs <file>` is covered by the same rule, **but only where a classic TypeScript JS API is available**: this repository's root dependency is `typescript@7` (the native rewrite — no `createSourceFile`), so the script reaches into `node_modules/.pnpm/typescript@*` for a `typescript<7`, and that store exists only after dependencies are installed. In a bare checkout (no `node_modules`) it is therefore unavailable: it prints one line saying so — install dependencies, or use `grep` + `read` — and exits `1`. Where it does run it is a compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, when it does not parse, or when no classic parser is available, `2` on a usage error. It never writes to the file it reads.
 
 ## Code navigation (Serena)
 
 Serena is an **optional** machine-local MCP server (often exposed behind a hub such as Magpie in REPL mode, where the only agent-visible tools are `activate_project`, `initial_instructions` and `serena_repl`, and symbol work runs as `s.lsp.*` with 0-based line numbers).
 
-- **Capability check & fallback (public-plugin rule):** If Serena is available in the current session (direct MCP tools or via `mcp__magpie__call_tool`), prefer it for TypeScript symbol work. If Serena is **not** available in the user's environment, fall back directly to `grep`, `read`, and `node scripts/symbol-index.mjs <file>` with no error.
+- **Capability check & fallback (public-plugin rule):** If Serena is available in the current session (direct MCP tools or via `mcp__magpie__call_tool`), prefer it for TypeScript symbol work. If Serena is **not** available in the user's environment, fall back directly to `grep` and `read` with no error — plus `node scripts/symbol-index.mjs <file>` where a classic TS API is present (see the paragraph above; a bare checkout does not have one).
 - Prefer a semantic query over reading a whole file: `get_symbols_overview` → `find_symbol` (`include_body=False` first) → read only the body that matters.
-- **Shared-symbol fan-out acceptance:** Before changing any symbol that `src/shared/**` exports, report its cross-half reference fan-out (via `find_referencing_symbols` when Serena is available; otherwise via `grep` + `node scripts/symbol-index.mjs`). A text rename in this repository always misses a half.
+- **Shared-symbol fan-out acceptance:** Before changing any symbol that `src/shared/**` exports, report its cross-half reference fan-out (via `find_referencing_symbols` when Serena is available; otherwise via `grep` + `read`, plus `node scripts/symbol-index.mjs` where it runs). A text rename in this repository always misses a half.
 - `rename_symbol` / `safe_delete_symbol` are reference-aware; prefer them over hand edits when Serena is active.
-- Serena only sees TypeScript: locale keys, CSS/Tailwind, `.mjs` scripts, docs and string matches still belong to `grep` and `scripts/symbol-index.mjs`. Read-only inspection has no call budget on either path.
+- Serena only sees TypeScript: locale keys, CSS/Tailwind, `.mjs` scripts, docs and string matches still belong to `grep` (and to `scripts/symbol-index.mjs` where a classic TS API is present). Read-only inspection has no call budget on either path.
 - The symbol view is hot (a file-system poll runs before every call), so no re-index step exists after a code change. A stale view after a `tsconfig.json` `include` change or a branch switch is fixed by `restart_language_server`, never by deleting `.serena/cache`.
 - `.serena/memories/` is gitignored and machine-local: durable, team-facing knowledge belongs in `AGENTS.md` and `docs/`, never only in a memory.
 
@@ -85,7 +87,7 @@ try {
   });
   inspect({ serenaReady: true, cwd, session });
 } catch {
-  inspect({ serenaReady: false, fallback: "grep + read + scripts/symbol-index.mjs" });
+  inspect({ serenaReady: false, fallback: "grep + read" });
 }
 ```
 
@@ -139,6 +141,7 @@ dsh --profile web --dump-config
 - `docs/19-context-diagnostics-v1.md`: the context-diagnostics V1 contract.
 - `docs/25-file-layout-and-anti-drift-spec.md`: three-domain file layout reference (Domain A / Domain B / Domain C).
 - `docs/26-action-card-first.md`: the live backlog and decision record — Action Card first, panel cleanup deferred.
+- `docs/27-rule-enforcement-table.md`: which rule is enforced by which gate, which rules are only prose, and the size budget for the runtime skill text.
 - `docs/releases/`: per-version release notes (`v0.1.0`–`v0.10.0`), historical.
 - `docs/archive/README.md`: index of archived historical specs, execution logs, and the defect register (never runtime constraints).
 - `docs/archive/anti-drift-gates.md`: archived notes on the anti-drift gates.

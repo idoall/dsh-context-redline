@@ -128,6 +128,35 @@ describe('goal-supervisor attach', () => {
     assert.ok(events.some(line => (JSON.parse(line) as { type: string }).type === 'probe.run'))
   })
 
+  test('H3 发给执行会话的任务清单带上 kind：只有非 behavior 的任务多一段', async () => {
+    const cwd = await workspace()
+    const runId = await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 写代码 | 文件存在\nT2 | 写文档 | 文件存在',
+      taskKinds: { T2: 'docs' },
+    }).then(result => result.runId)
+    let created: { objective: string } | undefined
+    const ctx = {
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => undefined,
+          create: (_agent: unknown, request: { objective: string }) => { created = request },
+        }
+      },
+    }
+    const armed = await armSupervisorGoal({
+      ctx: ctx as never,
+      agent: { id: 'session-supervisor' } as never,
+      cwd,
+      runId,
+    })
+    assert.equal(armed, true)
+    const objective = (created as { objective: string } | undefined)?.objective ?? ''
+    assert.match(objective, /T2 \| 写文档 \| 类型：docs（只写文档与证据，改动只能是 \.md 或落在 evidence\/ 里）/)
+    assert.ok(!/T1 \| 写代码 \| 类型：/.test(objective), 'behavior 是缺省读法，不进清单噪音')
+  })
+
   test('enforce mode denies writes outside the task scope and all shell commands', async () => {
     const cwd = await workspace()
     const runId = await prepareGuardRun(cwd, {

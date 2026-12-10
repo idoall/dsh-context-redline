@@ -16,6 +16,11 @@ import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { access, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
+import {
+  isTaskKindOf,
+  SUPERVISED_HANDOFF_TASK_KINDS,
+  type SupervisedHandoffTaskKind,
+} from '../../shared/redline-action-card'
 import { carrierContentFingerprint } from '../../shared/redline-carrier'
 import { parseGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
 import { splitTaskRow } from '../../shared/redline-supervisor'
@@ -50,6 +55,7 @@ import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { GuardStore } from './store'
 import { landCarryIn, readCarryInPlan, writeCarryInPlan, type CarryInEntry } from './carry-in'
 import {
+  cardPlanProblemsOf,
   carryInEntryConflictProblemsOf,
   carryInShapeProblemsOf,
   type CardPlanTaskView,
@@ -131,20 +137,91 @@ export interface PrepareRunInput {
    * 「落地」就成了一个半成品。来源与落点的合法性在第一次写盘之前校验。
    */
   readonly carryIn?: readonly CarryInEntry[]
+  /**
+   * 卡片显式声明的任务类型：`{ 任务ID: behavior|refactor|docs }`。
+   *
+   * 为什么走侧信道而不是表的第六列：四列表的每一列都有唯一语义，加一列会让
+   * 所有既有行的解析都变（第五列是依赖，第六列就得连带定义），而 `kind` 是**卡片
+   * 内容**而不是表格语法。这里缺省的键不进台账、也不进冻结哈希，所以一张没写
+   * kind 的卡与改动前逐字相同（`taskKindSeedOf` + `guardHashOf`）。
+   *
+   * 缺省（没有这个对象，或某条任务不在里面）= behavior。
+   */
+  readonly taskKinds?: Readonly<Record<string, SupervisedHandoffTaskKind>>
 }
 
-/** Canonical hash over the frozen goal card and task table. */
+/**
+ * Canonical text of the per-task kinds that were EXPLICITLY declared.
+ *
+ * `kind` is card content, so it must be able to change the frozen hash — but the
+ * four-column task table has no kind column (see `parseSupervisorTable`), and a
+ * card that never wrote the field must keep byte-identical hashes and ledgers.
+ * This function is that bridge: no declared kind at all yields `''`, which
+ * {@link guardHashOf} then omits from the seed entirely, so a ledger written
+ * before `kind` existed still verifies against its old `goalHash`.
+ *
+ * Undeclared tasks are NOT defaulted in here on purpose: defaulting would add
+ * `T2=behavior` to every card and change a hash nobody edited.
+ */
+export function taskKindSeedOf(tasks: readonly Pick<GuardTask, 'id' | 'kind'>[]): string {
+  return tasks
+    .filter(task => task.kind !== undefined)
+    .map((task) => {
+      const kind: string = String(task.kind)
+      return task.id + '=' + kind
+    })
+    .join(',')
+}
+
+/**
+ * Canonical text of the confirmed probe definitions, one group per task.
+ *
+ * 探针定义（id、命令/判据、开关、权重）是卡片内容：`probes/<任务>.json` 里的
+ * `confirmedAt` 是时钟，绝不进种子；这里只拼发车时确认过的那份定义，所以同一张
+ * 卡无论何时重算都是同一个字符串。
+ *
+ * 一组都没有时返回空串，{@link guardHashOf} 会把它整个省掉 —— 没有探针的卡、以及
+ * 这次改动之前写下的老台账，冻结哈希逐字不变。
+ */
+export function probeSeedOf(
+  groups: readonly { readonly taskId: string; readonly probes: readonly ProbeDef[] }[],
+): string {
+  return groups
+    .filter(group => group.probes.length > 0)
+    .map(group => group.taskId + ':' + group.probes.map(probe => JSON.stringify({
+      id: probe.id,
+      weight: probe.weight,
+      enabled: probe.enabled,
+      spec: probe.spec,
+      ...(probe.timeoutMs === undefined ? {} : { timeoutMs: probe.timeoutMs }),
+    })).join('|'))
+    .join('\n')
+}
+
+/**
+ * Canonical hash over the frozen goal card and task table.
+ *
+ * `kinds` is the {@link taskKindSeedOf} text and `probes` is the
+ * {@link probeSeedOf} text. Each is folded in ONLY when it is non-empty, so every
+ * hash computed before that field existed stays exactly the same string — a
+ * frozen card is never retroactively「tampered with」by a later change. Nothing
+ * but card content enters the seed: no run id, no clock.
+ */
 export function guardHashOf(seed: {
   readonly goal: string
   readonly acceptance: string
   readonly discipline: string
   readonly tasks: string
+  readonly kinds?: string
+  readonly probes?: string
 }): string {
   return carrierContentFingerprint(JSON.stringify({
     goal: seed.goal.trim(),
     acceptance: seed.acceptance.trim(),
     discipline: seed.discipline.trim(),
     tasks: seed.tasks,
+    ...(seed.kinds === undefined || seed.kinds === '' ? {} : { kinds: seed.kinds }),
+    ...(seed.probes === undefined || seed.probes === '' ? {} : { probes: seed.probes }),
     planPath: '',
     planHash: '',
   }))
@@ -289,6 +366,12 @@ function parseSupervisorTable(
  *
  * Columns: `ID | title | acceptance;acceptance | scope,scope | dependsOn,dependsOn`.
  * Dependencies must name tasks that exist in the same table.
+ *
+ * ── 为什么这张表本轮**不**扩一列 `kind`（有意为之） ────────────────────────
+ * 表格是「运维格式」，每一列都有唯一语义；再加一列会让所有既有行、所有既有解析
+ * 和所有既有卡片都处在「缺第 N 列」的状态里。`kind` 是**卡片内容**（作者对任务
+ * 性质的一句声明），不是表格语法，所以它走 `PrepareRunInput.taskKinds` 这条与
+ * `scopes` 对称的侧信道，缺列/缺键一律按 behavior —— 这是设计，不是遗漏。
  */
 export function parseSupervisorTasks(
   input: string,
@@ -596,9 +679,29 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     list.push(normalizeScopePath(entry.path))
     carryInByTask.set(entry.taskId, list)
   }
+  // 卡片声明的任务类型（R1）：在**第一次写盘之前**校验，非法就不发车。
+  // 侧信道里点名的任务必须在表里真实存在 —— 一条拼错任务的声明如果被静默丢掉，
+  // 那条任务就会静默退回 behavior，等于作者以为自己声明过、系统当没看见。
+  const kindEntries = Object.entries(input.taskKinds ?? {})
+  if (kindEntries.length > 0) {
+    const known = new Set(parsedTable.tasks.map(task => task.id))
+    for (const [taskId, kind] of kindEntries) {
+      if (!known.has(taskId)) {
+        throw new Error(`task kind is invalid: 声明的任务「${taskId}」不在任务表中`)
+      }
+      if (!isTaskKindOf(kind)) {
+        throw new Error(
+          `task kind is invalid: 任务「${taskId}」的 kind「${String(kind)}」不是合法值（`
+          + `${SUPERVISED_HANDOFF_TASK_KINDS.join(' / ')}）`,
+        )
+      }
+    }
+  }
   const tasksWithCarryIn: GuardTask[] = parsedTable.tasks.map((task) => {
     const extra = carryInByTask.get(task.id) ?? []
-    return extra.length === 0 ? task : { ...task, scope: [...new Set([...task.scope, ...extra])] }
+    const kind = input.taskKinds?.[task.id]
+    const scoped = extra.length === 0 ? task : { ...task, scope: [...new Set([...task.scope, ...extra])] }
+    return kind === undefined ? scoped : { ...scoped, kind }
   })
   const parallel = clampParallel(input.parallel)
   // In sequential mode (parallel=1), a four-column table with no explicit
@@ -618,6 +721,20 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     const effort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim() : ''
     if (provider === '' || model === '') throw new Error('model route is invalid')
     return { provider, model, ...(effort === '' ? {} : { reasoningEffort: effort }) }
+  }
+
+  // ── 落盘入口的最后一关（review-1 P2-2） ────────────────────────────────
+  // `refactor 至少一条探针` 过去只在卡片 schema、自检 CLI 与发车预检三个门口判，
+  // 而这里是**唯一写台账**的地方：一次手写的 prepare 就能冻结一份零探针的 refactor
+  // 台账，之后 `TASKS.md`、下发给执行会话的任务清单与导航还会照着「至少一条探针
+  // 证明」印。判定只有一份（`cardPlanProblemsOf`），这里只把它的 refactor 问题变成
+  // 拒绝，文案原样透传 —— 与 CLI 逐字相同，不另写一句。
+  const refactorProbeProblems = cardPlanProblemsOf(
+    tasks,
+    (input.probes ?? []).map(probe => ({ taskId: probe.taskId, command: probe.id })),
+  ).filter(problem => problem.code === 'task.refactor.probe')
+  if (refactorProbeProblems.length > 0) {
+    throw new Error(refactorProbeProblems.map(problem => problem.message).join('；'))
   }
   const evaluatorFallback = routeOf(input.evaluatorFallback)
   const executor = routeOf(input.executor)
@@ -857,15 +974,28 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     return shaped
   })
 
+  // 探针定义也属于卡片内容：发车时把这份定义折进冻结哈希，审计时再与磁盘上读到的
+  // `probes/<任务>.json` 逐字对账。没有探针的卡种子是空串、整个不折进种子，哈希与
+  // 改动前逐字相同（老台账也读不到这个字段）。
+  const probeSeed = probeSeedOf(stateTasks.map(task => ({ taskId: task.id, probes: probeMap.get(task.id) ?? [] })))
+
   const state = {
     version: GUARD_SCHEMA_VERSION,
     runId,
     goal,
     acceptance,
     discipline,
-    goalHash: guardHashOf({ goal, acceptance, discipline, tasks: input.tasks }),
+    goalHash: guardHashOf({
+      goal,
+      acceptance,
+      discipline,
+      tasks: input.tasks,
+      kinds: taskKindSeedOf(stateTasks),
+      ...(probeSeed === '' ? {} : { probes: probeSeed }),
+    }),
     // Check ④ re-folds the same seed, so the raw table it hashed is stored once.
     taskTable: input.tasks,
+    ...(probeSeed === '' ? {} : { probeSeed }),
     tasks: stateTasks,
     ...(gateDeclarations.gates.length === 0 ? {} : { gates: gateDeclarations.gates }),
     activeTaskIds: [],

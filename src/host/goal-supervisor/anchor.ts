@@ -23,6 +23,7 @@
  */
 
 import type { GuardState, GuardTask } from './schema'
+import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { acceptancePathsOf, acceptanceTokensOf, runningTasks } from './loop'
 
 /** Where the run's record files live; only the model-visible label is needed. */
@@ -127,6 +128,34 @@ function evidenceLineOf(task: GuardTask, runDir: string): string {
   return `- ${task.id}：把验收点名的文件写到 ${targets.join('、')}；笔记：${notes}`
 }
 
+const RETRY_STEP = '下一步：让子会话只补上面「差这一项」，只改允许改的路径里的真实代码；不要为了变绿去删测试或改探针。改完等我再跑一遍。'
+const REASON_STEP = '下一步：让子会话按上面「没过」那条的原因改（原因里已经写了怎么改）；不要为了变绿去删测试或改探针。改完等我再跑一遍。'
+/**
+ * 「只能由发车人处理」的下一步：说给发车人，不是子会话。
+ *
+ * 子会话改不了冻结卡，也改不了运行目录里的探针文件；叫它「只补这一项」只会让它去补
+ * 一个它碰不到的项（review-2 新发现 4 / review-4 W1）。
+ *
+ * 措辞故意不点具体原因：走到这一位的事实不止一类（卡被改动、探针文件读不到、形状
+ * 不对），原因逐字写在紧邻的「没过」那一行里，这里再抄一份就只会对其中一类成立。
+ * 也不说「已停」：审计仍会一轮轮跑，没有任何代码真的停机，这是没有兜底的承诺
+ * （review-3 T1）。
+ */
+const humanOnlyStepOf = (taskId?: string): string => `${taskId === undefined ? '下一步' : `下一步（${taskId}）`}：这条打回不是子会话能补的，等发车人处理（按上面「没过」那条说的做），处理完再继续。`
+
+/** 一条打回的「下一步」：多条打回时点名是哪条任务，单条时与旧文案逐字相同。 */
+function retryStepOf(taskId: string | undefined): string {
+  return taskId === undefined
+    ? RETRY_STEP
+    : `下一步（${taskId}）：让子会话只补上面 ${taskId} 那条「差这一项」，只改允许改的路径里的真实代码；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
+}
+
+function reasonStepOf(taskId: string | undefined): string {
+  return taskId === undefined
+    ? REASON_STEP
+    : `下一步（${taskId}）：让子会话按上面 ${taskId} 那条「没过」的原因改（原因里已经写了怎么改）；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
+}
+
 /**
  * The navigation message: pointers, not content.
  *
@@ -156,25 +185,47 @@ export function renderNavigation(
   }
   const sole = tasks[0]
   if (tasks.length === 1) {
-    lines.push(`当前任务：${sole.id} | ${sole.title}`)
+    // 声明了非 behavior 的任务在这里就要看到自己的类型：否则它要到被打回时才知道
+    // 「这条任务只该写文档与证据」（`TASK_KIND_LABELS` 那份口径）。behavior 是缺省
+    // 读法，不显示，旧消息逐字不变。
+    const soleNote = taskKindNoteOf(sole)
+    lines.push(`当前任务：${sole.id} | ${sole.title}${soleNote === '' ? '' : ` | ${soleNote}`}`)
     if (sole.acceptance.length > 0) lines.push(`本任务验收：${sole.acceptance.join('；')}`)
     if (sole.scope.length > 0) lines.push(`本任务允许改：${sole.scope.join('、')}`)
   } else {
     lines.push(`并行在途 ${tasks.length} 条：${tasks.map(task => task.id).join('、')}`)
     for (const task of tasks) {
-      lines.push(`- ${task.id} | ${task.title} | 允许改：${task.scope.join('、') || '（未声明）'}`)
+      const note = taskKindNoteOf(task)
+      lines.push(`- ${task.id} | ${task.title}${note === '' ? '' : ` | ${note}`} | 允许改：${task.scope.join('、') || '（未声明）'}`)
     }
   }
   const rejected = tasks
     .map(task => ({ task, last: task.lastAcceptance }))
     .filter(item => item.last !== undefined && !item.last.passed)
   if (reason === 'rejected') {
-    for (const { task, last } of rejected) {
-      if (last === undefined) continue
-      lines.push(`没过（${task.id}）：${last.reason}`)
-      if (last.missing.length > 0) lines.push(`差这一项：${last.missing.join('、')}`)
+    // 「下一步」按**每一条打回自己的事实**决定，不按整批聚合：一批里只要有任意一条
+    // `missing` 非空，整批都收到「只补上面差这一项」，同批里 docs 越界那条就跟自己
+    // 的原因对不上（review-2 新发现 4）。`missing: []` 的打回（只写证据 / docs 越界）
+    // 要补的是「改回来」，完整改法已经写在 reason 里（review-1 P3-6）。
+    // 一条失败记录都没有的运行仍按旧文案走，历史导航逐字不变。
+    if (rejected.length === 0) {
+      lines.push(RETRY_STEP)
+    } else {
+      // 多条打回时每句话都点名任务：否则两句「下一步」指着不同的「上面」，读不出谁该做哪件。
+      const scoped = rejected.length > 1
+      for (const { task, last } of rejected) {
+        if (last === undefined) continue
+        lines.push(`没过（${task.id}）：${last.reason}`)
+        if (last.humanOnly === true) {
+          // 只能由发车人处理（改卡 / 补探针文件）：这句不是说给子会话的活。
+          lines.push(humanOnlyStepOf(scoped ? task.id : undefined))
+          continue
+        }
+        // 多条打回时「差这一项」也带上任务前缀：这一行和下面的「下一步」都靠它定界。
+        if (last.missing.length > 0) lines.push(`${scoped ? `（${task.id}）` : ''}差这一项：${last.missing.join('、')}`)
+        lines.push(last.missing.length > 0 ? retryStepOf(scoped ? task.id : undefined) : reasonStepOf(scoped ? task.id : undefined))
+      }
     }
-    lines.push('下一步：让子会话只补上面「差这一项」，只改允许改的路径里的真实代码；不要为了变绿去删测试或改探针。改完等我再跑一遍。')
   } else {
     lines.push('下一步：把这一件交给子会话去做（只改上面列出的路径），回来我再看结果；你自己不要动业务代码，也不要同一回合派下一个任务。')
   }

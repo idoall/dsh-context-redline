@@ -18,6 +18,7 @@ import {
   supervisedHandoffDetailsSchema,
   supervisedHandoffPayloadSchema,
   supervisedHandoffPlanOf,
+  taskKindOf,
 } from '../../src/shared/redline-action-card'
 import { isSafeScopePath, normalizeScopePath } from '../../src/shared/redline-scope'
 import { parseSupervisorTasks } from '../../src/host/goal-supervisor/create'
@@ -451,6 +452,94 @@ describe('F22 · 落点冲突在卡片 schema 上就失败', () => {
 
   test('反例：不同落点 → 通过', () => {
     const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({ tasks: conflictTasks(false) }))
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
+  })
+})
+
+/**
+ * R1 —— 任务类型（`kind`）。
+ *
+ * 期望值来自判定表：
+ *
+ *   E1 旧卡没有 kind 字段 → 解析成功，判定时按 behavior；卡片的线上形状不许多出一个键。
+ *   E4 非法值 → 出卡前就失败，文案点名 behavior / refactor / docs 三个允许值。
+ *   文本任务表本轮不扩列：声明了 kind 不改四列表的任何一个字节。
+ */
+describe('R1 · 任务类型 kind', () => {
+  test('E1 旧卡没有 kind：解析成功，schema 不凭空补这个键，判定读成 behavior', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(validDetails)
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
+    const tasks = parsed.success ? parsed.data.tasks : []
+    assert.deepEqual(tasks.map(task => Object.hasOwn(task, 'kind')), [false, false], '线上形状逐字不变')
+    assert.deepEqual(tasks.map(task => taskKindOf(task)), ['behavior', 'behavior'])
+  })
+
+  test('E4 非法值被拒绝，错误文案点名三个允许值', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({
+      tasks: [{ ...validDetails.tasks[0], kind: 'chore' }, validDetails.tasks[1]],
+    }))
+    assert.equal(parsed.success, false, '非法 kind 绝不能静默忽略')
+    const messages: string = parsed.success ? '' : parsed.error.issues.map(issue => issue.message).join(' | ')
+    for (const kind of ['behavior', 'refactor', 'docs']) {
+      assert.ok(messages.includes(kind), `错误文案必须点名 ${kind}：${messages}`)
+    }
+  })
+
+  test('E4 三个合法值都能出卡，且原样保留', () => {
+    for (const kind of ['behavior', 'refactor', 'docs'] as const) {
+      const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({
+        tasks: [{ ...validDetails.tasks[0], kind }, validDetails.tasks[1]],
+      }))
+      assert.equal(parsed.success, true, `${kind}: ${parsed.success ? '' : JSON.stringify(parsed.error.issues)}`)
+      assert.equal(parsed.success && parsed.data.tasks[0]?.kind, kind)
+    }
+  })
+
+  test('文本任务表本轮不扩列：写了 kind，四列表仍然逐字相同', () => {
+    const plain = [{ ...validDetails.tasks[0] }, { ...validDetails.tasks[1] }]
+    const declared = [{ ...validDetails.tasks[0], kind: 'docs' as const }, { ...validDetails.tasks[1] }]
+    assert.equal(handoffTaskTableOf(declared), handoffTaskTableOf(plain))
+  })
+})
+
+/**
+ * F1（R2）—— 重构必须有一条能证明行为不变的探针。
+ *
+ * 期望值来自交接卡已经写下的承诺（`handoff-skill` 的 kind 那一行）：`refactor`
+ * 只重构、不改行为，**且至少一条探针**。一条探针都没有时，「我只重写了一遍、行为
+ * 没变」就只是一句话，没有任何东西能证明它 —— 这正是这条规则要挡的假绿。
+ *
+ * 为什么只要求「至少一条探针」，不实现「重构前后探针输出逐字节相同」：真实探针
+ * 输出里带耗时、临时路径与颜色开关，逐字节比对要么恒红，要么逼人去挑一条不吐字
+ * 儿的探针（把门禁换成摆设），两种结果都比不做更糟。
+ */
+describe('F1 · 重构必须有能证明行为不变的探针', () => {
+  /** 一张把 T1 声明成 refactor 的卡；T2 仍是普通任务，探针表由本用例给。 */
+  const refactorCard = (probes: unknown[]) => withDetails({
+    tasks: [{ ...validDetails.tasks[0], kind: 'refactor' }, validDetails.tasks[1]],
+    probes,
+  })
+
+  test('refactor 一条探针都没有 → 出卡前就拒绝，并说清要什么、怎么改', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(refactorCard([]))
+    assert.equal(parsed.success, false, '出卡前就该拒绝：红灯不该出现在人眼前')
+    const messages = parsed.success ? '' : parsed.error.issues.map(issue => issue.message).join(' | ')
+    assert.ok(messages.includes('重构必须有一条能证明行为不变的探针'), messages)
+    assert.ok(messages.includes('T1'), `文案要点名是哪条任务：${messages}`)
+    // 两条改法都要给：加一条探针 / 把 kind 改回 behavior。
+    assert.ok(messages.includes('加一条探针'), messages)
+    assert.ok(messages.includes('behavior'), messages)
+  })
+
+  test('反例：refactor 有一条探针 → 通过', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(refactorCard([
+      { taskId: 'T1', command: 'pnpm exec tsc --noEmit' },
+    ]))
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
+  })
+
+  test('对照：behavior（缺省）没有探针 → 通过（不许把普通任务一并判红）', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({ probes: [] }))
     assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
   })
 })

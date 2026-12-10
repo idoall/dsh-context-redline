@@ -726,23 +726,57 @@ describe('symbol-index: extension coverage', () => {
   })
 })
 
-describe('symbol-index: parser availability failure path', () => {
-  test('a bare copy without classic TypeScript exits 1 with the Chinese AST-API error', () => {
-    // Copies the script under os.tmpdir(), where neither `import('typescript')`
-    // nor `<repoRoot>/node_modules/.pnpm/typescript@*` can resolve to a classic
-    // JS parser. The loader must fail loudly instead of falling back to regex.
-    const dir = makeTmpDir()
-    mkdirSync(join(dir, 'scripts'), { recursive: true })
-    const copied = join(dir, 'scripts', 'symbol-index.mjs')
-    copyFileSync(CLI, copied)
-    const fixture = join(dir, 'sample.ts')
-    writeFileSync(fixture, 'export const sample = 1\n', 'utf8')
+/**
+ * 一个只有 TS7 原生壳的桩检出：`node_modules/typescript` 只导出 version（和
+ * 原生版一样没有 `createSourceFile`），没有 `node_modules/.pnpm` 的 classic 编译器。
+ *
+ * 用桩而不是「拷到 os.tmpdir() 就完事」，是因为后者把结论押在本机的 node_modules
+ * 状态上：本仓库这个 worktree 实测出现过「没装依赖 → 失败、装上依赖 → 成功」两种
+ * 形态。桩让「拿不到 classic API」这一天确定性复现，跑在谁的机器上都一样。
+ */
+function stubCheckoutWithoutClassicParser(): { script: string; fixture: string } {
+  const dir = makeTmpDir()
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  mkdirSync(join(dir, 'node_modules', 'typescript'), { recursive: true })
+  writeFileSync(
+    join(dir, 'node_modules', 'typescript', 'package.json'),
+    JSON.stringify({ name: 'typescript', version: '7.0.2', main: 'index.js' }),
+    'utf8',
+  )
+  writeFileSync(
+    join(dir, 'node_modules', 'typescript', 'index.js'),
+    "module.exports = { version: '7.0.2', versionMajorMinor: '7.0' }\n",
+    'utf8',
+  )
+  const script = join(dir, 'scripts', 'symbol-index.mjs')
+  copyFileSync(CLI, script)
+  const fixture = join(dir, 'sample.ts')
+  writeFileSync(fixture, 'export const sample = 1\n', 'utf8')
+  return { script, fixture }
+}
 
-    const result = runNode(copied, [fixture])
+describe('symbol-index: parser availability failure path', () => {
+  test('no classic TypeScript: exits non-zero with one actionable line, no internal dump', () => {
+    const { script, fixture } = stubCheckoutWithoutClassicParser()
+
+    const result = runNode(script, [fixture])
+    // 非 0：失败必须能被调用方看见，不能伪装成「没有符号」的空结果。
     assert.equal(result.status, 1)
     assert.equal(result.stdout, '')
+
+    // 一行结论：诊断细节换不来动作，读者要的是「那我现在用什么」。
+    const lines = result.stderr.split('\n').filter(line => line.trim() !== '')
+    assert.equal(lines.length, 1, `stderr must be exactly one actionable line, got ${lines.length}: ${result.stderr}`)
+
     assert.match(result.stderr, /无法加载 TypeScript/)
     assert.match(result.stderr, /typescript<7/)
     assert.match(result.stderr, /createSourceFile/)
+    assert.match(result.stderr, /grep \+ read/, 'the line must name the fallback that replaces the tool')
+    assert.match(result.stderr, /pnpm install/, 'the line must name the fix for a bare checkout')
+
+    // 旧文案的内部记账（版本号、扫过的目录、候选拒绝原因）不许回来。
+    for (const internal of ['尝试记录', 'ENOENT', 'node_modules/.pnpm']) {
+      assert.ok(!result.stderr.includes(internal), `stderr must not dump loader internals (${internal}): ${result.stderr}`)
+    }
   })
 })

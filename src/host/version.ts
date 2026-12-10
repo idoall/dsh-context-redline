@@ -12,7 +12,12 @@
  *     harness is actually running. A witness that lands inside this package's
  *     own tree is the plugin's dependency closure (a `link:`-installed dev
  *     checkout's pinned devDependencies), never the harness, so it is discarded
- *     for the home anchor.
+ *     for the home anchor. "Own tree" is compared by REAL location as well as
+ *     by the literal path: Node realpaths every witness, while this package's
+ *     root can be a symlink (a `link:` install) or can hold a symlinked
+ *     `node_modules` (the warmed-worktree state our own worktree-warmup
+ *     creates), so the literal comparison alone would read that closure as the
+ *     harness.
  *  2. The harness home's healed `profiles/node_modules` mirror (located via
  *     the app-boot `dshHomePath` service). It names the installation that last
  *     healed it: authoritative for a dev checkout, whose own tree holds pinned
@@ -32,7 +37,7 @@
  * misfire must never blank a working deployment.
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -154,6 +159,54 @@ function isInside(root: string, candidate: string): boolean {
 }
 
 /**
+ * Every root whose tree IS this package's dependency closure.
+ *
+ * The literal root is the pre-existing rule. Its real location is added for two
+ * states this product itself produces: a `link:` install (the root is reached
+ * through a symlink) and a warmed worktree, whose `node_modules` points at the
+ * source checkout — Node realpaths the witness into that checkout while the
+ * package root keeps the worktree path, so only the dependency directory's real
+ * path names the same tree.
+ *
+ * A root that cannot be resolved contributes nothing: the degraded path is
+ * exactly the raw judgment (see {@link isOwnClosureWitness}).
+ */
+function closureRootsOf(pluginRoot: string): string[] {
+  const roots = [pluginRoot]
+  for (const candidate of [pluginRoot, join(pluginRoot, 'node_modules')]) {
+    let real: string
+    try {
+      real = realpathSync(candidate)
+    } catch {
+      // V3: an absent/unreadable root or dependency directory degrades to
+      // the literal comparison instead of failing the whole probe.
+      continue
+    }
+    if (!roots.includes(real)) roots.push(real)
+  }
+  return roots
+}
+
+/**
+ * Whether one witness belongs to this package's own dependency closure.
+ *
+ * The literal verdict is answered first, so a normal install is unchanged. Then
+ * the witness is realpathed (Node already does that for a standard loader) and
+ * compared against the real roots. A witness that cannot be resolved keeps the
+ * literal verdict — no new rejection is invented for it (V4).
+ */
+function isOwnClosureWitness(roots: readonly string[], witness: string): boolean {
+  if (roots.some(root => isInside(root, witness))) return true
+  let realWitness: string
+  try {
+    realWitness = realpathSync(witness)
+  } catch {
+    return false
+  }
+  return roots.some(root => isInside(root, realWitness))
+}
+
+/**
  * The running module tree's answer, or undefined when it cannot be trusted.
  * Each probe package is checked on its own: a witness inside the plugin's own
  * closure is the plugin's dependency, not the harness, and a trusted witness
@@ -161,6 +214,7 @@ function isInside(root: string, candidate: string): boolean {
  * still resolve to one.
  */
 function probeRunningTree(resolve: Resolve, pluginRoot: string): string | undefined {
+  const closureRoots = closureRootsOf(pluginRoot)
   for (const packageName of RUNNING_PROBE_PACKAGES) {
     let witness: string
     try {
@@ -169,7 +223,7 @@ function probeRunningTree(resolve: Resolve, pluginRoot: string): string | undefi
       // Absent from this anchor; the next package may still answer.
       continue
     }
-    if (isInside(pluginRoot, witness)) continue
+    if (isOwnClosureWitness(closureRoots, witness)) continue
     const version = versionViaManifest(resolve, packageName) ?? versionViaEntry(resolve, packageName)
     if (version !== undefined) return version
   }

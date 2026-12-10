@@ -41,7 +41,14 @@ import { GuardStore } from './goal-supervisor/store'
 import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-supervisor/scope'
 import type { GuardState } from './goal-supervisor/schema'
 import { DANGER_FULL_ACCESS, isDangerFullAccess } from '../shared/redline-permission'
-import { acceptanceScopeProblemsOf, cardPlanProblemsOf, type CardPlanTaskView } from '../shared/redline-card-plan'
+import {
+  acceptanceScopeProblemsOf,
+  cardPlanProblemsOf,
+  isTaskKindOf,
+  SUPERVISED_HANDOFF_TASK_KINDS,
+  type CardPlanTaskView,
+  type SupervisedHandoffTaskKind,
+} from '../shared/redline-card-plan'
 import {
   SUPERVISED_HANDOFF_ACTION,
   comparablePlanOf,
@@ -156,6 +163,14 @@ interface PreflightTask {
    * empty string is reported, so an older caller keeps its historical answer.
    */
   readonly acceptance?: string
+  /**
+   * 这条任务声明的类型（`behavior` / `refactor` / `docs`）；缺省 = behavior。
+   *
+   * 预检要看得见它：声明 refactor 的任务必须在 `tasks.plan` 有一条能证明行为不变
+   * 的探针，而这条判定与自检 CLI 共用同一份纯函数。缺字段时**不出这个键**，
+   * 历史载荷与旧客户端的行为逐字不变。
+   */
+  readonly kind?: SupervisedHandoffTaskKind
 }
 
 interface PreflightRequest {
@@ -246,6 +261,15 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
     const bag = entry as Record<string, unknown>
     if (bag.id !== undefined && typeof bag.id !== 'string') return { ok: false, message: 'task id must be a string' }
     if (bag.title !== undefined && typeof bag.title !== 'string') return { ok: false, message: 'task title must be a string' }
+    // 任务类型：给了就必须合法。拼错的 kind（`chore`）不能静默退回 behavior ——
+    // 那会让一条声称「只重构」的任务逃过「必须有探针」的判定，而人以为自己声明过。
+    if (bag.kind !== undefined && !isTaskKindOf(bag.kind)) {
+      return {
+        ok: false,
+        message: 'task ' + (typeof bag.id === 'string' ? bag.id : '?') + ' kind must be one of '
+          + SUPERVISED_HANDOFF_TASK_KINDS.join('/') + ': ' + JSON.stringify(bag.kind),
+      }
+    }
     // The optional per-task criterion follows the same discipline as every other
     // field: explicitly given must be legal, never silently dropped.
     if (bag.acceptance !== undefined && typeof bag.acceptance !== 'string') {
@@ -308,6 +332,8 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
       ...(dependsOn !== undefined && dependsOn.length > 0 ? { dependsOn } : {}),
       ...(carryIn === undefined ? {} : { carryIn }),
       ...(typeof bag.acceptance === 'string' ? { acceptance: bag.acceptance } : {}),
+      // 只在显式给出时出这个键：旧载荷的逐字形状不变。
+      ...(bag.kind === undefined ? {} : { kind: bag.kind }),
     })
   }
 
@@ -617,6 +643,10 @@ function cardPlanTasksOf(tasks: readonly PreflightTask[]): CardPlanTaskView[] {
     scope: task.scope,
     ...(task.dependsOn === undefined ? {} : { dependsOn: task.dependsOn }),
     ...(task.carryIn === undefined ? {} : { carryIn: task.carryIn }),
+    // 声明的类型要一进计划视图就带着：`cardPlanProblemsOf` 的 refactor 判定只看
+    // 这个视图（与自检 CLI、卡片 schema 是同一份形状），这里丢掉就等于让那条规则
+    // 在发车预检里永远沉默。
+    ...(task.kind === undefined ? {} : { kind: task.kind }),
   }))
 }
 

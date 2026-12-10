@@ -27,6 +27,8 @@ export const REQUIRED_DOCS = Object.freeze([
   'docs/19-context-diagnostics-v1.md',
   // Three-domain file layout reference.
   antiDriftSpec,
+  // Which rule is enforced by which gate — the hole list, not a runtime constraint.
+  'docs/27-rule-enforcement-table.md',
   // Historical archive index (archived specs/logs are never runtime constraints).
   'docs/archive/README.md',
 ])

@@ -34,6 +34,7 @@ import {
   type RedlineOpHandler,
 } from './redline-domain'
 import { REDLINE_ERROR } from '../shared/redline-errors'
+import { SUPERVISED_HANDOFF_TASK_KINDS, type SupervisedHandoffTaskKind } from '../shared/redline-action-card'
 import type { SupervisorSummary } from '../shared/redline-supervisor'
 import { redlineOk, type RedlineCall, type RedlineEnvelope } from '../shared/redline-route'
 import type { AnchorDraft } from '../shared/redline-anchor'
@@ -111,6 +112,28 @@ function carryInOf(raw: unknown): CarryInEntry[] | undefined | null {
   return entries
 }
 
+/**
+ * `taskKinds` 的线上形状：`{ TASK: 'behavior'|'refactor'|'docs' }`。
+ *
+ * `undefined` = 这张卡一条任务都没声明类型（历史载荷逐字不变，不发这个键）；
+ * `null` = 形状非法（调用方的错，直接拒绝）。值的词表只有 `shared/redline-action-card`
+ * 一份；非法值在这里就被拒，绝不静默丢掉一个作者以为自己声明过的类型。
+ * 「这条任务真的在表里」由 `prepareGuardRun` 判 —— 它才是解析任务表的地方。
+ */
+function taskKindsOf(raw: unknown): Record<string, SupervisedHandoffTaskKind> | undefined | null {
+  if (raw === undefined) return undefined
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const kinds: Record<string, SupervisedHandoffTaskKind> = {}
+  for (const [taskId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!TASK_KEY.test(taskId)) return null
+    if (typeof value !== 'string') return null
+    const known = (SUPERVISED_HANDOFF_TASK_KINDS as readonly string[]).includes(value)
+    if (!known) return null
+    kinds[taskId] = value as SupervisedHandoffTaskKind
+  }
+  return kinds
+}
+
 /** Read the supervisor-prepare fields; `null` means unusable. */
 function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
   const tasks = typeof call.tasks === 'string' ? call.tasks : ''
@@ -143,6 +166,9 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
   // 在第一次写盘之前判，错误原样带回，不折叠成一句泛泛的“字段非法”。
   const carryIn = carryInOf(call.carryIn)
   if (carryIn === null) return null
+  // 任务类型（R1）：与 `scopes` 同一条侧信道形状，缺省不出键。
+  const taskKinds = taskKindsOf(call.taskKinds)
+  if (taskKinds === null) return null
   // Which provider owns the checkout (`docs/23` §4.2 item 4). Only the two real
   // values are forwarded: anything else is a version skew or a hand-written
   // call, and silently picking one would give the run a layout nobody chose.
@@ -172,6 +198,7 @@ function prepareInputOf(call: RedlineCall, draft: AnchorDraft) {
     ...(worktreeMode === undefined ? {} : { worktreeMode }),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
     ...(carryIn === undefined ? {} : { carryIn }),
+    ...(taskKinds === undefined ? {} : { taskKinds }),
   }
 }
 
@@ -199,13 +226,16 @@ const PROBE_KINDS = new Set(['file_exists', 'file_contains', 'grep', 'number_gte
 /** Probe ids become an evidence file name, so they must be a safe segment. */
 const PROBE_ID = /^[A-Za-z0-9_-]{1,40}$/
 
+/** 一条侧信道里的任务键：与台账 id 同名同形（`scopes` 与 `taskKinds` 共用这一份）。 */
+const TASK_KEY = /^[A-Za-z0-9_-]{1,64}$/
+
 /** Validate the per-task scope map: `{ TASK: string[] }` with safe path entries. */
 function scopesOf(raw: unknown): Record<string, readonly string[]> | undefined {
   if (raw === undefined) return undefined
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const scopes: Record<string, readonly string[]> = {}
   for (const [taskId, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(taskId)) return undefined
+    if (!TASK_KEY.test(taskId)) return undefined
     if (!Array.isArray(value)) return undefined
     const paths: string[] = []
     for (const entry of value) {

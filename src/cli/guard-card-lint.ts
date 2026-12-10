@@ -20,6 +20,8 @@ import { resolve } from 'node:path'
 import {
   acceptanceScopeProblemsOf,
   cardPlanProblemsOf,
+  isTaskKindOf,
+  SUPERVISED_HANDOFF_TASK_KINDS,
   type CardPlanProbeView,
   type CardPlanTaskView,
 } from '../shared/redline-card-plan'
@@ -573,12 +575,25 @@ function planFromActionCard(json: Record<string, unknown> | null): ParsedPlan | 
       })
       continue
     }
+    // 任务类型：写了就必须是三个合法值之一。拼错的 kind 不能静默丢成 behavior ——
+    // 那会让一条声称「只重构」的任务逃过「必须有探针」的判定（同一份规则，
+    // 六、（R2）F1），而写卡的人以为自己声明过。
+    const kind = bag.kind === undefined ? undefined : isTaskKindOf(bag.kind) ? bag.kind : null
+    if (kind === null) {
+      problems.push({
+        code: 'card.plan.invalid',
+        message: `action-card 计划里第 ${position} 个任务（${id}）的 kind 只能是 `
+          + `${SUPERVISED_HANDOFF_TASK_KINDS.join('、')}：${JSON.stringify(bag.kind).slice(0, 80)}`,
+      })
+      continue
+    }
     out.push({
       id,
       acceptance,
       scope: scope.map(normalizeScopePath),
       ...(dependsOn.length === 0 ? {} : { dependsOn }),
       ...(carryIn.length === 0 ? {} : { carryIn }),
+      ...(kind === undefined ? {} : { kind }),
     })
   }
   return { tasks: out, problems }

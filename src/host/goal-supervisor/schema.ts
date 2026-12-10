@@ -11,6 +11,7 @@
  * migration function instead of silently reinterpreting old files.
  */
 
+import type { SupervisedHandoffTaskKind } from '../../shared/redline-action-card'
 import type { GuardTier } from '../../shared/redline-guard-tier'
 
 export const GUARD_SCHEMA_VERSION = 1 as const
@@ -130,6 +131,14 @@ export interface GuardTask {
   readonly scope: readonly string[]
   readonly dependsOn: readonly string[]
   readonly acceptance: readonly string[]
+  /**
+   * 这条任务该产出什么（卡片上写的 `kind`）：`behavior` 改行为、`refactor` 只重构
+   * 不改行为、`docs` 只写文档与证据。
+   *
+   * 可选：台账里没有这个字段的旧运行，读它就是 `behavior`（`shared/redline-action-card`
+   * 的 `taskKindOf`），所以老台账的行为一字不变，也进不了冻结哈希。
+   */
+  readonly kind?: SupervisedHandoffTaskKind
   readonly probes: readonly string[]
   readonly requiredProbes: readonly string[]
   readonly probeResults: Readonly<Record<string, { readonly result: ProbeResult; readonly at: number; readonly evidenceId?: string }>>
@@ -184,15 +193,26 @@ export interface GuardTask {
   /**
    * The last deterministic task-level acceptance that did not pass.
    *
-   * Task-level acceptance is four deterministic checks (scope, acceptance
-   * evidence files, probe exit codes, frozen card hash) — not a model verdict.
-   * The reason is kept so the next navigation message can say exactly what is
+   * 判定是确定性的，完整清单只有一份（`loop.ts` 的 `taskAcceptanceOf` 头注释）——
+   * 不是模型裁决。The reason is kept so the next navigation message can say exactly what is
    * still missing instead of re-deriving it from probe logs.
    */
   readonly lastAcceptance?: {
     readonly passed: boolean
     readonly reason: string
     readonly missing: readonly string[]
+    /**
+     * 这条打回只能由发车人处理（改卡重新发车 / 补回探针文件），不交给子会话去补。
+     *
+     * 三类事实走这一位：冻结卡被改动、探针文件读不到、探针文件形状不对。它们都不是
+     * 「这条任务差点什么」—— 子会话改不了冻结卡，也改不了运行目录里的探针文件，叫它
+     * 「只补这一项」只会让它反复改代码，直到 ATTEMPT_LIMIT 才停（review-4 W1）。
+     *
+     * 名字故意不提「已停」：打回仍走普通落盘、任务仍是 IN_PROGRESS，没有任何代码真
+     * 的停机；要让运行真停得改 supervisor 的 status 语义，那是另一条任务（review-3 T1）。
+     * 导航按它决定下一步说给谁听。旧台账没有这一位，读成否 —— 与改动前逐字相同。
+     */
+    readonly humanOnly?: true
     readonly at: number
   }
   /**
@@ -266,6 +286,18 @@ export interface GuardState {
    * one. Absent on ledgers written before the field existed.
    */
   readonly taskTable?: string
+  /**
+   * 发车时冻结的探针定义（{@link probeSeedOf} 的文本：每条任务的 id、命令/判据、
+   * 开关与权重，不含时钟）。
+   *
+   * 探针定义属于卡片内容，所以它必须能被冻结卡哈希抓住：`guardHashOf` 只在它非空
+   * 时折进种子，审计时 `frozenCardOk` 再把它与磁盘上读到的 `probes/<任务>.json`
+   * 逐字对账 —— 手改或删掉探针定义会判成「冻结卡被改过」。
+   *
+   * 没有探针的卡、以及这次改动之前写下的老台账都没有这个字段：种子不折，哈希与
+   * 改动前逐字相同。
+   */
+  readonly probeSeed?: string
   readonly tasks: readonly GuardTask[]
   /**
    * Optional run-level product-scenario acceptance gates.
