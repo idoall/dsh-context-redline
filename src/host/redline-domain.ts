@@ -125,12 +125,6 @@ export function dshHomeOf(ctx: Context): string | null {
   }
 }
 
-/** The supervisor mount index directory, or null when the harness home is absent. */
-export function supervisorIndexDirOf(ctx: Context): string | null {
-  const dir = dataDirOf(ctx)
-  return dir === null ? null : join(dir, 'supervisor')
-}
-
 /** Read a session's local edits. A missing file is an empty table; a corrupt one refuses loudly. */
 export async function readTable(ctx: Context, sessionId: string): Promise<RedlineEnvelope<DraftTable>> {
   const dir = dataDirOf(ctx)

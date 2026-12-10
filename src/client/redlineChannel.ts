@@ -26,6 +26,7 @@ import type { OriginRecord } from '../shared/redline-origins'
 import type { DraftTable } from '../shared/redline-drafts'
 import type { TurnState } from '../shared/redline-turn'
 import type { SupervisorSummary } from '../shared/redline-supervisor'
+import type { HandoffComparablePlan, HandoffComparableTask } from '../shared/redline-action-card'
 import { isGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import {
   parseDiagnosticMutationValue,
@@ -1180,6 +1181,8 @@ export interface PreflightReport {
   readonly ok: true
   readonly checks: readonly PreflightCheck[]
   readonly elapsedMs: number
+  /** 本会话上一张同类卡的可比投影；缺失 = 没有可比对象（`docs/26` §二十一 K10）。 */
+  readonly previousPlan?: HandoffComparablePlan
 }
 
 /** 判官路由（与宿主 `PreflightRoute` 同形）。 */
@@ -1221,6 +1224,13 @@ export interface GuardPreflightInput {
    * `permission.ledger` 那一行。没勾时省略：「缺省」绝不能被读成「已批准」。
    */
   readonly permissionPreset?: 'danger-full-access'
+  /**
+   * 当前这张卡的 id（`docs/26` §二十一）。
+   *
+   * 只在卡片自己预检时给：宿主据此找到本会话里排在它之前的那一张同类卡，把可比投影
+   * 一起发回来。缺省即"我只想体检"，回答与历史逐字相同。
+   */
+  readonly cardId?: string
   /** Ask the host to check the DSH worktree service (the `worktree.service` row). */
   readonly worktree?: boolean
   /** Base branch the dialog selected: an unknown or unborn ref must turn that row yellow. */
@@ -1263,6 +1273,53 @@ export function preflightCheckOf(raw: unknown): PreflightCheck | null {
 }
 
 /** 严格解析：任何一条读不懂就没有报告（`null`），调用方据此报可读错误。 */
+/**
+ * 读回宿主给出的「上一张卡的可比投影」（`docs/26` §二十一）。
+ *
+ * 严格的形状判定：任何一项不成形就整块丢弃（返回 `undefined` = `fresh`）。宁可少显示
+ * 一句对比，也不拿半块数据去算差异 —— 那会给人一个看着可信、其实错了的结论。
+ */
+export function comparablePlanOfWire(raw: unknown): HandoffComparablePlan | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  const goal = typeof bag.goal === 'string' ? bag.goal : null
+  const acceptance = typeof bag.acceptance === 'string' ? bag.acceptance : null
+  const discipline = typeof bag.discipline === 'string' ? bag.discipline : null
+  if (goal === null || acceptance === null || discipline === null) return undefined
+  if (!Array.isArray(bag.tasks) || !Array.isArray(bag.probes)) return undefined
+  const tasks: HandoffComparableTask[] = []
+  for (const item of bag.tasks) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
+    const task = item as Record<string, unknown>
+    if (typeof task.id !== 'string' || typeof task.title !== 'string') return undefined
+    if (!Array.isArray(task.scope) || !task.scope.every(entry => typeof entry === 'string')) return undefined
+    if (!Array.isArray(task.dependsOn) || !task.dependsOn.every(entry => typeof entry === 'string')) return undefined
+    if (!Array.isArray(task.carryIn)) return undefined
+    const carryIn: { from: string; path: string }[] = []
+    for (const entry of task.carryIn) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined
+      const shaped = entry as Record<string, unknown>
+      if (typeof shaped.from !== 'string' || typeof shaped.path !== 'string') return undefined
+      carryIn.push({ from: shaped.from, path: shaped.path })
+    }
+    tasks.push({
+      id: task.id,
+      title: task.title,
+      scope: task.scope,
+      dependsOn: task.dependsOn,
+      carryIn,
+    })
+  }
+  const probes: { taskId: string; command: string }[] = []
+  for (const item of bag.probes) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
+    const probe = item as Record<string, unknown>
+    if (typeof probe.taskId !== 'string' || typeof probe.command !== 'string') return undefined
+    probes.push({ taskId: probe.taskId, command: probe.command })
+  }
+  return { goal, acceptance, discipline, tasks, probes }
+}
+
 export function preflightReportOf(raw: unknown): PreflightReport | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const bag = raw as Record<string, unknown>
@@ -1275,7 +1332,10 @@ export function preflightReportOf(raw: unknown): PreflightReport | null {
     if (check === null) return null
     checks.push(check)
   }
-  return { ok: true, checks, elapsedMs: bag.elapsedMs }
+  // 可比投影读不懂就**丢掉这一条**，绝不让整份报告失效：那会把一次只读体检变成
+  // "预检失败"，而对比只是卡面上的一句话（`docs/26` §二十一 K10）。
+  const previousPlan = comparablePlanOfWire(bag.previousPlan)
+  return { ok: true, checks, elapsedMs: bag.elapsedMs, ...(previousPlan === undefined ? {} : { previousPlan }) }
 }
 
 /**
@@ -1321,6 +1381,7 @@ export async function preflight(
     ...(input.guardTier === undefined ? {} : { guardTier: input.guardTier }),
     // 权限档位也是体检输入：工作区外台账 + 未开全权限 = 主会话写笔记会被审批卡住。
     ...(input.permissionPreset === undefined ? {} : { permissionPreset: input.permissionPreset }),
+    ...(input.cardId === undefined || input.cardId === '' ? {} : { cardId: input.cardId }),
     acceptance: input.acceptance,
   })
   if (!answer.ok) return answer
@@ -1376,6 +1437,13 @@ export async function planChild(
   })
 }
 
+/** 发起会话此刻的模型（`docs/26` §二十）：`carrier.models` 在带 `sessionId` 时回答它。 */
+export interface HandoffSessionModel {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
 export interface CarrierModelOption {
   readonly provider: string
   readonly providerName: string
@@ -1422,8 +1490,37 @@ export function carrierModelsOf(raw: unknown): CarrierModelOption[] {
   return models
 }
 
-export async function readCarrierModels(): Promise<RedlineResult<{ models: readonly CarrierModelOption[] }>> {
-  return await call<{ models: readonly CarrierModelOption[] }>({ op: 'carrier.models' })
+/**
+ * 发起会话此刻用的模型，宿主回答里的那一份（`docs/26` §二十 E5）。
+ *
+ * 严格的读法，与 {@link carrierModelsOf} 同一立场：形状不成立就是 `undefined`
+ * （"读不到"），绝不半信半疑地拼一个对象出来 —— 它会直接被当成执行模型的预选值。
+ * 相对路径不会有：`provider`/`model` 必须都是非空字符串。
+ * `reasoningEffort` 缺失是正常形状（会话没显式指定等级），不是损坏。
+ */
+export function carrierSessionModelOf(raw: unknown): HandoffSessionModel | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  const provider = typeof bag.provider === 'string' ? bag.provider.trim() : ''
+  const model = typeof bag.model === 'string' ? bag.model.trim() : ''
+  if (provider === '' || model === '') return undefined
+  const effort = typeof bag.reasoningEffort === 'string' ? bag.reasoningEffort.trim() : ''
+  return { provider, model, ...(effort === '' ? {} : { reasoningEffort: effort }) }
+}
+
+/**
+ * 读模型目录（可选地带上发起会话，让宿主把会话模型一起回答）。
+ *
+ * 不带 `sessionId` 时线上形状与历史逐字相同（`docs/26` §二十 E6），所以老调用点
+ * 不需要改也不会多出一个键。
+ */
+export async function readCarrierModels(
+  sessionId?: string,
+): Promise<RedlineResult<{ models: readonly CarrierModelOption[]; sessionModel?: HandoffSessionModel }>> {
+  return await call<{ models: readonly CarrierModelOption[]; sessionModel?: HandoffSessionModel }>({
+    op: 'carrier.models',
+    ...(sessionId === undefined || sessionId === '' ? {} : { sessionId }),
+  })
 }
 
 /** 开子会话成功后的回执。 */
@@ -1569,4 +1666,34 @@ export async function readOrigins(sessionId: string): Promise<RedlineResult<Orig
  */
 export async function readCapacity(): Promise<RedlineResult<ChildCapacity>> {
   return await call<ChildCapacity>({ op: 'child.capacity' })
+}
+
+/** 合并之后的显式清理（`docs/26` §二十二）：一次点击、四道闸门、一条记录。 */
+export interface CleanupResult {
+  readonly runId: string
+  readonly alreadyClean: boolean
+  readonly cleaned: {
+    readonly at: number
+    readonly worktreeRemoved: boolean
+    readonly branchDeleted: boolean
+    readonly deletedTags: readonly string[]
+  }
+}
+
+/**
+ * 请求清理这一次运行的工作树与已合并分支。
+ *
+ * `force` 只在人**二次确认**"脏也要清"之后才由界面传 true：第一次点击永远是
+ * `force: false`，脏就拒绝并把路径列回来。
+ */
+export async function cleanupRun(
+  sessionId: string,
+  input: { readonly runId: string; readonly force?: boolean },
+): Promise<RedlineResult<CleanupResult>> {
+  return await call<CleanupResult>({
+    op: 'guard.cleanup',
+    sessionId,
+    runId: input.runId,
+    ...(input.force === true ? { force: true } : {}),
+  })
 }

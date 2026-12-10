@@ -454,3 +454,129 @@ export interface HandoffCheckSummary {
 export function handoffBlockedByOf(checks: readonly HandoffCheckSummary[]): boolean {
   return checks.some(check => check.level === 'red')
 }
+
+/* ------------------------------------------------------------------------- *
+ * 「本会话上一张同类卡」的可比投影与三态比对（docs/26 §二十一）
+ * ------------------------------------------------------------------------- */
+
+/** 一张卡在比对里**唯一**被看得见的东西。 */
+export interface HandoffComparableTask {
+  readonly id: string
+  readonly title: string
+  /** 写域（含引入落点），顺序不重要 —— 比较前排序。 */
+  readonly scope: readonly string[]
+  readonly dependsOn: readonly string[]
+  readonly carryIn: readonly { readonly from: string; readonly path: string }[]
+}
+
+export interface HandoffComparablePlan {
+  readonly goal: string
+  readonly acceptance: string
+  readonly discipline: string
+  readonly tasks: readonly HandoffComparableTask[]
+  /**
+   * 探针按声明顺序比较：顺序本身是人的设计（先跑谁、后跑谁）。
+   *
+   * 任务与探针的**嵌套验收文本**不在比较域里（`docs/26` §二十一 K9）：验收是任务的细节，
+   * 不是计划的形状，把它算进差异只会让"改了一条验收"被读成"换了一份计划"。
+   */
+  readonly probes: readonly { readonly taskId: string; readonly command: string }[]
+}
+
+/** 差异类别；顺序就是渲染顺序。 */
+export const HANDOFF_DIFF_FIELDS = ['goal', 'acceptance', 'discipline', 'tasks', 'probes'] as const
+
+export type HandoffDiffField = (typeof HANDOFF_DIFF_FIELDS)[number]
+
+/**
+ * 三态，没有第四种（`docs/26` §二十一）。
+ *
+ * `fresh` 不是错误也不是警告：全新会话（或人只是把上一张卡的文字粘进来）就该什么都不显示。
+ */
+export type HandoffPlanComparison =
+  | { readonly kind: 'fresh' }
+  | { readonly kind: 'same' }
+  | { readonly kind: 'diff'; readonly fields: readonly HandoffDiffField[] }
+
+/** 把一张卡压成可比投影。**
+ *
+ * 为什么要有这一层：宿主只把**投影**发回客户端（不是整张卡的正文），于是"什么算同一份
+ * 计划"这条规则只存在于这里一份；宿主不判等，客户端也不判等。
+ */
+export function comparablePlanOf(details: SupervisedHandoffDetails): HandoffComparablePlan {
+  return {
+    goal: details.goal.trim(),
+    acceptance: details.acceptance.trim(),
+    discipline: details.discipline.trim(),
+    tasks: details.tasks.map(task => ({
+      id: task.id,
+      title: task.title,
+      // 写域顺序不是设计意图：`a,b` 与 `b,a` 是同一个写域。
+      scope: [...writeScopeOf(task)].sort(),
+      dependsOn: [...(task.dependsOn ?? [])].sort(),
+      carryIn: (task.carryIn ?? [])
+        .map(entry => ({ from: entry.from.trim(), path: entry.path.trim() }))
+        .sort((left, right) => left.path.localeCompare(right.path) || left.from.localeCompare(right.from)),
+    })),
+    probes: details.probes.map(probe => ({ taskId: probe.taskId, command: probe.command.trim() })),
+  }
+}
+
+function sameTask(left: HandoffComparableTask, right: HandoffComparableTask): boolean {
+  return left.id === right.id
+    && left.title.trim() === right.title.trim()
+    && left.scope.length === right.scope.length && left.scope.every((path, at) => path === right.scope[at])
+    && left.dependsOn.length === right.dependsOn.length && left.dependsOn.every((dep, at) => dep === right.dependsOn[at])
+    && left.carryIn.length === right.carryIn.length
+    && left.carryIn.every((entry, at) => entry.from === right.carryIn[at]?.from && entry.path === right.carryIn[at]?.path)
+}
+
+/** 两份投影的差异类别，按 {@link HANDOFF_DIFF_FIELDS} 的固定顺序。 */
+export function handoffDiffFieldsOf(
+  previous: HandoffComparablePlan,
+  current: HandoffComparablePlan,
+): HandoffDiffField[] {
+  const fields: HandoffDiffField[] = []
+  if (previous.goal !== current.goal) fields.push('goal')
+  if (previous.acceptance !== current.acceptance) fields.push('acceptance')
+  if (previous.discipline !== current.discipline) fields.push('discipline')
+  const tasksSame = previous.tasks.length === current.tasks.length
+    && previous.tasks.every((task, at) => {
+      const other = current.tasks[at]
+      return sameTask(task, other)
+    })
+  if (!tasksSame) fields.push('tasks')
+  const probesSame = previous.probes.length === current.probes.length
+    && previous.probes.every((probe, at) => probe.taskId === current.probes[at]?.taskId
+      && probe.command === current.probes[at]?.command)
+  if (!probesSame) fields.push('probes')
+  return fields
+}
+
+/**
+ * 上一张卡 vs 本卡：`same` / `diff`（`fresh` 由调用方在"找不到上一张"时给出）。
+ *
+ * 为什么 `fresh` 不在这里返回：只有调用方知道会话里有没有前一张有效卡；这个函数拿到的
+ * 两份投影都已经存在。
+ */
+export function compareHandoffPlans(
+  previous: HandoffComparablePlan,
+  current: HandoffComparablePlan,
+): HandoffPlanComparison {
+  const fields = handoffDiffFieldsOf(previous, current)
+  return fields.length === 0 ? { kind: 'same' } : { kind: 'diff', fields }
+}
+
+/**
+ * 三态的**唯一**入口：上一张卡不存在就是 `fresh`（`docs/26` §二十一 K1/K10）。
+ *
+ * 为什么把"缺投影 = fresh"放在这里而不是组件里：这是本次比对里唯一一条会悄悄说错的
+ * 判断 —— 把 `undefined` 当成 `same`（或当成任何默认值）会让人看到一句没有依据的结论。
+ * 放在纯函数里，它才能被单测守住。
+ */
+export function handoffComparisonOf(
+  previous: HandoffComparablePlan | undefined,
+  current: HandoffComparablePlan,
+): HandoffPlanComparison {
+  return previous === undefined ? { kind: 'fresh' } : compareHandoffPlans(previous, current)
+}

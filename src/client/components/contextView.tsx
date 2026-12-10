@@ -22,8 +22,8 @@ import { makeContextBrowser } from './browser'
 import { makeDiagnosticsCard } from './diagnostics'
 import { useRedlineDrafts } from '../redlineDrafts'
 import {
-  applyMerge, breatheSupervisor, planChild, previewMerge, readCarrierModels, readSupervisor, resumeSupervisor, rollbackSupervisor,
-  startChild, switchSupervisor, preflight as runPreflight,
+  applyMerge, breatheSupervisor, cleanupRun, planChild, previewMerge, readCarrierModels, readSupervisor,
+  resumeSupervisor, rollbackSupervisor, startChild, switchSupervisor, preflight as runPreflight,
 } from '../redlineChannel'
 import type {
   CarrierAnchorMode, ChildPlan, ChildStarted, GuardPreflightInput, MergeAppliedSnapshot, MergePreviewSnapshot,
@@ -273,7 +273,7 @@ function transportReasonOf(t: ViewKit['t'], error: unknown): string {
 export type WorktreeMergeSummary = Pick<
   SupervisorStatusSummary,
   'runId' | 'status' | 'guardTier' | 'worktreeBranch' | 'worktreeMode' | 'worktreeMissing' | 'merged' | 'mergeTargets'
-  | 'originBranch'
+  | 'originBranch' | 'cleaned'
 >
 
 export interface WorktreeMergeAreaProps {
@@ -288,6 +288,16 @@ export interface WorktreeMergeAreaProps {
     sessionId: string,
     input: { readonly runId: string; readonly targetBranch: string; readonly mergeToken: string },
   ) => Promise<RedlineResult<MergeAppliedSnapshot>>
+  /**
+   * 合并之后的显式清理（`docs/26` §二十二）。
+   *
+   * 必填：这个区域在"已合并 + 未清理 + 有工作树"时**必须**能提供那个按钮 —— 一个
+   * 悄悄消失的入口会让人以为工作树还在，从而永远不敢删。
+   */
+  readonly cleanup: (
+    sessionId: string,
+    input: { readonly runId: string; readonly force?: boolean },
+  ) => Promise<RedlineResult<{ readonly alreadyClean: boolean }>>
   readonly onRefresh?: () => void
   /** Portal the fixed modal backdrop to `document.body` (required inside `conversation.input.dock`). */
   readonly portalDialog?: boolean
@@ -308,6 +318,10 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
   const [previewing, setPreviewing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [sectionError, setSectionError] = useState<string | null>(null)
+  /** 清理：进行中 / 上一次的拒绝文案 / 是否已经出现过"脏"（那时才多给一个强制按钮）。 */
+  const [cleanupBusy, setCleanupBusy] = useState(false)
+  const [cleanupError, setCleanupError] = useState<string | null>(null)
+  const [cleanupDirty, setCleanupDirty] = useState(false)
   const [sectionNote, setSectionNote] = useState<string | null>(null)
   const [applyError, setApplyError] = useState<string | null>(null)
   const [applied, setApplied] = useState<MergeAppliedSnapshot | null>(null)
@@ -422,6 +436,38 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
    * 不写明就等于让人对着两个按钮猜自己复制了哪一个。单项时保持原文案。
    */
   const copyOnlyTarget = targets.length > 1 ? targets[0] : undefined
+
+  /**
+   * 这次运行要不要显示"清理"入口（`docs/26` §二十二 Q12）。
+   *
+   * 三个条件同时成立：台账说它合并过、还没清理、并且真的用过隔离工作树。没有工作树的
+   * 运行没有可清理的对象；已清理的运行只显示状态，不再给按钮。
+   */
+  const cleanupOffered = mergedBadge !== null
+    && summary.cleaned === undefined
+    && (summary.worktreeBranch !== undefined || summary.worktreeMode !== undefined)
+
+  /**
+   * 点一次清理。`force` 只由**第二个**按钮传 true（人看过脏路径清单之后的二次确认）；
+   * 第一次点击永远是安全的那个版本。
+   */
+  const runCleanupClick = (force: boolean): void => {
+    if (cleanupBusy) return
+    setCleanupBusy(true)
+    setCleanupError(null)
+    void props.cleanup(sessionId, { runId: summary.runId, ...(force ? { force: true } : {}) }).then((answer) => {
+      setCleanupBusy(false)
+      if (!answer.ok) {
+        setCleanupError(answer.message.trim() === '' ? answer.code : answer.message)
+        // 脏是唯一一个"人多半愿意再确认一次"的拒绝：其它拒绝（未合并、目标被 reset、
+        // 回合开着）都不该用一句"仍然清理"糊过去。
+        setCleanupDirty(/（dirty）|\bdirty\b/.test(`${answer.code} ${answer.message}`))
+        return
+      }
+      setCleanupDirty(false)
+      props.onRefresh?.()
+    })
+  }
 
   /**
    * 写剪贴板。`gen` 是发起那一代的号：`writeText` 是异步的，回包时这张卡可能已经
@@ -591,6 +637,39 @@ export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement |
       'data-testid': 'merge-applied-badge',
       'data-redline-merge-applied': mergedBadge.sha,
     }, t('merge.applied', { branch: mergedBadge.branch, sha: mergeShortShaOf(mergedBadge.sha) })),
+  // 清理：状态 / 按钮 / 拒绝文案。位置紧贴"已合并"徽标 —— 清理只在合并之后才有意义。
+  summary.cleaned === undefined
+    ? null
+    : h('div', {
+      className: 'redline-merge-note',
+      role: 'status',
+      'data-testid': 'cleanup-done',
+      'data-redline-cleanup': 'done',
+    }, t('merge.cleaned', {
+      branch: summary.cleaned.branchDeleted ? t('merge.cleanedBranchGone') : t('merge.cleanedBranchKept'),
+    })),
+  cleanupOffered
+    ? h('div', { className: 'redline-merge-actions', 'data-redline-cleanup': 'offered' },
+      h('button', {
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-cancel',
+        'data-testid': 'cleanup-run',
+        disabled: cleanupBusy,
+        onClick: () => { runCleanupClick(false) },
+      }, cleanupBusy ? t('merge.cleaning') : t('merge.cleanup')),
+      cleanupDirty
+        ? h('button', {
+          type: 'button',
+          className: 'redline-confirm-btn redline-confirm-btn-cancel',
+          'data-testid': 'cleanup-run-force',
+          disabled: cleanupBusy,
+          onClick: () => { runCleanupClick(true) },
+        }, t('merge.cleanupForce'))
+        : null)
+    : null,
+  cleanupError === null
+    ? null
+    : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'cleanup-error' }, cleanupError),
   libRebuildRequired
     ? h('div', {
       className: 'redline-merge-note redline-merge-lib',
@@ -1451,6 +1530,7 @@ export function makeContextView(
           t,
           previewMerge,
           applyMerge,
+          cleanup: cleanupRun,
           onRefresh: refreshSupervisorNow,
         }),
         supervisor.evaluatorModel === undefined

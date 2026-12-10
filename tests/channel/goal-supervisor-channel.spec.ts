@@ -21,7 +21,6 @@ import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
-import { rememberSupervisorRun } from '../../src/host/goal-supervisor/status'
 import { buildAnchorRecord, createRedlineAnchorStore } from '../../src/host/redline-anchor-store'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
@@ -458,12 +457,6 @@ describe('guard.supervisor', () => {
       const metaPath = join(root, 'run.json')
       const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as RunMeta
       writeFileSync(metaPath, JSON.stringify({ ...meta, sessionId: ops.sessionId, phase: 'running' }), 'utf8')
-      // The mount index is what lets the op answer a summary after the agent is
-      // gone; without it the fallback correctly answers notLive instead.
-      await rememberSupervisorRun(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor'), {
-        sessionId: ops.sessionId, cwd: ops.cwd, runId,
-      })
-
       // A2 · a closed turn keeps the write buttons usable.
       const closed = value(await ops.call({ op: 'guard.supervisor', sessionId: ops.sessionId }))
       assert.equal(closed.turnOpen, false, 'a closed turn must not disable anything')
@@ -1801,14 +1794,11 @@ describe('guard.supervisor when the session is not loaded', () => {
       const prepared = value(await ops.call({ op: 'guard.prepare', sessionId: ops.sessionId, ...prepareBody() }))
       const root = String(prepared.root)
       const runId = String(prepared.runId)
-      // Bind the run to this session the way a mount does, then remember where
-      // it lives — this is exactly what attachSupervisor writes on success.
+      // Bind the run to this session the way a mount does. `run.json.sessionId` 是
+      // 唯一的绑定（`docs/26` §十九 G17）：没有任何"记住的挂载"文件可以帮忙。
       const metaPath = join(root, 'run.json')
       const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as RunMeta
       writeFileSync(metaPath, JSON.stringify({ ...meta, phase: 'running', sessionId: ops.sessionId }), 'utf8')
-      await rememberSupervisorRun(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor'), {
-        sessionId: ops.sessionId, cwd: ops.cwd, runId,
-      })
 
       // The agent is gone: `agents.get` no longer resolves it. Before the fix the
       // op answered notLive and the panel silently dropped the whole card.

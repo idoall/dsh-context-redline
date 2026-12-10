@@ -34,20 +34,27 @@ import { createPortal } from 'react-dom'
 import {
   DISMISSED_PHASE,
   SUPERVISED_HANDOFF_ACTION,
+  comparablePlanOf,
+  compareHandoffPlans,
+  handoffComparisonOf,
   handoffPreflightProbesOf,
   handoffPreflightTasksOf,
   supervisedHandoffDetailsSchema,
   type HandoffCheckSummary,
+  type HandoffComparablePlan,
   type SupervisedHandoffDetails,
 } from '../../shared/redline-action-card'
 import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../shared/redline-permission'
 import { strictModeDecisionOf } from '../../shared/redline-strict-mode'
-import { browserStorageOf, readModelPrefs, resolvePrefsAgainstCatalog, writeModelPrefs, type HandoffModelPrefs, type HandoffRoutePref } from '../actionCardPrefs'
+import {
+  browserStorageOf, preselectExecutorOf, readModelPrefs, resolveEffortForModel, resolvePrefsAgainstCatalog,
+  withoutExecutor, writeModelPrefs, type HandoffModelPrefs, type HandoffRoutePref,
+} from '../actionCardPrefs'
 import { handoffCollapsedLineOf, handoffCollapsesForRun } from '../handoffCardCollapse'
 import type { Translate } from '../i18n'
 import {
-  carrierModelsOf, preflight as preflightGuard, readCarrierModels, readSupervisor,
-  type CarrierModelOption, type SupervisorStatusSummary,
+  carrierModelsOf, carrierSessionModelOf, comparablePlanOfWire, preflight as preflightGuard, readCarrierModels,
+  readSupervisor, type CarrierModelOption, type HandoffSessionModel, type SupervisorStatusSummary,
 } from '../redlineChannel'
 import { openSessionVia, type ClientCtx } from '../services'
 
@@ -167,19 +174,6 @@ interface HandoffCardViewProps extends HandoffCardFrameProps {
   readonly details: SupervisedHandoffDetails
 }
 
-function resolveEffortForModel(
-  models: readonly CarrierModelOption[],
-  index: number,
-  preferred: string,
-  suggested: string,
-): string {
-  const efforts = index < 0 ? [] : models.at(index)?.efforts ?? []
-  if (efforts.length === 0) return ''
-  if (preferred !== '' && efforts.some(level => level.id === preferred)) return preferred
-  if (suggested !== '' && efforts.some(level => level.id === suggested)) return suggested
-  return ''
-}
-
 function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   // `sessionId` is consumed by the frame's own layout; the body does not need it.
   const { act, decision, details, Folded, proposal, sessionId, summary, t, ctx } = props as HandoffCardViewProps & { ctx?: ClientCtx }
@@ -193,6 +187,12 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [expanded, setExpanded] = useState(false)
   const [execIndex, setExecIndex] = useState(-1)
   const [execEffort, setExecEffort] = useState(recommendations?.executorEffort ?? '')
+  /** 发起会话此刻的模型（宿主随目录一起回答）；读不到就是 undefined。 */
+  const [sessionModel, setSessionModel] = useState<HandoffSessionModel | undefined>(undefined)
+  /** true = 执行模型没有显式偏好，正跟着发起会话走（`docs/26` §二十 E9）。 */
+  const [execFollowing, setExecFollowing] = useState(true)
+  /** true = 会话模型读到了但目录里没有：必须请人手动选，绝不乱选第一个。 */
+  const [execSessionUnavailable, setExecSessionUnavailable] = useState(false)
   const [evalIndex, setEvalIndex] = useState(-1)
   const [evalEffort, setEvalEffort] = useState(recommendations?.evaluatorEffort ?? '')
   const [execFallbackIndex, setExecFallbackIndex] = useState(-1)
@@ -219,6 +219,13 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [collapsed, setCollapsed] = useState(false)
   /** 卡片挂载时自动静默跑的一次纯静态预检（零模型 ping、零写入），提前暴露探针/scope/工作区问题。 */
   const [autoChecks, setAutoChecks] = useState<readonly HandoffCheckSummary[]>([])
+  /**
+   * 本会话上一张同类卡的可比投影（`docs/26` §二十一）。
+   *
+   * `undefined` = 没有可比对象（全新会话、会话里没有那张卡、宿主没有 `actionCards` 服务）：
+   * 那就是 `fresh` —— 卡面什么都不显示，绝不产生红/黄灯，也绝不预填任何控件。
+   */
+  const [previousPlan, setPreviousPlan] = useState<HandoffComparablePlan | undefined>(undefined)
 
   useEffect(() => {
     setEditedProbes(details.probes.map(probe => ({ ...probe })))
@@ -244,7 +251,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     catalogGeneration.current += 1
     const mine = catalogGeneration.current
     void (async () => {
-      const answer = await readCarrierModels()
+      // 带上发起会话的 id：宿主据此回答"这个会话此刻用哪个模型"，卡片才能默认跟随它
+      // （`docs/26` §二十 E5）。不带就只是目录，形状与历史逐字相同（E6）。
+      const answer = await readCarrierModels(typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined)
       if (catalogGeneration.current !== mine) return
       if (!answer.ok) {
         setCatalogFailed(true)
@@ -252,7 +261,21 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       }
       const list = carrierModelsOf((answer.value as { models?: unknown }).models)
       setModels(list)
+      const answeredSessionModel = carrierSessionModelOf((answer.value as { sessionModel?: unknown }).sessionModel)
+      setSessionModel(answeredSessionModel)
       const resolved = resolvePrefsAgainstCatalog(readModelPrefs(browserStorageOf()), list)
+      // 执行模型只有四档优先级，判定全在 `preselectExecutorOf` 里（`docs/26` §二十 E1–E4）：
+      // 这里只把结果放进状态并渲染，不再写第二份 if/else。
+      const execPreselect = preselectExecutorOf({
+        models: list,
+        prefs: resolved,
+        sessionModel: answeredSessionModel,
+        ...(recommendations?.executorEffort === undefined ? {} : { suggestedEffort: recommendations.executorEffort }),
+      })
+      setExecIndex(execPreselect.index)
+      setExecEffort(execPreselect.effort)
+      setExecFollowing(execPreselect.following)
+      setExecSessionUnavailable(execPreselect.sessionModelUnavailable)
       const nextEvalIndex = indexOfRoute(list, resolved.prefs.evaluator)
       const nextEvalFallbackIndex = indexOfRoute(list, resolved.prefs.evaluatorFallback)
       const nextExecFallbackIndex = indexOfRoute(list, resolved.prefs.executorFallback)
@@ -269,7 +292,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         setPrefsNotice(t('handoff.stalePref', { models: resolved.stale.join('、') }))
       }
     })()
-  }, [recommendations?.evaluatorEffort, t])
+  }, [recommendations?.evaluatorEffort, recommendations?.executorEffort, sessionId, t])
 
   // 本会话是否已经有「已完成并合并」的督导运行：有则把这张卡收成一行，
   // 免得和下方的督导运行状态卡同屏重复。读失败 = 当作没有（功能不被藏起来）。
@@ -301,12 +324,18 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         worktree: recommendations?.wantWorktree === true,
         acceptance: details.acceptance,
         guardTier: 'supervised',
+        // 告诉宿主"我在哪一张卡上"：它据此找到本会话里排在我之前的那一张同类卡
+        // （`docs/26` §二十一）。这个字段只影响那条只读对比，不参与任何判定。
+        cardId: proposal.cardId,
         // 这个勾选是真正的预检输入：不勾时台账就在工作区之外，那一行必须在
         // 启动**之前**把这件事说清楚。
         ...(dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
       })
       if (autoPreflightGeneration.current !== mine || !answer.ok) return
       setAutoChecks(answer.value.checks)
+      // 每次预检都按当前卡重算，不跨卡缓存（K8）：`undefined` 也要写回去，否则一张
+      // 曾经有过对比的卡会一直挂着上一张的结论。
+      setPreviousPlan(answer.value.previousPlan)
     })()
   }, [
     dangerFullAccess, data.checks.length, details.acceptance, details.probes, details.tasks,
@@ -342,6 +371,48 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     visualIndex, worktree,
   ])
 
+  /**
+   * 记住人**显式**选中的执行模型（`docs/26` §二十 E7）。
+   *
+   * 只有控件被人动过才调用这里：自动跟随不写偏好，否则"跟随"就变成了"钉死当时那个模型"。
+   * 写的时候连同 effort 一起写，读的时候也一起读回来（`resolvePrefsAgainstCatalog` 校验）。
+   */
+  const rememberExecutor = useCallback((index: number, effort: string): void => {
+    const storage = browserStorageOf()
+    const previous = readModelPrefs(storage) ?? {}
+    const model = index < 0 ? undefined : models.at(index)
+    if (model === undefined) return
+    writeModelPrefs(storage, {
+      ...previous,
+      executor: { provider: model.provider, model: model.model },
+      ...(effort === '' ? {} : { executorEffort: effort }),
+    })
+  }, [models])
+
+  /**
+   * 回到「跟随当前会话」（`docs/26` §二十 E8）。
+   *
+   * 两件事必须同时发生：存储里那一对偏好被清掉，界面上**立刻**回到会话模型。只做前一件
+   * 会让人以为点了没反应；只做后一件会让下一次打开又回到那个被"取消"的模型上。
+   */
+  const followSessionModel = useCallback((): void => {
+    const storage = browserStorageOf()
+    const previous = readModelPrefs(storage)
+    if (previous !== null) writeModelPrefs(storage, withoutExecutor(previous))
+    const suggested = recommendations?.executorEffort
+    const chosen = preselectExecutorOf({
+      models,
+      prefs: { prefs: {}, stale: [] },
+      sessionModel,
+      ...(suggested === undefined ? {} : { suggestedEffort: suggested }),
+    })
+    setExecIndex(chosen.index)
+    setExecEffort(chosen.effort)
+    setExecFollowing(true)
+    setExecSessionUnavailable(chosen.sessionModelUnavailable)
+    markDirty()
+  }, [markDirty, models, recommendations?.executorEffort, sessionModel])
+
   /** Remember the human's model picks after the host accepted the click. */
   const remember = useCallback((): void => {
     const routeAt = (index: number): HandoffRoutePref | undefined => {
@@ -352,7 +423,12 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     const evaluatorFallback = routeAt(evalFallbackIndex)
     const executorFallback = routeAt(execFallbackIndex)
     const visual = routeAt(visualIndex)
+    // 执行模型那一对偏好由控件自己拥有：这里原样带过，绝不用"当前控件值"覆盖它 ——
+    // 一个自动跟随的会话模型不是人的选择（`docs/26` §二十 E9）。
+    const owned = readModelPrefs(browserStorageOf())
     const prefs: HandoffModelPrefs = {
+      ...(owned?.executor === undefined ? {} : { executor: owned.executor }),
+      ...(owned?.executorEffort === undefined ? {} : { executorEffort: owned.executorEffort }),
       ...(evaluator === undefined ? {} : { evaluator }),
       ...(evaluator === undefined || evalEffort === '' ? {} : { evaluatorEffort: evalEffort }),
       ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
@@ -394,7 +470,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         setError(t('handoff.transport'))
         return
       }
-      const answer = result as { status?: unknown; reason?: unknown }
+      const answer = result as { status?: unknown; reason?: unknown; decision?: { data?: Record<string, unknown> } }
+      // 手动"仅预检/预检并创建"也带回同一份投影：两条路径说的是同一件事（K8）。
+      if (answer.decision?.data !== undefined) {
+        setPreviousPlan(comparablePlanOfWire(answer.decision.data.previousPlan))
+      }
       if (answer.status === 'refused' || answer.status === 'unconfirmed') {
         setError(typeof answer.reason === 'string' && answer.reason !== ''
           ? answer.reason
@@ -473,6 +553,19 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     askedByHuman.current = false
   }, [busy, checkList.length, autoChecks.length, phase])
 
+  /**
+   * 与「本会话上一张同类卡」的三态比对（`docs/26` §二十一）。
+   *
+   * 纯函数、每次渲染都从当前 `details` 重算：`fresh` 不显示任何东西，`same` 一行，
+   * `diff` 逐项列类别。**它绝不影响发车** —— 差异是信息，不是红灯。
+   *
+   * 位置在"收成一行"那次提前返回**之前**：hooks 的数量不能随渲染分支变化。
+   */
+  const comparison = useMemo(
+    () => handoffComparisonOf(previousPlan, comparablePlanOf(details)),
+    [details, previousPlan],
+  )
+
   // 本会话已有「已完成并合并」的督导运行：收成一行，只留标题、一行事实与「展开」。
   const collapsedLine = handoffCollapsedLineOf(priorRun)
   if (collapsed && !closed) {
@@ -537,6 +630,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   // 严格模式判定（只读展示）：与宿主同一个函数、同一份输入，界面说的就是发车时会做的。
   const strictMode = strictModeDecisionOf({ tasks: details.tasks, useWorktree: worktree })
 
+
+
   return h('div', { className: 'redline-handoff', 'data-redline-handoff-phase': phase ?? 'new' },
     h('div', { className: 'redline-handoff-head' },
       h('div', { className: 'redline-handoff-frame-summary' }, summary as never),
@@ -581,15 +676,37 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         models,
         index: execIndex,
         disabled: controlsLocked,
+        // 选菜单顶部的「跟随当前会话」= 清偏好并立刻回到会话模型（E8）；选一个具体模型
+        // = 显式意图，立刻记下来（E7）。
+        followLabel: t('handoff.followCurrentSession'),
+        onFollow: () => { followSessionModel() },
         onIndex: (next) => {
+          const effort = resolveEffortForModel(models, next, execEffort, execSuggested)
           setExecIndex(next)
-          setExecEffort(resolveEffortForModel(models, next, execEffort, execSuggested))
+          setExecEffort(effort)
+          setExecFollowing(false)
+          setExecSessionUnavailable(false)
+          rememberExecutor(next, effort)
           markDirty()
         },
         effort: execEffort,
         efforts: effortOptions(execIndex),
-        onEffort: (next) => { setExecEffort(next); markDirty() },
+        onEffort: (next) => { setExecEffort(next); rememberExecutor(execIndex, next); markDirty() },
       }),
+      // 跟随 / 不可用各是一句可见的事实：默认值不隐藏，失效也不静默。
+      execSessionUnavailable
+        ? h('p', {
+          className: 'redline-handoff-note',
+          role: 'note',
+          'data-redline-exec-session-model': 'unavailable',
+        }, t('handoff.execSessionModelUnavailable'))
+        : (execFollowing && execIndex >= 0
+          ? h('p', {
+            className: 'redline-handoff-note',
+            role: 'note',
+            'data-redline-exec-session-model': 'following',
+          }, t('handoff.execFollowSession'))
+          : null),
       h(ModelPickerRow, {
         t,
         domPrefix,
@@ -745,6 +862,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     // 按钮正上方，并在拿到新结果时自动滚到可见位置（见 scrollChecksIntoView）。
     preflightResult,
 
+    // 与上一张卡的比对：只读信息，紧贴预检结果（两者都是"关于这张卡本身"的说明）。
+    closed ? null : comparisonViewOf(comparison, t),
+
     launched
       ? h('div', { className: 'redline-handoff-launched' },
         h('p', { className: 'redline-handoff-launched-line' }, t('handoff.created')),
@@ -790,6 +910,32 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     h('p', { className: 'redline-handoff-footnote' }, t('handoff.footnote')))
 }
 
+/**
+ * 「与上一张卡」的三态渲染（`docs/26` §二十一 K1–K3）。
+ *
+ * `fresh` 返回 `null`：没有上一张卡就**什么都不显示** —— 一句"本会话还没有上一张卡"
+ * 只是在提醒人这里本来什么都没有。
+ */
+function comparisonViewOf(
+  comparison: ReturnType<typeof compareHandoffPlans>,
+  t: Translate,
+): ReactNode {
+  if (comparison.kind === 'fresh') return null
+  if (comparison.kind === 'same') {
+    return h('p', {
+      className: 'redline-handoff-note',
+      role: 'note',
+      'data-redline-card-comparison': 'same',
+    }, t('handoff.sameAsPrevious'))
+  }
+  return h('div', { 'data-redline-card-comparison': 'diff' },
+    h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.diffFromPrevious')),
+    h('ul', { className: 'redline-handoff-probes' },
+      comparison.fields.map(field => h('li', { key: field, className: 'redline-handoff-probe' },
+        h('span', { className: 'redline-handoff-probe-task', 'data-redline-card-diff': field },
+          t(`handoff.diffField.${field}`))))))
+}
+
 interface ModelRowOptions {
   readonly t: Translate
   readonly domPrefix: string
@@ -803,6 +949,10 @@ interface ModelRowOptions {
   readonly effort: string
   readonly efforts: readonly { readonly id: string; readonly name: string }[]
   readonly onEffort: (effort: string) => void
+  /** 「不固定」这一项在**这个**控件上的说法；缺省用通用的「跟随主会话」。 */
+  readonly followLabel?: string
+  /** 「不固定」被选中时做什么；缺省是把下标设成 `-1`。 */
+  readonly onFollow?: () => void
 }
 
 interface ModelGroupBucket {
@@ -837,6 +987,7 @@ function groupModels(models: readonly CarrierModelOption[], query: string): Mode
  */
 function ModelPickerRow(options: ModelRowOptions): ReactNode {
   const { t, domPrefix, idPrefix, label, hint, models, index, disabled, onIndex, effort, efforts, onEffort } = options
+  const { followLabel, onFollow } = options
   const [openMenu, setOpenMenu] = useState<'model' | 'effort' | null>(null)
   const [query, setQuery] = useState('')
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -959,9 +1110,13 @@ function ModelPickerRow(options: ModelRowOptions): ReactNode {
               className: index === -1
                 ? 'redline-handoff-picker-item redline-handoff-picker-item-active'
                 : 'redline-handoff-picker-item',
-              onClick: () => { onIndex(-1); setOpenMenu(null) },
+              onClick: () => {
+                setOpenMenu(null)
+                if (onFollow !== undefined) onFollow()
+                else onIndex(-1)
+              },
             },
-            h('span', { className: 'redline-handoff-picker-item-text' }, t('handoff.followSession')),
+            h('span', { className: 'redline-handoff-picker-item-text' }, followLabel ?? t('handoff.followSession')),
             index === -1 ? h('span', { className: 'redline-handoff-picker-check', 'aria-hidden': 'true' }, '✓') : null)
             : null,
           groups.length === 0 && query.trim() !== ''

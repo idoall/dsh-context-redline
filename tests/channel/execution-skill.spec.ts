@@ -9,7 +9,13 @@
  * - every retired self-imposed cap and bit of jargon is negative-asserted with
  *   a matcher that first proves it recognizes the copy it forbids, so a
  *   matcher cannot silently decay;
- * - the registration shape and the injected-fiber robustness stay pinned.
+ * - the registration shape, the model-only invocation policy (the user's "/"
+ *   list shows the handoff skill alone) and the injected-fiber robustness stay
+ *   pinned;
+ * - the Action Card review-and-fix loop is one named section: who is dispatched
+ *   (fresh subagents, the Card's execution model), what the reviewer receives,
+ *   where the fan-out splits, and the fuse that stops an endless loop, together
+ *   with the escape hatches it must never allow.
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
@@ -31,6 +37,13 @@ const content = EXECUTION_SKILL_CONTENT
 function forbidden(rule: RegExp, sample: string, why: string): void {
   assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize the retired copy: ${sample}`)
   assert.ok(!rule.test(content), `${why}: ${String(rule)}`)
+}
+
+/** Slice one "## " section out of the skill body. */
+function sectionOf(body: string, heading: string): string {
+  const start = body.indexOf(heading)
+  assert.ok(start >= 0, 'missing section ' + heading)
+  return body.slice(start + heading.length).split('\n## ')[0]
 }
 
 /** The seven hard rules the body must carry, in this order. */
@@ -82,7 +95,19 @@ describe('context redline execution skill (slim hard rules)', () => {
     assert.equal(skill.description, EXECUTION_SKILL_DESCRIPTION)
     assert.equal(skill.whenToUse, EXECUTION_SKILL_WHEN_TO_USE)
     assert.equal(skill.content, EXECUTION_SKILL_CONTENT)
-    assert.deepEqual(Object.keys(skill), ['name', 'description', 'whenToUse', 'source', 'content'])
+    // 用户侧只看到一个插件 skill：执行期纪律进模型目录，但不进 "/" 列表。
+    // 键的顺序也是契约（新增键必须同时改这里，否则注册形状会悄悄漂移）。
+    assert.deepEqual(Object.keys(skill), [
+      'name',
+      'description',
+      'whenToUse',
+      'source',
+      'content',
+      'invocation',
+    ])
+    assert.deepEqual(skill.invocation, { modelInvocable: true, userInvocable: false })
+    assert.equal(skill.invocation.modelInvocable, true, 'the model still loads it')
+    assert.equal(skill.invocation.userInvocable, false, 'the skill never shows up under /')
     assert.ok(skill.description.length > 20, 'the description must say when the skill applies')
     assert.ok(!/[\u4e00-\u9fff]/.test(skill.description), 'the description stays English')
     assert.ok(!/[\u4e00-\u9fff]/.test(skill.whenToUse), 'the whenToUse stays English')
@@ -152,6 +177,210 @@ describe('context redline execution skill (slim hard rules)', () => {
     assert.match(content, /不扩范围/, 'a task never widens its own scope')
   })
 
+  test('the Action Card review-and-fix loop is one named section after the domains', () => {
+    const heading = '## 评审与修复闭环（Action Card 必走）'
+    const start = content.indexOf(heading)
+    assert.ok(start > 0, 'the loop must be its own named section')
+    assert.ok(start > content.indexOf('## 三域落盘'), 'the loop follows the write domains')
+    assert.ok(start < content.indexOf('## 边界'), 'the loop precedes the boundary')
+    const section = sectionOf(content, heading)
+    assert.match(section, /写功能|改功能/, 'the loop applies to writing or changing a feature')
+    assert.match(section, /一次性问答/, 'the loop says what it does not apply to')
+  })
+
+  test('development, review and repair are fresh subagents and the fork is banned', () => {
+    const section = sectionOf(content, '## 评审与修复闭环（Action Card 必走）')
+    assert.match(section, /fresh .subagent./, 'every stage is a fresh subagent')
+    assert.match(section, /严禁 .subagent_fork./, 'the fork is explicitly banned')
+    assert.ok(
+      section.includes('Action Card 里的执行模型'),
+      'the Card execution model is the default reviewer and fixer model',
+    )
+    // 开发也在闭环里：只写「审查与修复」会让开发者按默认模型跑，卡上的
+    // 执行模型就只约束了半个循环。整句钉死，删掉「开发、」就变红。
+    assert.ok(
+      section.includes('开发、审查与修复子代理默认用 **Action Card 里的执行模型**'),
+      'development, review and repair all default to the Card execution model',
+    )
+    // 负例：审查者不能是继承开发上下文的 fork，也不能让审查模型随便换。
+    forbidden(
+      /可以(?:改用|用)?\s*.?subagent_fork.?/,
+      '可以改用 subagent_fork 派发审查',
+      'a fork review is banned',
+    )
+    forbidden(/fork[^。\n]{0,6}(?:即可|也行|更快)/, '用 fork 也行走得更快', 'a fork review is never the easier route')
+    forbidden(
+      /审查[^。\n]{0,8}(?:随便|任意)(?:挑|选)一?个?模型/,
+      '审查随便挑一个模型',
+      'the reviewer model follows the card, never free choice',
+    )
+  })
+
+  test('the reviewer loads dsh-code-review and gets the minimum input set only', () => {
+    const section = sectionOf(content, '## 评审与修复闭环（Action Card 必走）')
+    for (const marker of [
+      'dsh-code-review',
+      '基线 diff 命令',
+      '需求原文与判定表',
+      '仓库规范文件路径',
+      '已驳回清单',
+    ]) {
+      assert.ok(section.includes(marker), 'the reviewer input set must name ' + marker)
+    }
+    assert.match(
+      section,
+      /严禁把开发过程的推理日志或自辩塞给审查者/,
+      'the reasoning log never reaches the reviewer',
+    )
+    forbidden(
+      /把(?:开发)?(?:过程|推理)?日志[^。\n]{0,10}(?:直接)?(?:贴给|发给)/,
+      '把开发过程日志贴给审查者',
+      'the development log is never handed to the reviewer',
+    )
+  })
+
+  // 纯新增文件任务（整批都是 untracked）时，`git diff` 与 `git diff <base>...HEAD`
+  // 都是空的：门禁若只认基线 diff，就会把「整批新文件」判成「没改动」而静默跳过
+  // 评审（fail-open），也与 dsh-code-review 要求用 `git status --porcelain` 覆盖
+  // 未跟踪文件的规则自相矛盾。两处都必须把未跟踪文件算进「非空」。
+  test('the pre-review gate and the reviewer input set both cover untracked files', () => {
+    const lines = content.split('\n')
+    const oneLine = (marker: string): string => {
+      const hits = lines.filter((line) => line.includes(marker))
+      assert.equal(hits.length, 1, 'the body must carry exactly one line naming ' + marker)
+      return hits[0] as string
+    }
+
+    // 「diff 或未跟踪清单非空」按语义匹配，不按整句钉死：正文可以换措辞，
+    // 但必须同时点名两个来源。匹配器先证明它认得出要的写法、也认得出旧写法。
+    const eitherSource = /基线 diff[^。\n]{0,16}(?:或|以及)[^。\n]{0,40}未跟踪文件/
+    const oldGate = '- **派审前门禁**：基线 ref 必须可解析（`git rev-parse` 退出码 0）、基线 diff 非空，且开发已跑完最小/全量验证。'
+    assert.ok(
+      eitherSource.test('- **派审前门禁**：基线 diff 或未跟踪文件清单（`git status --porcelain`）非空'),
+      'the matcher must recognize the fix it demands',
+    )
+    assert.ok(!eitherSource.test(oldGate), 'the matcher must reject the diff-only gate')
+
+    const gate = oneLine('**派审前门禁**')
+    assert.match(gate, eitherSource, 'the gate accepts untracked files as a non-empty change set')
+    assert.ok(gate.includes('未跟踪'), 'the gate names untracked files')
+    assert.ok(gate.includes('`git status --porcelain`'), 'the gate names the command that lists them')
+
+    // 输入最小集的第一样同理：只给 diff 命令，审查者拿不到新增文件全文，
+    // 这与 dsh-code-review「新增文件读全文」的要求冲突。
+    const inputCoversUntracked = /基线 diff 命令[^。\n]{0,12}(?:与|和|以及)[^。\n]{0,24}未跟踪文件/
+    const oldInput = '- **审查输入最小集**：审查子代理先加载全局通用 skill `dsh-code-review`；主会话只给四样——基线 diff 命令、需求原文与判定表、仓库规范文件路径、（复审时）上轮已修与已驳回清单。'
+    assert.ok(
+      inputCoversUntracked.test('——基线 diff 命令与未跟踪文件清单（`git status --porcelain`）、需求原文与判定表'),
+      'the matcher must recognize the fix it demands',
+    )
+    assert.ok(!inputCoversUntracked.test(oldInput), 'the matcher must reject the diff-only input set')
+
+    const inputSet = oneLine('**审查输入最小集**')
+    assert.match(inputSet, inputCoversUntracked, 'the input set hands the reviewer the untracked list too')
+    assert.ok(inputSet.includes('未跟踪'), 'the input set names untracked files')
+    assert.ok(inputSet.includes('`git status --porcelain`'), 'the input set names the command that lists them')
+    // 输入集仍是「四样」，不许因为加了未跟踪清单变成第五样。
+    assert.ok(inputSet.includes('四样'), 'the input set stays closed at four items')
+  })
+
+  test('the fan-out splits at 500 lines / 8 files and at 800 lines or several ends', () => {
+    const section = sectionOf(content, '## 评审与修复闭环（Action Card 必走）')
+    assert.match(section, /≤\s*500\s*行/, 'the small-change floor is 500 lines')
+    assert.match(section, /≤\s*8\s*文件/, 'the small-change floor is 8 files')
+    assert.match(section, />\s*800\s*行/, 'the large change starts above 800 lines')
+    // 跨多端优先于行数门槛：两个分支同时命中时（跨多端的小改动），必须先按
+    // 「跨多端」派 2 个，不再回落到 500 行的一人通审。
+    assert.match(section, /跨多端[^；。\n]{0,80}优先于行数门槛/, 'several ends outrank the line threshold')
+    assert.match(section, /跨多端[^；。\n]{0,80}一律并行派 2 个/, 'several ends always dispatch two reviewers')
+    const severalEnds = section.indexOf('跨多端')
+    assert.ok(
+      severalEnds >= 0 && severalEnds < section.indexOf('≤ 500 行'),
+      'the several-ends rule is stated before the line thresholds it overrides',
+    )
+    // 测试目录不单算一端：只改 tests/ 不算跨多端，否则几乎每轮改动都会被判成
+    // 跨多端而强制并行派 2 个。匹配器先证明它认得出要的边界，再证明它认不出旧文案。
+    const testDirAlone = /跨多端（[^）\n]{0,80}测试目录不单算一端）/
+    assert.ok(
+      testDirAlone.test('跨多端（如同时改 host / client / shared，测试目录不单算一端）'),
+      'the matcher must recognize the boundary it demands',
+    )
+    assert.ok(
+      !testDirAlone.test('跨多端（如同时改 host / client / shared）'),
+      'the matcher must reject the copy without the boundary',
+    )
+    assert.match(section, testDirAlone, 'the test directory alone does not count as another end')
+    // 500–800 行之间没有硬门槛：按改动面判断，判不准取并行（宁多不少）。
+    assert.match(section, /介于两者之间[^。\n]{0,24}按改动面判断/, 'the middle band is judged by its surface')
+    assert.match(section, /判不准就取并行/, 'an uncertain middle band takes the parallel branch')
+    assert.match(section, /派 1 个审查子代理/, 'one reviewer covers the three axes on a small change')
+    assert.match(section, /派 2 个/, 'two reviewers run in parallel on a large change')
+    assert.match(section, /Spec \+ Standards/, 'reviewer A owns spec and standards')
+    assert.match(section, /Contract-Composition/, 'reviewer B owns contract and composition')
+    assert.match(section, /不跨轴混排/, 'the main session merges by axis, never across axes')
+    // Serena 优先，缺失时回退，但不阻断评审。
+    assert.match(section, /Serena MCP 时优先/, 'Serena is preferred when present')
+    assert.match(section, /语义符号查询/, 'the semantic query is named')
+    assert.match(section, /回退 grep \/ read \/ AST/, 'the fallback is grep / read / AST')
+    // 本节有两处「不阻断」（Serena 的不阻断评审、Notes 的不阻断收敛），松散匹配
+    // /不阻断/ 会被任意一处兜底：收窄到 Serena 同一句，删掉那句才真的变红。
+    const serenaFallback = /回退 grep \/ read \/ AST[^。\n]{0,8}不阻断评审/
+    assert.match(section, serenaFallback, 'a missing Serena never blocks the review')
+    assert.ok(
+      !serenaFallback.test('回退 grep / read / AST 缺失，不阻断收敛'),
+      'the tightened matcher must not be satisfied by the Notes copy',
+    )
+    forbidden(
+      /没有 Serena[^。\n]{0,10}(?:就)?(?:跳过|终止|不审)/,
+      '没有 Serena 就跳过评审',
+      'a missing Serena is not a reason to skip the review',
+    )
+  })
+
+  test('the loop converges at zero findings and fuses after five rounds', () => {
+    const section = sectionOf(content, '## 评审与修复闭环（Action Card 必走）')
+    assert.ok(section.includes('P0=0 P1=0 P2=0 P3=0'), 'convergence is stated as four zeros')
+    assert.match(section, /纯主观品味归 .Notes./, 'taste goes to Notes')
+    assert.match(section, /不计入 P3/, 'taste is not counted as P3')
+    assert.match(section, /不阻断收敛/, 'taste never blocks convergence')
+    assert.match(section, /最大自动循环 5 轮/, 'the fuse is five rounds')
+    assert.match(section, /超过 5 轮/, 'past five rounds the loop stops')
+    assert.match(section, /交用户裁决/, 'the leftovers go to the human')
+    assert.match(section, /驳回/, 'a hallucinated finding is rejected')
+    assert.match(section, /不派修/, 'a rejected finding is never dispatched as a fix')
+    assert.match(section, /会红的测试/, 'a P0-P2 fix starts from a test that would go red')
+
+    // 负例：每条守卫先证明自己认得出被禁的写法，再断言正文里没有。
+    const weakened: { rule: RegExp; sample: string }[] = [
+      { rule: /(?:可以|允许)(?:省略|跳过)(?:复审|审查闭环)/, sample: '可以跳过复审直接收口' },
+      { rule: /(?:不设上限|无限)[^。\n]{0,8}(?:循环|复审)/, sample: '不设上限循环复审' },
+      {
+        rule: /味[^。\n]{0,10}必须归零[^。\n]{0,8}才(?:能)?(?:收敛|结束)/,
+        sample: '品味也必须归零才能收敛',
+      },
+      {
+        rule: /(?:审查者?|复审)[^。\n]{0,6}(?:自己|自行)(?:直接)?(?:改|修)/,
+        sample: '审查者自己直接改',
+      },
+    ]
+    for (const entry of weakened) {
+      assert.ok(entry.rule.test(entry.sample), 'matcher must recognize ' + entry.sample)
+      assert.ok(!entry.rule.test(content), 'a weakened loop rule is back: ' + String(entry.rule))
+    }
+  })
+
+  test('the only line threshold in the body is the review fan-out', () => {
+    const section = sectionOf(content, '## 评审与修复闭环（Action Card 必走）')
+    const hits = [...content.matchAll(/\d+\s*行/g)].map((hit) => hit[0])
+    assert.ok(hits.length >= 2, 'the fan-out thresholds are stated as line counts')
+    for (const hit of hits) {
+      assert.ok(
+        section.includes(hit),
+        'line threshold "' + hit + '" must live in the review loop, never in a filing cap',
+      )
+    }
+  })
+
   test('the runtime-rule boundary is stated and never claimed as a platform edit', () => {
     assert.ok(content.includes('运行时规则'), 'the skill names its own layer')
     assert.ok(content.includes('不修改宿主系统提示词'), 'the host-prompt boundary stays')
@@ -194,7 +423,18 @@ describe('context redline execution skill (slim hard rules)', () => {
       },
       { rule: /档位/, sample: '默认实用档（warn-only）档位分层', why: 'the tier jargon is retired' },
       { rule: /换气|呼吸/, sample: '每完成一个里程碑就换气、呼吸', why: 'the breathing metaphor is retired' },
-      { rule: /\d+\s*行/, sample: '超过 800 行先跑 symbol-index、1500 行拆分', why: 'line-count caps belong to no rule of this skill' },
+      // 行数只允许作为「派几个审查子代理」的分片规则出现（见上方 500 / 800 的正例）；
+      // 「多少行就该拆分文件」仍是退役的自律上限，匹配器按那条旧文案锁定，不误伤分片阈值。
+      {
+        rule: /(?:超过|超出|大于)\s*\d+\s*行[^。\n]{0,16}(?:先跑|symbol-index|拆分|切分)/,
+        sample: '超过 800 行先跑 symbol-index、1500 行拆分',
+        why: 'a file-splitting line cap is retired; the only line threshold left is the review fan-out',
+      },
+      {
+        rule: /\d+\s*行[^。\n]{0,16}(?:拆分|切分)/,
+        sample: '1500 行拆分',
+        why: 'splitting a file by its line count is retired',
+      },
       { rule: /变异证据/, sample: '每个行为格都要给变异证据', why: 'the mutation-evidence demand is retired' },
       { rule: /需求判定表/, sample: '先写需求判定表当 oracle', why: 'the oracle-table demand is retired' },
       {

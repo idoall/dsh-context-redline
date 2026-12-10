@@ -12,7 +12,8 @@
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { access, mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -340,34 +341,45 @@ describe('goal-supervisor breathe (G3)', () => {
     assert.equal(h.requests.length, 0)
   })
 
-  test('the new session inherits danger-full-access and the old index row is removed', async () => {
+  /**
+   * G16/G17 —— 换气只移动 `run.json.sessionId`，不维护第二份绑定（`docs/26` §十九）。
+   *
+   * 旧行为写两处：`updateMeta` 改 `run.json`，再写/删一个 `supervisor/<sessionId>.json`
+   * 索引。两处一旦不一致，读卡的人无从判断该信哪个；而"旧会话不再拥有这条运行"本来就是
+   * `run.json.sessionId` 已经说完的事。
+   */
+  test('the new session inherits danger-full-access and the binding moves with the ledger', async () => {
     const home = await mkdtemp(join(tmpdir(), 'guard-breathe-home-'))
     roots.push(home)
     const h = await harness({ home, permission: 'danger-full-access' })
     const oldSession = (h.agent as { id: string }).id
-    const indexDir = join(home, REDLINE_DATA_DIR_NAME, 'supervisor')
-    await access(join(indexDir, `${oldSession}.json`))
     const answer = await breatheSupervisorRun(depsOf(h))
     assert.equal(answer.ok, true, answer.ok ? '' : answer.error.message)
     if (!answer.ok) return
     const target = (answer.value as { sessionId: string }).sessionId
     const request = h.requests[0]!
     assert.equal(request.permissionPreset, 'danger-full-access')
-    await access(join(indexDir, `${target}.json`))
-    await assert.rejects(() => access(join(indexDir, `${oldSession}.json`)), 'the old index row is gone')
+
+    const meta = JSON.parse(await readFile(join(h.store.root, 'run.json'), 'utf8')) as { sessionId?: string }
+    assert.equal(meta.sessionId, target, '运行现在挂载在新会话上')
+    assert.notEqual(oldSession, target)
+    assert.equal(
+      existsSync(join(home, REDLINE_DATA_DIR_NAME, 'supervisor')),
+      false,
+      '换气不再写任何单槽索引',
+    )
   })
 
-  test('a stale index row that points at ANOTHER run is left alone', async () => {
+  test('a handoff leaves no trace of the old session anywhere in plugin data', async () => {
     const home = await mkdtemp(join(tmpdir(), 'guard-breathe-home-'))
     roots.push(home)
     const h = await harness({ home })
     const oldSession = (h.agent as { id: string }).id
-    const indexDir = join(home, REDLINE_DATA_DIR_NAME, 'supervisor')
-    const foreign = { cwd: h.cwd, runId: 'another-run', updatedAt: 1 }
-    await writeFile(join(indexDir, `${oldSession}.json`), JSON.stringify(foreign), 'utf8')
     const answer = await breatheSupervisorRun(depsOf(h))
     assert.equal(answer.ok, true, answer.ok ? '' : answer.error.message)
-    const kept = JSON.parse(await readFile(join(indexDir, `${oldSession}.json`), 'utf8')) as { runId: string }
-    assert.equal(kept.runId, 'another-run', 'a handoff must not erase another run pointer')
+    if (!answer.ok) return
+    // 旧会话没有任何"记住了的挂载"残留：插件数据目录下不许出现以会话名为文件名的索引。
+    const supervisor = join(home, REDLINE_DATA_DIR_NAME, 'supervisor')
+    assert.equal(existsSync(join(supervisor, `${oldSession}.json`)), false)
   })
 })

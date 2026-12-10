@@ -643,13 +643,16 @@ describe('W05 · 已建树的 DSH run 可从源会话幂等重开（docs/23 §4.
     assert.equal(meta.worktreePending, false)
     assert.equal(meta.setup.anchors, true, '督导真的挂上了')
 
-    // attachSupervisor 写进索引的 cwd 就是它挂载时用的那个目录。
-    const index = JSON.parse(readFileSync(
-      join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor', `${String(started.sessionId)}.json`),
-      'utf8',
-    )) as { cwd: string; runId: string }
-    assert.equal(index.cwd, checkout)
-    assert.equal(index.runId, 'run-w05-built')
+    // 挂载的绑定只有 `run.json.sessionId` 一份（`docs/26` §十九 G17）：没有任何
+    // `supervisor/<sessionId>.json` 索引可以断言，也不需要它。
+    const bound = JSON.parse(readFileSync(join(prepared.root, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(bound.sessionId, String(started.sessionId))
+    assert.equal(bound.runId, 'run-w05-built')
+    assert.equal(
+      existsSync(join(ops.home, REDLINE_DATA_DIR_NAME, 'supervisor')),
+      false,
+      '不再有任何单槽索引目录',
+    )
     assert.equal(existsSync(join(ops.cwd, '.guard', 'worktrees')), false)
   })
 

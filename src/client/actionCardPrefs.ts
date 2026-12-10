@@ -14,7 +14,7 @@
  * the name, because silently sending a vanished model would fail at launch.
  */
 
-import type { CarrierModelOption } from './redlineChannel'
+import type { CarrierModelOption, HandoffSessionModel } from './redlineChannel'
 
 /** The localStorage key of the card's model memory (namespaced by contract). */
 export const HANDOFF_PREFS_KEY = 'dsh-context-redline:action-card-model-prefs'
@@ -31,6 +31,15 @@ export interface HandoffModelPrefs {
   readonly evaluatorEffort?: string
   readonly evaluatorFallback?: HandoffRoutePref
   readonly evaluatorFallbackEffort?: string
+  /**
+   * 显式选过的执行模型（`docs/26` §二十 E7）。
+   *
+   * **只有人改过执行模型控件时才写这个键**：执行模型默认跟随发起会话，而"跟随"不是
+   * 一个值 —— 把它写进存储，等于把当时恰好用着的那个模型钉死，之后用户换了会话模型，
+   * 卡片还固执地选旧的那个。
+   */
+  readonly executor?: HandoffRoutePref
+  readonly executorEffort?: string
   readonly executorFallback?: HandoffRoutePref
   readonly executorFallbackEffort?: string
   readonly visual?: HandoffRoutePref
@@ -109,6 +118,8 @@ export function readModelPrefs(storage: PrefStorage | null): HandoffModelPrefs |
     ...(textOf(bag.evaluatorEffort) === undefined ? {} : { evaluatorEffort: textOf(bag.evaluatorEffort) }),
     ...(routeOf(bag.evaluatorFallback) === undefined ? {} : { evaluatorFallback: routeOf(bag.evaluatorFallback) }),
     ...(textOf(bag.evaluatorFallbackEffort) === undefined ? {} : { evaluatorFallbackEffort: textOf(bag.evaluatorFallbackEffort) }),
+    ...(routeOf(bag.executor) === undefined ? {} : { executor: routeOf(bag.executor) }),
+    ...(textOf(bag.executorEffort) === undefined ? {} : { executorEffort: textOf(bag.executorEffort) }),
     ...(routeOf(bag.executorFallback) === undefined ? {} : { executorFallback: routeOf(bag.executorFallback) }),
     ...(textOf(bag.executorFallbackEffort) === undefined ? {} : { executorFallbackEffort: textOf(bag.executorFallbackEffort) }),
     ...(routeOf(bag.visual) === undefined ? {} : { visual: routeOf(bag.visual) }),
@@ -125,6 +136,8 @@ export function writeModelPrefs(storage: PrefStorage | null, prefs: HandoffModel
     ...(textOf(prefs.evaluatorEffort) === undefined ? {} : { evaluatorEffort: textOf(prefs.evaluatorEffort) }),
     ...(prefs.evaluatorFallback === undefined ? {} : { evaluatorFallback: prefs.evaluatorFallback }),
     ...(textOf(prefs.evaluatorFallbackEffort) === undefined ? {} : { evaluatorFallbackEffort: textOf(prefs.evaluatorFallbackEffort) }),
+    ...(prefs.executor === undefined ? {} : { executor: prefs.executor }),
+    ...(textOf(prefs.executorEffort) === undefined ? {} : { executorEffort: textOf(prefs.executorEffort) }),
     ...(prefs.executorFallback === undefined ? {} : { executorFallback: prefs.executorFallback }),
     ...(textOf(prefs.executorFallbackEffort) === undefined ? {} : { executorFallbackEffort: textOf(prefs.executorFallbackEffort) }),
     ...(prefs.visual === undefined ? {} : { visual: prefs.visual }),
@@ -172,6 +185,7 @@ export function resolvePrefsAgainstCatalog(
   }
   const evaluator = keep(prefs.evaluator)
   const evaluatorFallback = keep(prefs.evaluatorFallback)
+  const executor = keep(prefs.executor)
   const executorFallback = keep(prefs.executorFallback)
   const visual = keep(prefs.visual)
   return {
@@ -182,6 +196,8 @@ export function resolvePrefsAgainstCatalog(
       ...(prefs.evaluatorFallbackEffort === undefined || evaluatorFallback === undefined
         ? {}
         : { evaluatorFallbackEffort: prefs.evaluatorFallbackEffort }),
+      ...(executor === undefined ? {} : { executor }),
+      ...(prefs.executorEffort === undefined || executor === undefined ? {} : { executorEffort: prefs.executorEffort }),
       ...(executorFallback === undefined ? {} : { executorFallback }),
       ...(prefs.executorFallbackEffort === undefined || executorFallback === undefined
         ? {}
@@ -190,5 +206,115 @@ export function resolvePrefsAgainstCatalog(
       ...(prefs.visualEffort === undefined || visual === undefined ? {} : { visualEffort: prefs.visualEffort }),
     },
     stale,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 执行模型的四档预选（`docs/26` §二十 E1–E4）
+// ---------------------------------------------------------------------------
+
+/** 一次预选的可观察结果：选中谁、什么等级、以及在不在"跟随"状态。 */
+export interface ExecutorPreselect {
+  /** 目录下标；`-1` = 未选（"跟随"也不能凭空造一个模型出来）。 */
+  readonly index: number
+  readonly effort: string
+  /** true = 没有生效中的显式偏好，执行模型跟着发起会话走。 */
+  readonly following: boolean
+  /** true = 跟随的目标（发起会话模型）不在目录里，必须请人手动选。 */
+  readonly sessionModelUnavailable: boolean
+}
+
+/** 目录里某个模型的下标，找不到是 `-1`。 */
+function indexOfRouteIn(models: readonly CarrierModelOption[], route: HandoffRoutePref): number {
+  return models.findIndex(model => model.provider === route.provider && model.model === route.model)
+}
+
+/**
+ * 一个模型实际会跑在哪个推理等级上。
+ *
+ * `preferred` 只在它确实属于这个模型时才被采用 —— 一个模型没有 `high` 时，"上次选过
+ * high"不是理由，把 `high` 发给宿主只会得到一句拒绝。`suggested`（卡片推荐）是第二选择，
+ * 都不合法就是空（适配器默认）。纯函数与控件共用这一份判定。
+ */
+export function resolveEffortForModel(
+  models: readonly CarrierModelOption[],
+  index: number,
+  preferred: string,
+  suggested = '',
+): string {
+  const efforts = index < 0 ? [] : models.at(index)?.efforts ?? []
+  if (efforts.length === 0) return ''
+  if (preferred !== '' && efforts.some(level => level.id === preferred)) return preferred
+  if (suggested !== '' && efforts.some(level => level.id === suggested)) return suggested
+  return ''
+}
+
+/**
+ * 执行模型该预选谁（`docs/26` §二十 E1–E4）。
+ *
+ * 四档，顺序就是优先级，全部在这里判一次；卡片只负责渲染结果：
+ *
+ *   1. 人显式选过、且目录仍列出 → 用它（effort 取记住的那个，不合法就退回推荐值）；
+ *   2. 没选过，但发起会话的模型在目录里 → 用它（effort 优先会话自己的等级，其次推荐值）；
+ *   3. 没选过，会话模型**不在**目录里 → 未选 + `sessionModelUnavailable`（让人手动选，
+ *      绝不乱选第一个）；
+ *   4. 什么都读不到 → 未选，也不编一条提示（没有可解释的对象）。
+ *
+ * `prefs` 必须是**已经过** {@link resolvePrefsAgainstCatalog} 的那一份：已经消失的条目
+ * 不能在这里赢，否则人会被一个目录里根本不存在的模型挡住。
+ */
+export function preselectExecutorOf(input: {
+  readonly models: readonly CarrierModelOption[]
+  readonly prefs: ResolvedPrefs
+  readonly sessionModel: HandoffSessionModel | undefined
+  readonly suggestedEffort?: string
+}): ExecutorPreselect {
+  const suggested = input.suggestedEffort ?? ''
+  const remembered = input.prefs.prefs.executor
+  if (remembered !== undefined) {
+    const index = indexOfRouteIn(input.models, remembered)
+    if (index >= 0) {
+      return {
+        index,
+        effort: resolveEffortForModel(input.models, index, input.prefs.prefs.executorEffort ?? '', suggested),
+        following: false,
+        sessionModelUnavailable: false,
+      }
+    }
+  }
+  const sessionModel = input.sessionModel
+  if (sessionModel === undefined) {
+    return { index: -1, effort: '', following: true, sessionModelUnavailable: false }
+  }
+  const index = indexOfRouteIn(input.models, sessionModel)
+  if (index < 0) {
+    // 会话模型读得到、目录里没有：这不是"跟随便"能解决的问题，必须说出来。
+    return { index: -1, effort: '', following: true, sessionModelUnavailable: true }
+  }
+  return {
+    index,
+    effort: resolveEffortForModel(input.models, index, sessionModel.reasoningEffort ?? '', suggested),
+    following: true,
+    sessionModelUnavailable: false,
+  }
+}
+
+/**
+ * 去掉执行模型那一对偏好（`docs/26` §二十 E8）。
+ *
+ * 为什么要单独一个函数：`writeModelPrefs` 是整体替换，"清除"必须显式地不写这两个键；
+ * 而"记住执行模型"与"跟随会话"是同一个控件的两个方向，少写一个键就会让下一次打开
+ * 又回到那个被清除的模型上。
+ */
+export function withoutExecutor(prefs: HandoffModelPrefs): HandoffModelPrefs {
+  return {
+    ...(prefs.evaluator === undefined ? {} : { evaluator: prefs.evaluator }),
+    ...(prefs.evaluatorEffort === undefined ? {} : { evaluatorEffort: prefs.evaluatorEffort }),
+    ...(prefs.evaluatorFallback === undefined ? {} : { evaluatorFallback: prefs.evaluatorFallback }),
+    ...(prefs.evaluatorFallbackEffort === undefined ? {} : { evaluatorFallbackEffort: prefs.evaluatorFallbackEffort }),
+    ...(prefs.executorFallback === undefined ? {} : { executorFallback: prefs.executorFallback }),
+    ...(prefs.executorFallbackEffort === undefined ? {} : { executorFallbackEffort: prefs.executorFallbackEffort }),
+    ...(prefs.visual === undefined ? {} : { visual: prefs.visual }),
+    ...(prefs.visualEffort === undefined ? {} : { visualEffort: prefs.visualEffort }),
   }
 }

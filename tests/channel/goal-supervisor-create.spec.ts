@@ -41,7 +41,8 @@ describe('goal-supervisor run creation', () => {
     const cwd = await workspace()
     const prepared = await prepareGuardRun(cwd, card)
 
-    assert.match(prepared.runId, /^\d{8}-goal-drift$/)
+    // `docs/26` §十九 G1：日期 + ASCII 主题 + 4 位小写 base36 随机尾部。
+    assert.match(prepared.runId, /^\d{8}-goal-drift-[a-z0-9]{4}$/)
     assert.equal(prepared.root, join(cwd, 'docs', 'guard', prepared.runId))
     assert.ok(prepared.files.includes('tasks.json'))
     assert.ok(prepared.files.includes('TASKS.md'))
@@ -140,12 +141,14 @@ describe('goal-supervisor run creation', () => {
     await assert.rejects(() => prepareGuardRun(cwd, { ...card, goal: '   ' }), /goal/)
   })
 
-  test('suffixes a colliding run id', async () => {
+  test('a colliding auto-minted run id is redrawn, never reused', async () => {
     const cwd = await workspace()
     const first = await prepareGuardRun(cwd, card)
     const second = await prepareGuardRun(cwd, card)
     assert.notEqual(first.runId, second.runId)
-    assert.match(second.runId, /-2$/)
+    // 两个 id 都是同一天、同主题：差别只可能在 4 位随机尾部（`docs/26` §十九 G3）。
+    assert.match(second.runId, /^\d{8}-goal-drift-[a-z0-9]{4}$/)
+    assert.equal(second.runId.slice(0, second.runId.length - 5), first.runId.slice(0, first.runId.length - 5))
   })
 
   test('allows an explicit run id to be retried while creating, but not while running', async () => {

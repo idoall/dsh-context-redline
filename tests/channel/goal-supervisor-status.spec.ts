@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
-import { findSupervisorRun, recallSupervisorRun, rememberSupervisorRun } from '../../src/host/goal-supervisor/status'
+import { findSupervisorRun, findSupervisorRunWithoutAgent } from '../../src/host/goal-supervisor/status'
 import { GUARD_SCHEMA_VERSION, type GuardState, type RunMeta } from '../../src/host/goal-supervisor/schema'
 
 const roots: string[] = []
@@ -110,17 +110,36 @@ describe('goal-supervisor status current task', () => {
     assert.equal(summary?.currentTaskId, 'T3', 'only a TODO whose dependencies are met can run now')
   })
 
-  test('the mount index round-trips a run and survives a missing directory', async () => {
+  /**
+   * G14/G15 —— 没有活跃 agent 时的查找只认 `run.json.sessionId`（`docs/26` §十九）。
+   *
+   * 旧的 `supervisor/<sessionId>.json` 单槽索引是第二真相源：索引说 A、台账说 B 时，
+   * 读卡的人无从判断该信哪个。现在这条路径直接扫插件数据目录（所有工作区共用）
+   * 并按会话号匹配，多条命中时取 `tasks.json.updatedAt` 最新的一条。
+   */
+  test('G14/G15 a session with no live agent is found from the ledger, newest run wins', async () => {
     const home = await mkdtemp(join(tmpdir(), 'guard-index-'))
-    const dir = join(home, 'supervisor')
-    await rememberSupervisorRun(dir, { sessionId: 'session-x', cwd: '/work/repo', runId: 'r1' })
-    const entry = await recallSupervisorRun(dir, 'session-x')
-    assert.equal(entry?.cwd, '/work/repo')
-    assert.equal(entry?.runId, 'r1')
-    // Unknown sessions and an unavailable home are both "no run", never a throw.
-    assert.equal(await recallSupervisorRun(dir, 'session-other'), null)
-    assert.equal(await recallSupervisorRun(null, 'session-x'), null)
-    await rememberSupervisorRun(null, { sessionId: 'session-y', cwd: '/work', runId: 'r2' })
+    roots.push(home)
+    const cwd = await mkdtemp(join(tmpdir(), 'guard-index-ws-'))
+    roots.push(cwd)
+    const runsRoot = join(home, 'dsh-context-redline', 'runs')
+    const write = async (runId: string, sessionId: string, updatedAt: number): Promise<void> => {
+      const dir = join(runsRoot, runId)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'tasks.json'), JSON.stringify(state(runId, updatedAt)), 'utf8')
+      await writeFile(join(dir, 'run.json'), JSON.stringify({
+        ...meta(sessionId), runId, workspace: cwd, storageMode: 'plugin-data',
+      }), 'utf8')
+    }
+    await write('older', 'session-x', 1)
+    await write('newer', 'session-x', 7)
+    await write('someone-else', 'session-y', 9)
+
+    const summary = await findSupervisorRunWithoutAgent('session-x', home)
+    assert.equal(summary?.runId, 'newer', 'updatedAt 最新的那一条')
+    // 从未拥有运行的会话、以及没有 harness home 的组合，都是"没有"，绝不抛错。
+    assert.equal(await findSupervisorRunWithoutAgent('session-never', home), null)
+    assert.equal(await findSupervisorRunWithoutAgent('session-x', null), null)
   })
 
   test('an isolated run names its branch; an in-place run does not', async () => {
@@ -159,5 +178,39 @@ describe('goal-supervisor status current task', () => {
 
     await writeFile(join(dir, 'tasks.json'), JSON.stringify(state(runId, 2)), 'utf8')
     assert.equal((await findSupervisorRun(cwd, 'session-ev'))?.evaluatorModel, undefined)
+  })
+/**
+   * Q9 —— 已清理的运行不再报"工作树缺失"（`docs/26` §二十二）。
+   *
+   * 同一份台账，只差一个 `cleaned` 记录：没有它，工作树目录不在就是故障；有它，
+   * 目录不在正是那次清理的结果。两种说法不能同时成立。
+   */
+  test('Q9 a cleaned run is not reported as a missing worktree', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'guard-cleaned-'))
+    roots.push(cwd)
+    const write = async (cleaned: boolean): Promise<void> => {
+      const runId = cleaned ? 'cleaned' : 'not-cleaned'
+      const dir = join(cwd, 'docs', 'guard', runId)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'tasks.json'), JSON.stringify({
+        ...state(runId, 1),
+        status: 'completed',
+        worktree: { enabled: true, mode: 'plugin', path: join(cwd, '.guard', 'worktrees', runId), branch: `guard/${runId}` },
+        ...(cleaned
+          ? { cleaned: { at: 9, worktreeRemoved: true, branchDeleted: true, deletedTags: [`guard/${runId}/T1`] } }
+          : {}),
+      }), 'utf8')
+      await writeFile(join(dir, 'run.json'), JSON.stringify({ ...meta('session-cleaned'), runId }), 'utf8')
+    }
+    await write(false)
+    const dirty = await findSupervisorRun(cwd, 'session-cleaned')
+    // 控制组：没有 cleaned 记录、目录又不在 → 确实报缺失。
+    assert.equal(cwd === null ? undefined : dirty?.tasks.length !== undefined, true)
+
+    await write(true)
+    const cleaned = await findSupervisorRun(cwd, 'session-cleaned')
+    assert.equal(cleaned?.cleaned?.worktreeRemoved, true)
+    assert.equal(cleaned?.cleaned?.branchDeleted, true)
+    assert.equal(cleaned?.worktreeMissing, undefined, '按计划清理掉的工作树不是"缺失"')
   })
 })

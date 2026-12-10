@@ -19,8 +19,10 @@
  *      worktree and no session exist for a card the pre-flight refused.
  *   3. A card whose phase is `launched` settles on its recorded decision: a
  *      second click can never create a second conversation. The operation id is
- *      derived from the card id, so even a retried `launching` resumes the SAME
- *      deterministic session instead of minting a new one.
+ *      derived from the card id PLUS the attempt number (`docs/26` §十九), so a
+ *      retried `launching` resumes the SAME deterministic session while a retry
+ *      after `failed` is a brand-new identity — new run id, new operation id,
+ *      new carrier id. A failure never donates its workspace to the next try.
  *
  * ── Optional by contract ────────────────────────────────────────────────────
  * `actionCards` is a HOST ability that some compositions do not have. It is
@@ -45,6 +47,8 @@ import {
   supervisedHandoffPayloadSchema,
   supervisedHandoffPlanOf,
   type HandoffCheckSummary,
+  type HandoffComparablePlan,
+  type HandoffComparableTask,
   type SupervisedHandoffDetails,
 } from '../shared/redline-action-card'
 import { anchorPlan, anchorStart } from './redline-anchor-ops'
@@ -146,6 +150,26 @@ function decisionOf(view: HandoffCardView, cardId: string): HandoffCardDecision 
   }
 }
 
+/**
+ * 这一次点击是这张卡的第几次发车尝试（`docs/26` §十九 G11–G13）。
+ *
+ * 为什么必须有一个显式的次数：`operationId` 决定锚定会话的确定性 id，所以它必须同时
+ * 满足两个相反的愿望 —— 「同一次点击的幂等重试要落到同一个会话」和「失败之后的重试
+ * 必须是一个全新身份，绝不继承上次的现场」。两者只差一个数字：
+ *
+ *   · `launching` / `preflight-ok` / `preflight-failed`：不动（同一次发车）；
+ *   · `failed`：加一（上一次已经确定失败，下次是新现场）；
+ *   · 没有记录：1。
+ *
+ * 读不到或非正整数的 `attempt`（手改过的决策、历史卡片）按 1 处理再加一 —— 绝不
+ * 猜一个更大的数字，也绝不退回 1（那会让失败之后的点击复用上一次的会话 id）。
+ */
+export function attemptOfDecision(current: HandoffCardDecision | undefined): number {
+  const raw = current?.data?.attempt
+  const recorded = typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : 1
+  return current?.phase === 'failed' ? recorded + 1 : recorded
+}
+
 const LEVELS = new Set(['green', 'yellow', 'red', 'gray'])
 
 /**
@@ -190,6 +214,13 @@ type PreflightOutcome =
     readonly elapsedMs: number
     /** 这次预检看到的来源指纹；发车时原样带回，用来证明来源没被改过。 */
     readonly digests: readonly CarryInDigestRow[]
+    /**
+     * 本会话上一张同类卡的可比投影（`docs/26` §二十一）。
+     *
+     * 原样转进决策数据：手动点「仅预检」也要能看见那句对比，而不是只有卡片挂载时
+     * 自动跑的那一次才看得到。
+     */
+    readonly previousPlan?: HandoffComparablePlan
   }
   | { readonly ok: false; readonly reason: string }
 
@@ -200,6 +231,7 @@ type PreflightOutcome =
 async function preflightOf(
   ctx: Context,
   sessionId: string,
+  cardId: string,
   details: SupervisedHandoffDetails,
   plan: ReturnType<typeof supervisedHandoffPlanOf>,
 ): Promise<PreflightOutcome> {
@@ -207,6 +239,9 @@ async function preflightOf(
   const call: RedlineCall = {
     op: 'guard.preflight',
     sessionId,
+    // 让宿主知道"我在哪一张卡上"：它据此找到本会话里排在它之前的那一张同类卡
+    // （`docs/26` §二十一）。这个字段只影响那条只读对比，不参与任何判定。
+    ...(cardId === '' ? {} : { cardId }),
     tasks: handoffPreflightTasksOf(plan.plan.tasks),
     probes: handoffPreflightProbesOf(plan.plan.probes),
     ...(plan.plan.evaluator === undefined ? {} : { evaluator: plan.plan.evaluator }),
@@ -237,7 +272,50 @@ async function preflightOf(
     checks,
     elapsedMs: typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) ? elapsedMs : 0,
     digests: digestsOf((report as { carryInDigests?: unknown }).carryInDigests),
+    ...(previousPlanOf((report as { previousPlan?: unknown }).previousPlan) === undefined
+      ? {}
+      : { previousPlan: previousPlanOf((report as { previousPlan?: unknown }).previousPlan) }),
   }
+}
+
+/**
+ * 读回宿主给出的「上一张卡的可比投影」；形状不成立就整块丢弃。
+ *
+ * 丢一条对比只意味着卡片少说一句话，绝不该让整次预检失败 —— 一次只读体检的结论
+ * 比一句"和上一版比怎样"重要得多（`docs/26` §二十一 K10）。
+ */
+function previousPlanOf(raw: unknown): HandoffComparablePlan | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  if (typeof bag.goal !== 'string' || typeof bag.acceptance !== 'string' || typeof bag.discipline !== 'string') {
+    return undefined
+  }
+  if (!Array.isArray(bag.tasks) || !Array.isArray(bag.probes)) return undefined
+  const tasks: HandoffComparableTask[] = []
+  for (const item of bag.tasks) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
+    const task = item as Record<string, unknown>
+    if (typeof task.id !== 'string' || typeof task.title !== 'string') return undefined
+    if (!Array.isArray(task.scope) || !task.scope.every(entry => typeof entry === 'string')) return undefined
+    if (!Array.isArray(task.dependsOn) || !task.dependsOn.every(entry => typeof entry === 'string')) return undefined
+    if (!Array.isArray(task.carryIn)) return undefined
+    const carryIn: { from: string; path: string }[] = []
+    for (const entry of task.carryIn) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined
+      const shaped = entry as Record<string, unknown>
+      if (typeof shaped.from !== 'string' || typeof shaped.path !== 'string') return undefined
+      carryIn.push({ from: shaped.from, path: shaped.path })
+    }
+    tasks.push({ id: task.id, title: task.title, scope: task.scope, dependsOn: task.dependsOn, carryIn })
+  }
+  const probes: { taskId: string; command: string }[] = []
+  for (const item of bag.probes) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
+    const probe = item as Record<string, unknown>
+    if (typeof probe.taskId !== 'string' || typeof probe.command !== 'string') return undefined
+    probes.push({ taskId: probe.taskId, command: probe.command })
+  }
+  return { goal: bag.goal, acceptance: bag.acceptance, discipline: bag.discipline, tasks, probes }
 }
 
 /**
@@ -282,7 +360,6 @@ function prepareCallOf(
   sessionId: string,
   details: SupervisedHandoffDetails,
   plan: NonNullable<Extract<ReturnType<typeof supervisedHandoffPlanOf>, { ok: true }>>['plan'],
-  reuseRunId?: string,
   digests: readonly CarryInDigestRow[] = [],
 ): RedlineCall {
   return {
@@ -309,7 +386,6 @@ function prepareCallOf(
             ...digestForOf(digests, task.id, entry.from, entry.path),
           }))),
       }),
-    ...(reuseRunId === undefined ? {} : { runId: reuseRunId }),
     // 严格模式由**形状**判定（`shared/redline-strict-mode`）：载荷里的旧 `strict`
     // 与卡片的 `recommendations.wantStrict` 都不再是输入。卡片上只读显示的是同一个
     // 判定值，所以「界面说严格」与「tasks.json 写 enforce」不可能不一致。
@@ -362,6 +438,12 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       if (current?.phase === 'launched') return { status: 'settled', decision: current }
       if (verb !== 'preflight' && verb !== 'launch') return refused(`unknown verb: ${verb}`)
 
+      // 每条记录都带上「这是第几次尝试」：失败之后的点击据此推进，同一次点击的幂等
+      // 重试据此保持不变（见 {@link attemptOfDecision}）。
+      const attempt = attemptOfDecision(current)
+      const record = (phase: string, data: Record<string, unknown> = {}): HandoffCardResult =>
+        recordOf(cards, agent, proposal, phase, { attempt, ...data })
+
       const parsed = supervisedHandoffPayloadSchema.safeParse(payload ?? {})
       if (!parsed.success) {
         const issue = parsed.error.issues[0]
@@ -372,31 +454,34 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       const plan = merged.plan
 
       // ── the pre-flight runs for BOTH verbs ────────────────────────────────
-      const preflight = await preflightOf(ctx, agent.id, proposal.details, merged)
+      const preflight = await preflightOf(ctx, agent.id, proposal.cardId, proposal.details, merged)
       if (!preflight.ok) {
-        return recordOf(cards, agent, proposal, 'preflight-failed', { error: preflight.reason })
+        return record('preflight-failed', { error: preflight.reason })
       }
       const blocked = handoffBlockedByOf(preflight.checks)
       if (verb === 'preflight' || blocked) {
-        return recordOf(cards, agent, proposal, blocked ? 'preflight-failed' : 'preflight-ok', {
+        return record(blocked ? 'preflight-failed' : 'preflight-ok', {
           checks: preflight.checks,
           elapsedMs: preflight.elapsedMs,
           ...(blocked ? { error: 'a red light blocks the launch' } : {}),
+          // 上一张同类卡的可比投影随预检一起回来（`docs/26` §二十一）：手动"仅预检"
+          // 与卡片挂载时的自动预检因此说的是同一件事。
+          ...(preflight.previousPlan === undefined ? {} : { previousPlan: preflight.previousPlan }),
         })
       }
 
       // ── red line 2: only a green pre-flight reaches the write path ────────
-      recordOf(cards, agent, proposal, 'launching', { checks: preflight.checks, elapsedMs: preflight.elapsedMs })
+      record('launching', { checks: preflight.checks, elapsedMs: preflight.elapsedMs })
 
-      const priorRunId = current?.phase === 'failed' && current.data?.useWorktree === plan.useWorktree
-        ? textOf(current.data, 'runId')
-        : undefined
+      // 失败之后**绝不**把上次的 runId 交回去（`docs/26` §十九 G11）：一次失败留下的是
+      // 陈旧的任务表、可能半建的工作树，和一个已经证明跑不通的现场。重试一律铸新的
+      // runId（`guard.prepare` 会绕开占用集合），"这是新的一次"由上面那个 attempt 记下。
       const prepared = await guardPrepare({
         ctx,
-        call: prepareCallOf(agent.id, proposal.details, plan, priorRunId, preflight.digests),
+        call: prepareCallOf(agent.id, proposal.details, plan, preflight.digests),
       })
       if (!prepared.ok) {
-        return recordOf(cards, agent, proposal, 'failed', {
+        return record('failed', {
           stage: 'prepare',
           code: prepared.error.code,
           error: prepared.error.message,
@@ -406,7 +491,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       }
       const runId = textOf(prepared.value, 'runId')
       if (runId === undefined) {
-        return recordOf(cards, agent, proposal, 'failed', {
+        return record('failed', {
           stage: 'prepare',
           error: 'guard.prepare returned no run id',
           useWorktree: plan.useWorktree,
@@ -426,7 +511,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       // alone; planning with the same bytes keeps "what the human saw" honest.
       const planned = await anchorPlan({ ctx, call: { op: 'anchor.plan', sessionId: agent.id, ...draft } })
       if (!planned.ok) {
-        return recordOf(cards, agent, proposal, 'failed', {
+        return record('failed', {
           stage: 'plan',
           code: planned.error.code,
           error: planned.error.message,
@@ -438,7 +523,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       const snapshotFingerprint = textOf(planned.value, 'snapshotFingerprint')
       const requestFingerprint = textOf(planned.value, 'requestFingerprint')
       if (snapshotFingerprint === undefined || requestFingerprint === undefined) {
-        return recordOf(cards, agent, proposal, 'failed', {
+        return record('failed', {
           stage: 'plan',
           error: 'anchor.plan returned no fingerprints',
           runId,
@@ -454,7 +539,12 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           sessionId: agent.id,
           // Deterministic per CARD, so a retried launch resumes the same session
           // (`anchoredIds` mints the id from this string) instead of forking one.
-          operationId: `handoff-${stableFingerprint(proposal.cardId)}`,
+          // 按「卡片 + 第几次尝试」派生（`docs/26` §十九 G11–G12）：
+          //   · 同一次 `launching` 内的幂等重试 → attempt 不变 → 同一个 operationId
+          //     → `anchoredIds` 铸出同一个会话 id，续跑而不是分叉；
+          //   · 失败之后再点 → attempt 加一 → 全新 operationId → 全新会话 id，
+          //     上次失败的现场彻底隔离。
+          operationId: `handoff-${stableFingerprint(proposal.cardId)}-${attempt}`,
           ...draft,
           guardRunId: runId,
           ...(worktreePath === undefined ? {} : { guardWorktreePath: worktreePath }),
@@ -471,7 +561,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
         },
       })
       if (!started.ok) {
-        return recordOf(cards, agent, proposal, 'failed', {
+        return record('failed', {
           stage: 'start',
           code: started.error.code,
           error: started.error.message,
@@ -483,7 +573,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       }
       const createdSessionId = textOf(started.value, 'sessionId')
       if (createdSessionId === undefined) {
-        return recordOf(cards, agent, proposal, 'failed', {
+        return record('failed', {
           stage: 'start',
           error: 'anchor.start returned no session id',
           runId,
@@ -491,7 +581,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           checks: preflight.checks,
         })
       }
-      return recordOf(cards, agent, proposal, 'launched', {
+      return record('launched', {
         sessionId: createdSessionId,
         runId,
         ...(textOf(started.value, 'title') === undefined ? {} : { title: textOf(started.value, 'title') }),

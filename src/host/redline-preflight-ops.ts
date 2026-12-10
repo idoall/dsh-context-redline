@@ -43,6 +43,12 @@ import type { GuardState } from './goal-supervisor/schema'
 import { DANGER_FULL_ACCESS, isDangerFullAccess } from '../shared/redline-permission'
 import { acceptanceScopeProblemsOf, cardPlanProblemsOf, type CardPlanTaskView } from '../shared/redline-card-plan'
 import {
+  SUPERVISED_HANDOFF_ACTION,
+  comparablePlanOf,
+  supervisedHandoffDetailsSchema,
+  type HandoffComparablePlan,
+} from '../shared/redline-action-card'
+import {
   carryInDigestsOf,
   carryInLandingReportOf,
   carryInSourceProblemsOf,
@@ -97,6 +103,17 @@ export interface PreflightReport {
     readonly path: string
     readonly sha256: string
   }[]
+  /**
+   * 本会话里排在当前卡之前的最后一张同类卡的**可比投影**（`docs/26` §二十一）。
+   *
+   * 为什么发投影而不是结论：结论（same/diff）由 `shared/redline-action-card` 的纯函数算，
+   * 而"当前这张卡"的正文只有客户端手里有（预检请求里没有 goal/discipline）。宿主只负责
+   * **找到**上一张卡，判等仍然只有一份实现。
+   *
+   * 键整个缺失 = 没有可比对象（`fresh`）：全新会话、没有 `cardId`、没有
+   * `actionCards` 服务、会话没有活跃 agent —— 都不是错误，也绝不阻塞预检。
+   */
+  readonly previousPlan?: HandoffComparablePlan
 }
 
 interface PreflightRoute {
@@ -171,6 +188,13 @@ interface PreflightRequest {
    * 完全不出现权限行。
    */
   readonly permissionPreset?: 'danger-full-access'
+  /**
+   * 当前这张卡的 id（`docs/26` §二十一）。
+   *
+   * 只用来回答"往前找哪一张卡"，**绝不参与**任何判定：缺失时比对退化成 `fresh`，
+   * 预检的其余结论逐字不变。
+   */
+  readonly cardId?: string
 }
 
 const PREFLIGHT_PING_SYSTEM = '你是部署自检探针。只输出 JSON，不要解释。'
@@ -311,6 +335,17 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
     })
   }
 
+  // 当前卡的 id（`docs/26` §二十一）。给了就必须合法：它是"往前找哪一张"的唯一依据，
+  // 一个形状不对的值会让比对悄悄退化成 fresh，而人以为自己看到的是真实差异。
+  let cardId: string | undefined
+  const rawCardId = call.cardId
+  if (rawCardId !== undefined && rawCardId !== null) {
+    if (typeof rawCardId !== 'string') return { ok: false, message: 'cardId must be a string' }
+    const trimmed = rawCardId.trim()
+    if (trimmed.length > 200) return { ok: false, message: 'cardId is too long' }
+    if (trimmed !== '') cardId = trimmed
+  }
+
   const evaluator = preflightRouteOf(call.evaluator, 'evaluator')
   if (!evaluator.ok) return evaluator
   const evaluatorFallback = preflightRouteOf(call.evaluatorFallback, 'evaluatorFallback')
@@ -380,6 +415,7 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
       ...(runId === '' ? {} : { runId }),
       ...(guardTier === undefined ? {} : { guardTier }),
       ...(permissionPreset === undefined ? {} : { permissionPreset }),
+      ...(cardId === undefined ? {} : { cardId }),
     },
   }
 }
@@ -1653,6 +1689,58 @@ async function preflightWorktreeCheck(
   return { ...check, detail: check.detail + '\n' + hint }
 }
 
+
+/**
+ * 本会话里排在 `cardId` 之前的最后一张**有效**同类卡的可比投影（`docs/26` §二十一）。
+ *
+ * 三个"不"决定了它的形状：
+ *   1. **不读磁盘**：只问 `actionCards.view(session).proposals`（DSH 的投影按事件顺序插入，
+ *      所以键序就是"谁在前"），绝不读 `runs/` 或 `tasks.json` —— 上一张卡和这一轮运行
+ *      没有关系，混进来就会把"历史运行"当成"上一版计划"。
+ *   2. **不猜文本**：会话里没有那张卡（人把卡的文字复制粘贴过来、或换了会话）就是没有，
+ *      绝不从自由聊天里正则找"上一版"。
+ *   3. **不信任形状**：一张 `details` 通不过 schema 的卡不是"上一版"，跳过它继续往前找。
+ *
+ * 任何读不到（没有服务、会话没有活跃 agent、`view()` 抛错）都返回 `undefined`：那表示
+ * `fresh`，不是错误 —— 预检的其余结论一个字都不该因此改变。
+ */
+function previousComparablePlanOf(
+  ctx: Context,
+  sessionId: string | null,
+  cardId: string | undefined,
+): HandoffComparablePlan | undefined {
+  if (sessionId === null || cardId === undefined || cardId === '') return undefined
+  const cards = ctx.get('actionCards') as {
+    view?(session: unknown): { readonly proposals?: unknown }
+  } | undefined
+  if (typeof cards?.view !== 'function') return undefined
+  const agents = ctx.get('agents') as { get?(id: string): { readonly session?: unknown } | undefined } | undefined
+  const agent = agents?.get?.(sessionId)
+  if (agent?.session === undefined || agent.session === null) return undefined
+  let rawProposals: unknown
+  try {
+    rawProposals = cards.view(agent.session).proposals
+  } catch {
+    return undefined
+  }
+  if (rawProposals === null || typeof rawProposals !== 'object' || Array.isArray(rawProposals)) return undefined
+  const proposals = rawProposals as Record<string, unknown>
+  const order = Object.keys(proposals)
+  const index = order.indexOf(cardId)
+  // 当前卡不在这个视图里（还没被宿主接纳 / 是别的会话的粘贴）：不猜位置。
+  if (index <= 0) return undefined
+  for (let at = index - 1; at >= 0; at -= 1) {
+    const entry = proposals[order[at] ?? '']
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const bag = entry as Record<string, unknown>
+    if (bag.action !== SUPERVISED_HANDOFF_ACTION) continue
+    const parsed = supervisedHandoffDetailsSchema.safeParse(bag.details)
+    if (!parsed.success) continue
+    return comparablePlanOf(parsed.data)
+  }
+  return undefined
+}
+
 /**
  * guard.preflight — the whole pre-flight list in ONE read-only call.
  *
@@ -1738,11 +1826,15 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
   const plan = await preflightPlanCheck(cwd, request.tasks, request.probes, landing.problems, caseFacts)
   if (plan !== null) checks.push(plan)
   const carryInDigests = await carryInDigestsOf(cardPlanTasksOf(request.tasks))
+  // 上一张同类卡只是**信息**（`docs/26` §二十一）：它不参与 checks、不改变任何等级，
+  // 只在有可比对象时随回答一起发回去。
+  const previousPlan = previousComparablePlanOf(ctx, sessionId, request.cardId)
   const report: PreflightReport = {
     ok: true,
     checks,
     elapsedMs: Math.max(0, Date.now() - startedAt),
     ...(carryInDigests.length === 0 ? {} : { carryInDigests }),
+    ...(previousPlan === undefined ? {} : { previousPlan }),
   }
   return redlineOk(report)
 }

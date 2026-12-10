@@ -7,6 +7,7 @@ import { describe, test } from 'vitest'
 import {
   HANDOFF_PREFS_KEY,
   isListed,
+  preselectExecutorOf,
   readModelPrefs,
   resolvePrefsAgainstCatalog,
   writeModelPrefs,
@@ -107,5 +108,144 @@ describe('handoff model prefs', () => {
     writeModelPrefs(storage, {})
     assert.equal(readModelPrefs(storage), null)
     assert.equal(storage.bag[HANDOFF_PREFS_KEY], undefined)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// E1–E4 · 执行模型的四档预选优先级（docs/26 §二十）
+//
+// 这是一条"优先级链"，所以断言写成"同一份目录与偏好，只换输入"的对照：
+// 任何一格写错，相邻两格就会说出互相矛盾的话。
+// ---------------------------------------------------------------------------
+
+describe('executor preselect priority (docs/26 §二十 E1–E4)', () => {
+  const catalog: CarrierModelOption[] = [
+    { provider: 'provider-a', providerName: 'A', model: 'model-a', modelName: 'A1', efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+    { provider: 'provider-b', providerName: 'B', model: 'model-b', modelName: 'B1', efforts: [{ id: 'medium', name: 'Medium' }] },
+  ]
+
+  test('E1 an explicit remembered executor wins', () => {
+    const resolved = resolvePrefsAgainstCatalog({
+      executor: { provider: 'provider-b', model: 'model-b' },
+      executorEffort: 'medium',
+    }, catalog)
+    const chosen = preselectExecutorOf({
+      models: catalog,
+      prefs: resolved,
+      sessionModel: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+      suggestedEffort: 'low',
+    })
+    assert.equal(chosen.index, 1, '偏好是人的显式选择，优先于"跟随会话"')
+    assert.equal(chosen.effort, 'medium')
+    assert.equal(chosen.following, false)
+    assert.equal(chosen.sessionModelUnavailable, false)
+  })
+
+  test('E1 a remembered effort the model does not offer falls back to the recommendation', () => {
+    const resolved = resolvePrefsAgainstCatalog({
+      executor: { provider: 'provider-b', model: 'model-b' },
+      executorEffort: 'high',
+    }, catalog)
+    const chosen = preselectExecutorOf({
+      models: catalog,
+      prefs: resolved,
+      sessionModel: undefined,
+      suggestedEffort: 'medium',
+    })
+    assert.equal(chosen.index, 1)
+    assert.equal(chosen.effort, 'medium', 'model-b 没有 high，回退到推荐值')
+  })
+
+  test('E2 without a preference the source session model is selected', () => {
+    const chosen = preselectExecutorOf({
+      models: catalog,
+      prefs: resolvePrefsAgainstCatalog(null, catalog),
+      sessionModel: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+      suggestedEffort: 'low',
+    })
+    assert.equal(chosen.index, 0)
+    assert.equal(chosen.effort, 'high', '会话自己的等级优先于卡片推荐')
+    assert.equal(chosen.following, true)
+    assert.equal(chosen.sessionModelUnavailable, false)
+  })
+
+  test('E2 the session effort must belong to the model, or the recommendation is used', () => {
+    const chosen = preselectExecutorOf({
+      models: catalog,
+      prefs: resolvePrefsAgainstCatalog(null, catalog),
+      sessionModel: { provider: 'provider-b', model: 'model-b', reasoningEffort: 'high' },
+      suggestedEffort: 'medium',
+    })
+    assert.equal(chosen.index, 1)
+    assert.equal(chosen.effort, 'medium')
+  })
+
+  test('E2 an absent session effort falls back to the recommendation, then to empty', () => {
+    const withSuggestion = preselectExecutorOf({
+      models: catalog,
+      prefs: resolvePrefsAgainstCatalog(null, catalog),
+      sessionModel: { provider: 'provider-a', model: 'model-a' },
+      suggestedEffort: 'low',
+    })
+    assert.equal(withSuggestion.effort, 'low')
+    const bare = preselectExecutorOf({
+      models: catalog,
+      prefs: resolvePrefsAgainstCatalog(null, catalog),
+      sessionModel: { provider: 'provider-a', model: 'model-a' },
+    })
+    assert.equal(bare.effort, '')
+  })
+
+  test('E3 a session model the catalogue no longer lists is NOT silently replaced', () => {
+    const chosen = preselectExecutorOf({
+      models: catalog,
+      prefs: resolvePrefsAgainstCatalog(null, catalog),
+      sessionModel: { provider: 'provider-z', model: 'model-z', reasoningEffort: 'high' },
+      suggestedEffort: 'low',
+    })
+    assert.equal(chosen.index, -1, '绝不乱选第一个模型')
+    assert.equal(chosen.sessionModelUnavailable, true, '必须当场告诉人该怎么改')
+    assert.equal(chosen.following, true)
+  })
+
+  test('E4 no session model at all is simply "not selected"', () => {
+    const chosen = preselectExecutorOf({
+      models: catalog,
+      prefs: resolvePrefsAgainstCatalog(null, catalog),
+      sessionModel: undefined,
+    })
+    assert.equal(chosen.index, -1)
+    assert.equal(chosen.effort, '')
+    assert.equal(chosen.sessionModelUnavailable, false, '没有可解释的对象时不要造一条提示')
+  })
+
+  test('E1 a stale remembered executor is dropped before it can win', () => {
+    const resolved = resolvePrefsAgainstCatalog({
+      executor: { provider: 'provider-gone', model: 'model-gone' },
+      executorEffort: 'high',
+    }, catalog)
+    assert.deepEqual(resolved.prefs, {}, '目录里没有的条目整套丢弃（含它的 effort）')
+    assert.deepEqual(resolved.stale, ['provider-gone/model-gone'])
+    const chosen = preselectExecutorOf({
+      models: catalog,
+      prefs: resolved,
+      sessionModel: { provider: 'provider-a', model: 'model-a' },
+    })
+    assert.equal(chosen.index, 0, '回落到跟随会话')
+    assert.equal(chosen.following, true)
+  })
+
+  test('E7/E8 the executor preference round-trips through storage', () => {
+    const storage = memoryStorage()
+    writeModelPrefs(storage, { executor: { provider: 'provider-b', model: 'model-b' }, executorEffort: 'medium' })
+    assert.deepEqual(readModelPrefs(storage), {
+      executor: { provider: 'provider-b', model: 'model-b' },
+      executorEffort: 'medium',
+    })
+    // E8：清除就是清除，存储里不再有这两个键。
+    writeModelPrefs(storage, { evaluator: { provider: 'provider-a', model: 'model-a' } })
+    const back = readModelPrefs(storage)
+    assert.equal(back?.executor, undefined)
+    assert.equal(back?.executorEffort, undefined)
   })
 })

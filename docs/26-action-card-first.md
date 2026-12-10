@@ -655,4 +655,264 @@ F28b 是改写，不增条数）。
 仍然包含这个子串。改成断言完整命令形态（`--json-card <json文件>`）才变红。这条记在这里，
 是因为「能通过变异的断言是装饰」。
 
+## 十九、运行身份与会话解耦（M1，2026-12-10）
 
+本轮把「一次运行的身份」和「它此刻挂载在哪个会话」彻底分开：运行的身份只由
+`<runs>/<runId>/run.json` 一份台账决定，会话只是它的一个可移动属性。三件事一起做——
+失败重试必须铸全新身份、`runId` 必须在任何平台都能当路径/分支名、`supervisor/<sessionId>.json`
+这个第二真相源拆掉。
+
+### 19.1 判定表
+
+| 编号 | 输入 / 状态 | 期望（可观察） |
+|---|---|---|
+| G1 | `buildRunId(2026-12-10, '目标:漂移/修复?')` | `20261210-goal-drift-fix-<4位>`：整体只含 `[a-z0-9-]`，尾部恰好 4 位 `[a-z0-9]`，总长 ≤ 50 |
+| G2 | 主题 ≥ 100 字 | slug 截到 36 位，随机尾部与前缀都保留，总长仍 ≤ 50 |
+| G3 | `taken` 含同名（小写） | 重抽一次，返回另一个 id；仍然合法 |
+| G4 | `taken` 含**大写**拼写（`20261210-DEMO-AAAA`） | 视为同一个 id：绝不返回 `…-aaaa`（查重前归一为小写） |
+| G5 | 注入的随机源连续碰撞（候选全被占） | 降级成时间戳尾部，仍为 4 位 `[a-z0-9]`、总长 ≤ 50、且不在 `taken` 里 |
+| G6 | 手工 runId `CON` / `con` / `LPT9` / 结尾带点或空格 / 51 字符 | 一律拒绝（`isAcceptableNewRunId` 为 false；`guard.prepare` 抛 `run id is invalid`） |
+| G7 | 手工 runId `20261210-con-fix`（保留名只作子串） | 接受（保留名只在**整名**匹配时拒绝） |
+| G8 | 历史台账 runId（含中文或大写） | 仍可读取、查状态、合并、清理：`SAFE_RUN_ID` / `isSafeRunId` 为 true，不被新规则收紧 |
+| G9 | `<cwd>/.agents/worktrees/guard/<id>` 已存在 | `<id>` 进入 `taken` 集合（此前遗漏的来源） |
+| G10 | 同一目录名带大写（`<ID>`） | `taken` 里是小写 `<id>`；`docs/guard` / `.guard/runs` / 插件数据 `runs` / `.guard/worktrees` 同样归一 |
+| G11 | 卡片 `phase=failed` 后再次点 launch | 全新 `runId` + 全新 `operationId` + 全新 `carrierId`：`guard.prepare` 不再收到上次的 `runId`，`attempt` 加一 |
+| G12 | 同一次 `launching` 内的幂等重试 | `operationId` 不变（`attempt` 不变），不重复创建会话 |
+| G13 | `phase=launched` 后再次点击 | 直接 `settled`，绝不第二次创建 |
+| G14 | 进程重启、会话没有活跃 agent，但 `run.json.sessionId` 指向它 | 状态卡仍读到这一条运行（`scanRuns` 按 `meta.sessionId` 匹配） |
+| G15 | 同一会话有两条运行 | 取 `tasks.json.updatedAt` 最新的一条 |
+| G16 | 任意 `guard.*` 写操作（resume/rollback/merge/pause） | 一律显式以 `runId` 定位目标运行，不按 `sessionId` 猜 |
+| G17 | `supervisor/<sessionId>.json` | 不再写入；已存在的旧文件也不再被读取（第二真相源退役） |
+| G18 | `run.json.sessionId` | **保留**：它表示这条运行此刻挂载在哪个执行会话，是真源之一 |
+
+### 19.2 摆放（SSOT）
+
+- `runId` 的铸造与校验只有 `host/goal-supervisor/run-id` 一份：`buildRunId`（含随机尾部与
+  大小写归一查重）、`isAcceptableNewRunId`（新 id 的硬门槛）、`SAFE_RUN_ID`（历史 id 的读取门槛）。
+  历史 id 的读取门槛**不**跟着新规则收紧，否则重启前的老台账会全部变成「不存在」。
+- `taken` 集合只有一个构建函数（`collectTakenRunIds`），六个来源与「全部小写归一」都写在
+  那里；`prepareGuardRun` 只调用它，不自己拼一遍。
+- 「失败之后重试一次」的计数只有一处：卡片 decided `data.attempt`。`operationId` 由
+  `cardId + attempt` 派生，所以「同一次点击的幂等重试」与「失败之后的重试」是两个
+  可区分的身份。
+- 运行与会话的绑定只有 `run.json.sessionId` 一份；`supervisor/<sessionId>.json`
+  单槽索引删除，无 agent 的读取路径改走 `scanRuns`。
+
+
+### 19.3 变异证据（本轮实测）
+
+每个变异都是**故意改坏实现** → 跑对应用例 → 确认变红 → 还原 → 确认变绿。
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| N1 | \`buildRunId\` 的候选形态退回 \`<日期>-<主题>\`（丢掉随机尾部） | G1/G2/G3/G4/G5/G5b（6 条） |
+| N2 | 查重前的归一不再小写（\`folded.add(id)\` 而不是 \`folded.add(key)\`） | G4（大写拼写没被算作占用） |
+| N3 | \`free()\` 恒为真（不查占用集合） | G3/G4/G5（3 条） |
+| N4 | \`collectTakenRunIds\` 删掉 \`.agents/worktrees/guard\` 与两层扫描 | G9/G10（DSH 原生池里的 id 没被算作占用） |
+| N5 | \`attemptOfDecision\` 恒返回 1 | G11（失败后重试仍是 attempt 1）+ G12（不推进 attempt） |
+| N6 | \`isAcceptableNewRunId\` 不再判 Windows 保留设备名 | G6（\`CON\`/\`LPT9\` 被接受） |
+| N7 | \`findSupervisorRunWithoutAgent\` 恒返回空扫描结果 | G14/G15 + 通道用例「没有活跃 agent 时仍渲染只读卡」 |
+
+**两条自我纠正记在这里**（同 §18.3 的理由：能通过变异的断言是装饰）：
+
+1. 第一次跑 N1/N3 用的是 \`perl\` 文本替换，两次都「全绿」—— 一次是表达式根本没被替换（候选形态
+   仍是 \`-<尾部>\`），一次是降级分支被改在循环之后、永远执行不到。改用精确编辑后才变红。
+   **变异必须验证它真的改到了实现**：改完先 \`grep\` 一眼，再跑用例。
+2. G2 最初的夹具是 \`'主题'.repeat(100)\`，它落到 \`run-<hash>\` 这条短 slug 分支上，**根本没有
+   触及 36 位截断**。是 \`goal-supervisor-store\` 里那条中文混合主题用例先炸出了「主题宽度被算成
+   37」的真实缺陷（\`50 - 9 - 4\` 而不是 \`50 - 9 - 5\`）。G2 之后补了一条 ASCII 长主题，
+   断言 \`length === 50\`，让这条守卫真的会咬人。
+
+## 二十、执行模型默认跟随发起会话（M2，2026-12-10）
+
+一张卡上的「执行模型」以前是空的：人得自己去目录里找一遍，而**最合理的默认答案就在旁边**——
+发起这张卡的会话此刻用的那个模型。本节让它默认跟随，同时保住两条边界：跟随不等于钉死
+（不写偏好），人可以显式改成别的（写了就记住）。
+
+### 20.1 判定表
+
+| 编号 | 输入 / 状态 | 期望（可观察） |
+|---|---|---|
+| E1 | 偏好里有 \`executor\` 且目录仍列出它 | 执行模型选中它；effort 取 \`prefs.executorEffort\`（不在该模型的等级里则回退 \`recommendations.executorEffort\`） |
+| E2 | 没有 \`executor\` 偏好，发起会话的模型在目录里 | 选中发起会话的模型；effort 优先 \`sessionModel.reasoningEffort\`，其次 \`recommendations.executorEffort\`，都不合法则为空 |
+| E3 | 没有偏好，发起会话的模型**不在**目录里 | 保持未选（\`-1\`），并在执行模型控件旁明示「当前会话模型不可作为执行模型，请手动选择」；绝不静默留空，也绝不乱选第一个 |
+| E4 | 没有偏好，也读不到发起会话的模型 | 保持未选（\`-1\`），不显示 E3 那条提示（没有可解释的对象） |
+| E5 | \`carrier.models\` 带 \`sessionId\` 且该会话可读 | 返回值多一个 \`sessionModel: {provider, model, reasoningEffort?}\`；读不到就**省略这个键**，模型目录照常返回，绝不因为读不到会话模型而失败 |
+| E6 | \`carrier.models\` 不带 \`sessionId\`（旧客户端） | 不含 \`sessionModel\`：线上形状与历史逐字相同 |
+| E7 | 人显式改执行模型 | 立刻把 \`executor\` / \`executorEffort\` 写进 \`actionCardPrefs\`（命名空间不变） |
+| E8 | 人在执行模型菜单里选「跟随当前会话」 | 清除 \`prefs.executor\` / \`prefs.executorEffort\`，并**立即**回到 \`sessionModel\` |
+| E9 | 只是自动跟随，没有任何显式修改 | **不写** \`actionCardPrefs\`：下一次打开仍然"跟着会话走"，而不是把当时那个模型钉死 |
+| E10 | 执行模型怎么送到宿主 | 仍然只走点击载荷 \`payload.executor\`；\`details.recommendations\` **不新增** \`executor\`，卡片 schema 不变 |
+| E11 | 会话模型的 effort 是哨兵 \`not-specified\` | \`sessionModel\` 省略 \`reasoningEffort\`；哨兵绝不被当成一个等级发给宿主 |
+
+### 20.2 摆放（SSOT）
+
+- 「发起会话此刻用什么模型」只有一处读取：\`redline-domain\` 的 \`confirmedConfigOf\`（
+  \`anchor.start\` 继承的也是它）。\`carrier.models\` 只是把它读出来——不另写一套读法，
+  否则"卡片预选的是 A、发车继承的是 B"又会变成一个只有运行起来才发现的缺陷。
+- 「四档优先级」只有一个纯函数：\`client/actionCardPrefs\` 的 \`preselectExecutorOf\`。
+  卡片只负责把它的结果放进 \`useState\` 并渲染提示，不自己再写一遍 if/else。
+- 「effort 是否属于这个模型」只有一个辅助函数：\`resolveEffortForModel\` 从组件移进
+  \`actionCardPrefs.ts\`，纯函数与控件共用。
+- 写入时机只有一处：\`onIndex\` / \`onEffort\` 里**显式**的改动。\`remember()\`（发车时
+  统一记住那些"人点过的"模型）不写 \`executor\` —— 它分不清"人选的"和"自动跟随的"。
+
+### 20.3 变异证据（本轮实测）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| O1 | \`preselectExecutorOf\` 不读 \`prefs.executor\`（永远跟随会话） | E1 两条（显式偏好不再优先） |
+| O2 | 会话模型不在目录里时退回 \`index: 0\`（乱选第一个） | E3（`sessionModelUnavailable` 消失） |
+| O3 | 卡片调 \`readCarrierModels()\` 不带 \`sessionId\` | E2/E5（请求里没有会话 id，宿主无从回答） |
+| O4 | 「跟随当前会话」不清除偏好 | E7/E8（点了跟随，存储里仍钉着上一个模型） |
+| O5 | 自动跟随也写偏好 | E9（什么都没点，\`localStorage\` 里已经多了一条） |
+| O6 | 宿主把 \`not-specified\` 当等级发出去 | E11（哨兵被当成一个 effort） |
+
+顺带记一条本轮自查：\`remember()\`（发车时统一记住模型）原本会整体重写偏好，于是
+**发一次车就把执行模型的显式选择擦掉**。E9 的"跟随不写偏好"与它合起来才有正确语义 ——
+执行模型那一对键由控件独占，发车路径只负责原样带过。这条没有单独的变异（它由 E7
+在发车后的复读覆盖），但改错时 E7/E9 会同时变红。
+
+## 二十一、只观察会话上下文里的前一张卡（M3，2026-12-10）
+
+「这版和上一版差在哪」是人的问题，不是判据。本节只做**只读比对**：从当前会话的
+\`actionCards.view(session).proposals\` 里取排在当前卡之前的最后一张同类卡，比一份
+**可比投影**，把结论写在卡面上。三条硬边界：不读 \`runs/\`、不读 \`tasks.json\`、
+不从自由文本里猜"上一版"；差异**绝不拦截**创建；每次预检按当前卡实时算，不跨卡缓存。
+
+### 21.1 判定表
+
+| 编号 | 输入 / 状态 | 期望（可观察） |
+|---|---|---|
+| K1 | 本会话没有前一张同类卡（全新会话、复制粘贴的纯文本历史） | \`fresh\`：不显示任何对比信息、不产生红/黄灯、不预填任何控件 |
+| K2 | 前一张卡与本卡在 \`goal / acceptance / discipline / tasks(id,title,scope,dependsOn,carryIn) / probes\` 上完全一致 | \`same\`：卡面一行只读「与本会话上一张卡计划一致」 |
+| K3 | 上述任一项不同 | \`diff\`：逐项列出差异**类别**（目标/验收/纪律/任务/探针），纯信息展示 |
+| K4 | 前一张同类卡的 \`details\` 通不过 \`supervisedHandoffDetailsSchema\` | 跳过它，继续往前找：一张非法卡不是"上一版" |
+| K5 | 当前卡之前还有别的 \`action\` 的卡 | 忽略：只认 \`SUPERVISED_HANDOFF_ACTION\` |
+| K6 | 存在差异 | 「创建并进入」照常可点；发车结果与 \`fresh\` 完全一致（新 \`runId\`、新工作树、新会话） |
+| K7 | 会话里没有那张卡，只有它的文本 | \`fresh\`：绝不从自由聊天文本里正则猜 |
+| K8 | 每次预检 | 按当前卡片重算；两张卡之间不共享结论 |
+| K9 | 任务 \`acceptance\` 不同，但 \`id/title/scope/dependsOn/carryIn\` 相同 | 不算差异：比较域就是这五项（验收是任务的细节，不是计划的形状） |
+| K10 | 宿主回答里没有 \`previousPlan\`（旧客户端、无 \`actionCards\` 服务、会话不活跃） | 按 \`fresh\` 处理，绝不报错、绝不阻塞预检 |
+
+### 21.2 摆放（SSOT）
+
+- 「什么算同一份计划」只有一处：\`shared/redline-action-card\` 的 \`comparablePlanOf\`
+  （把一张卡压成可比投影）与 \`compareHandoffPlans\`（三态与差异类别）。宿主的只读查询
+  只负责**找到**上一张卡并把它的投影发回来，客户端只负责**渲染**——两边都不各写一遍判等。
+- 「排在当前卡之前」只有一个依据：\`proposals\` 的键序（DSH 的投影按事件顺序插入）。
+  当前 \`cardId\` 不在键里时按 \`fresh\` 处理，不猜位置。
+- 红线：本节的查询**只读**（\`view()\` 不写任何东西），并且**绝不**参与 \`guard.prepare\`
+  的任何判定。
+
+### 21.3 变异证据（本轮实测）
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| P1 | 宿主从**第一张**同类卡往前找（而不是当前卡之前的最后一张） | K2 |
+| P2 | 宿主不跳过 schema 不通过的卡 | K4 |
+| P3 | 宿主不再比对 `action`（别的卡也当成同类） | K5 |
+| P4 | 纯函数把"任务验收不同"也算成计划差异 | K2/K3/K9（3 条） |
+| P5 | `handoffComparisonOf` 把"没有上一张卡"答成 `same` | K1/K10（纯函数） |
+
+**一条如实记录**：`fresh` 这条判断最初写在组件里（`previousPlan === undefined ? fresh : …`），
+对它做变异时 client-ui 的 worker 直接崩溃（`Worker exited unexpectedly`），拿不到干净的
+红灯 —— 也就是那条守卫**当时并没有被证明**。处置是把这条判断移进纯函数
+`handoffComparisonOf`，"缺投影 = fresh"因此变成一条可被单测守住的事实（P5 就是它的红灯）。
+
+## 二十二、合并之后的显式工作树清理（M4，2026-12-10）
+
+一个运行跑完、合并回目标分支之后，它的隔离检出与 `guard/<runId>` 分支就没有用了，
+但**没人有权限替人删**：检出里可能还有没提交的东西，目标分支也可能已经被 reset 掉。
+本节把清理做成一次**显式点击**，四道闸门全过才动手，先全部校验再执行任何删除。
+
+### 22.1 判定表
+
+| 编号 | 输入 / 状态 | 期望（可观察） |
+|---|---|---|
+| Q1 | 运行没有 `merged` 记录 | 拒绝：`not-merged`；工作树、分支、tag 一个都不动 |
+| Q2 | `git merge-base --is-ancestor <merged.fromSha> <merged.to>` 为假（目标分支被 reset 过） | 拒绝：`target-lost`，文案点明目标分支；零删除 |
+| Q3 | 该 run 的执行会话此刻有进行中的 turn | 拒绝：`turn-open`；零删除 |
+| Q4 | 检出目录已不存在 / 不是本仓的检出（软链、异仓） | 拒绝：`missing-checkout` / `foreign-checkout`；零删除 |
+| Q5 | `git status --porcelain` 非空且 `force !== true` | 拒绝：`dirty`，并把脏路径清单原样返回；零删除 |
+| Q6 | 四道闸门全过 | 依次：`git worktree remove`（`force` 时加 `--force`）→ `git worktree prune` → `git branch -d guard/<runId>` → 删除 `guard/<runId>/*` 本地 tag |
+| Q7 | 分支上还有合并之外的提交（`branch -d` 会拒绝） | 分支**保留**，如实回答 `branchDeleted: false`；**绝不**改用 `-D` |
+| Q8 | 清理成功 | `tasks.json` 写入 `cleaned: {at, worktreeRemoved, branchDeleted, deletedTags}`，`state.jsonl` 追加 `run.cleaned`；**台账目录 `runs/<runId>` 保留** |
+| Q9 | 清理之后读状态卡 | `worktreeMissing` 不再为真（不再报"工作树缺失"）；摘要带 `cleaned` |
+| Q10 | 对已清理的运行再点一次 | 幂等：不删任何东西，如实回答"已清理" |
+| Q11 | 运行没有工作树 | 拒绝：`no-worktree`（没有可清理的对象） |
+| Q12 | 后台自动清理 | 永不存在：只有显式 `guard.cleanup` 调用，且 UI 只在「已合并 + 未清理 + 用了工作树」时显示按钮 |
+
+### 22.2 摆放（SSOT）
+
+- 四道闸门与执行顺序只在 `host/goal-supervisor/cleanup` 里（`runCleanup`）；`guard.cleanup`
+  只是把它接到通道上、UI 只是把它的回答画出来。清理**不是** `merge` 的一部分：合并与删除
+  是两件独立的事，谁的失败都不该拖累对方。
+- 「工作树是否还属于本仓」仍然只有 `git.checkoutUsability` 一份判定（与状态卡的
+  `worktreeMissing` 同一个函数），不按目录形状猜。
+- 「已清理」只有一份记录：`tasks.json` 的 `cleaned`；`worktreeMissingOf` 读它、UI 读它、
+  幂等判定也读它 —— 绝不再另存一个标记文件。
+
+### 22.3 变异证据（本轮实测）
+
+每个变异都是**故意改坏实现** → 跑 `tests/channel/goal-supervisor-cleanup.spec.ts` → 确认变红 → 还原。
+
+| 变异 | 改坏什么 | 变红的用例 |
+|---|---|---|
+| R1 | 不检查 `merged` 是否存在 | Q1 |
+| R2 | 闸门 1 只信台账里的 `merged` 记录（不做 `merge-base --is-ancestor` 实证） | Q2（目标分支 reset 之后照样清理） |
+| R3 | 不检查"会话回合开着" | Q3 |
+| R4 | 闸门 3 恒判 `'ok'`（不过 `checkoutUsability`） | Q4 |
+| R5 | 闸门 4 恒放行（`git status` 不检查） | Q5 |
+| R6 | `git branch -d` 改成 `-D` | Q7（合并之外的提交被一起删掉） |
+| R7 | 清理之后把台账目录一起删掉 | Q6/Q8、Q10 |
+| R8 | 不写 `cleaned` 记录 | Q6/Q8、Q10（第二次点击会再删一次） |
+
+**设计上的一条硬边界**：四道闸门全部校验通过之后才开始任何删除。R1–R5 之所以都只在
+"一个用例"上变红，是因为每个拒绝都单独有一条断言"什么都没被删"——闸门少了哪一道，
+对应用例立刻指出是哪一道。
+
+## 二十三、R8 独立复审：未修复清单（2026-12-10）
+
+一轮**独立只读复审**（只给 diff、不给实现过程）在 §十九–§二十二 的成品上发现问题。下面的
+条目是**待办**，不是已修：本轮交付时它们全部仍然存在，按严重度排序，修复时每条都要先补
+一条会红的用例（正例 + 反例），再改实现。
+
+### 23.1 P0 · 阻断级（合并前必须修）
+
+| 编号 | 场景 / 状态 | 现状（可观察的错） | 期望 |
+|---|---|---|---|
+| R8-P0-1 | 对同一条运行**第二次**调用 `guard.cleanup`（重试、连点、刷新后重点） | 走不到 `cleanup.ts` 的 `state.cleaned !== undefined` 幂等分支：`mergeRunTargetOf` 先跑 `checkoutUsability(owner, runCwd)`，检出已被第一次清掉 → 直接 `badRequest('the run worktree is missing; nothing can be merged')`。幂等只在单测（直接调 `runCleanup`）里成立，**通道调用不成立**，而且把合并的文案泄露给了清理接口 | 第二次调用回答 `alreadyClean: true` + 原记录；不报错、不引用合并文案 |
+| R8-P0-1b | 重启后（无 live agent）对已合并运行点「清理工作树与已合并分支」 | `mergeRunTargetOf` 要求 `agents.get(sessionId)` 存在，直接 `notLive`。而 §十九 G14 已经让这种会话能看见状态卡 —— 看得见却点不动 | 已合并、无回合可言的运行允许经台账定位后清理；或明确禁用并把按钮藏掉（二者取一，不能"看得见点不动"） |
+| R8-P0-2a | `git status --porcelain` **失败**（`.git/index.lock`、权限、环境异常） | `porcelainPaths` 在 `code !== 0` 时返回 `[]`，`cleanup.ts` 把空数组读成"工作树干净"，闸门 4 **fail-open**，直接 `worktree remove` | 错误 ≠ 干净：拒绝清理并说明"问不出状态" |
+| R8-P0-2b | 检出里有**工作区改动**（` M foo.txt`，即状态行首字符是空格） | 解析先 `.map(l => l.trim())` 把前导空格吃掉，再 `slice(3)` → 得到 `oo.txt`（**第一个字符被吃掉**）。脏路径清单点名错误；配合 P0-2a 时更危险 | 路径与 `git status` 的 `PATH` 逐字一致（`?? a.txt` 与 ` M a.txt` 都要对） |
+
+### 23.2 P1 · 重要（影响正确性与交互安全）
+
+| 编号 | 场景 / 状态 | 现状 | 期望 |
+|---|---|---|---|
+| R8-P1-1 | 会话 A 的清理被 `dirty` 拒绝后，切到会话 B | `WorktreeMergeArea` 的会话切换 effect 重置了合并相关全部状态，**唯独漏了 `cleanupBusy` / `cleanupError` / `cleanupDirty`**：B 的卡片直接继承 A 的错误文案与「仍然清理（丢弃未提交改动）」按钮 | 换会话/换 run 时这三个状态一并重置 |
+| R8-P1-1b | 清理回包晚到（已切会话），或 transport reject | `runCleanupClick` 不校验 `requestGenRef`、也没有 `.catch`：在途回包会画到新会话的卡上；reject 时 `cleanupBusy` 永久停在 `true` | 与同组件 `copyCommand` / `openTarget` 同一条代次规则；失败也要落下 `busy` |
+| R8-P1-1c | 拒绝文案里恰好含 `dirty`（例如 `worktree-remove-failed` 的 stderr 带路径名） | 用 `/（dirty）|\bdirty\b/` 正则匹配自然语言来决定是否显示"强制删除"按钮 → 误弹二次确认入口 | 由宿主返回**结构化**原因（错误码或字段）驱动 UI |
+| R8-P1-2 | 人把执行模型改成一个**没有推理档**的模型（`effort === ''`） | `rememberExecutor` 展开 `...previous` 且空 effort 不写键 → 上一个模型的 `executorEffort` **残留在 localStorage**，下次被当成这一个模型的等级送上去 | 写新执行模型时清掉旧 `executorEffort`（复用 `withoutExecutor`） |
+
+### 23.3 P2 · 改进与代码卫生
+
+| 编号 | 现状 | 期望 |
+|---|---|---|
+| R8-P2-1 | `cleanup.ts` 删 tag 时调 `deleteRef(owner, tag)`，该函数不接受 `runner`，绕开了注入的 `gitRun` | 与其他 git 调用一致，可注入 |
+| R8-P2-2 | `previousPlan` 的 wire 解析有两份实现（`host/redline-action-card` 的 `previousPlanOf` 与 `client/redlineChannel` 的 `comparablePlanOfWire`），且宿主那侧把解析函数**调了两次** | 收口到 `shared/redline-action-card` 一份；只调一次 |
+| R8-P2-3 | 手工 runId 复用 `ASCII_RUN_ID`（允许大写与 `_`），且 `create.ts` 未在手工路径上比对 `taken`（大小写归一后） | 明文写清"手工 id 与自动铸造的字母表不同"，或在手工路径补一次归一查重 |
+| R8-P2-4 | `cleanup.ts` 的 `{ force: input.force === true || dirtyFiles.length > 0 }` 里第二个分支恒为假（脏且非 `force` 已在前面拦掉） | 简化为 `{ force: input.force === true }`（或写明为什么保留） |
+
+### 23.4 复审口径（为什么这些问题在"全绿"之后仍然存在）
+
+本轮 `pnpm verify` + 全量 `vitest run` 全绿（2483 / 3815 用例），而上面 P0-2b 这类缺陷
+在测试里**根本不存在对应的场景**：用例只覆盖了我**想到的**失败模式。三条自我结论记在这里，
+供下一轮引用：
+
+1. **测试的判据是我自己写的判定表**。实现与 oracle 同源时，"绿"只证明实现与我的理解一致。
+2. **复用函数时没有重新推导它的前置条件**。R8-P0-1 就是 `mergeRunTargetOf` 里那句
+   `usability === 'missing' → fail` 造成的：我在"合并"语境下读过它，在"清理"语境下没有重读。
+3. **错误路径被我统一成了"不抛、给空值"**。`porcelainPaths` 的 `return []` 在别处是善意，
+   在"空 = 干净 = 可以删"这条链上就是 fail-open。

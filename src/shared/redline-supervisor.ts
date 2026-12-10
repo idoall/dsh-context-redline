@@ -30,6 +30,18 @@ export interface SupervisorSummary {
   }
   readonly updatedAt: number
   /**
+   * 合并之后的显式清理记录（`docs/26` §二十二）。
+   *
+   * 有它 = 工作树已经**按计划**清理掉：卡片据此隐藏"再清一次"的按钮、并把
+   * `worktreeMissing` 读成"清理过"而不是"丢了"。
+   */
+  readonly cleaned?: {
+    readonly at: number
+    readonly worktreeRemoved: boolean
+    readonly branchDeleted: boolean
+    readonly deletedTags: readonly string[]
+  }
+  /**
    * False when the run was read from disk because the session's agent is not
    * live. The card still shows, but nothing here can be acted on.
    */
