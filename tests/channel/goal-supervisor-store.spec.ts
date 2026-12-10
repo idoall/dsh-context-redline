@@ -304,4 +304,25 @@ describe('goal-supervisor run meta updates', () => {
     const inPlace = renderTasksMarkdown({ ...base, worktree: { enabled: false } })
     assert.ok(!inPlace.includes('隔离分支'))
   })
+
+  test('H3 TASKS.md 渲染 kind：docs/refactor 多一行，behavior 与旧台账逐字不变', () => {
+    const base = state()
+    const legacy = renderTasksMarkdown(base)
+    assert.ok(!legacy.includes('类型：'), '旧台账（没有 kind）不许凭空多出一行')
+    const explicitBehavior = renderTasksMarkdown({
+      ...base,
+      tasks: [{ ...base.tasks[0]!, kind: 'behavior' }],
+    })
+    assert.equal(explicitBehavior, legacy, 'behavior 是缺省读法，写与不写逐字相同')
+    const docs = renderTasksMarkdown({
+      ...base,
+      tasks: [{ ...base.tasks[0]!, kind: 'docs' }],
+    })
+    assert.match(docs, /- 类型：docs（只写文档与证据，改动只能是 \.md 或落在 evidence\/ 里）/)
+    const refactor = renderTasksMarkdown({
+      ...base,
+      tasks: [{ ...base.tasks[0]!, kind: 'refactor' }],
+    })
+    assert.match(refactor, /- 类型：refactor（只重构、不改行为，至少一条探针证明）/)
+  })
 })

@@ -1,4 +1,7 @@
 node_modules/
+# 工作树预热会用软链把源检出的 node_modules 挂进来；带斜杠的规则匹配不到软链，
+# 于是它在每个 guard worktree 的 git status 里都是 `?? node_modules`，一次 `git add -A` 就进仓。
+node_modules
 # The version-probe host fixtures deliberately contain node_modules trees that
 # Node resolution must see. Without this exception a clean clone has no fixture
 # manifests and the probe walks up into the repository's real dependencies, so

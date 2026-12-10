@@ -26,6 +26,7 @@ import { judgeRouteLabel } from './judge-runtime'
 import { frozenCardText, renderNavigation } from './anchor'
 import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL } from './budget'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
+import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { pathInScope } from './git'
 import { DANGER_FULL_ACCESS } from '../../shared/redline-permission'
 import { auditTurn, runningTasks } from './loop'
@@ -724,7 +725,13 @@ function relativeUnderRoot(root: string, absolute: string): string | null {
 }
 
 function objectiveOf(state: GuardState): string {
-  const checklist = state.tasks.map(task => `${task.id} | ${task.title}`).join('\n')
+  // 这份清单是发给执行会话的任务说明：声明了非 behavior 的任务必须在这里看到自己的
+  // 类型，否则它要到被打回时才第一次知道「这条任务不许改 src/ 或 tests/」。behavior
+  // 是缺省读法，不显示，免得每条任务都多一段噪音。
+  const checklist = state.tasks.map((task) => {
+    const note = taskKindNoteOf(task)
+    return `${task.id} | ${task.title}${note === '' ? '' : ` | ${note}`}`
+  }).join('\n')
   return `${state.goal}\n\n任务清单：\n${checklist}`
 }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
@@ -10,6 +10,7 @@ import { excludeRunWorktreeRoot } from '../../src/host/goal-supervisor/git'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import { SAFE_RUN_ID } from '../../src/host/goal-supervisor/run-id'
 import type { GuardState, RunMeta, TaskProbeFile } from '../../src/host/goal-supervisor/schema'
+import { cardPlanProblemsOf } from '../../src/shared/redline-card-plan'
 
 const run = promisify(execFile)
 
@@ -520,5 +521,68 @@ describe('goal-supervisor first message marker', () => {
     const t5 = state.tasks[1]
     assert.deepEqual(t5?.scope, ['docs'])
     assert.match(t5?.acceptance[0] ?? '', /grep -q "a\|b"/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// W1（review-1 P2-2）· 落盘那一处也要复核 refactor 探针
+//
+// 判定表：
+//   W1a 零探针 refactor 走 prepare → 抛错、零写盘、错误文案与 CLI 逐字相同
+//   W1b 有探针 → 正常建台账
+//   W1c behavior 零探针 → 不受影响（正例对照）
+// ---------------------------------------------------------------------------
+describe('goal-supervisor prepare re-checks the refactor probe rule', () => {
+  test('W1a 零探针 refactor 走 prepare → 抛错、零写盘、文案与 CLI 逐字相同', async () => {
+    const cwd = await workspace()
+    const before = await readdir(cwd)
+    let thrown: Error | undefined
+    try {
+      await prepareGuardRun(cwd, {
+        goal: 'g', acceptance: 'a', discipline: 'd',
+        tasks: 'T1 | 重构 | 测试通过 | src/a.ts',
+        scopes: { T1: ['src/a.ts'] },
+        taskKinds: { T1: 'refactor' },
+      })
+    } catch (error) {
+      thrown = error instanceof Error ? error : new Error(String(error))
+    }
+    assert.ok(thrown !== undefined, '零探针的 refactor 不许落盘')
+    // The CLI prints this exact message (same pure function); prepare must not paraphrase it.
+    const cliMessage = cardPlanProblemsOf([{ id: 'T1', scope: ['src/a.ts'], kind: 'refactor' }], [])
+      .find(problem => problem.code === 'task.refactor.probe')?.message
+    assert.ok(cliMessage !== undefined)
+    assert.equal(thrown.message, cliMessage, '错误文案必须与自检 CLI 逐字相同')
+    assert.match(thrown.message, /任务 T1 声明了 kind=refactor/)
+    assert.match(thrown.message, /给它加一条探针/)
+    assert.match(thrown.message, /把 kind 改回 behavior/)
+    assert.deepEqual(await readdir(cwd), before, '拒绝必须发生在任何写盘之前')
+  })
+
+  test('W1b 有探针的 refactor → 正常建台账', async () => {
+    const cwd = await workspace()
+    const prepared = await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 重构 | 测试通过 | src/a.ts',
+      scopes: { T1: ['src/a.ts'] },
+      taskKinds: { T1: 'refactor' },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })
+    const state = await readJson<GuardState>(join(prepared.root, 'tasks.json'))
+    assert.equal(state.tasks[0]?.kind, 'refactor')
+    assert.deepEqual(state.tasks[0]?.probes, ['P1'])
+  })
+
+  test('W1c behavior 零探针 → 不受影响', async () => {
+    const cwd = await workspace()
+    const prepared = await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 改行为 | 测试通过 | src/a.ts',
+      scopes: { T1: ['src/a.ts'] },
+      taskKinds: { T1: 'behavior' },
+    })
+    const state = await readJson<GuardState>(join(prepared.root, 'tasks.json'))
+    assert.equal(state.tasks[0]?.kind, 'behavior')
+    assert.deepEqual(state.tasks[0]?.probes, [])
   })
 })

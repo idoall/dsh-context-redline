@@ -23,8 +23,14 @@
  *      `<repoRoot>/node_modules/.pnpm/typescript@<semver>/node_modules/typescript/lib/typescript.js`,
  *      sort the candidates by semver and dynamically import the highest
  *      version that really provides `createSourceFile`;
- *   3. otherwise exit non-zero with an explicit Chinese error explaining
- *      that the classic TypeScript JS API (`typescript<7`) is required.
+ *   3. otherwise print ONE actionable line in Chinese — "该脚本不可用，改用
+ *      grep + read"(plus "装依赖") — and exit 1. A bare checkout (no
+ *      `node_modules`) is the ordinary case: the root dependency is TS7,
+ *      which has no AST API, and the pnpm store the classic compiler comes
+ *      from is not installed yet. The reader needs the conclusion, not the
+ *      loader's diary, so no multi-line internal dump is printed — and the
+ *      loader keeps no per-candidate rejection reason either: a field whose
+ *      only reader would be that diary is dead weight, not diagnostics.
  *
  * There is deliberately **no** regex or string-splitting fallback: parsing
  * always goes through the TypeScript compiler (`ts.createSourceFile` with
@@ -102,8 +108,9 @@
  * two spaces per depth level, and `CONTAINER` is `-` for top-level symbols.
  * No ANSI escapes are emitted.
  *
- * Exit codes: 0 success · 2 argument/usage error · 1 missing/unreadable file
- * or parse diagnostics. Every non-zero path explains itself on stderr.
+ * Exit codes: 0 success · 2 argument/usage error · 1 missing/unreadable file,
+ * parse diagnostics, or no classic TypeScript AST API. Every non-zero path
+ * explains itself on stderr.
  *
  * The tool is strictly read-only: it never writes any file, cache or ledger.
  */
@@ -167,23 +174,19 @@ async function importRootTypeScript() {
   try {
     module = await import('typescript')
   } catch (error) {
-    return { ts: null, reason: `import("typescript") 失败：${messageOf(error)}` }
+    return { ts: null, version: null }
   }
 
   const direct = module && typeof module.createSourceFile === 'function' ? module : null
-  if (direct !== null) return { ts: direct, reason: '' }
+  if (direct !== null) return { ts: direct, version: null }
 
   const viaDefault = module && module.default && typeof module.default.createSourceFile === 'function'
     ? module.default
     : null
-  if (viaDefault !== null) return { ts: viaDefault, reason: '' }
+  if (viaDefault !== null) return { ts: viaDefault, version: null }
 
-  const version = module && typeof module.version === 'string' ? module.version : 'unknown'
-  const exports = module ? Object.keys(module).join(', ') : '(no exports)'
-  return {
-    ts: null,
-    reason: `import("typescript") 来自根依赖，version=${version}，导出为 [${exports}]，缺少 createSourceFile（TS7 原生版没有 AST API）`,
-  }
+  const version = module && typeof module.version === 'string' ? module.version : null
+  return { ts: null, version }
 }
 
 function compareVersionCandidates(a, b) {
@@ -203,7 +206,7 @@ async function importClassicTypeScript() {
   try {
     entries = await readdir(pnpmDir)
   } catch (error) {
-    return { ts: null, reason: `无法扫描 ${pnpmDir}：${messageOf(error)}` }
+    return null
   }
 
   const candidates = []
@@ -223,27 +226,40 @@ async function importClassicTypeScript() {
   }
   candidates.sort(compareVersionCandidates)
   if (candidates.length === 0) {
-    return { ts: null, reason: `在 ${pnpmDir} 下未找到 typescript@<semver> 目录` }
+    return null
   }
 
-  const rejected = []
   for (const candidate of candidates) {
-    try {
-      await stat(candidate.path)
-    } catch {
-      rejected.push(`${candidate.entry}: lib/typescript.js 不存在`)
-      continue
-    }
     try {
       const module = await import(pathToFileURL(candidate.path).href)
       const ts = module && typeof module.createSourceFile === 'function' ? module : module && module.default
-      if (ts && typeof ts.createSourceFile === 'function') return { ts, reason: '' }
-      rejected.push(`${candidate.entry}: 导入后仍无 createSourceFile`)
-    } catch (error) {
-      rejected.push(`${candidate.entry}: 导入失败（${messageOf(error)}）`)
+      if (ts && typeof ts.createSourceFile === 'function') return ts
+    } catch {
+      // 这个候选不可用（文件缺失、导入失败、不是 classic 构建）：换下一个。
+      // 不再为每个候选记一条拒绝理由——那条理由没有任何读者。
     }
   }
-  return { ts: null, reason: `classic 候选均不可用（${rejected.join('；')}）` }
+  return null
+}
+
+/**
+ * 检测不到 classic AST API 时的**唯一一行**结论。
+ *
+ * 旧文案吐 10 行内部细节（根依赖版本、扫过哪个目录、每个候选为什么被拒），读者
+ * 得自己从里面捞出「那我现在用什么」；诊断不是动作。现在只留结论：先装依赖
+ * （classic 编译器在 pnpm store 里），还不行就改用 grep + read。
+ *
+ * 版本号是运行时读到的，不是写死的仓库配置——本轮实测过：同一个 worktree，
+ * 没装依赖时失败、装上依赖就成功，所以「永不可用」这句不写进结论。
+ */
+function classicApiUnavailableLine(version) {
+  const known = typeof version === 'string' && version !== ''
+  const state = known
+    ? (version.startsWith('7.')
+        ? `此处解析到的 typescript@${version} 是原生版，没有 createSourceFile`
+        : `此处解析到的 typescript@${version} 没有 createSourceFile`)
+    : '此处解析不到可用 typescript'
+  return `symbol-index: 无法加载 TypeScript 经典 JS 编译器 API（ts.createSourceFile；${state}；需要 classic typescript<7）——先装依赖（pnpm install）再试，仍不可用就改用 grep + read。`
 }
 
 async function loadTypeScript() {
@@ -251,22 +267,10 @@ async function loadTypeScript() {
   if (root.ts !== null) return root.ts
 
   const classic = await importClassicTypeScript()
-  if (classic.ts !== null) return classic.ts
+  if (classic !== null) return classic
 
-  throw new CliError(
-    [
-      '无法加载 TypeScript 经典 JS 编译器 API（ts.createSourceFile）。',
-      '仓库根依赖的 `typescript` 若是 7.x 原生（Go）版本，只导出 version/versionMajorMinor，不提供 AST 解析 API；',
-      '同时未能从 node_modules/.pnpm/typescript@*/node_modules/typescript/lib/typescript.js 找到 classic 版本。',
-      '本工具必须经由 TypeScript 编译器解析，需要 classic TypeScript JS API（typescript<7），',
-      '绝不允许退化为正则或字符串切分解析。',
-      '',
-      '尝试记录：',
-      `  - ${root.reason}`,
-      `  - ${classic.reason}`,
-    ].join('\n'),
-    EXIT_FAILURE,
-  )
+  // 非 0 退出：调用方（模型、脚本）必须能看见失败，不能把它当成功空结果。
+  throw new CliError(classicApiUnavailableLine(root.version), EXIT_FAILURE)
 }
 
 /* ------------------------------------------------------------------ *

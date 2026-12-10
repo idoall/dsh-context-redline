@@ -1060,5 +1060,146 @@ describe('guard-card-lint --json-card（先验再贴）', () => {
     const result = await run(['--json-card', file, '--card', file])
     assert.equal(result.code, 2, result.stdout)
   })
+  /**
+   * R1 —— 任务类型（kind）的非法值必须在出卡前被拦下（判定表 E4）。
+   *
+   * 期望值：退出码 1（有问题），问题码是 schema 那一类，文案点名 behavior /
+   * refactor / docs 三个允许值 —— 不是一句「字段非法」。
+   */
+  test('kind 写了三个允许值以外的值：出卡前拦下，并点名三个允许值', async () => {
+    const root = await fixture()
+    const file = join(root, 'kind.json')
+    const card = JSON.parse(validCard()) as { details: { tasks: Record<string, unknown>[] } }
+    card.details.tasks[0]!.kind = 'chore'
+    await writeFile(file, JSON.stringify(card), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const messages = report(result).problems.map(problem => problem.message).join(' | ')
+    for (const kind of ['behavior', 'refactor', 'docs']) {
+      assert.ok(messages.includes(kind), `错误文案必须点名 ${kind}：${messages}`)
+    }
+  })
+
+  test('kind 写成三个允许值之一：通过（正向控制）', async () => {
+    const root = await fixture()
+    const file = join(root, 'kind-ok.json')
+    const card = JSON.parse(validCard()) as { details: { tasks: Record<string, unknown>[] } }
+    card.details.tasks[0]!.kind = 'docs'
+    await writeFile(file, JSON.stringify(card), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+  })
 })
 
+/**
+ * F1（R2）—— 重构必须有一条能证明行为不变的探针，**出卡前**就判红。
+ *
+ * 两个入口都要给同一结论：`--json-card` 走卡片 schema，`--card` 走 action-card
+ * 计划（`planFromActionCard`）。规则只有一份（`shared/redline-card-plan`），所以两处
+ * 说的是同一句话，不是各写一遍。
+ *
+ * 对照用例的存在理由：把这条判定放宽到所有 kind 时，behavior 卡（没有探针是常态）
+ * 会被一起判红 —— 那正是「修 A 带出 B」，所以反方向必须钉住。
+ */
+describe('F1 · 自检 CLI：refactor 必须有探针（--json-card 与 --card 同一结论）', () => {
+  const detailsOf = (tasks: unknown[], probes: unknown[]): Record<string, unknown> => ({
+    firstTask: '先读计划；把第一个任务派给子会话',
+    goal: '把导出功能拆干净，行为一个字都不变',
+    acceptance: 'node scripts/ok.mjs 退出 0',
+    discipline: '证据真实；不扩范围',
+    tasks,
+    probes,
+  })
+  const cardOf = (details: Record<string, unknown>): string => JSON.stringify({
+    action: 'dsh-context-redline:supervised-handoff',
+    title: '重构导出',
+    brief: '只重构不改行为',
+    details,
+  })
+  const refactorTask = (kind: string): Record<string, unknown> => ({
+    id: 'T1',
+    title: '拆分导出函数',
+    acceptance: ['node scripts/ok.mjs 退出 0'],
+    scope: ['src/export/'],
+    kind,
+  })
+
+  test('--json-card：refactor 没有探针 → 退出 1，并说清要什么、怎么改', async () => {
+    const root = await fixture()
+    const file = join(root, 'refactor.json')
+    await writeFile(file, cardOf(detailsOf([refactorTask('refactor')], [])), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const messages = report(result).problems.map(problem => problem.message).join(' | ')
+    assert.ok(messages.includes('重构必须有一条能证明行为不变的探针'), messages)
+    assert.ok(messages.includes('加一条探针') && messages.includes('behavior'), messages)
+  })
+
+  test('--json-card：refactor 有探针 → 退出 0（反例：不能靠恒红「通过」）', async () => {
+    const root = await fixture()
+    const file = join(root, 'refactor-ok.json')
+    await writeFile(file, cardOf(detailsOf(
+      [refactorTask('refactor')],
+      [{ taskId: 'T1', command: 'pnpm exec tsc --noEmit' }],
+    )), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+  })
+
+  test('--json-card：behavior 没有探针 → 退出 0（对照：普通任务不许被误杀）', async () => {
+    const root = await fixture()
+    const file = join(root, 'behavior.json')
+    await writeFile(file, cardOf(detailsOf(
+      [{ id: 'T1', title: '补文档', acceptance: ['evidence/notes.md 存在'], scope: ['evidence/'] }],
+      [],
+    )), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+  })
+
+  test('--card：action-card 计划里的 refactor 同样判红（第二个入口，不是第二份规则）', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    // 探针表里只留 T2 的：T1 声明了 refactor，却一条探针也没有。
+    await writeFile(file, card({ probes: '```text\nT2 | pnpm exec tsc --noEmit\n```' })
+      + '\n```action-card\n'
+      + cardOf(detailsOf(
+        [refactorTask('refactor'), { id: 'T2', title: '门禁全绿', acceptance: ['命令退出码为 0'], scope: ['src/'], dependsOn: ['T1'] }],
+        [{ taskId: 'T2', command: 'pnpm exec tsc --noEmit' }],
+      ))
+      + '\n```\n', 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const messages = report(result).problems.map(problem => problem.message).join(' | ')
+    assert.ok(messages.includes('重构必须有一条能证明行为不变的探针'), messages)
+  })
+
+  test('--card：探针表里有 T1 的探针 → 退出 0（反例：不能靠恒红「通过」）', async () => {
+    const root = await fixture()
+    const file = join(root, 'card-ok.md')
+    // 探针表照旧带 T1；JSON 计划把 T1 声明成 refactor。
+    await writeFile(file, card() + '\n```action-card\n'
+      + cardOf(detailsOf(
+        [refactorTask('refactor'), { id: 'T2', title: '门禁全绿', acceptance: ['命令退出码为 0'], scope: ['evidence/T2/'] }],
+        [{ taskId: 'T1', command: 'node scripts/ok.mjs' }, { taskId: 'T2', command: 'pnpm exec tsc --noEmit' }],
+      ))
+      + '\n```\n', 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+  })
+
+  test('--card：计划里 kind 写错 → card.plan.invalid 并点名三个允许值（不静默按 behavior 判）', async () => {
+    const root = await fixture()
+    const file = join(root, 'card-bad-kind.md')
+    await writeFile(file, card() + '\n```action-card\n'
+      + cardOf(detailsOf([refactorTask('chore')], [{ taskId: 'T1', command: 'pnpm exec tsc --noEmit' }]))
+      + '\n```\n', 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    assert.ok(codes(result).includes('card.plan.invalid'), codes(result).join(','))
+    const messages = report(result).problems.map(problem => problem.message).join(' | ')
+    for (const kind of ['behavior', 'refactor', 'docs']) {
+      assert.ok(messages.includes(kind), `错误文案必须点名 ${kind}：${messages}`)
+    }
+  })
+})

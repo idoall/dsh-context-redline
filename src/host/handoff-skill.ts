@@ -78,6 +78,18 @@ export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 
 用户说“接下来怎么继续 / 别跑偏 / 拆成目标、验收、纪律”时，用本卡压成可直接粘贴的交接卡。新建带规则的对话即督导运行。
 
+## Step 0 要不要出卡（强制）
+
+四问：会话能否继续？上下文是否与接下来无关？是否跨目录 / 跨 harness / 换人？能否交给子代理自己做？
+
+硬规则：
+
+1. 任何一问不是「确定」，必须停下来问人，不许用默认值继续。
+2. 机器建议「其实不用出卡」时必须停下来问，并把成本摆出来（一次会话 + 一次检出 + 一轮评审，对比清一下上下文），用户说了算；机器不许擅自否掉用户的请求。
+3. 建议与用户请求一致时不必重复问，但四问的答案写在卡外面，让人一眼能否掉。
+
+Step 0 不能替代 Step 2：四问答「要不要跑这一趟」，Step 2 问「这一趟具体干什么」。
+
 ## Step 1 只读实证（强制）
 
 拆卡前先只读实证：读仓库真实文件、跑只读命令，再拆卡；每条现状引用**路径 + 行号 + 退出码**。禁止凭经验或猜需求写卡；没读过的不写，缺证据先补读。
@@ -86,7 +98,14 @@ export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 
 ## Step 2 歧义先问（强制）
 
-目标 / 验收 / scope 有歧义时**先向用户提问**，一次问清选哪个；不得自行编造，也不许先写一版再问。用户答完再出卡；未确认项标「待确认」，不冒充已确认。
+出卡前先把没定的事画成一棵树：目标 → 验收 → 每条验收怎么观察。
+一轮只问「前沿」——前提已经定了的那些；依赖未定答案的，留到下一轮。
+每轮把问题编号，每题给一个推荐答案，措辞让「是」就等于采纳建议。
+事实（读文件、跑只读命令）由你自己查，不许拿去问人；只有决定才问人。
+前沿空了 + 用户点头，才出卡；没点头不出卡。
+不许编造答案，也不许先写一版再问；写域（\`scope\`）不单开一轮——拼任务表时随该任务的验收一起定。
+
+卡冻结后不再改；未确认项标「待确认」，不冒充已确认。
 
 ## 用户/产品视角验收清单（开工前必填，冻结进目标卡）
 
@@ -107,6 +126,20 @@ export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 
 - **坏拆法（按层横切）**：T1 数据层 → T2 服务层 → T3 界面 → T4 测试；每片不可单独观察。
 - **好拆法（一条薄切片贯通）**：T1 点「导出」→ 服务返回 CSV → 界面下载 → 探针查文件与首行；入口到可见结果一次打通。
+
+## 宽重构例外
+
+**一次编辑会打断很多调用点**的机械扩散（改名、换类型、换接口形状）走例外，不切片。
+
+三步固定：
+
+1. expand：新旧并存，一次加好。
+2. 迁一批任务：每批写域互不重叠，全部 \`dependsOn\` expand。
+3. contract：删旧形态，\`dependsOn\` 所有批次。
+
+必须如实写：contract 早于批次跑，闸机拦不住——写域不重叠就不强制依赖，只能靠 contract 那条探针在执行期变红发现；所以 contract 的验收必须点名「旧形态使用者为 0」。
+
+expand / contract 不是用户可见功能，验收按「非用户可见任务」写：新旧并存 / 旧形态归零 + 探针全绿；不许写「体验良好」这类判不了的话。
 
 ## 四个字段（唯一模板，直接粘贴）
 
@@ -141,7 +174,7 @@ export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 任务表（\`任务ID | 标题 | 验收 | scope\`；scope 必填、写域互斥、禁顶层通配；第 5 列依赖可选）：
 
 \`\`\`text
-T1 | 基线实测 | evidence/baseline/ 有文件且含版本原文 | evidence/baseline/,docs/baseline.md
+T1 | 基线实测 | evidence/baseline/ 有文件且含版本原文；docs/baseline.md 写清基线与命令 | evidence/baseline/,docs/baseline.md
 \`\`\`
 
 **上一轮已有、这一轮要用的产物**（别的检出/工作树里的脚本、模板、数据）不要写进散文，
@@ -179,7 +212,7 @@ T5 | pnpm --filter web run verify:web
 | 启用视觉取证 | 不勾选 / 勾选并指定多模态视觉模型 | 仅含截图 / 画面验收时勾 |
 | 独立 worktree | 建议勾选 / 建议不勾选 | 在共享池内建树，不动当前检出 |
 
-- 任务验收只做确定性核对：scope、证据文件、探针退出码、冒烟命令（如有）、冻结卡哈希；里程碑与最终收口由强模型从用户视角验收。
+- 任务验收只做确定性核对：scope、证据文件、探针退出码、冒烟命令（如有）、冻结卡哈希，以及任务类型（\`kind\`）与「\`evidence/\` 之外至少一条真实改动」；里程碑与最终收口由强模型从用户视角验收。
 - 发车前只读预检（模型 / 探针 / scope）；红灯默认不发出。
 - 卡里只放摘要 + 改动路径 + 证据指针，不粘贴原始日志；原始输出留 \`evidence/\` 按指针引用。
 - 验收要离开对话也能判：写成文件在不在 / 命令退出码 / 报告含哪个字段，不写“体验良好”。
@@ -190,7 +223,9 @@ T5 | pnpm --filter web run verify:web
 
 ## 附 Action Card
 
-末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
+末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?,kind?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
+
+\`kind\` 可选：\`behavior\`（缺省）改行为、\`refactor\` 只重构不改行为且至少一条探针、\`docs\` 只出文档与证据（每一处改动只能是 \`.md\` 或落在 \`evidence/\` 里）；\`refactor\` 默认不改 \`tests/**\`（非要动就把那些文件写进该任务 \`scope\`，并在验收里写清为什么——典型是改名波及调用点）；声明类型不是放行条。
 
 **贴进回答之前必须自检这一段 JSON**：先写到临时文件，跑 \`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\`，退出码 0 才贴。宿主对解析失败的块是**静默丢弃**的（不报错、不通知你），少一个 \`}\` 就等于没出卡 —— 2026-12-09 一张卡因此被同一个会话连写两次都没人知道。
 
@@ -206,7 +241,7 @@ T5 | pnpm --filter web run verify:web
   不加就是按 \`HEAD\` 核对，两者不是同一份基线。
 - 验收里点名的写入路径必须在该任务写域内；「只读参考 / 禁止修改 X」这类约束不算写入，不需要进写域。
 - 清单：正常路径 / 异常输入 / 兼容性 / 关键交互四类齐全，每类都有可观察结果，且已冻结进目标卡；缺类不出卡。
-- 实证：每条现状含路径 + 行号 + 退出码；歧义已问清，未确认项标「待确认」。
+- 实证：每条现状含路径 + 行号 + 退出码；歧义已问清，未确认项标「待确认」；任何任务都要有 \`evidence/\` 之外的真实改动（diff 为空不算违规：这条挡的是只拿证据冒充产出）。
 - 切片：每片可单独观察，无按层横切；scope 互斥、探针不经 shell。
 - 验收：离开对话也能判；判不了就改成命令 / 文件 / 可观察结果。
 `

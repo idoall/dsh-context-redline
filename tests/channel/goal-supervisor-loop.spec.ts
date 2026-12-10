@@ -6,14 +6,14 @@ import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
-import { markFirstMessageDelivered, prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import { guardHashOf, markFirstMessageDelivered, prepareGuardRun, probeSeedOf, taskKindSeedOf } from '../../src/host/goal-supervisor/create'
 import { renderNavigation } from '../../src/host/goal-supervisor/anchor'
 import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
-import { STALL_LIMIT, auditTask, auditTurn, canResume, mergeRuntimeConfig, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
+import { STALL_LIMIT, auditTask, auditTurn, canResume, frozenCardOk, mergeRuntimeConfig, resumeBlockedRun, taskAcceptanceOf, type TaskAcceptance } from '../../src/host/goal-supervisor/loop'
 import { rollbackRun } from '../../src/host/goal-supervisor/rollback'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import { findSupervisorRun } from '../../src/host/goal-supervisor/status'
-import type { GuardState, GuardTask } from '../../src/host/goal-supervisor/schema'
+import { GUARD_SCHEMA_VERSION, type GuardState, type GuardTask, type ProbeDef } from '../../src/host/goal-supervisor/schema'
 
 const run = promisify(execFile)
 const roots: string[] = []
@@ -1908,8 +1908,16 @@ describe('goal-supervisor deterministic acceptance and evidence', () => {
     const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
     assert.notEqual(state.tasks[0]?.status, 'DONE', 'a tampered card never passes acceptance')
     assert.equal(state.tasks[0]?.lastAcceptance?.passed, false)
-    assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /冻结目标卡哈希已变/)
-    assert.deepEqual(state.tasks[0]?.lastAcceptance?.missing, [stored.goalHash])
+    const last = state.tasks[0]?.lastAcceptance
+    assert.match(last?.reason ?? '', /冻结目标卡哈希已变/)
+    // 运行级失败：卡被改动不是「还差哪一项」，64 位哈希不许再进 missing（review-2 新发现 4）。
+    assert.deepEqual(last?.missing, [], '冻结卡不是「还差这一项」，导航不许叫它去补哈希')
+    assert.doesNotMatch(last?.reason ?? '', new RegExp(stored.goalHash), '理由里也不许出现那串哈希')
+    assert.match(last?.reason ?? '', /冻结卡被改动，这条任务按卡无法通过验收/)
+    assert.match(last?.reason ?? '', /把卡改回冻结时的内容后重新发车/)
+    // 没有代码真的停机：处在一轮轮审计里，写成「已停」就是没有兜底的承诺（review-3 T1）。
+    assert.doesNotMatch(last?.reason ?? '', /已停/, '文案不许承诺停机')
+    assert.equal(last?.humanOnly, true, '「只能由发车人处理」这一事实要落盘：导航据此把下一步说给发车人')
     // It is a deterministic verdict, not a retryable outage: one audit is enough
     // and no failure counter is invented.
     assert.equal(state.tasks[0]?.attempts.length, 1)
@@ -2050,6 +2058,638 @@ describe('goal-supervisor deterministic acceptance and evidence', () => {
   // 该行为已在 v2 删除：insufficient 判决已删除；notes 不再触发任何评估
 
   // 该行为已在 v2 删除：「评估次数」概念已删除；notes 不触发审计
+})
+
+describe('goal-supervisor 任务类型与「证据之外的真改动」（R1）', () => {
+  /**
+   * 判定表的 cell 直接写成期望值，不从实现反推：
+   *
+   *   E2b 任何 kind：evidence/ 之外一条改动都没有 → 红；有一条 → 绿。
+   *   E3  kind=docs 却动了 src/ 或 tests/ → 红（声明与事实不符）；同一份 diff 声明成
+   *       behavior → 绿（正向控制：红必须由声明引起，不是由 diff 引起）。
+   *   E1  台账没有 kind 字段 → 与显式 behavior 同一判定。
+   */
+  async function decide(input: {
+    readonly kind?: GuardTask['kind']
+    readonly changed: readonly string[]
+    /** 自定义 scope：默认是一张「什么都能改」的宽卡（review-4 P3-4）。 */
+    readonly scope?: readonly string[]
+  }): Promise<TaskAcceptance> {
+    const cwd = await mkdtemp(join(tmpdir(), 'guard-kind-'))
+    roots.push(cwd)
+    const task: GuardTask = {
+      id: 'T1',
+      title: '一',
+      status: 'IN_PROGRESS',
+      scope: input.scope ?? ['src/**', 'tests/**', 'docs/**', 'evidence/**'],
+      dependsOn: [],
+      acceptance: ['命令退出码 0'],
+      probes: [],
+      requiredProbes: [],
+      probeResults: {},
+      evidence: [],
+      attempts: [],
+      scopeApprovedCount: 0,
+      baselineDirty: {},
+      ...(input.kind === undefined ? {} : { kind: input.kind }),
+    }
+    const state: GuardState = {
+      version: GUARD_SCHEMA_VERSION,
+      runId: '20261210-kind',
+      goal: 'g',
+      acceptance: 'a',
+      discipline: 'd',
+      goalHash: 'hash-not-checked',
+      tasks: [task],
+      activeTaskIds: ['T1'],
+      parallel: 1,
+      enforcement: 'warn-only',
+      worktree: { enabled: false },
+      milestoneEvery: 3,
+      status: 'active',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    return await taskAcceptanceOf({
+      cwd,
+      runRoot: join(cwd, '.guard', 'runs', '20261210-kind'),
+      state,
+      task,
+      probes: [],
+      results: {},
+      outsideScope: [],
+      changed: input.changed,
+    })
+  }
+
+  test('E2b 只写了证据的行为任务判红：理由点名「只有证据、没有代码改动」并给出怎么改', async () => {
+    const result = await decide({ kind: 'behavior', changed: ['evidence/t1/report.md'] })
+    assert.equal(result.passed, false)
+    assert.match(result.reason, /只改了 evidence\/，没有产品改动/)
+    assert.match(result.reason, /只有证据、没有代码改动/)
+    assert.match(result.reason, /怎么改/)
+    assert.match(result.reason, /kind:'docs'/)
+    assert.match(result.reason, /evidence\//)
+    assert.deepEqual(result.missing, [], '没有「还没做的项」：改法在 reason 里')
+  })
+
+  test('E2b 正向控制：证据之外改了一处代码 → 通过（规则只拦「全是证据」）', async () => {
+    const result = await decide({ kind: 'behavior', changed: ['evidence/t1/report.md', 'src/a.ts'] })
+    assert.equal(result.passed, true, result.reason)
+  })
+
+  test('E2b 判定不按 kind 分叉：docs 卡只写证据同样判红（改法另按 kind 分叉，见 S1b）', async () => {
+    const result = await decide({ kind: 'docs', changed: ['evidence/t1/report.md'] })
+    assert.equal(result.passed, false)
+    assert.match(result.reason, /只有证据、没有代码改动/)
+  })
+
+  // ── S1（review-2 新发现 3）· 「只写了证据」的改法按 kind 分叉 ──────────────
+  // 判定表：
+  //   S1a 非 docs 任务只写证据 → 文案仍是「去改代码 / 在卡里声明成 docs」两条路（逐字不变）
+  //   S1b docs 任务只写证据 → 文案不再叫它声明 docs，只说把文档写成 .md
+  //   S1c 正常任务文案逐字不变（缺 kind 的老台账同句；通过句不变）
+  test('S1a 非 docs 任务只写证据：仍旧给「改代码」或「声明成 docs」两条路，文案逐字不变', async () => {
+    const result = await decide({ kind: 'behavior', changed: ['evidence/t1/report.md'] })
+    assert.equal(
+      result.reason,
+      '只改了 evidence/，没有产品改动（只有证据、没有代码改动）：这次任务的 1 条改动全在 evidence/ 里。'
+        + '怎么改：要么去改代码或测试，把真正的产出落在 evidence/ 之外；'
+        // 第二条路是发车人的动作：卡跑起来就冻结，kind 已进哈希，子会话自己改不了
+        // （review-4 P3-3）。
+        + "要么在卡里把这条任务声明成 kind:'docs'（只写文档与证据，改动只能是 .md 或落在 evidence/ 里）——卡跑起来就冻结，改 kind 要发车人改卡并重新发车——把文档写成 .md（例如 docs/…）"
+        // 第三段：把 scope 里非证据的路径点名出来。没有它，一张 scope 里只有
+        // evidence/ 和一份 .md、没有源码目录的卡会陷入死路 —— 它不能改 scope（卡已冻结），
+        // 也没被告知自己还有哪条路可走（交接技能那张基线任务就是这种 scope）。
+        + '（本任务 scope 里非证据的路径：src/**、tests/**、docs/** —— 把产出落在这些路径上）',
+    )
+  })
+
+  // S1d 是 S1a「点名非证据路径」那一半的可被变异打红版：S1a 用整句钉死一种写法，
+  // S1d 让三种 evidence 写法各判一次。少认一种（例如过滤条件只认 evidence/**），
+  // hint 就会把证据目录当成「可落产出的路径」点名出来 —— 而它正是要提醒子会话别只写
+  // 证据的地方（review-4 P3-4）。
+  // 五种写法都要各判一次：前三种走 `startsWith('evidence/')`，后两种折完是裸 `evidence`，
+  // 只由 `entry !== 'evidence'` 那一支挡住 —— 少了它这两个用例必须变红（review-5 遗留）。
+  for (const entry of ['evidence/t1/', './evidence/t1/', 'evidence/**', 'evidence', './evidence/']) {
+    test(`S1d scope 里的证据路径写成「${entry}」也不许被点名`, async () => {
+      const result = await decide({
+        kind: 'behavior',
+        changed: ['evidence/t1/report.md'],
+        scope: [entry, 'src/**'],
+      })
+      assert.equal(result.passed, false)
+      assert.ok(
+        result.reason.endsWith('（本任务 scope 里非证据的路径：src/** —— 把产出落在这些路径上）'),
+        `证据路径不许进 hint：${result.reason}`,
+      )
+    })
+  }
+
+  test('S1d 反例：scope 里的 .md 必须被点名（过滤的是证据路径，不是所有路径）', async () => {
+    const result = await decide({
+      kind: 'behavior',
+      changed: ['evidence/t1/report.md'],
+      scope: ['evidence/t1/', 'docs/t1.md'],
+    })
+    assert.match(result.reason, /本任务 scope 里非证据的路径：[^）]*docs\/t1\.md/)
+  })
+
+  test('S1b docs 任务只写证据：不再叫它去声明 docs，只叫它把文档写成 .md', async () => {
+    const result = await decide({ kind: 'docs', changed: ['evidence/t1/report.md'] })
+    assert.equal(result.passed, false)
+    assert.match(result.reason, /越过的是 docs 的白名单/)
+    assert.match(result.reason, /\.md/)
+    // 第二条改法必须可执行：改动不归属任务，「移出本任务」做不到（review-3 T2）。
+    assert.match(result.reason, /只当证据的那份改动删掉/)
+    // 落点必须限定在本任务 scope 里：一张 scope 没有 .md 路径的 docs 卡照「写成 docs/ 下的
+    // .md」做也做不到（review-4 P3-3）。
+    assert.match(result.reason, /把文档写成 \.md，且落在本任务 scope 里的路径上/)
+    assert.doesNotMatch(result.reason, /移出本任务/, '「移出本任务」不可执行')
+    assert.doesNotMatch(result.reason, /声明成/, '它已经声明过了：照这句做等于去改一张冻结卡')
+    assert.deepEqual(result.missing, [], '改法在 reason 里，不是「还没做的项」')
+  })
+
+  test('S1c 正常任务文案逐字不变：缺 kind 的老台账与显式 behavior 同句，通过句不变', async () => {
+    const legacy = await decide({ changed: ['evidence/t1/report.md'] })
+    const explicit = await decide({ kind: 'behavior', changed: ['evidence/t1/report.md'] })
+    assert.equal(legacy.reason, explicit.reason)
+    assert.equal((await decide({ kind: 'behavior', changed: ['src/a.ts'] })).reason, '确定性检查全部通过')
+  })
+
+  test('边界（有意）：一处也没改的任务不由这条规则判红，判定权仍在探针与验收文件', async () => {
+    // 为什么空 diff 放行：这条规则挡的是「自称完成」，不是「无事发生」。空 diff 没有
+    // 证据可伪造，它是「什么都没做」；而既有回滚/复核语义里它还有正当用法 ——
+    // `a DONE retry that restores the same blob` 那条既有用例把回滚残留的清账挂在
+    // 这次通过上（把文件恢复成 HEAD 内容，diff 本来就必须为空）。
+    const result = await decide({ kind: 'behavior', changed: [] })
+    assert.equal(result.passed, true, result.reason)
+  })
+
+  test('E1 台账里没有 kind 字段 → 按 behavior 判：动了 src/ 不会被当成 docs 卡', async () => {
+    const changed = ['docs/baseline.md', 'src/a.ts']
+    const legacy = await decide({ changed })
+    const explicit = await decide({ kind: 'behavior', changed })
+    assert.equal(legacy.passed, true, legacy.reason)
+    assert.equal(legacy.reason, explicit.reason, '缺字段与显式 behavior 必须逐字同判')
+    // 同一份 diff 声明成 docs 就红：差别只来自「缺字段读成 behavior」这一条约定。
+    assert.equal((await decide({ kind: 'docs', changed })).passed, false)
+  })
+
+  test('E3 docs 卡只写文档与证据 → 通过', async () => {
+    const result = await decide({ kind: 'docs', changed: ['docs/baseline.md', 'evidence/t1/report.md'] })
+    assert.equal(result.passed, true, result.reason)
+  })
+
+  test('E3 docs 卡动了 src/ → 判红：声明与事实不符，并说清两条改法', async () => {
+    const result = await decide({ kind: 'docs', changed: ['docs/baseline.md', 'src/a.ts'] })
+    assert.equal(result.passed, false)
+    assert.match(result.reason, /声明与事实不符/)
+    assert.match(result.reason, /kind:'docs'/)
+    assert.match(result.reason, /'behavior'/)
+    assert.deepEqual(result.missing, [], '多改的路径不是「还没做的项」')
+  })
+
+  test('E3 对照：同一份 diff 声明成 behavior → 通过（红由声明引起，不是 diff 引起）', async () => {
+    const result = await decide({ kind: 'behavior', changed: ['docs/baseline.md', 'src/a.ts'] })
+    assert.equal(result.passed, true, result.reason)
+  })
+
+  // ── W2（review-1 P3-5）· docs 的语义是「只写文档」，不是「不动 src/tests」 ─────
+  // 判定表：
+  //   W2a docs 卡只改 docs/**.md 与 evidence/ → 绿
+  //   W2b docs 卡改 scripts/x.mjs → 红并点名
+  //   W2c docs 卡改 package.json → 红
+  //   W2d behavior 任务改同样路径 → 绿（对照）
+  test('W2a docs 卡只改 .md 与 evidence/（含非 .md 证据）→ 通过', async () => {
+    const result = await decide({ kind: 'docs', changed: ['docs/guide.md', 'evidence/t1/report.json'] })
+    assert.equal(result.passed, true, result.reason)
+  })
+
+  test('W2b docs 卡改 scripts/x.mjs → 判红并点名违规路径', async () => {
+    const result = await decide({ kind: 'docs', changed: ['docs/guide.md', 'scripts/x.mjs'] })
+    assert.equal(result.passed, false)
+    assert.match(result.reason, /声明与事实不符/)
+    assert.match(result.reason, /scripts\/x\.mjs/)
+    assert.match(result.reason, /'behavior'/, '第一条改法：改回 behavior')
+    assert.match(result.reason, /\.md/, '第二条改法：文档写进 .md')
+    assert.deepEqual(result.missing, [], '多改的路径不是「还没做的项」')
+  })
+
+  test('W2c docs 卡改 package.json → 判红', async () => {
+    const result = await decide({ kind: 'docs', changed: ['package.json'] })
+    assert.equal(result.passed, false)
+    assert.match(result.reason, /package\.json/)
+    assert.deepEqual(result.missing, [])
+  })
+
+  test('W2d 对照：behavior 任务改同样的路径 → 通过', async () => {
+    const result = await decide({ kind: 'behavior', changed: ['scripts/x.mjs', 'package.json'] })
+    assert.equal(result.passed, true, result.reason)
+  })
+
+  test('E5 没有 kind 的卡：冻结哈希与这次改动前的字面值逐字相同', async () => {
+    // 改动前这张卡的哈希（用当时的实现算出的字面值硬编码在这里）。kind 只在显式
+    // 声明时才改变种子，所以老台账、老卡、五列文本表的哈希一律不变。
+    const before = guardHashOf({ goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 文件存在 | a.ts' })
+    assert.equal(before, '073c61e9d4a1be098609890483a577b8ac7e959939f001615815bf36e31cd1b2')
+    // 反过来：写了 kind 就必须改变冻结哈希（kind 属于卡片内容）。
+    const withKind = guardHashOf({
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 文件存在 | a.ts',
+      kinds: taskKindSeedOf([{ id: 'T1', kind: 'docs' }]),
+    })
+    assert.notEqual(withKind, before)
+  })
+
+  test('E5 手改台账里的 kind → 冻结哈希不一致（按既有篡改规则处理）', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 文件存在 | src/a.ts',
+      scopes: { T1: ['src/a.ts'] },
+      taskKinds: { T1: 'docs' },
+    })).runId
+    const tasksPath = join(cwd, 'docs/guard', runId, 'tasks.json')
+    const stored = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+    assert.equal(stored.tasks[0]?.kind, 'docs', '卡里的 kind 必须进台账')
+    assert.equal(frozenCardOk(stored), true, '台账与冻结哈希此刻一致')
+    await writeFile(tasksPath, JSON.stringify({
+      ...stored,
+      tasks: stored.tasks.map(task => ({ ...task, kind: 'behavior' })),
+    }, null, 2), 'utf8')
+    const edited = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+    assert.equal(frozenCardOk(edited), false, '改了 kind 就是改了卡片内容')
+  })
+
+  test('端到端：审计一个只写了证据的任务不通过（改动集来自 audit，不另算一套 diff）', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 落盘 | evidence/t1/report.md 存在 | evidence/t1/report.md,src/a.ts',
+      scopes: { T1: ['evidence/t1/report.md', 'src/a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'evidence/t1/report.md' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'evidence/t1'), { recursive: true })
+    await writeFile(join(cwd, 'evidence/t1/report.md'), '# 报告\n全都做完了\n', 'utf8')
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.notEqual(state.tasks[0]?.status, 'DONE', '只写证据不能判绿')
+    assert.equal(state.tasks[0]?.lastAcceptance?.passed, false)
+    assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /只有证据、没有代码改动/)
+  })
+
+  test('端到端：声明的 kind=docs 从卡一路进台账，并由它判红（动 src/ 与声明不符）', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 落盘 | docs/baseline.md 存在 | docs/baseline.md,src/a.ts',
+      scopes: { T1: ['docs/baseline.md', 'src/a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'docs/baseline.md' }, enabled: true }],
+      taskKinds: { T1: 'docs' },
+    })).runId
+    await mkdir(join(cwd, 'docs'), { recursive: true })
+    await writeFile(join(cwd, 'docs/baseline.md'), '# 基线\n', 'utf8')
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'src/a.ts'), 'export const a = 1\n', 'utf8')
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.notEqual(state.tasks[0]?.status, 'DONE')
+    assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /声明与事实不符/)
+  })
+})
+
+describe('探针定义：读不到不许当没有（review P2-4）', () => {
+  /**
+   * 同一份台账、同一份 diff，只改「台账有没有声明探针」与「读到的定义有几条」。
+   *
+   * 期望值来自判定表 H1 行：声明过探针而文件读不到 → 红；本来就没声明 → 行为不变。
+   */
+  async function acceptanceOf(input: {
+    readonly declared: readonly string[]
+    readonly loaded: readonly ProbeDef[]
+  }): Promise<TaskAcceptance> {
+    const cwd = await mkdtemp(join(tmpdir(), 'guard-probes-'))
+    roots.push(cwd)
+    const task: GuardTask = {
+      id: 'T1',
+      title: '一',
+      status: 'IN_PROGRESS',
+      scope: [],
+      dependsOn: [],
+      acceptance: ['命令退出码 0'],
+      probes: input.declared,
+      requiredProbes: input.declared,
+      probeResults: {},
+      evidence: [],
+      attempts: [],
+      scopeApprovedCount: 0,
+      baselineDirty: {},
+    }
+    const state: GuardState = {
+      version: GUARD_SCHEMA_VERSION,
+      runId: '20261210-probes',
+      goal: 'g',
+      acceptance: 'a',
+      discipline: 'd',
+      goalHash: 'hash-not-checked',
+      tasks: [task],
+      activeTaskIds: ['T1'],
+      parallel: 1,
+      enforcement: 'warn-only',
+      worktree: { enabled: false },
+      milestoneEvery: 3,
+      status: 'active',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    return await taskAcceptanceOf({
+      cwd,
+      runRoot: join(cwd, '.guard', 'runs', '20261210-probes'),
+      state,
+      task,
+      probes: input.loaded,
+      results: {},
+      outsideScope: [],
+      changed: [],
+    })
+  }
+
+  test('H1 台账声明过探针、probes/<任务>.json 读不到 → 验收红，说清「未知不等于通过」并给修法', async () => {
+    const result = await acceptanceOf({ declared: ['P1'], loaded: [] })
+    assert.equal(result.passed, false)
+    assert.match(result.reason, /探针定义读不到/)
+    assert.match(result.reason, /未知不等于通过/)
+    assert.match(result.reason, /probes\/T1\.json/)
+    assert.match(result.reason, /重建运行/)
+    // 补探针文件是发车人的活：missing 为空，导航才不会叫子会话「只补上面差这一项」
+    // （review-4 W1）。缺的是哪几条探针，理由里已经点名。
+    assert.deepEqual(result.missing, [])
+    assert.equal(result.humanOnly, true)
+  })
+
+  test('H1 反例：本来就没声明探针的任务照旧通过（缺文件不是问题）', async () => {
+    const result = await acceptanceOf({ declared: [], loaded: [] })
+    assert.equal(result.passed, true, result.reason)
+  })
+
+  test('H1 端到端：探针文件被删掉的任务不会因为「零探针」被放行', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    await rm(join(cwd, 'docs/guard', runId, 'probes/T1.json'))
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.notEqual(state.tasks[0]?.status, 'DONE', '零探针不能等于全部通过')
+    assert.equal(state.tasks[0]?.lastAcceptance?.passed, false)
+    assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /探针定义读不到/)
+  })
+
+  test('H1 端到端：探针文件解析不了也是红，而不是一个把审计打崩的异常', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    await writeFile(join(cwd, 'docs/guard', runId, 'probes/T1.json'), '{ 这不是 JSON', 'utf8')
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.notEqual(state.tasks[0]?.status, 'DONE')
+    assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /探针定义读不到/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// W1（review-4 P2）· 探针文件读不到/形状不对，也是「发车人修、不是会话修」
+//
+// 判定表：
+//   W1a 删掉 probes/<任务>.json 后打回 → 导航不出现「差这一项」「只补」，出现「等发车人处理」
+//   W1b probes 形状不对 → 同上
+//   W1c 手改冻结卡 → 同上（anchor 的 S2a）
+//   W1d 真正缺证据文件 → 仍「差这一项」+「只补上面差这一项」（anchor 的 S2c，反例必须保住）
+//
+// 打回本身是好的（读不到就判红），错的是下一步：运行目录里的探针文件不在子会话允许改的
+// 路径里，叫它「只补这一项」只会让它反复改代码，直到 ATTEMPT_LIMIT 才停。
+// ---------------------------------------------------------------------------
+describe('探针文件读不到/形状不对：下一步说给发车人（review-4 W1）', () => {
+  /** 真审计一次，把落盘的打回记录渲染成导航（判定与导航都走真代码）。 */
+  async function rejectionAfterProbeDamage(
+    damage: (cwd: string, runId: string) => Promise<void>,
+  ): Promise<{ readonly text: string; readonly last: GuardTask['lastAcceptance'] }> {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    await damage(cwd, runId)
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    return { text: renderNavigation(state, 'rejected'), last: state.tasks[0]?.lastAcceptance }
+  }
+
+  function assertHumanOnly(text: string, last: GuardTask['lastAcceptance']): void {
+    assert.equal(last?.passed, false)
+    assert.equal(last?.humanOnly, true, '补探针文件是发车人的活，不许落成「这条任务差点什么」')
+    assert.deepEqual(last?.missing, [], '探针 id 不是「还差这一项」：理由里已经点名了')
+    assert.doesNotMatch(text, /差这一项/, text)
+    assert.doesNotMatch(text, /只补/, text)
+    assert.match(text, /等发车人处理/)
+  }
+
+  test('W1a 探针文件被删掉后打回：导航改说「等发车人处理」', async () => {
+    const { text, last } = await rejectionAfterProbeDamage((cwd, runId) =>
+      rm(join(cwd, 'docs/guard', runId, 'probes/T1.json')))
+    assert.match(text, /探针定义读不到/)
+    assertHumanOnly(text, last)
+  })
+
+  test('W1b 探针文件形状不对：导航同样改说「等发车人处理」', async () => {
+    const { text, last } = await rejectionAfterProbeDamage((cwd, runId) =>
+      writeFile(join(cwd, 'docs/guard', runId, 'probes/T1.json'), '{"probes":{}}', 'utf8'))
+    assert.match(text, /探针文件形状不对/)
+    assertHumanOnly(text, last)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// W4（review-1 P3-7）· 探针文件形状不对不许抛
+//
+// 判定表：
+//   W4a probes 是对象/字符串/数字 → 红且不抛，理由说清「探针文件形状不对」并定位到任务
+//   W4b 文件缺失 → 仍走既有判红（H1 那两条）
+//   W4c 合法数组 → 正常
+// ---------------------------------------------------------------------------
+describe('探针文件形状不对（review-1 P3-7）', () => {
+  for (const [label, payload] of [
+    ['对象', '{"probes":{}}'],
+    ['字符串', '{"probes":"x"}'],
+    ['数字', '{"probes":42}'],
+  ] as const) {
+    test(`W4a probes 是${label} → 判红且不抛，理由说清形状不对`, async () => {
+      const cwd = await repo()
+      const runId = await prepared(cwd)
+      await writeFile(join(cwd, 'docs/guard', runId, 'probes/T1.json'), payload, 'utf8')
+      const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+      // 关键断言之一：审计异常不许冒到 handler（那会让会话拿不到任何打回导航）。
+      await attached.handler()
+      const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+      assert.notEqual(state.tasks[0]?.status, 'DONE')
+      assert.equal(state.tasks[0]?.lastAcceptance?.passed, false)
+      assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /探针文件形状不对/)
+      assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /probes\/T1\.json/)
+    })
+  }
+
+  test('W4c 合法数组 → 正常（对照）', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    await writeFile(join(cwd, 'a.ts'), 'ok')
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.tasks[0]?.status, 'DONE')
+  })
+})
+
+describe('探针定义进冻结哈希（review P3-5）', () => {
+  const PROBE: ProbeDef = {
+    id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true,
+  }
+
+  test('H2 没有探针的老台账哈希逐字不变；探针定义进种子后哈希改变并被字面值钉住', () => {
+    const before = guardHashOf({ goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 文件存在 | a.ts' })
+    assert.equal(before, '073c61e9d4a1be098609890483a577b8ac7e959939f001615815bf36e31cd1b2')
+    assert.equal(probeSeedOf([]), '', '没有探针时种子是空串')
+    assert.equal(
+      guardHashOf({
+        goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 文件存在 | a.ts', probes: '',
+      }),
+      before,
+      '空种子整个省掉：老台账、没有探针的卡哈希逐字不变',
+    )
+    const seeded = guardHashOf({
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 一 | 文件存在 | a.ts',
+      probes: probeSeedOf([{ taskId: 'T1', probes: [PROBE] }]),
+    })
+    assert.notEqual(seeded, before, '探针定义属于卡片内容，必须改变冻结哈希')
+    assert.equal(seeded, '67178cf3be6af0de76c70a73c09343b1a4ab32728a375ef948e0b21c8b049f20')
+  })
+
+  test('H2 手改 probes/<任务>.json → 冻结卡判定不一致；没有 probeSeed 的老台账不追溯', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 文件存在 | a.ts',
+      scopes: { T1: ['a.ts'] },
+      probes: [PROBE],
+    })).runId
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const stored = await store.readState()
+    assert.ok(stored !== null)
+    assert.equal(typeof stored.probeSeed, 'string', '发车时探针定义必须冻结进台账')
+    const file = await store.readProbeFile('T1')
+    assert.ok(file !== null)
+    const seedOf = (probes: readonly ProbeDef[]): string => probeSeedOf([{ taskId: 'T1', probes }])
+    assert.equal(frozenCardOk(stored, seedOf(file.probes)), true, '台账与探针文件此刻一致')
+    const edited: ProbeDef[] = [{
+      ...file.probes[0]!,
+      spec: { kind: 'file_exists', path: 'b.ts' },
+    }]
+    assert.equal(frozenCardOk(stored, seedOf(edited)), false, '手改探针命令就是改冻结卡')
+    assert.equal(frozenCardOk(stored), false, '没有读到定义也不算通过（未知不等于通过）')
+    // 向后兼容：这次改动之前写下的台账没有 `probeSeed`，探针定义涨落不得被当成篡改。
+    const legacy = {
+      ...stored,
+      probeSeed: undefined,
+      goalHash: guardHashOf({
+        goal: stored.goal,
+        acceptance: stored.acceptance,
+        discipline: stored.discipline,
+        tasks: stored.taskTable ?? '',
+        kinds: taskKindSeedOf(stored.tasks),
+      }),
+    }
+    assert.equal(frozenCardOk(legacy as GuardState, seedOf(edited)), true, '老台账没有冻结过探针定义')
+  })
+
+  test('H2 端到端：改掉探针命令的任务被打回，理由是探针定义与冻结卡不一致', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 文件存在 | a.ts',
+      scopes: { T1: ['a.ts'] },
+      probes: [PROBE],
+    })).runId
+    const probePath = join(cwd, 'docs/guard', runId, 'probes/T1.json')
+    const file = JSON.parse(await readFile(probePath, 'utf8')) as { probes: ProbeDef[] }
+    const edited = [{ ...file.probes[0]!, spec: { kind: 'file_exists', path: 'b.ts' } }]
+    await writeFile(probePath, JSON.stringify({ ...file, probes: edited }, null, 2), 'utf8')
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.notEqual(state.tasks[0]?.status, 'DONE')
+    assert.match(state.tasks[0]?.lastAcceptance?.reason ?? '', /探针定义与冻结卡不一致/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// W5（review-1 P3-8）· 探针种子不一致要点名是哪条任务
+//
+// 判定表：
+//   W5a 改 T2 的探针文件、审计 T1 → 文案点名 T2
+//   W5b 改 T1 → 点名 T1
+//   W5c 超过 3 条 → 列前 3 条再「等 N 条」
+// ---------------------------------------------------------------------------
+describe('探针种子不一致点名任务（review-1 P3-8）', () => {
+  async function editProbeSpec(cwd: string, runId: string, taskId: string): Promise<void> {
+    const probePath = join(cwd, 'docs/guard', runId, `probes/${taskId}.json`)
+    const file = JSON.parse(await readFile(probePath, 'utf8')) as { readonly probes: readonly ProbeDef[] }
+    const edited = file.probes.map(probe => ({ ...probe, spec: { kind: 'file_exists', path: 'edited.ts' } }))
+    await writeFile(probePath, JSON.stringify({ ...file, probes: edited }, null, 2), 'utf8')
+  }
+
+  async function auditReasonOf(cwd: string, runId: string, taskId: string): Promise<string> {
+    const attached = await attachRun(deps(cwd, runId, {}), cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    return state.tasks.find(task => task.id === taskId)?.lastAcceptance?.reason ?? ''
+  }
+
+  test('W5a 改 T2 的探针文件、审计 T1 → 文案点名 T2', async () => {
+    const cwd = await repo()
+    const runId = await preparedTwo(cwd)
+    await editProbeSpec(cwd, runId, 'T2')
+    const reason = await auditReasonOf(cwd, runId, 'T1')
+    assert.match(reason, /探针定义与冻结卡不一致/)
+    assert.match(reason, /T2/, reason)
+    assert.doesNotMatch(reason, /T1/, '不能把无辜的 T1 也算进被改的任务里')
+  })
+
+  test('W5b 改 T1 → 点名 T1', async () => {
+    const cwd = await repo()
+    const runId = await preparedTwo(cwd)
+    await editProbeSpec(cwd, runId, 'T1')
+    const reason = await auditReasonOf(cwd, runId, 'T1')
+    assert.match(reason, /探针定义与冻结卡不一致/)
+    assert.match(reason, /T1/)
+  })
+
+  test('W5c 超过 3 条 → 列前 3 条再「等 N 条」', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 文件存在\nT2 | 二 | 文件存在\nT3 | 三 | 文件存在\nT4 | 四 | 文件存在',
+      parallel: 4,
+      scopes: { T1: ['a.ts'], T2: ['b.ts'], T3: ['c.ts'], T4: ['d.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+        { id: 'P3', taskId: 'T3', weight: 'light', spec: { kind: 'file_exists', path: 'c.ts' }, enabled: true },
+        { id: 'P4', taskId: 'T4', weight: 'light', spec: { kind: 'file_exists', path: 'd.ts' }, enabled: true },
+      ],
+    })).runId
+    for (const taskId of ['T1', 'T2', 'T3', 'T4']) await editProbeSpec(cwd, runId, taskId)
+    const reason = await auditReasonOf(cwd, runId, 'T1')
+    assert.match(reason, /探针定义与冻结卡不一致/)
+    assert.match(reason, /T1、T2、T3 等 4 条/, reason)
+  })
 })
 
 describe('goal-supervisor settle and resume', () => {

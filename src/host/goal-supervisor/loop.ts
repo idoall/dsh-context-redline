@@ -1,12 +1,9 @@
 /**
  * One turn-stopping audit: run the declared probes and decide task acceptance.
  *
- * Task-level acceptance is DETERMINISTIC (v2): the plugin checks four things and
- * nothing else —
- *   ① every changed path stays inside the task's declared `scope`;
- *   ② every acceptance item that names an evidence file has one, non-empty;
- *   ③ every configured probe was run by the plugin and exited 0;
- *   ④ the frozen goal card hash is unchanged.
+ * Task-level acceptance is DETERMINISTIC (v2): a fixed list of checks and nothing
+ * else — the authoritative list (and its numbering) lives on `taskAcceptanceOf`,
+ * never in a second copy here.
  * There is no per-task model call: a strong model judges at MILESTONE / final
  * acceptance only, where it can read the diff, the evidence files and the
  * screenshots itself.
@@ -30,7 +27,10 @@ import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Attempt, EvidenceRef, GuardEvent, GuardState, GuardTask, ProbeDef, ProbeResult, RollbackResidueEntry } from './schema'
 import { orderedByCompletion } from './schema'
-import { checkpointRefOf, guardHashOf } from './create'
+import { taskKindOf } from '../../shared/redline-action-card'
+import { isDocsTaskChangeAllowed, TASK_KIND_LABELS } from '../../shared/redline-card-plan'
+import { normalizeScopePath } from '../../shared/redline-scope'
+import { checkpointRefOf, guardHashOf, probeSeedOf, taskKindSeedOf } from './create'
 import {
   changedPaths, changedPathsSince, commitPaths, committedPathsSince, hasGit, hasRef, headBlob, headCommit,
   ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
@@ -1437,35 +1437,219 @@ async function nonEmptyFile(path: string): Promise<boolean> {
  * acceptance or discipline line is detected instead of silently becoming the new
  * "frozen" card. A ledger written before `taskTable` existed has no frozen seed
  * to compare against; it is not treated as tampered with.
+ *
+ * `probeSeed` 是本次审计从 `probes/<任务>.json` 实际读到的定义文本。台账冻结过
+ * 探针定义时（`state.probeSeed`），两者必须逐字相同 —— 手改探针文件同样是改冻结
+ * 卡。省略它 = 这次没读到定义：对冻结过探针的台账一律判不一致（未知不等于通过）；
+ * 没有这个字段的老台账不折不存在的种子，哈希与改动前逐字相同。
  */
-export function frozenCardOk(state: GuardState): boolean {
+export function frozenCardOk(state: GuardState, probeSeed?: string): boolean {
   if (state.taskTable === undefined) return true
+  const frozenProbeSeed = state.probeSeed
+  if (frozenProbeSeed !== undefined && probeSeed !== frozenProbeSeed) return false
   return guardHashOf({
     goal: state.goal,
     acceptance: state.acceptance,
     discipline: state.discipline,
     tasks: state.taskTable,
+    // kind 属于卡片内容，所以它必须在冻结哈希里：台账里被手改的 kind 与卡里写的那份
+    // 一不一致，由这一个种子回答。没有声明过 kind 的台账，种子是空串、不参与哈希，
+    // 与改动前逐字相同。
+    kinds: taskKindSeedOf(state.tasks),
+    // 探针定义同理：冻结过就必须与磁盘上的那份逐字相同。
+    ...(frozenProbeSeed === undefined ? {} : { probes: frozenProbeSeed }),
   }) === state.goalHash
+}
+
+interface ProbeSeedGroup {
+  readonly taskId: string
+  readonly probes: readonly ProbeDef[]
+}
+
+/**
+ * 本次审计里 `probes/<任务>.json` 实际是什么：按台账顺序拼成 {@link probeSeedOf} 的
+ * 分组，并记下哪条任务的文件形状不对。
+ *
+ * 读不到（缺失、解析失败）与形状不对的那条任务都按「没有定义」参与种子：它与发车时
+ * 冻结的 `state.probeSeed` 不同，冻结卡判定因此不一致 —— 这正是删掉/改坏探针文件
+ * 要被抓到的地方。形状不对还会单独记下来，`taskAcceptanceOf` 用更具体的话说清。
+ */
+async function probeSeedGroupsOfStore(
+  store: GuardStore,
+  tasks: readonly GuardTask[],
+): Promise<{ readonly groups: ProbeSeedGroup[]; readonly malformed: ReadonlySet<string> }> {
+  const malformed = new Set<string>()
+  const groups = await Promise.all(tasks.map(async (task): Promise<ProbeSeedGroup> => {
+    const file = await store.readProbeFileState(task.id).catch(() => null)
+    if (file?.kind === 'malformed') malformed.add(task.id)
+    return { taskId: task.id, probes: file?.kind === 'ok' ? file.file.probes : [] }
+  }))
+  return { groups, malformed }
+}
+
+/**
+ * 冻结种子逐行比对，指出是哪几条任务的探针文件变了。
+ *
+ * 种子文本每行是 `${taskId}:...`，顺序就是台账顺序。整串比较只能回答「变了」，
+ * 而执行者拿到「probes/<任务>.json 被改过」时无从定位 —— 正在跑的 T1 会去查自己
+ * 那份完好的文件（review-1 P3-8）。逐行比对不新增字段，也不改冻结哈希。
+ */
+function probeChangedTaskIdsOf(
+  frozenSeed: string,
+  groups: readonly ProbeSeedGroup[],
+): string[] {
+  const frozenByTask = new Map<string, string>()
+  for (const line of frozenSeed.split('\n')) {
+    const colon = line.indexOf(':')
+    if (colon <= 0) continue
+    frozenByTask.set(line.slice(0, colon), line)
+  }
+  return groups
+    .filter(group => probeSeedOf([group]) !== (frozenByTask.get(group.taskId) ?? ''))
+    .map(group => group.taskId)
 }
 
 export interface TaskAcceptance {
   readonly passed: boolean
-  /** The first failed check, in the fixed order scope → probes → evidence → card. */
+  /** The first failed check, in the order `taskAcceptanceOf` tests them. */
   readonly reason: string
-  /** Concrete items still open (probe ids, acceptance files, or the card hash). */
+  /**
+   * Concrete items still open (probe ids, acceptance files, or the card hash).
+   *
+   * 改动路径**不**进这里：`missing` 的读法是「还差这一项，去补上」，而「只写了证据」
+   * 与「docs 越界」这两类失败要补的是「改回来」，多改的路径塞进来会让导航叫模型去补
+   * 自己刚写完的文件（review-1 P3-6）。那两类失败只给 reason，改法写在文案里。
+   */
   readonly missing: readonly string[]
+  /**
+   * 这条打回只能由发车人处理（改卡重新发车 / 补回探针文件），不交给子会话去补。
+   *
+   * 三类事实走这一位：冻结卡被改动、探针文件读不到、探针文件形状不对。它们都不是
+   * 「这条任务还差点什么」，missing 也因此必须为空 —— 卡不会因为「补一项」变回来，
+   * 运行目录里的探针文件也不在子会话允许改的路径里。
+   *
+   * 名字故意不提「已停」：打回仍走普通落盘，任务还是 IN_PROGRESS，审计会一轮轮
+   * 继续跑（子会话每改一次文件，stall 的 streak 还会归零）。要让运行真停，得改
+   * supervisor 的 status 语义，那是另一条任务；在那之前，文案只许陈述「这条过不了
+   * 验收」，不许承诺停机（review-3 T1）。
+   *
+   * 打回导航读它来决定「下一步」是说给谁的（review-4 W1）。
+   */
+  readonly humanOnly?: true
   /** Changed paths outside the declared scope; the accept path needs them. */
   readonly outsideScope: readonly string[]
 }
 
 /**
- * The five deterministic task-level checks, in one place.
+ * 证据目录：`evidence/<主题>/<任务>/` 的落点（`docs/26` 域 A）。
+ *
+ * 只写这里不算做了任务 —— 它不是代码，也不是产品文档的正式位置。
+ */
+const EVIDENCE_SCOPE = ['evidence/**'] as const
+
+// `kind:'docs'` 的判定不在这里：唯一那份白名单是 `shared/redline-card-plan` 的
+// `isDocsTaskChangeAllowed`（每条改动要么是 `.md` 文档，要么落在 `evidence/` 里）。
+// 旧的 `src/**`、`tests/**` 黑名单只挡两层目录，`scripts/**`、`package.json`、
+// `demo/**` 这些同样是产品代码的改动会全部放行（review-1 P3-5）。
+
+/**
+ * 「改动全在 evidence/ 里」怎么改：按这条任务自己的 kind 说清它该动什么。
+ *
+ * 文案要求（R1）：必须点名「只改了 evidence/，没有产品改动」。改法必须分叉：非 docs
+ * 的任务有两条路（去改代码，或在卡里声明成 docs），已经声明 docs 的任务却只剩一条
+ * —— 它越过的是 docs 的白名单，缺的是 .md 文档；再叫它「去声明成 docs」等于叫它去改
+ * 一张跑起来就冻结的卡（review-2 新发现 3）。
+ */
+function noRealChangeReason(changed: readonly string[], task: Pick<GuardTask, 'kind' | 'scope'>): string {
+  const head = '只改了 evidence/，没有产品改动（只有证据、没有代码改动）：这次任务的 '
+    + String(changed.length) + ' 条改动全在 evidence/ 里。'
+  if (taskKindOf(task) === 'docs') {
+    return head
+      + `这条任务的 kind 就是 'docs'（${TASK_KIND_LABELS.docs}），它越过的是 docs 的白名单：只落了证据、没有 .md 文档。`
+      + '怎么改：把文档写成 .md，且落在本任务 scope 里的路径上；只当证据的那份改动删掉，别拿它冒充产出。'
+  }
+  // 只给「改代码」不给路径，对一张 scope 里根本没有源码、只有一份 .md 的卡是死路：
+  // 它既不能改 scope（卡已冻结），也没被告知自己还有哪条路可走。所以把 scope 里
+  // 非证据的路径点名出来 —— scope 只有 evidence/ 加一份 .md、验收却只要求 evidence/
+  // 的卡正是这种。（交接技能那张基线任务的验收本轮已补上 docs/baseline.md，不再是它。）
+  const nonEvidenceScope = task.scope
+    .map(entry => normalizeScopePath(entry))
+    .filter(entry => entry !== 'evidence' && !entry.startsWith('evidence/'))
+    .slice(0, 3)
+  const hint = nonEvidenceScope.length === 0
+    ? ''
+    : `（本任务 scope 里非证据的路径：${nonEvidenceScope.join('、')} —— 把产出落在这些路径上）`
+  return head
+    + '怎么改：要么去改代码或测试，把真正的产出落在 evidence/ 之外；'
+    + `要么在卡里把这条任务声明成 kind:'docs'（${TASK_KIND_LABELS.docs}）——卡跑起来就冻结，改 kind 要发车人改卡并重新发车——把文档写成 .md（例如 docs/…）`
+    + hint
+}
+
+/** 声明与事实不符（docs 卡动了非文档）：说清是改回 behavior 还是把文档写成 .md。 */
+function docsTouchedCodeReason(paths: readonly string[]): string {
+  const shown = paths.slice(0, 8).join('、')
+  const more = paths.length > 8 ? ` 等 ${String(paths.length)} 条` : ''
+  return `声明与事实不符：这条任务写着 kind:'docs'（${TASK_KIND_LABELS.docs}），`
+    + `但有 ${String(paths.length)} 条改动不是文档：${shown}${more}。`
+    + "怎么改：要么把卡里这条任务的 kind 改回 'behavior'（它动了非文档文件，要按改行为写验收）；"
+    + '要么把这些改动挪进 .md 文档，或把证据放进 evidence/（非文档的产物不属于只写文档的任务）。'
+}
+
+/**
+ * 台账说这条任务声明过探针，但 `probes/<任务>.json` 缺失或解析不了。
+ *
+ * 零条探针从此不再等于「没有要跑的东西」：`?? []` 会让一个声明过探针的任务在一条
+ * 探针都没跑的情况下判绿，而人未必会再点开运行目录看那一眼。
+ */
+function unreadableProbeDefsReason(taskId: string, missing: readonly string[]): string {
+  return `探针定义读不到：台账记着这条任务声明过 ${missing.join('、')}，但 probes/${taskId}.json 缺失或解析不了。`
+    + '未知不等于通过。'
+    + `怎么改：把 probes/${taskId}.json 补回来（内容与发车时确认的探针定义一致），或重建运行重新发车。`
+}
+
+/**
+ * 探针文件能解析但形状不对（`probes` 不是数组）：与「读不到」同一处置，不许抛。
+ *
+ * 为什么单独一句：`probes` 是对象/字符串/数字时，下游的 `filter`/`map` 会直接把审计
+ * 打崩，会话拿不到任何打回导航；而「缺失或解析不了」这句话又说不中真正的原因。
+ */
+function probeFileShapeReason(taskId: string): string {
+  return `探针文件形状不对（任务 ${taskId}）：probes/${taskId}.json 能解析，但里面的 probes 不是数组，`
+    + '没法当成探针定义来读。未知不等于通过。'
+    + `怎么改：把 probes/${taskId}.json 改回发车时确认的那份（probes 是数组），或重建运行重新发车。`
+}
+
+/**
+ * 探针文件被手改过：探针定义属于冻结卡，改它就等于改卡。
+ *
+ * `taskIds` 是逐行比对算出来的不一致任务（最多展示 3 条），不再是一句占位符：
+ * 改的是兄弟任务的文件时，被审计的那条会误以为自己的文件坏了。
+ */
+function probeDefsChangedReason(taskIds: readonly string[]): string {
+  const shown = taskIds.slice(0, 3)
+  const names = shown.join('、')
+  const where = shown.length === 0
+    ? 'probes/<任务>.json 被改过'
+    : taskIds.length > shown.length
+      ? `任务 ${names} 等 ${String(taskIds.length)} 条的探针文件被改过`
+      : `任务 ${names} 的探针文件被改过`
+  return `探针定义与冻结卡不一致：${where}（探针的 id、命令或开关都属于冻结卡内容）。`
+    + '冻结卡被改动，这条任务按卡无法通过验收。'
+    + '怎么改：把探针文件改回发车时确认的那份后重新发车（或重建运行重新发车）。'
+}
+
+/**
+ * The six deterministic task-level checks, in one place.
  *
  * ① the changed set stays inside the declared scope (computed by the caller:
  *    sibling/upcoming/rollback exclusions live there), ② every acceptance item
  *    that names a file has one that is non-empty, ③ every configured probe ran
- *    and exited 0, ④ the frozen goal-card hash still matches, ⑤ the project-level
- *    smoke command (when the card declares one) passed in THIS audit.
+ *    and exited 0 — and a task that DECLARED a probe whose definition cannot be
+ *    read is red, never probe-free (unknown is not a pass), ④ the frozen
+ *    goal-card hash still matches, probe definitions included, ⑤ the project-level
+ *    smoke command (when the card declares one) passed in THIS audit, and ⑥ this
+ *    task really changed something outside `evidence/` — and a task declared
+ *    `kind:'docs'` only changed `.md` documents or files under `evidence/`.
  */
 export async function taskAcceptanceOf(input: {
   readonly cwd: string
@@ -1476,13 +1660,73 @@ export async function taskAcceptanceOf(input: {
   readonly probes: readonly ProbeDef[]
   readonly results: Readonly<Record<string, ProbeResult>>
   readonly outsideScope: readonly string[]
+  /**
+   * 本任务**已经算好**的改动路径（audit 的 `changedInScope`）。
+   *
+   * 复用而不是在这里再算一次 diff：一次审计里「改了哪些路径」只能有一个答案，
+   * 否则 scope 判定、提交清单与这里的证据判定会各说一套（台账目录、兄弟任务、
+   * 回滚残留的排除规则也会漂移）。
+   */
+  readonly changed: readonly string[]
+  /**
+   * 本次审计从 `probes/<任务>.json` 实际读到的定义文本（{@link probeSeedOf}）。
+   *
+   * 老台账没有冻结探针定义，忽略它；冻结过的台账省略它 = 判不一致（未知不等于通过）。
+   */
+  readonly probeSeed?: string
+  /**
+   * 这条任务的探针文件能解析、但形状不对（`probes` 不是数组）。
+   *
+   * 形状校验在 `GuardStore.readProbeFileState` 一处完成；这里只接收事实并判红，
+   * 绝不把 `TypeError` 冒到审计调用方（review-1 P3-7）。
+   */
+  readonly probeFileMalformed?: boolean
+  /**
+   * 与冻结种子逐行比对后不一致的任务 id（含正在审计的这条与兄弟任务）。
+   *
+   * 种子是运行级事实，但说给执行者的话必须能定位到文件；调用方算好传进来，
+   * 判定本身不读盘（review-1 P3-8）。
+   */
+  readonly probeChangedTaskIds?: readonly string[]
 }): Promise<TaskAcceptance> {
-  const { cwd, runRoot, state, task, probes, results, outsideScope } = input
-  if (!frozenCardOk(state)) {
+  const { cwd, runRoot, state, task, probes, results, outsideScope, changed, probeSeed } = input
+  // 形状不对的文件不是「没有探针」：先判红，理由能定位到任务与文件。排在「声明过
+  // 探针却读不到」之前 —— 文件存在且能解析，说「缺失或解析不了」会指错方向。
+  if (input.probeFileMalformed === true) {
+    // 形状不对的探针文件在运行目录里，子会话改不到它：这条打回交给发车人（review-4 W1）。
+    return { passed: false, reason: probeFileShapeReason(task.id), missing: [], humanOnly: true, outsideScope }
+  }
+  // 「台账声明过探针、定义却读不到」= 未知，不是「没有探针可跑」。这一条必须排在
+  // 冻结哈希与零探针判定之前：文件被删掉时，后两者都会把「读不到」读成「没东西要跑」。
+  const declaredProbeIds = [...new Set([...task.probes, ...task.requiredProbes])]
+  const loadedProbeIds = new Set(probes.map(probe => probe.id))
+  const unreadableProbes = declaredProbeIds.filter(id => !loadedProbeIds.has(id))
+  if (unreadableProbes.length > 0) {
+    // 缺的是运行目录里的 probes/<任务>.json，不是「这条任务还差哪一项」：理由里已经点名了
+    // 哪几条探针读不到，missing 必须为空，否则导航会叫子会话「只补上面差这一项」——
+    // 它补不上，只会一直改代码烧到 ATTEMPT_LIMIT（review-4 W1）。
     return {
       passed: false,
-      reason: '冻结目标卡哈希已变',
-      missing: [state.goalHash],
+      reason: unreadableProbeDefsReason(task.id, unreadableProbes),
+      missing: [],
+      humanOnly: true,
+      outsideScope,
+    }
+  }
+  if (!frozenCardOk(state, probeSeed)) {
+    // 探针文件被改与「卡里其它内容被改」用同一份哈希，但说给执行者的话要能直接动手：
+    // 读到的定义与冻结的那份不同，就点名探针，而不是只报一句哈希不一致。
+    const probeDefsChanged = state.probeSeed !== undefined && probeSeed !== state.probeSeed
+    return {
+      passed: false,
+      reason: probeDefsChanged
+        ? probeDefsChangedReason(input.probeChangedTaskIds ?? [])
+        : '冻结目标卡哈希已变：冻结卡被改动，这条任务按卡无法通过验收。怎么改：把卡改回冻结时的内容后重新发车（删掉这次运行、重新发车），不要按被改过的卡继续改代码。',
+      // 冻结卡不是「还差哪一项」：这 64 位哈希塞进 missing，导航就会印一句
+      // 「差这一项：073c…」并叫模型「只补上面差这一项」—— 它补不上，也改不了卡。
+      // 改法只有一个：把卡改回去，重新发车（review-2 新发现 4）。
+      missing: [],
+      humanOnly: true,
       outsideScope,
     }
   }
@@ -1534,6 +1778,40 @@ export async function taskAcceptanceOf(input: {
       outsideScope,
     }
   }
+  // 「只碰证据」判红 —— 不按 kind 分叉：只写证据的任务（哪怕它声明成 docs）同样
+  // 什么都没交付。台账目录本身已经在 `taskPaths` 里排除了，所以「只往 .guard/ 或
+  // docs/guard/ 写台账」到不了这里，也冒充不了一处真改动。
+  //
+  // 边界（有意）：一处也没改的任务不在这里判红。它不是「只碰证据」——没有证据可
+  // 伪造——而且既有契约里有它的正当用法：把文件恢复成 HEAD 内容的收尾/重试任务
+  // diff 为空，仍必须能通过（既有用例 a DONE retry that restores the same blob，
+  // 回滚残留的清账就挂在那次通过上）。空改动时判定权仍归探针与验收文件。
+  const changedOutsideEvidence = changed.filter(path => !pathInScope(path, EVIDENCE_SCOPE))
+  if (changed.length > 0 && changedOutsideEvidence.length === 0) {
+    return {
+      passed: false,
+      reason: noRealChangeReason(changed, task),
+      // 没有「还没做的项」：要补的是「改回来」（去改代码，或按 docs 白名单把文档写成
+      // .md），改法都写在 reason 里。
+      missing: [],
+      outsideScope,
+    }
+  }
+  // 声明与事实不符：卡片说这条任务只写文档与证据，diff 却动了非文档。判定只有
+  // 一份（`isDocsTaskChangeAllowed` 的白名单）：`.md` 文档或 `evidence/` 里的文件
+  // 之外的任何路径都算越界 —— 包括 `scripts/**`、`package.json`、`demo/**`。
+  if (taskKindOf(task) === 'docs') {
+    const notDocs = changed.filter(path => !isDocsTaskChangeAllowed(path))
+    if (notDocs.length > 0) {
+      return {
+        passed: false,
+        reason: docsTouchedCodeReason(notDocs),
+        // 同上：这些是「多改」的路径，不是「还差」的项。
+        missing: [],
+        outsideScope,
+      }
+    }
+  }
   return { passed: true, reason: '确定性检查全部通过', missing: [], outsideScope }
 }
 
@@ -1583,8 +1861,18 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   }
   const cache: AuditCache = {}
   const mergeOptions = { base: initial, auditedTaskId: task.id }
-  const probeFile = await deps.store.readProbeFile(task.id)
-  const probes = probeFile?.probes ?? []
+  // 探针文件存在却解析不了、或形状不对也是「定义坏掉」，不是「没有探针」。读取处
+  // 已经做完形状校验（`readProbeFileState` 一处），这里只把事实交给判定：解析失败
+  // 由「声明过探针却读不到」判红，形状不对由 `probeFileMalformed` 判红，都不抛。
+  const probeRead = await probeSeedGroupsOfStore(deps.store, state.tasks)
+  const probes = probeRead.groups.find(group => group.taskId === task.id)?.probes ?? []
+  // 探针定义属于冻结卡：按磁盘上真实读到的那份重算种子，判定时与发车时冻结的定义
+  // 逐字对账（手改或删掉 probes/<任务>.json 都会被这一条抓到）。
+  const probeSeed = probeSeedOf(probeRead.groups)
+  // 种子是运行级的，但打回理由要能定位：逐行比对出到底是哪几条任务的探针文件变了。
+  const probeChangedTaskIds = state.probeSeed === undefined
+    ? []
+    : probeChangedTaskIdsOf(state.probeSeed, probeRead.groups)
   const light = probes.filter(probe => probe.enabled && probe.weight === 'light')
   // Measured per probe, not per batch: `durationMs` is what tells a reviewer that
   // a silent probe actually ran. Bounded concurrency keeps independent probes fast.
@@ -1789,10 +2077,14 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     probes,
     results,
     outsideScope: outside,
+    changed: changedInScope,
+    probeSeed,
+    probeFileMalformed: probeRead.malformed.has(task.id),
+    probeChangedTaskIds,
   })
   // G2: one narrow, auditable automatic adaptation for EXISTING unit tests, and
   // only when every probe already passes. It widens the task's scope by the
-  // test files it actually touched, then re-runs the same four checks.
+  // test files it actually touched, then re-runs the same deterministic checks.
   let changed = changedInScope
   if (!acceptance.passed && acceptance.outsideScope.length > 0 && state.enforcement === 'enforce') {
     events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: [...outside], enforcement: state.enforcement })
@@ -1830,6 +2122,12 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         probes,
         results,
         outsideScope: [],
+        // 同一次审计的改动集，外加刚刚自动并入写域的测试文件：重新判一遍不能
+        // 换一套 diff，否则「重判通过」可能只是因为这次的改动集变小了。
+        changed,
+        probeSeed,
+        probeFileMalformed: probeRead.malformed.has(task.id),
+        probeChangedTaskIds,
       })
     }
   } else if (!acceptance.passed && acceptance.outsideScope.length > 0 && state.enforcement !== 'enforce') {
@@ -1924,7 +2222,14 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
       attempts,
       lastEvalAt: Date.now(),
       lastEvalScopeHash: diffHash,
-      lastAcceptance: { passed: false, reason: acceptance.reason, missing: acceptance.missing, at: Date.now() },
+      lastAcceptance: {
+        passed: false,
+        reason: acceptance.reason,
+        missing: acceptance.missing,
+        // 「只能由发车人处理」这一事实带着落盘：导航据此决定下一步是说给子会话还是说给发车人。
+        ...(acceptance.humanOnly === true ? { humanOnly: true } : {}),
+        at: Date.now(),
+      },
       stall: { diffHash, probeHash, streak, at: Date.now() },
     }),
     updatedAt: Date.now(),

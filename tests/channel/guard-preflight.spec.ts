@@ -2116,3 +2116,84 @@ describe('F32 · 卷的大小写事实要真的传进预检的落点判定', () 
     assert.ok(scope.detail.includes('（发车后引入）'), scope.detail)
   })
 })
+
+// ── F1（R2）：kind=refactor 的任务必须有探针 ────────────────────────────────
+//
+// 交接卡已经承诺「refactor 只重构不改行为，且至少一条探针」。承诺要有人兑现：
+// 发车预检与自检 CLI 必须给出同一个结论（同一份纯函数），且**只**对这一种声明
+// 生效 —— behavior 任务没有探针是常态（改文档、改配置），不许被一并判红。
+
+describe('F1 · refactor 任务没有探针就在 tasks.plan 判红', () => {
+  const refactorTasks = [{ id: 'T1', title: '拆分导出函数', scope: ['src/**'], kind: 'refactor' }]
+
+  test('refactor 一条探针都没有 → tasks.plan 红灯，说清要什么并给两条改法', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: refactorTasks,
+      probes: [],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = report.checks.find(check => check.id === 'tasks.plan')
+    assert.ok(plan !== undefined, JSON.stringify(report.checks.map(check => check.id)))
+    assert.equal(plan.level, 'red', JSON.stringify(plan))
+    assert.ok(plan.detail.includes('重构必须有一条能证明行为不变的探针'), plan.detail)
+    assert.ok(plan.detail.includes('T1'), plan.detail)
+    // 两条改法都要给，人才知道下一步做什么。
+    assert.ok(plan.detail.includes('加一条探针'), plan.detail)
+    assert.ok(plan.detail.includes('behavior'), plan.detail)
+    assert.ok((plan.fix ?? '').trim() !== '', '红灯必须给修复建议')
+  })
+
+  test('反例：refactor 有一条探针 → 不出现 tasks.plan 行', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: refactorTasks,
+      probes: [{ id: 'T1', cmd: 'node', args: ['-e', '0'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(
+      report.checks.some(check => check.id === 'tasks.plan'),
+      false,
+      JSON.stringify(report.checks),
+    )
+  })
+
+  test('对照：behavior（缺省）没有探针 → 不出现 tasks.plan 行（不能靠恒红「通过」）', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '补文档', scope: ['src/**'] }],
+      probes: [],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(
+      report.checks.some(check => check.id === 'tasks.plan'),
+      false,
+      JSON.stringify(report.checks),
+    )
+  })
+
+  test('载荷里 kind 写错 → 调用本身被拒并点名三个允许值（不静默按 behavior 判）', async () => {
+    const ops = await boot()
+    const answer = await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '拆分导出函数', scope: ['src/**'], kind: 'chore' }],
+      acceptance: '所有任务 DONE',
+    })
+    assert.equal(answer.ok, false)
+    const refusal = answer.ok ? undefined : answer.error as { code?: string, message?: string }
+    assert.equal(refusal?.code, REDLINE_ERROR.badRequest)
+    for (const kind of ['behavior', 'refactor', 'docs']) {
+      assert.ok((refusal?.message ?? '').includes(kind), `错误文案必须点名 ${kind}：${refusal?.message ?? ''}`)
+    }
+  })
+})

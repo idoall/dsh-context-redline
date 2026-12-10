@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { GuardEvent, GuardState, RunMeta, TaskProbeFile } from './schema'
+import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { gateMatrixLine, gateMatrixOf } from './gates'
 import { ledgerKey, publishLedgerState } from './live-ledger'
 
@@ -111,6 +112,10 @@ export function renderTasksMarkdown(state: GuardState): string {
     lines.push(`## ${task.id} · ${task.title}`, '')
     lines.push(`- 状态：${task.status}`)
     lines.push(`- 允许改动：${task.scope.length === 0 ? '（未声明）' : task.scope.map(path => `\`${path}\``).join('、')}`)
+    // 类型只在非 behavior 时出现：缺省 behavior 是读法（`taskKindOf`），旧台账根本
+    // 没有这个字段；每条任务都多一行「类型：behavior」只会把真正的约束淹掉。
+    const kindNote = taskKindNoteOf(task)
+    if (kindNote !== '') lines.push(`- ${kindNote}`)
     if (task.dependsOn.length > 0) lines.push(`- 依赖：${task.dependsOn.join('、')}`)
     if (task.acceptance.length > 0) lines.push(`- 验收：${task.acceptance.join('；')}`)
     if (task.probes.length > 0) {
@@ -152,6 +157,34 @@ export interface GuardMutation {
   readonly events?: readonly GuardEvent[]
 }
 
+/**
+ * 探针定义文件的一次读取结果（review-1 P3-7）。
+ *
+ * 「读不到」与「形状不对」必须分开：前者是缺失/解析不了，后者是 JSON 能解析但
+ * `probes` 不是数组。两者都不能被当成「没有探针」，但说给执行者的修法不同。
+ */
+export type ProbeFileState =
+  | { readonly kind: 'ok'; readonly file: TaskProbeFile }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'unreadable' }
+  | { readonly kind: 'malformed' }
+
+/**
+ * 一份 `probes/<任务>.json` 能不能当探针定义用。
+ *
+ * 只 `JSON.parse` 后断言类型不够：手改出 `{"probes": {}}` 仍能解析，下游的
+ * `probes.filter` / `probes.map` 会直接抛 `TypeError`，审计异常冒到 attach handler，
+ * 会话连一条打回导航都拿不到。所以形状在**读取处**校验，判红的话由调用方说清。
+ */
+function isTaskProbeFile(value: unknown): value is TaskProbeFile {
+  if (value === null || typeof value !== 'object') return false
+  const probes = (value as { readonly probes?: unknown }).probes
+  if (!Array.isArray(probes)) return false
+  return probes.every(probe => probe !== null
+    && typeof probe === 'object'
+    && typeof (probe as { readonly id?: unknown }).id === 'string')
+}
+
 /** A `GuardState` has no `state` key, so the presence of one identifies a mutation. */
 function isMutation(value: GuardState | GuardMutation): value is GuardMutation {
   return 'state' in value
@@ -190,7 +223,31 @@ export class GuardStore {
   }
 
   async readProbeFile(taskId: string): Promise<TaskProbeFile | null> {
-    return this.readJson<TaskProbeFile>(this.probePath(taskId))
+    const state = await this.readProbeFileState(taskId)
+    return state.kind === 'ok' ? state.file : null
+  }
+
+  /**
+   * 探针文件的完整读取结果（形状校验在内）。
+   *
+   * 为什么不是「解析失败就 null」：`taskAcceptanceOf` 要说清是「缺失/解析不了」还是
+   * 「形状不对」，而 `null` 把三种状态压成一个，文案只能含糊成「读不到」。
+   */
+  async readProbeFileState(taskId: string): Promise<ProbeFileState> {
+    let text: string
+    try {
+      text = await readFile(this.probePath(taskId), 'utf8')
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return { kind: 'missing' }
+      return { kind: 'unreadable' }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return { kind: 'unreadable' }
+    }
+    return isTaskProbeFile(parsed) ? { kind: 'ok', file: parsed } : { kind: 'malformed' }
   }
 
   /** Commit the ledger: state first, then events, then the rendered page. */

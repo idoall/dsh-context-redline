@@ -172,17 +172,136 @@ describe('context handoff skill (slim card)', () => {
     forbidden(content, /先写代码[^。\n]{0,10}后补证据/, '先写代码后补证据', 'evidence precedes prose')
   })
 
-  test('Step 2 asks the user before an ambiguous card is written', () => {
+  test('Step 0 decides whether a card is needed at all, before any evidence is gathered', () => {
+    const marker = '## Step 0 要不要出卡（强制）'
+    const start = content.indexOf(marker)
+    assert.ok(start > 0, 'Step 0 must exist as a named, mandatory gate')
+    const section = sectionOf(content, marker)
+    const lines = section.split('\n')
+    // 数目本身就是规则：四问就是四问，三条就是三条。
+    const asks = lines.find((line) => line.startsWith('四问：')) ?? ''
+    const asked = asks.split('？').length - 1
+    assert.equal(asked, 4, `Step 0 must ask exactly four questions, found ${asked}`)
+    const rules = lines.filter((line) => /^\d\.\s/.test(line) && !line.includes('？'))
+    assert.equal(rules.length, 3, `Step 0 must state exactly three hard rules, found ${rules.length}`)
+    for (const ask of ['会话能否继续', '上下文', '跨目录', '跨 harness', '换人', '子代理']) {
+      assert.ok(asks.includes(ask), `Step 0 must ask ${ask}`)
+    }
+    // 规则一：不确定就问人，默认值不是答案。
+    assert.match(section, /任何一问不是「确定」[^。\n]{0,6}必须停下来问人/, 'an uncertain answer stops the card')
+    assert.match(section, /不许用默认值继续/, 'a default is never the answer')
+    // 规则二：机器嫌贵也要问，把成本摆出来；机器不许替用户否掉请求。
+    assert.match(section, /「其实不用出卡」时必须停下来问/, 'the cheaper-session suggestion is a question, not a decision')
+    for (const cost of ['一次会话', '一次检出', '一轮评审', '对比清一下上下文']) {
+      assert.ok(section.includes(cost), `the price of not cutting a card must name ${cost}`)
+    }
+    assert.match(section, /用户说了算/, 'the user owns the decision')
+    assert.match(section, /机器不许擅自否掉用户的请求/, 'the machine may not cancel the user request by itself')
+    // 规则三：答案要露在卡外面，人才能否掉。
+    assert.match(section, /四问的答案写在卡外面/, 'the four answers stay outside the card')
+    assert.match(section, /能否掉/, 'the answers exist so the human can overrule them')
+    // 两道闸不是一道：要不要跑这一趟 vs 这一趟干什么。
+    assert.match(
+      section,
+      /Step 0 不能替代 Step 2[：:][^。\n]{0,30}要不要跑这一趟[^。\n]{0,20}这一趟具体干什么/,
+      'Step 0 and Step 2 answer different questions',
+    )
+    assert.ok(start < content.indexOf('## Step 1 只读实证（强制）'), 'Step 0 runs before the read-only evidence pass')
+    forbidden(content, /Step 0[^。\n]{0,8}(?:可选|可跳过)/, 'Step 0 可选', 'Step 0 is a gate, never an option')
+  })
+
+  test('Step 2 asks the frontier one round at a time before an ambiguous card is written', () => {
     const marker = '## Step 2 歧义先问（强制）'
     const start = content.indexOf(marker)
     assert.ok(start > 0, 'Step 2 must exist as a named, mandatory gate')
     const section = sectionOf(content, marker)
-    for (const clause of ['目标', '验收', 'scope', '先向用户提问', '不得自行编造', '待确认']) {
+    for (const clause of [
+      '一棵树',
+      '目标',
+      '验收',
+      '前沿',
+      '一轮只问',
+      '下一轮',
+      '每题给一个推荐答案',
+      '由你自己查',
+      '只有决定才问人',
+      '点头',
+      '没点头不出卡',
+      '不许编造答案',
+      '先写一版再问',
+      '`scope`）不单开一轮',
+      '冻结后不再改',
+      '待确认',
+    ]) {
       assert.ok(section.includes(clause), `Step 2 must carry ${clause}`)
     }
+    // 事实归机器、决定归人：这条界线是这一节唯一的目的。
+    assert.match(section, /事实[^。\n]{0,24}由你自己查[^。\n]{0,12}不许拿去问人/, 'facts are self-served')
+    assert.match(section, /只有决定才问人/, 'only decisions go to the human')
+    // 「是」就等于采纳建议：问法本身要可判。
+    assert.match(section, /措辞让「是」就等于采纳建议/, 'a question is phrased so yes means accept')
+    assert.match(section, /依赖未定答案的[^。\n]{0,8}留到下一轮/, 'a dependent question waits for the next round')
+    // 冻结与出卡仍然是硬门。
+    assert.match(section, /卡冻结后不再改/, 'the frozen card is not edited afterwards')
+    assert.match(section, /未确认项标「待确认」[^。\n]{0,8}不冒充已确认/, 'an unconfirmed item is labelled, not assumed')
     assert.ok(start < content.indexOf('## 垂直切片铁律'), 'the question comes before the card is filled in')
     forbidden(content, /歧义[^。\n]{0,10}按最可能/, '歧义就按最可能理解开写', 'an ambiguity is asked, never guessed')
     forbidden(content, /可自行发挥/, '细节可自行发挥', 'nothing is left to the model to invent')
+  })
+
+  test('the wide-refactor exception replaces slicing only for mechanical fan-out, in three fixed steps', () => {
+    const marker = '## 宽重构例外'
+    const start = content.indexOf(marker)
+    assert.ok(start > 0, 'the exception must be its own named section')
+    const section = sectionOf(content, marker)
+    for (const clause of [
+      '机械扩散',
+      '改名',
+      '换类型',
+      '换接口形状',
+      '写域互不重叠',
+      '闸机拦不住',
+      '「旧形态使用者为 0」',
+      '探针全绿',
+      '非用户可见任务',
+    ]) {
+      assert.ok(section.includes(clause), `the wide-refactor exception must carry ${clause}`)
+    }
+    // 判据是「一次编辑会打断很多调用点」，不是「改得多」。
+    assert.match(
+      section,
+      /一次编辑会打断很多调用点[^。\n]{0,12}机械扩散/,
+      'the criterion is mechanical fan-out, not size',
+    )
+    // 三步固定：expand → 批次 → contract，顺序不能倒。
+    const order = ['expand', '迁一批任务', 'contract'].map((step) => {
+      const at = section.indexOf(step)
+      assert.ok(at >= 0, `the exception must name step ${step}`)
+      return at
+    })
+    assert.deepEqual(order, [...order].sort((left, right) => left - right), 'expand comes first, contract last')
+    assert.match(section, /expand：新旧并存，一次加好/, 'expand adds both shapes at once')
+    assert.match(section, /每批写域互不重叠[^。\n]{0,16}dependsOn/, 'each batch depends on the expand task')
+    assert.match(section, /contract：删旧形态[^。\n]{0,16}dependsOn[^。\n]{0,8}所有批次/, 'contract depends on every batch')
+    // 闸机拦不住 contract 抢跑这件事必须写出来，否则读卡的人以为机器挡住了。
+    assert.match(
+      section,
+      /contract 早于批次跑[^。\n]{0,16}闸机拦不住/,
+      'the machine cannot catch a contract that runs before its batches',
+    )
+    assert.match(section, /写域不重叠就不强制依赖/, 'the reason is stated: no overlap, no forced dependency')
+    assert.match(section, /只能靠[^。\n]{0,24}探针[^。\n]{0,16}变红发现/, 'only a probe catches it, at run time')
+    // 非用户可见任务的验收形态：不写判不了的话。
+    assert.match(section, /不许写「体验良好」这类判不了的话/, 'un-judgeable acceptance is refused here too')
+    // 位置：它是切片铁律的例外，不是替代；也不许跑进四字段模板。
+    assert.ok(start > content.indexOf('## 垂直切片铁律'), 'the exception comes after the rule it excepts')
+    assert.ok(start < content.indexOf('## 四个字段'), 'the exception stays out of the copy-paste fields')
+    forbidden(
+      content,
+      /(?:所有|任何|一律)重构[^。\n]{0,10}走例外/,
+      '所有重构一律走例外',
+      'the exception never becomes the default path',
+    )
   })
 
   test('each task is one observable vertical slice, with a bad-vs-good contrast', () => {
@@ -245,7 +364,9 @@ describe('context handoff skill (slim card)', () => {
   })
 
   test('the task table keeps four columns and the probes never touch a shell', () => {
-    const table = fencedAfter(content, '任务表')
+    // 锚点必须带上那个左括号：Step 2 里也出现「任务表」三个字，只按词找会拿到
+    // 前面「四个字段」那个代码块，报出一个「4 !== 1」的假失败。
+    const table = fencedAfter(content, '任务表（')
     const rows = table.trim().split('\n')
     assert.equal(rows.length, 1, 'one example row; a header row inside the block breaks copy-paste')
     const cells = rows[0].split('|').map((cell) => cell.trim())
@@ -741,6 +862,47 @@ describe('context handoff skill (slim card)', () => {
     assert.ok(!HANDOFF_SKILL_CONTENT.includes('exec/evalEffort'), 'abbreviated key names break strict parsing')
   })
 
+  test('the card names the optional task kind and its two hard limits', () => {
+    // 需求：任务类型 `kind` 可选（behavior | refactor | docs，缺省 behavior）。
+    // docs 只出文档 / 证据；refactor 必须有探针，且默认不动 tests/**——要改测试就只有一条路：
+    // 把人写的 scope 扩到那些测试文件，并在卡里说明原因（没有 allowsTestChange 这种额外开关）。
+    assert.match(
+      content,
+      /tasks\[\{[^}]*\bkind\?[^}]*\}\]/,
+      'the card field list must carry the optional tasks[].kind',
+    )
+    const sentence = content.split('\n').find((line) => line.startsWith('`kind`')) ?? ''
+    assert.ok(sentence.length > 0, 'the kind semantics get one sentence of their own')
+    for (const clause of [
+      '可选',
+      '缺省',
+      'behavior',
+      'docs',
+      'refactor',
+      '只出文档',
+      '只能是 `.md`',
+      '不改 `tests/**`',
+      '至少一条探针',
+      '写进该任务 `scope`',
+    ]) {
+      assert.ok(sentence.includes(clause), `the kind sentence must state ${clause}`)
+    }
+    // 内部传输字段不得写进卡片说明：用户照着填会填成宿主不认的键。
+    assert.ok(!content.includes('taskKinds'), 'taskKinds is a host-internal channel, never card copy')
+    // 任何任务都要有 evidence/ 之外的真实改动：只落证据等于没干活。
+    assert.match(
+      sectionOf(content, '## 出卡前自检'),
+      /任何任务都要有 `evidence\/` 之外的真实改动/,
+      'the self-check refuses an evidence-only task',
+    )
+    // 空 diff 不是违规：闸机只在「改了东西、却全在 evidence/ 里」时判红，一处也没改时
+    // 判定权归探针与验收文件（loop.ts 的 taskAcceptanceOf 第六条）。技能正文若比闸机严，
+    // 执行者会为一条根本不存在的红灯白改代码。
+    assert.ok(
+      sectionOf(content, '## 出卡前自检').includes('（diff 为空不算违规：这条挡的是只拿证据冒充产出）'),
+      'the self-check names the empty-diff exception instead of being stricter than the gate',
+    )
+  })
   test('Action Card 的 JSON 必须先自检再贴（宿主对非法 JSON 静默丢弃）', () => {
     // 2026-12-09：一张少一个 `}` 的卡被同一个会话连写两次，宿主静默降级成文本。
     // 技能必须给出可执行的命令，而不是一句「请检查 JSON」。

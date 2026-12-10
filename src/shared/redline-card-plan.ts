@@ -25,6 +25,83 @@ import {
   normalizeScopePath,
 } from './redline-scope'
 
+/* ------------------------------------------------------------------------- *
+ * 任务类型（kind）—— 词表与读法的唯一一份
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 一条任务能声明的三种类型（R1）。
+ *
+ * 为什么必须是卡里的一等字段，而不是 scope 的写法约定：scope 只说「允许改哪里」，
+ * 说不了「这条任务本来该产出什么」。两种假绿只有作者自己的声明才判得出来 ——
+ * 只往 evidence/ 写一页结论、以及声明只写文档却动了产品代码。
+ *
+ * 词表只有这一份：卡片 schema、自检 CLI、台账与验收判定都读它。它放在**纯逻辑**
+ * 模块里而不是卡片 schema 里，是因为计划判定（{@link cardPlanProblemsOf}）也要读它，
+ * 而本模块是 schema 的下游 —— 反过来 import 会绕成环。
+ */
+export const SUPERVISED_HANDOFF_TASK_KINDS = ['behavior', 'refactor', 'docs'] as const
+export type SupervisedHandoffTaskKind = (typeof SUPERVISED_HANDOFF_TASK_KINDS)[number]
+/** 缺省值：旧卡、旧台账、五列文本表都不带这个字段，一律按它判。 */
+export const DEFAULT_TASK_KIND: SupervisedHandoffTaskKind = 'behavior'
+
+/**
+ * 每种 kind 的一句话口径：给**执行者看的**文字读这一份（`TASKS.md` 的任务行与
+ * 下发给执行会话的任务清单）。
+ *
+ * `behavior` 也有口径，但两个渲染入口都不显示它：缺省值就是读法
+ * （{@link taskKindOf}），旧台账根本没有这个字段，每条任务都多一行「类型：
+ * behavior」只会把真正的约束淹掉。显示规则放在两个入口，口径本身只有这一份。
+ */
+export const TASK_KIND_LABELS: Readonly<Record<SupervisedHandoffTaskKind, string>> = {
+  behavior: '改行为',
+  refactor: '只重构、不改行为，至少一条探针证明',
+  docs: '只写文档与证据，改动只能是 .md 或落在 evidence/ 里',
+}
+
+/**
+ * `kind:'docs'` 允许的每一条改动（review-1 P3-5）：一定是文档，或是证据。
+ *
+ * 为什么是白名单而不是目录黑名单：旧的判定只挡 `src/**` 与 `tests/**`，而
+ * `scripts/**`、`package.json`、`demo/**` 同样是产品代码，全部会被放行 —— 执行者
+ * 看到的标签却写着「只写文档与证据」。白名单把同一句话变成可观测的事实：每条改动
+ * 要么是 `.md` 文档，要么落在 `evidence/` 里。标签文案（{@link TASK_KIND_LABELS}）
+ * 与任务级闸机读的是这一份判定，不再各写一份目录清单。
+ */
+export function isDocsTaskChangeAllowed(path: string): boolean {
+  const normalized = normalizeScopePath(path)
+  return normalized === 'evidence'
+    || normalized.startsWith('evidence/')
+    || /\.md$/i.test(normalized)
+}
+
+/**
+ * 一条任务在执行侧渲染出来的类型说明；`behavior` 返回空串。
+ *
+ * 三个渲染入口（`TASKS.md`、发给执行会话的任务清单、任务切换的导航消息）都调
+ * 这一个函数，所以「哪天显示、显示成什么」只有一份口径。
+ */
+export function taskKindNoteOf(task: { readonly kind?: unknown }): string {
+  const kind = taskKindOf(task)
+  return kind === 'behavior' ? '' : `类型：${kind}（${TASK_KIND_LABELS[kind]}）`
+}
+
+/** 一个值是不是三个合法 kind 之一（传输入口的形状校验也读这一份）。 */
+export function isTaskKindOf(value: unknown): value is SupervisedHandoffTaskKind {
+  return typeof value === 'string' && (SUPERVISED_HANDOFF_TASK_KINDS as readonly string[]).includes(value)
+}
+
+/**
+ * 读一条任务/台账里的 kind；缺字段或读不懂的值一律按 behavior。
+ *
+ * 缺字段 = behavior 是向后兼容的唯一约定（旧卡、旧 tasks.json 里根本没有这一列）。
+ * 读不懂的值（被手改过的台账）也按 behavior：那是更严的那一侧，配合冻结哈希
+ * 一定会被抓到，不需要在这里发明第四个状态。
+ */
+export function taskKindOf(task: { readonly kind?: unknown }): SupervisedHandoffTaskKind {
+  return isTaskKindOf(task.kind) ? task.kind : DEFAULT_TASK_KIND
+}
+
 /** 一条「引入既有产物」声明：把 `from` 的内容只读复制到运行目录的 `path`。 */
 export interface CardCarryInEntry {
   /** 来源文件：绝对路径（跨工作树时只有绝对路径才不含歧义）。 */
@@ -40,9 +117,22 @@ export interface CardPlanTaskView {
   readonly scope: readonly string[]
   readonly dependsOn?: readonly string[]
   readonly carryIn?: readonly CardCarryInEntry[]
+  /**
+   * 这条任务声明的类型（见 {@link SUPERVISED_HANDOFF_TASK_KINDS}）；缺省 = behavior。
+   *
+   * 类型是**读法**而不是写进 JSON 的键：旧卡与旧台账没有这一列，缺字段一律按
+   * behavior 判（{@link taskKindOf}）。
+   */
+  readonly kind?: SupervisedHandoffTaskKind
 }
 
-/** 判定所需的最小探针形状。 */
+/**
+ * 判定所需的最小探针形状。
+ *
+ * 计划里的每一条探针都是**要真的跑**的探针：`enabled` 只在发车后冻结的台账
+ * （`ProbeDef`）里存在，出卡之前还没有「关掉的探针」这种东西。所以计划判定把
+ * 「有一条探针」直接读成「有一条 enabled 探针」。
+ */
 export interface CardPlanProbeView {
   readonly taskId: string
   readonly command: string
@@ -363,6 +453,9 @@ export function cardPlanProblemsOf(
       })
     }
   }
+  // 一条任务有没有探针，是「声明了的 kind 有没有兑现」里唯一的客观事实：
+  // 判据只看探针表里有没有点名这个任务。
+  const probedTaskIds = new Set(probes.map(probe => probe.taskId))
   for (const task of tasks) {
     for (const dependency of task.dependsOn ?? []) {
       if (dependency === task.id) {
@@ -373,6 +466,26 @@ export function cardPlanProblemsOf(
     }
     if (dependencyClosureOf(tasks, task.id).has(task.id)) {
       problems.push({ code: 'task.depends.cycle', message: `任务 ${task.id} 的依赖成环：这条链永远排不出可执行顺序` })
+    }
+    // ── 重构必须有一条能证明行为不变的探针（F1） ────────────────────────────
+    // 「我只重写了一遍、行为没变」是一句话，不是一个事实。声明 refactor 的任务
+    // 如果没有探针，任务验收里就没有任何东西能反驳它 —— 这正是最省事的那种假绿。
+    //
+    // 为什么只要求「至少一条探针」，**不**做「重构前后探针输出逐字节相同」：真实
+    // 探针的输出里带耗时、临时路径和颜色开关，逐字节比对要么恒红（正确的重构也
+    // 过不了），要么逼人去挑一条不吐字儿的探针（把门禁换成摆设），两种结果都比
+    // 不做更糟。所以这里只要求举证的存在，把「哪条能证明行为不变」留给人挑。
+    //
+    // 为什么只对 refactor 生效：behavior 任务没有探针是常态（改文档、改配置、
+    // 一次性的探路），把这条判定放宽到所有 kind 会把普通任务一起判红。
+    if (taskKindOf(task) === 'refactor' && !probedTaskIds.has(task.id)) {
+      problems.push({
+        code: 'task.refactor.probe',
+        message: `任务 ${task.id} 声明了 kind=refactor（只重构、不改行为），但没有一条探针：`
+          + '重构必须有一条能证明行为不变的探针，否则「行为没变」只是一句话。两条改法：'
+          + `给它加一条探针（${task.id} 的命令写进探针表，${task.id} | <命令>），`
+          + '或把 kind 改回 behavior（那这次改动就算改行为，要按改行为写验收）',
+      })
     }
     for (const entry of task.scope) {
       const normalized = normalizeScopePath(entry)

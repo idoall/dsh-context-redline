@@ -516,6 +516,47 @@ describe('supervised handoff card — launch', () => {
     assert.match(String(result.reason), /T1/)
     assert.equal(ops.creates.length, 0)
   })
+  /**
+   * R1 —— 任务类型（kind）的传输通道。
+   *
+   * 期望值：卡里一个任务都没写 kind 时，发出去的 `guard.prepare` 入参与改动前逐字
+   * 相同（台账里没有这个字段、哈希也是改动前的那个）；写了 kind 时它必须进台账、
+   * 并且真的改变冻结哈希 —— kind 是卡片内容，不是运行时状态。
+   */
+  test('没写 kind 的卡在台账里不凭空多出字段；写了 docs 的卡进台账且改变冻结哈希', async () => {
+    const plainOps = await boot()
+    const plain = await act(plainOps, 'launch', PAYLOAD)
+    assert.equal(plain.decision?.phase, 'launched', JSON.stringify(plain.decision?.data))
+    const plainState = stateOf(plainOps, String((plain.decision?.data ?? {}).runId)) as {
+      readonly goalHash: string
+      readonly tasks: readonly Record<string, unknown>[]
+    }
+    assert.equal(
+      plainState.tasks.some(task => Object.hasOwn(task, 'kind')),
+      false,
+      '旧卡不许凭空多出一个字段（prepare 入参逐字不变）',
+    )
+
+    const docsOps = await boot()
+    const plainTasks = detailsOf().tasks
+    const docs = await act(docsOps, 'launch', PAYLOAD, {
+      details: detailsOf({ tasks: [{ ...plainTasks[0], kind: 'docs' }, plainTasks[1]] }),
+    })
+    assert.equal(docs.decision?.phase, 'launched', JSON.stringify(docs.decision?.data))
+    const docsState = stateOf(docsOps, String((docs.decision?.data ?? {}).runId)) as {
+      readonly goalHash: string
+      readonly tasks: readonly Record<string, unknown>[]
+    }
+    assert.equal(docsState.tasks[0]?.kind, 'docs', '卡里声明的 kind 必须进台账')
+    assert.equal(
+      docsState.tasks.some(task => Object.hasOwn(task, 'kind')),
+      true,
+      '只给声明过的任务记这个字段',
+    )
+    assert.equal(Object.hasOwn(docsState.tasks[1] ?? {}, 'kind'), false, '没声明的那条不带这个字段')
+    // 两张卡的 goal/acceptance/discipline/任务表逐字相同，差别只有 kind。
+    assert.notEqual(docsState.goalHash, plainState.goalHash, 'kind 必须参与冻结哈希')
+  })
 })
 
 describe('supervised handoff card — the recorded kind contract', () => {

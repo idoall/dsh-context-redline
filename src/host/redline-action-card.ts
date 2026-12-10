@@ -371,6 +371,16 @@ function prepareCallOf(
     discipline: details.discipline,
     tasks: handoffTaskTableOf(plan.tasks),
     probes: handoffProbeDefsOf(plan.probes),
+    // 卡片声明的任务类型（R1）：它走一条与 `scopes` 对称的侧信道，因为四列表本轮
+    // 不扩列（`create.ts` 的解析注释写了为什么）。**一个任务都没写 kind 时不出这个
+    // 键** —— 那样发出去的入参与改动前逐字相同，冻结哈希也不会变。
+    ...(plan.tasks.some(task => task.kind !== undefined)
+      ? {
+        taskKinds: Object.fromEntries(plan.tasks.flatMap(task => (task.kind === undefined
+          ? []
+          : [[task.id, task.kind] as const]))),
+      }
+      : {}),
     // 引入既有产物：线上是扁平数组，任务归属在这里拼回去。落点已在第四列写域里，
     // 所以「预检放行」与「发车后真的落地」是同一条声明（docs/26 R1/B1/B4）。
     ...(plan.tasks.every(task => (task.carryIn ?? []).length === 0)
