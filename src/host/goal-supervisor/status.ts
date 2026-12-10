@@ -1,6 +1,6 @@
 /** Locate and summarize the supervisor run attached to one session. */
 
-import { lstat, mkdir, open, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GuardState, RunMeta, ScopeChangeRequest, WorktreeMode } from './schema'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
@@ -255,6 +255,18 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
    * 缺失，`'missing'` 与 `'foreign'` 都置真。
    */
   readonly worktreeMissing?: boolean
+  /**
+   * 合并之后的显式清理记录（`docs/26` §二十二 Q9）。
+   *
+   * 有这条记录 = 工作树**已被有意清理**，所以 `worktreeMissing` 不再为真：把"按计划
+   * 清理掉了"报成"工作树缺失"是同一件事的两种相反说法。
+   */
+  readonly cleaned?: {
+    readonly at: number
+    readonly worktreeRemoved: boolean
+    readonly branchDeleted: boolean
+    readonly deletedTags: readonly string[]
+  }
   /** 人工确认过的本地合并记录（`docs/23` §4.5；由合并引擎写入台账）。 */
   readonly merged?: {
     readonly from: string
@@ -360,6 +372,16 @@ function summaryOf(
       : { gateMatrix, gateMatrixText: gateMatrixLine(gateMatrix) }),
     // Copied field by field: the card is a wire shape, so an unknown future key
     // must not ride along, and `targetWorktreePath` only appears when it exists.
+    ...(state.cleaned === undefined
+      ? {}
+      : {
+        cleaned: {
+          at: state.cleaned.at,
+          worktreeRemoved: state.cleaned.worktreeRemoved,
+          branchDeleted: state.cleaned.branchDeleted,
+          deletedTags: [...state.cleaned.deletedTags],
+        },
+      }),
     ...(merged === undefined
       ? {}
       : {
@@ -396,70 +418,44 @@ function summaryOf(
   }
 }
 
-/** Newest run whose `run.json` points at `sessionId`; `null` when none exists. */
 /**
- * One remembered mount: enough to find the run directory again after the agent
- * is gone (tab closed, or the process restarted and has not re-attached yet).
- */
-export interface SupervisorIndexEntry {
-  readonly cwd: string
-  readonly runId: string
-  readonly updatedAt: number
-}
-
-/**
- * Record where this session's run lives, outside the repository.
+ * 没有活跃 agent 时的运行查找（`docs/26` §十九 G14–G17）。
  *
- * `guard.supervisor` needs a live agent to learn the workspace, so without this
- * an ordinary restart made the whole card vanish with no explanation — a run
- * whose ledger was sitting on disk the entire time.
+ * 这条路径以前读 `supervisor/<sessionId>.json`：一个挂在仓库之外的单槽索引，专门为了
+ * 「重启之后会话说不出自己的工作区」而写。它是**第二真相源** —— 索引与
+ * `run.json.sessionId` 可以不一致，而世界只有一个事实：这条运行此刻挂载在哪个会话，
+ * 写在 `run.json.sessionId` 里。所以索引删了，这里改成从台账反查：
+ *
+ *   1. 只扫**所有工作区共用**的插件数据布局。另外两个布局（`.guard/runs`、
+ *      `docs/guard`）是工作区相对路径，而这条路径恰恰不知道该用哪个工作区 ——
+ *      拿一个猜出来的 `cwd` 去扫别的项目，比找不到更糟。
+ *   2. 命中多条时取 `tasks.json.updatedAt` 最新的一条：`run.json` 记的是挂载与镜像，
+ *      真正"这一轮推进到哪"写在台账里。
+ *   3. 用命中项自己记录的 owner 再走一次完整的 {@link findSupervisorRun}，于是三种布局、
+ *      合并目标、工作树可用性与活着的 agent 那条路径读的是同一套判定。
+ *
+ * `null` 表示"这个会话没有可读的 L2 运行"，与"读不出来"不是一回事：读不出来的目录在
+ * 这里与不存在等价，调用方仍然有 L1 规则卡那条兜底。
  */
-export async function rememberSupervisorRun(
-  dir: string | null,
-  entry: { readonly sessionId: string; readonly cwd: string; readonly runId: string },
-): Promise<void> {
-  if (dir === null) return
-  try {
-    await mkdir(dir, { recursive: true })
-    const payload: SupervisorIndexEntry = { cwd: entry.cwd, runId: entry.runId, updatedAt: Date.now() }
-    await writeFile(join(dir, `${entry.sessionId}.json`), JSON.stringify(payload), 'utf8')
-  } catch {
-    /* the index is a convenience, never a reason to fail a mount */
-  }
-}
-
-/** Read back one remembered mount; `null` when this session never had one. */
-export async function recallSupervisorRun(
-  dir: string | null,
+export async function findSupervisorRunWithoutAgent(
   sessionId: string,
-): Promise<SupervisorIndexEntry | null> {
-  if (dir === null) return null
-  const entry = await readJson<SupervisorIndexEntry>(join(dir, `${sessionId}.json`))
-  if (entry === null) return null
-  return typeof entry.cwd === 'string' && entry.cwd !== '' && typeof entry.runId === 'string'
-    ? entry
-    : null
-}
-
-/**
- * Drop one remembered mount.
- *
- * A handoff moves the run to a new session: keeping `<oldSessionId>.json`
- * would leave an index entry for a session that no longer owns anything. The
- * index is only a convenience, so a missing directory or a raced unlink is a
- * quiet no-op, never a failed handoff.
- */
-export async function forgetSupervisorRun(dir: string | null, sessionId: string, runId: string): Promise<void> {
-  if (dir === null || sessionId === '' || runId === '') return
-  // One session can carry several runs; the index holds only the newest mount.
-  // Never delete another run's pointer just because this one was handed off.
-  const entry = await recallSupervisorRun(dir, sessionId)
-  if (entry !== null && entry.runId !== runId) return
-  try {
-    await rm(join(dir, `${sessionId}.json`), { force: true })
-  } catch {
-    /* best effort: the authoritative binding is run.json */
+  home: string | null | undefined,
+): Promise<SupervisorStatusSummary | null> {
+  const scanned = await scanRuns({ cwd: '', home, modes: ['plugin-data'] })
+  const candidates = scanned.filter(run => run.meta.sessionId === sessionId)
+  if (candidates.length === 0) return null
+  let best: { readonly run: (typeof candidates)[number]; readonly state: GuardState } | null = null
+  for (const run of candidates) {
+    const state = await readJson<GuardState>(join(run.root, 'tasks.json'))
+    if (state === null) continue
+    if (best === null || state.updatedAt > best.state.updatedAt) best = { run, state }
   }
+  if (best === null) return null
+  // 插件数据台账总会记下 owner；记不下来的旧台账无法证明它属于哪个项目，宁可答"没有"，
+  // 也不拿"某个工作区"去替它认领。
+  const owner = textOf(best.run.meta.sourceWorkspace) ?? textOf(best.run.meta.workspace)
+  if (owner === undefined) return null
+  return await findSupervisorRun(owner, sessionId, home, owner)
 }
 
 /**
@@ -490,6 +486,8 @@ const WORKTREE_USABLE_CACHE = new Map<string, { readonly at: number; readonly ok
 
 async function worktreeMissingOf(state: GuardState, owner: string): Promise<boolean> {
   if (!state.worktree.enabled) return false
+  // 已经**按计划**清理过的运行，它的检出"不在"是结果而不是故障（`docs/26` §二十二 Q9）。
+  if (state.cleaned !== undefined) return false
   const path = textOf(state.worktree.path)
   if (path === undefined) return false
   // A pending DSH checkout is absent BY DESIGN until `finalizeDshWorktreeRun`

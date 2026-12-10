@@ -2014,3 +2014,51 @@ export async function createRunWorktree(
     await warmupWorktree(path, cwd)
   }
 }
+
+/** `git status --porcelain` 的路径清单：空数组 = 干净（`docs/26` §二十二 闸门 4）。 */
+export async function porcelainPaths(cwd: string, runner?: GitRunner): Promise<string[]> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['status', '--porcelain'])
+  if (result.code !== 0) return []
+  return result.stdout
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line !== '')
+  // 只保留路径：`?? a.txt` / ` M a.txt` 都取最后一段（重命名行取箭头后的新名）。
+    .map((line) => {
+      const renamed = line.includes(' -> ') ? line.slice(line.indexOf(' -> ') + 4) : line.slice(3)
+      return renamed.trim()
+    })
+    .filter(path => path !== '')
+}
+
+/** `git worktree remove`；`force` 只在人二次确认之后才允许。 */
+export async function removeWorktree(
+  cwd: string,
+  path: string,
+  options: { readonly force?: boolean } = {},
+  runner?: GitRunner,
+): Promise<GitResult> {
+  const exec = runner ?? run
+  return await exec(cwd, ['worktree', 'remove', ...(options.force === true ? ['--force'] : []), path])
+}
+
+/** `git worktree prune`：清掉已被删除的检出的登记。 */
+export async function pruneWorktrees(cwd: string, runner?: GitRunner): Promise<GitResult> {
+  const exec = runner ?? run
+  return await exec(cwd, ['worktree', 'prune'])
+}
+
+/** `git branch -d`：**只有**安全删除，绝不提供 `-D`（`docs/26` §二十二 Q7）。 */
+export async function deleteMergedBranch(cwd: string, branch: string, runner?: GitRunner): Promise<GitResult> {
+  const exec = runner ?? run
+  return await exec(cwd, ['branch', '-d', branch])
+}
+
+/** 某前缀下的本地 tag 全名（`guard/<runId>/*`）。 */
+export async function tagsUnderPrefix(cwd: string, prefix: string, runner?: GitRunner): Promise<string[]> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['for-each-ref', '--format=%(refname:short)', `refs/tags/${prefix}`])
+  if (result.code !== 0) return []
+  return result.stdout.split('\n').map(line => line.trim()).filter(line => line.startsWith(prefix))
+}

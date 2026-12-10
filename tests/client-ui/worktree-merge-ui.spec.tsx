@@ -159,22 +159,26 @@ function previewSnapshot(sessionId: string, over: Partial<MergePreviewValue> = {
 interface MergeStubs {
   readonly previews: { sessionId: string; input: { runId: string; targetBranch: string } }[]
   readonly applies: { sessionId: string; input: { runId: string; targetBranch: string; mergeToken: string } }[]
+  readonly cleanups: { sessionId: string; input: { runId: string; force?: boolean } }[]
   readonly refreshes: number
 }
 
 function mergeHarness(options: {
   readonly preview?: (sessionId: string, input: { runId: string; targetBranch: string }) => Promise<unknown>
   readonly apply?: (sessionId: string, input: { runId: string; targetBranch: string; mergeToken: string }) => Promise<unknown>
+  readonly cleanup?: (sessionId: string, input: { runId: string; force?: boolean }) => Promise<unknown>
 } = {}): MergeStubs & {
   props: {
     previewMerge: (sessionId: string, input: { runId: string; targetBranch: string }) => Promise<never>
     applyMerge: (sessionId: string, input: { runId: string; targetBranch: string; mergeToken: string }) => Promise<never>
+    cleanup: (sessionId: string, input: { runId: string; force?: boolean }) => Promise<never>
     onRefresh: () => void
   }
 } {
   const stubs = {
     previews: [] as MergeStubs['previews'],
     applies: [] as MergeStubs['applies'],
+    cleanups: [] as MergeStubs['cleanups'],
     refreshes: 0,
   }
   return {
@@ -182,6 +186,7 @@ function mergeHarness(options: {
     get refreshes() { return stubs.refreshes },
     get previews() { return stubs.previews },
     get applies() { return stubs.applies },
+    get cleanups() { return stubs.cleanups },
     props: {
       previewMerge: ((sessionId: string, input: { runId: string; targetBranch: string }) => {
         stubs.previews.push({ sessionId, input })
@@ -204,6 +209,12 @@ function mergeHarness(options: {
           })
         return answer as Promise<never>
       }) as never,
+      cleanup: ((sessionId: string, input: { runId: string; force?: boolean }) => {
+        stubs.cleanups.push({ sessionId, input })
+        const answer = options.cleanup?.(sessionId, input)
+          ?? Promise.resolve({ ok: true as const, value: { alreadyClean: false } })
+        return answer as Promise<never>
+      }) as never,
       onRefresh: () => { stubs.refreshes += 1 },
     },
   }
@@ -221,6 +232,7 @@ function mergeAreaElement(
     t: translate,
     previewMerge: stubs.props.previewMerge,
     applyMerge: stubs.props.applyMerge,
+    cleanup: stubs.props.cleanup,
     onRefresh: stubs.props.onRefresh,
   })
 }
@@ -822,6 +834,7 @@ describe('W11 · 完工合并确认区', () => {
       t,
       previewMerge: stubs.props.previewMerge,
       applyMerge: stubs.props.applyMerge,
+      cleanup: stubs.props.cleanup,
       onRefresh: stubs.props.onRefresh,
     }))
     await settle(60)
@@ -1631,5 +1644,62 @@ describe('T4-D · 完工合并卡的 originBranch 强调', () => {
     const empty = await mountMergeArea(summaryOf({ originBranch: 'dev', mergeTargets: [] }), mergeHarness())
     assert.ok(byTestId(empty.container, 'merge-no-targets') !== null, '没有目标时仍然是那句话')
     await empty.unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Q5/Q10/Q12 · 合并之后的显式清理入口（docs/26 §二十二）
+//
+// 只看三件事：按钮在什么时候出现、第一次点击是不是安全的那个版本、脏被拒绝之后
+// 会不会给出一次明确的二次确认。
+// ---------------------------------------------------------------------------
+
+describe('explicit worktree cleanup (docs/26 §二十二)', () => {
+  test('Q12 the button appears only after a merge, before cleaning, and only with a worktree', async () => {
+    const merged = { merged: { from: 'guard/run-merge', fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1 } }
+
+    // 已合并 + 未清理 + 有工作树 → 有按钮。
+    const offered = await mountMergeArea(summaryOf(merged), mergeHarness())
+    assert.ok(byTestId(offered.container, 'cleanup-run') !== null, '合并之后必须能清理')
+    assert.equal(byTestId(offered.container, 'cleanup-done'), null)
+
+    // 已清理 → 只显示状态，不再给按钮。
+    const cleaned = await mountMergeArea(summaryOf({
+      ...merged,
+      cleaned: { at: 9, worktreeRemoved: true, branchDeleted: true, deletedTags: [] },
+    }), mergeHarness())
+    assert.equal(byTestId(cleaned.container, 'cleanup-run'), null, '已清理的运行不再提供按钮')
+    assert.ok(byTestId(cleaned.container, 'cleanup-done') !== null, '清理过就要说出来')
+
+    // 没有工作树的运行 → 没有可清理的对象，也就没有按钮。
+    const noWorktree = await mountMergeArea(
+      summaryOf({ ...merged, worktreeBranch: undefined, worktreeMode: undefined }),
+      mergeHarness(),
+    )
+    assert.equal(byTestId(noWorktree.container, 'cleanup-run'), null, '没有工作树就没有可清理的对象')
+  })
+
+  test('Q5/Q10 the first click is never forced; a dirty refusal offers one explicit confirmation', async () => {
+    const stubs = mergeHarness({
+      cleanup: async (_sessionId, input) => (input.force === true
+        ? { ok: true as const, value: { alreadyClean: false } }
+        : { ok: false as const, code: 'redline/badRequest', message: '检出里还有 1 个未提交的改动（dirty）；未提交：uncommitted.txt' }),
+    })
+    const m = await mountMergeArea(summaryOf({ merged: {
+      from: 'guard/run-merge', fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1,
+    } }), stubs)
+
+    await click(byTestId(m.container, 'cleanup-run'), 10)
+    await settle(20)
+    assert.deepEqual(stubs.cleanups[0]?.input, { runId: 'run-merge' }, '第一次点击绝不带 force')
+    assert.ok(byTestId(m.container, 'cleanup-error') !== null, '拒绝原因要看得见')
+
+    // 脏是唯一会多给一个按钮的拒绝：人看过清单之后可以二次确认。
+    const force = byTestId(m.container, 'cleanup-run-force')
+    assert.ok(force !== null, '脏被拒绝之后必须给一次明确的二次确认')
+    await click(force, 10)
+    await settle(20)
+    assert.deepEqual(stubs.cleanups[1]?.input, { runId: 'run-merge', force: true })
+    assert.equal(stubs.refreshes > 0, true, '成功之后让卡片重新读一次宿主状态')
   })
 })

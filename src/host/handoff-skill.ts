@@ -112,7 +112,7 @@ export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 首条任务：（先读计划；建任务清单并把第一个任务派给子会话；不要直接写代码）
 目标：（整个任务完成才算达成的稳定目标，不缩成当前里程碑）
 验收标准：（逐条可查：命令 / 文件 / 输出 / 用户验收；覆盖上面四类验收清单；有 UI 写有头 UAT 复测证据，无 UI 写“无需 UAT”及理由）
-执行纪律：（每里程碑至少一个子会话；主会话只规划/分派/审查，不得自己连续做多个里程碑；即使我说“过程中不用确认”也不取消拆分与审查；出错继续；每轮读计划；证据真实；不扩范围；状态以磁盘为准；大文件先索引再切片；按需加载 context-redline-execution）
+执行纪律：（每里程碑至少一个子会话；主会话只规划/分派/审查，不得自己连续做多个里程碑；即使我说“过程中不用确认”也不取消拆分与审查；出错继续；每轮读计划；证据真实；不扩范围；状态以磁盘为准；大文件先索引再切片；用 Action Card 开发或改功能时，开发、审查、修复都派 fresh 子代理（禁用 fork），审查修复循环到 P0–P3 全归零、最多 5 轮；按需加载 context-redline-execution）
 \`\`\`
 
 ## 首条任务只能写「锚定会话自己干得了的事」
@@ -213,9 +213,14 @@ export interface HandoffSkillRegistration {
   readonly name: string
   readonly description: string
   readonly whenToUse: string
-  /** Runtime-layer source; the registry fills invocation and provider itself. */
+  /** Runtime-layer source; the registry fills the provider label itself. */
   readonly source: 'runtime'
   readonly content: string
+  /**
+   * 两个入口都开：用户输入 `/` 时先看到交接卡，模型也可以自行按需加载。
+   * 显式声明而不是依赖注册表默认值——默认值一变，用户就找不到交接卡了。
+   */
+  readonly invocation: { readonly modelInvocable: true; readonly userInvocable: true }
 }
 
 /**
@@ -236,6 +241,7 @@ export function handoffSkillRegistration(): HandoffSkillRegistration {
     whenToUse: HANDOFF_SKILL_WHEN_TO_USE,
     source: 'runtime',
     content: handoffSkillContentOf(guardCardLintPath()),
+    invocation: { modelInvocable: true, userInvocable: true },
   }
 }
 

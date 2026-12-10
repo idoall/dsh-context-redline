@@ -318,6 +318,18 @@ export interface GuardState {
     /** The merged project ships a tsdown-built lib/; the card must ask for a rebuild. */
     readonly libRebuildRequired?: boolean
   }
+  /**
+   * 合并之后显式清理的只读记录（`docs/26` §二十二 Q8）。
+   *
+   * 为什么记在台账里而不是另立一个标记文件：`worktreeMissingOf`、UI 的按钮可见性
+   * 与"再点一次是幂等"这三件事问的是同一个事实，事实只能有一份。
+   */
+  readonly cleaned?: {
+    readonly at: number
+    readonly worktreeRemoved: boolean
+    readonly branchDeleted: boolean
+    readonly deletedTags: readonly string[]
+  }
   /** Optional project-level compile/smoke command for the merge queue. */
   readonly smokeCommand?: SmokeCommand
   /** Optional dedicated evaluator model; when absent, follows the session's main model. */
@@ -665,6 +677,15 @@ export type GuardEvent =
     readonly branch: string
     readonly baseCommit: string
     readonly repositoryRoot: string
+  }
+  /** 显式清理完成（`docs/26` §二十二）：只记事实，不记"谁点的"（没有第二种点法）。 */
+  | {
+    readonly type: 'run.cleaned'
+    readonly at: number
+    readonly runId: string
+    readonly worktreeRemoved: boolean
+    readonly branchDeleted: boolean
+    readonly deletedTags: readonly string[]
   }
   | {
     readonly type: 'run.merged'

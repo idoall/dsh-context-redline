@@ -364,10 +364,19 @@ export async function scanRuns(input: {
   readonly home?: string | null
   /** Only runs recorded for this checkout (a legacy ledger always matches). */
   readonly workspace?: string
+  /**
+   * Restrict the layouts to look at (`docs/26` §十九 G14).
+   *
+   * 为什么需要：`.guard/runs` 与 `docs/guard` 是**工作区相对**的布局，只有知道工作区
+   * 才能找；而「会话没有活跃 agent」那条路径恰恰不知道工作区（agents 已经没了）。那里
+   * 只能扫所有工作区共用的插件数据目录，于是必须能明确说"只看这一个布局"，而不是传一个
+   * 空 `cwd` 去让另外两个布局拼出相对路径。
+   */
+  readonly modes?: readonly StorageMode[]
 }): Promise<ScannedRun[]> {
   const found: ScannedRun[] = []
   const seen = new Set<string>()
-  for (const mode of STORAGE_MODE_ORDER) {
+  for (const mode of input.modes ?? STORAGE_MODE_ORDER) {
     const base = mode === 'plugin-data'
       ? (homeOf(input.home) === null ? null : pluginDataRunsRoot(homeOf(input.home) as string))
       : mode === 'workspace-ignored'

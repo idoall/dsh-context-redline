@@ -28,7 +28,6 @@ import {
   resolveAnchorSource,
   sameRealDirectory,
   sessionIdOf,
-  supervisorIndexDirOf,
   turnStateOfSession,
   withSessionLock,
   type CarrierLlmDirectoryFace,
@@ -45,8 +44,9 @@ import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf } from './dsh-worktree'
 import { checkoutUsability, dirtyRefusalOf, gitCommonDir, repoFacts } from './goal-supervisor/git'
 import { applyRunMerge, previewRunMerge } from './goal-supervisor/merge'
+import { runCleanup } from './goal-supervisor/cleanup'
 import { routeLabel } from './goal-supervisor/evaluator'
-import { findSupervisorRun, recallSupervisorRun, type SupervisorStatusSummary } from './goal-supervisor/status'
+import { findSupervisorRun, findSupervisorRunWithoutAgent, type SupervisorStatusSummary } from './goal-supervisor/status'
 import { rollbackRun } from './goal-supervisor/rollback'
 import { canResume, resumeBlockedRun } from './goal-supervisor/loop'
 import { GuardStore } from './goal-supervisor/store'
@@ -989,6 +989,57 @@ function mergeTargetBranchOf(call: RedlineCall): string | null {
   return raw === '' ? null : raw
 }
 
+/**
+ * `guard.cleanup`：合并之后**显式**清理工作树（`docs/26` §二十二）。
+ *
+ * 为什么不是 `guard.merge.apply` 的一部分：合并与删除是两件独立的事 —— 合并失败时不该
+ * 连带删掉人还能修的检出，清理失败时也不该把已经成功的合并说成失败。两次显式动作、
+ * 两条独立答案。
+ *
+ * 关键的 fail-closed：读不到会话回合状态（`turn.known === false`）时**不清理**。
+ * "不知道它是不是正在写这棵树"和"它没在写"是两件事，后者才能删。
+ */
+export const cleanupMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
+  const sessionId = sessionIdOf(call)
+  if (sessionId === null) return fail(REDLINE_ERROR.badRequest)
+  const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
+  if (!isSafeRunId(runId)) return fail(REDLINE_ERROR.badRequest)
+  const target = await mergeRunTargetOf(ctx, sessionId, runId)
+  if (!target.ok) return target.envelope
+  const force = call.force === true
+  return await withSessionLock(sessionId, async () => {
+    const turn = await turnStateOfSession(ctx, sessionId)
+    if (!turn.known) {
+      return fail(REDLINE_ERROR.internal, '读不到这个会话的回合状态：无法确认它是不是正在写这棵树，先不清理')
+    }
+    const outcome = await runCleanup({
+      runRoot: target.value.runRoot,
+      ownerCwd: target.value.ownerCwd,
+      turnOpen: turn.open,
+      ...(force ? { force: true } : {}),
+    })
+    if (!outcome.ok) return fail(REDLINE_ERROR.badRequest, cleanupFailureMessageOf(outcome))
+    return redlineOk({
+      runId,
+      alreadyClean: outcome.alreadyClean,
+      cleaned: outcome.cleaned,
+    })
+  })
+}
+
+/** 拒绝文案（含脏路径清单）：卡片要能点名让人处理，不能只说"失败了"。 */
+function cleanupFailureMessageOf(outcome: {
+  readonly reasonCode: string
+  readonly message: string
+  readonly dirtyFiles?: readonly string[]
+}): string {
+  const parts = [outcome.message + '（' + outcome.reasonCode + '）']
+  if (outcome.dirtyFiles !== undefined && outcome.dirtyFiles.length > 0) {
+    parts.push('未提交：' + outcome.dirtyFiles.join(', '))
+  }
+  return parts.join('；')
+}
+
 /** Read-only merge preview: one merge-tree probe, zero writes. */
 export const previewMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
@@ -1163,16 +1214,13 @@ export const readSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   // The agent is gone (tab closed, or the process restarted and has not
   // re-attached this session yet). The run may still be on disk: answering
   // `notLive` here made the whole card vanish with no explanation, which reads
-  // as "my run disappeared" even though the ledger was intact. Read the
-  // remembered mount instead and mark the card read-only.
-  const remembered = await recallSupervisorRun(supervisorIndexDirOf(ctx), sessionId)
-  // `remembered.cwd` is where the session worked when it was mounted, so it is
-  // also the best owner a session with no live agent can offer: it is the
-  // source project for every run and the checkout only for the plugin layout,
-  // which is exactly the answer this call had before the owner was named at all.
-  const summary = await withTurnState(ctx, sessionId, remembered === null
-    ? null
-    : await findSupervisorRun(remembered.cwd, sessionId, dshHomeOf(ctx), remembered.cwd))
+  // as "my run disappeared" even though the ledger was intact.
+  //
+  // 这里读的是台账本身（`run.json.sessionId`），不是某个"记住的挂载"文件
+  // （`docs/26` §十九 G14–G17）：一条运行挂载在哪个会话只有一个真相源，索引与它打架时
+  // 谁都不知道该信哪个。
+  const summary = await withTurnState(ctx, sessionId,
+    await findSupervisorRunWithoutAgent(sessionId, dshHomeOf(ctx)))
   if (summary === null) {
     // No readable L2 mount — but a plugin-minted L1 rule session keeps its card
     // in plugin data and owns no `runs/` entry, so a process restart (or a tab

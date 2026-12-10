@@ -17,6 +17,7 @@ import type { SessionStandardProps } from '../services'
 import type { ViewKit } from '../viewkit'
 import {
   applyMerge as defaultApplyMerge,
+  cleanupRun as defaultCleanupRun,
   previewMerge as defaultPreviewMerge,
   readSupervisor as defaultReadSupervisor,
   type MergeAppliedSnapshot,
@@ -25,7 +26,7 @@ import {
   type SupervisorStatusSummary,
 } from '../redlineChannel'
 import { handoffCollapsesForRun } from '../handoffCardCollapse'
-import { WorktreeMergeArea, WorktreeMissingNotice } from './contextView'
+import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeAreaProps } from './contextView'
 
 const DOCK_POLL_MS = 3_000
 
@@ -60,6 +61,11 @@ export interface SupervisorDockDeps {
     sessionId: string,
     input: { readonly runId: string; readonly targetBranch: string; readonly mergeToken: string },
   ) => Promise<RedlineResult<MergeAppliedSnapshot>>
+  /** 合并之后的显式清理（`docs/26` §二十二）；缺省用真实通道。 */
+  readonly cleanup?: (
+    sessionId: string,
+    input: { readonly runId: string; readonly force?: boolean },
+  ) => Promise<RedlineResult<{ readonly alreadyClean: boolean }>>
   readonly pollMs?: number
 }
 
@@ -71,6 +77,7 @@ export function makeSupervisorDock(
   const fetchSupervisor = deps.readSupervisor ?? defaultReadSupervisor
   const fetchPreviewMerge = deps.previewMerge ?? defaultPreviewMerge
   const runApplyMerge = deps.applyMerge ?? defaultApplyMerge
+  const runCleanup: WorktreeMergeAreaProps['cleanup'] = deps.cleanup ?? defaultCleanupRun
   const pollMs = deps.pollMs ?? DOCK_POLL_MS
 
   return function SupervisorDock(props: SessionStandardProps): ReactElement | null {
@@ -223,6 +230,7 @@ export function makeSupervisorDock(
           t,
           previewMerge: fetchPreviewMerge,
           applyMerge: runApplyMerge,
+          cleanup: runCleanup,
           onRefresh: refreshNow,
           portalDialog: true,
         }),

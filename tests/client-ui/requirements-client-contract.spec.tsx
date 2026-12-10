@@ -526,6 +526,7 @@ interface MergeStubs {
   readonly props: {
     readonly previewMerge: (sessionId: string, input: { runId: string; targetBranch: string }) => Promise<never>
     readonly applyMerge: (sessionId: string, input: { runId: string; targetBranch: string; mergeToken: string }) => Promise<never>
+    readonly cleanup: (sessionId: string, input: { runId: string; force?: boolean }) => Promise<never>
     readonly onRefresh: () => void
   }
 }
@@ -565,6 +566,7 @@ function mergeHarness(options: {
           })
         return answer as Promise<never>
       }) as never,
+      cleanup: ((() => Promise.resolve({ ok: true as const, value: { alreadyClean: false } })) as never),
       onRefresh: () => { stubs.refreshes += 1 },
     },
   }
@@ -581,6 +583,7 @@ function mergeAreaElement(
     t: kit.t,
     previewMerge: stubs.props.previewMerge,
     applyMerge: stubs.props.applyMerge,
+    cleanup: stubs.props.cleanup,
     onRefresh: stubs.props.onRefresh,
   })
 }

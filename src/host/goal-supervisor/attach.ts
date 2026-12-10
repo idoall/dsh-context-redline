@@ -28,7 +28,6 @@ import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL }
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
 import { pathInScope } from './git'
 import { DANGER_FULL_ACCESS } from '../../shared/redline-permission'
-import { REDLINE_DATA_DIR_NAME } from '../../shared/redline-paths'
 import { auditTurn, runningTasks } from './loop'
 import {
   processScopeRequests, scopeRequestHint, takeUnreportedInvalid, takeUnreportedPending,
@@ -37,8 +36,8 @@ import { declaredWritePaths } from './write-paths'
 import { forgetLedgerState } from './live-ledger'
 import { detectMirror, type MirrorConfig } from './mirror'
 import { GuardStore, SerialLock } from './store'
-import { guardDirRelOf, locateRunRoot, runDirLabel, scanRuns, type StorageMode } from './run-location'
-import { rememberSupervisorRun } from './status'
+import { guardDirRelOf, harnessHomeOf, locateRunRoot, runDirLabel, scanRuns, type StorageMode } from './run-location'
+// `docs/26` §十九：会话与运行的绑定只有 `run.json.sessionId` 一份，不再写挂载索引。
 import { destructiveGitProgramDenial, installSubagentGuard, resolveSupervisedAncestor } from './subagent-guard'
 import { effectiveCwdOf } from '../effective-cwd'
 import { isPtcPreset } from '../redline-domain'
@@ -420,42 +419,13 @@ export function forgetSessionAttachments(sessionId: string): void {
   }
 }
 
-/** The plugin's data directory, or null when the harness home is not composed. */
-function homeDirOf(ctx: SupervisorDeps['ctx']): string | null {
-  const home = ctx.get('dshHomePath')
-  if (typeof home !== 'function') return null
-  try {
-    return join(home(REDLINE_DATA_DIR_NAME), 'supervisor')
-  } catch {
-    return null
-  }
-}
-
-/**
- * The harness home itself (`~/.dsh`), or `null` when the host service is absent.
- *
- * `null` is meaningful: a run is only looked up in plugin data when a home is
- * actually known, so a bare test composition cannot accidentally adopt a ledger
- * from the real user home.
- */
-function dshHomeOf(ctx: { get?(name: string): unknown }): string | null {
-  const home = ctx.get?.('dshHomePath')
-  if (typeof home !== 'function') return null
-  try {
-    const value = (home as () => unknown)()
-    return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
-  } catch {
-    return null
-  }
-}
-
 /** Root + layout of an existing run, whichever layout holds it. */
 async function locateRunOf(
   ctx: { get(name: string): unknown },
   cwd: string,
   runId: string,
 ): Promise<{ root: string; mode: StorageMode } | null> {
-  return await locateRunRoot({ cwd, runId, home: dshHomeOf(ctx), workspace: cwd })
+  return await locateRunRoot({ cwd, runId, home: harnessHomeOf(ctx), workspace: cwd })
 }
 
 /** Store of an existing run, or the historical path so a missing ledger still reads as missing. */
@@ -1284,15 +1254,6 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       updatedAt: Date.now(),
     }))
   }
-
-  // Remember where this run lives, outside the repository. `guard.supervisor`
-  // needs a live agent to learn the workspace, so without this an ordinary
-  // restart made the whole card vanish while its ledger sat on disk.
-  await rememberSupervisorRun(homeDirOf(deps.ctx), {
-    sessionId: deps.agent.id,
-    cwd: deps.cwd,
-    runId: deps.runId,
-  })
 
   /**
    * 本会话派出去、还没看到收口的子会话。
@@ -2176,7 +2137,7 @@ export function watchSessionGuards(ctx: SupervisorWatcherContext): void {
         warnOf(ctx, `dsh-context-redline: guard restore skipped for ${face.id}: worktree ${cwd} is missing`)
         return
       }
-      const found = await findRunForSession(cwd, face.id, dshHomeOf(ctx))
+      const found = await findRunForSession(cwd, face.id, harnessHomeOf(ctx))
       if (found === null) {
         // L2 owns this session first; only then may an L1 card mount. A card left
         // behind for a session that became supervised is never mounted beside the

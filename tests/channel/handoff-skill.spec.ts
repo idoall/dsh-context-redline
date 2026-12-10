@@ -226,6 +226,24 @@ describe('context handoff skill (slim card)', () => {
     )
   })
 
+  test('the discipline line sends an Action Card session through the review loop', () => {
+    // 执行期技能里那节「评审与修复闭环」不能只写在技能正文里：用户复制四段字段时
+    // 带走的是这张卡，纪律行里不提，锚定会话就可能跳过评审。
+    const line = fencedAfter(content, '## 四个字段')
+      .split('\n')
+      .find((row) => row.startsWith('执行纪律：'))
+    assert.ok(line !== undefined, 'the discipline line must exist in the single template')
+    for (const clause of ['Action Card 开发或改功能时', 'fresh 子代理', '禁用 fork', 'P0–P3 全归零', '最多 5 轮']) {
+      assert.ok(line.includes(clause), 'the discipline line must name ' + clause)
+    }
+    // 正文的收敛句是 P0=P1=P2=P3=0：纪律行只写 P3=0 会与正文字面漂移，
+    // 读卡的人以为前三档不用归零。钉住「全归零」，并禁回退到只写 P3=0。
+    assert.ok(!line.includes('P3=0'), 'the discipline line never narrows convergence to P3 alone')
+    // 负例：纪律行里不许把审查写成可选项，也不许把 fork 留成捷径。
+    forbidden(line, /审查(?:可以)?(?:省略|跳过)/, '审查可以省略', 'the review loop is never optional')
+    forbidden(line, /fork[^。\n]{0,4}(?:即可|也行)/, '用 fork 即可', 'the fork stays banned in the card too')
+  })
+
   test('the task table keeps four columns and the probes never touch a shell', () => {
     const table = fencedAfter(content, '任务表')
     const rows = table.trim().split('\n')
@@ -488,7 +506,12 @@ describe('context handoff skill (slim card)', () => {
     assert.match(skill.name, /^[a-z][a-z0-9-]*$/)
     assert.ok(skill.description.length > 20)
     assert.ok(!/Goal Guard/.test(skill.description + skill.whenToUse), 'legacy Goal Guard is gone')
-    assert.deepEqual(Object.keys(skill), ['name', 'description', 'whenToUse', 'source', 'content'])
+    assert.deepEqual(Object.keys(skill), ['name', 'description', 'whenToUse', 'source', 'content', 'invocation'])
+    // 交接技能是用户 "/" 列表里唯一的插件 skill：两个入口都开。这一条必须是
+    // 显式声明，不能靠注册表的默认值——默认值一变，用户就看不见交接卡了。
+    assert.deepEqual(skill.invocation, { modelInvocable: true, userInvocable: true })
+    assert.equal(skill.invocation.modelInvocable, true, 'the model still loads the handoff skill')
+    assert.equal(skill.invocation.userInvocable, true, 'the user still sees it under /')
     // 注册正文 = 模板 + 运行时解析出的 CLI 绝对路径；两者必须是同一次替换的结果，
     // 模板里残留的 `{{CARD_LINT}}` 绝不能被模型看到。
     const lintPath = guardCardLintPath()

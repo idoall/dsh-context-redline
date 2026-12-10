@@ -36,7 +36,7 @@ import type {
 } from './schema'
 import { isDshCreatedWorktree, isSafeBaseBranchRef } from '../dsh-worktree'
 import type { DshCreatedWorktree } from '../dsh-worktree'
-import { ASCII_RUN_ID, buildRunId, sanitizeRefSegment } from './run-id'
+import { buildRunId, isAcceptableNewRunId, sanitizeRefSegment } from './run-id'
 import {
   guardDirRelOf, isStorageMode, locateRunRoot, pluginDataRunsRoot, readRunMetaAt, runDirLabel, runRootFor,
   WORKSPACE_IGNORED_EXCLUDE,
@@ -357,6 +357,65 @@ async function existingRunIds(root: string): Promise<Set<string>> {
   }
 }
 
+/** 一个池子里最多看这么多条目：plugin data 是所有工作区共用的，可能积累几年。 */
+const MAX_POOL_ENTRIES = 400
+
+/**
+ * 某个池子**两层**目录名（`docs/26` §十九 G9）。
+ *
+ * 为什么是两层：DSH 原生工作树池的目录名是 `<宿主的 namePrefix>` + 我们请求的名字，而我们
+ * 请求的名字就是 `guard/<runId>`。于是同一轮运行可能出现在
+ * `.agents/worktrees/guard/<runId>`（前缀为空），也可能在
+ * `.agents/worktrees/dsh-guard/<runId>`（宿主默认前缀），取决于宿主的命名约定 ——
+ * 这不是我们能假设的事实，所以两层都收。
+ */
+async function nestedRunIds(root: string): Promise<Set<string>> {
+  const ids = new Set<string>()
+  const first = await existingRunIds(root)
+  for (const name of first) {
+    ids.add(name)
+    for (const nested of await existingRunIds(join(root, name))) ids.add(nested)
+    if (ids.size >= MAX_POOL_ENTRIES) break
+  }
+  return ids
+}
+
+export interface TakenRunIdsInput {
+  readonly cwd: string
+  /** Harness home; `null` simply means "no plugin-data pool to read". */
+  readonly home: string | null
+  /** True only for a real repository: the branch probe spawns git. */
+  readonly gitRepo: boolean
+}
+
+/**
+ * 一个 run id 的六个占用来源，**全部小写归一**（`docs/26` §十九 G9–G10）。
+ *
+ * 为什么放在一个函数里：查重是一件事，六处来源各写一遍就是六个会漂移的副本 ——
+ * 事实已经证明过一次（DSH 原生池曾经整个漏掉，于是同一天同主题的第二次运行会撞上
+ * 第一次的工作树目录）。
+ *
+ * 归一在这里而不是在使用处：`docs/26` §十九 要求「查重前全部小写归一」，而这里正是
+ * 「占用集合」的唯一产地，归一放在源头，下游（`buildRunId`）再做一次防御性归一。
+ */
+export async function collectTakenRunIds(input: TakenRunIdsInput): Promise<Set<string>> {
+  const ids = new Set<string>()
+  const add = (names: Iterable<string>): void => {
+    for (const name of names) {
+      const id = name.trim().toLowerCase()
+      if (id !== '') ids.add(id)
+    }
+  }
+  add(await existingRunIds(join(input.cwd, 'docs', 'guard')))          // 历史布局
+  add(await existingRunIds(join(input.cwd, '.guard', 'runs')))         // workspace-ignored
+  if (input.home !== null) add(await existingRunIds(pluginDataRunsRoot(input.home))) // 插件数据（跨工作区共用）
+  add(await existingRunIds(join(input.cwd, '.guard', 'worktrees')))    // 插件自建工作树
+  add(await existingRunIds(join(input.cwd, '.agents', 'worktrees', 'guard'))) // DSH 原生池（无前缀）
+  add(await nestedRunIds(join(input.cwd, '.agents', 'worktrees')))     // DSH 原生池（宿主前缀变体）
+  if (input.gitRepo) add(await existingGuardBranches(input.cwd))       // `guard/<runId>` 分支
+  return ids
+}
+
 /**
  * One prepare at a time per workspace.
  *
@@ -607,19 +666,15 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
     throw new Error('storing a run in plugin data needs the harness home')
   }
   const gitRepo = await hasGit(cwd)
-  // Include existing `guard/*` branches (and any run/worktree dirs) so
-  // auto-minted run ids never collide with a branch or a ledger already on disk.
-  const taken = new Set([
-    ...await existingRunIds(join(cwd, 'docs', 'guard')),
-    ...await existingRunIds(join(cwd, '.guard', 'runs')),
-    ...(requestedHome === null ? [] : await existingRunIds(pluginDataRunsRoot(requestedHome))),
-    ...await existingRunIds(join(cwd, '.guard', 'worktrees')),
-    ...(gitRepo ? await existingGuardBranches(cwd) : []),
-  ])
+  // 一个 run id 的六个占用来源只有一个产地（`collectTakenRunIds`）：新铸的 id 绝不
+  // 与磁盘上的台账、工作树目录或 `guard/*` 分支撞名。查重前的归一也在那里做。
+  const taken = await collectTakenRunIds({ cwd, home: requestedHome, gitRepo })
   let runId: string
   if (input.runId !== undefined && input.runId !== '') {
     const candidate = input.runId.trim()
-    if (!ASCII_RUN_ID.test(candidate) || candidate.length > 50) throw new Error('run id is invalid')
+    // 手工/外部传入的新 id 与铸造出来的 id 走同一套硬门槛：路径三段都能用它，
+    // Windows 保留设备名（`CON`/`LPT9`…）绝不允许变成台账目录。
+    if (!isAcceptableNewRunId(candidate)) throw new Error('run id is invalid')
     runId = candidate
   } else {
     runId = buildRunId(new Date(), goal.split(/\r?\n/).find(line => line.trim() !== '') ?? goal, taken)

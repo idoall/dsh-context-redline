@@ -219,7 +219,7 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
 
   test('src/client/components/contextView.tsx reports viewScroll at 56 as Map-backed shared state', () => {
     const report = reportOf([CONTEXT_VIEW])
-    assert.equal(report.lineCount, 2004)
+    assert.equal(report.lineCount, 2084)
 
     const row = symbolNamed(report, 'viewScroll')
     assert.equal(row.kind, 'const')
@@ -244,23 +244,23 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(row.initializerKind, 'set')
   })
 
-  test('src/client/components/contextView.tsx reports WorktreeMergeArea at 296-737', () => {
+  test('src/client/components/contextView.tsx reports WorktreeMergeArea at 306-816', () => {
     const report = reportOf([CONTEXT_VIEW])
     const row = symbolNamed(report, 'WorktreeMergeArea')
     assert.equal(row.kind, 'export-function')
-    assert.equal(row.startLine, 296)
-    assert.equal(row.endLine, 737)
+    assert.equal(row.startLine, 306)
+    assert.equal(row.endLine, 816)
     assert.equal(row.depth, 0)
     assert.equal(row.exported, true)
     assert.equal(row.nested, false)
   })
 
-  test('src/client/components/contextView.tsx reports confirmMerge nested in WorktreeMergeArea at 513-549', () => {
+  test('src/client/components/contextView.tsx reports confirmMerge nested in WorktreeMergeArea at 559-595', () => {
     const report = reportOf([CONTEXT_VIEW])
     const row = symbolNamed(report, 'confirmMerge')
     assert.equal(row.kind, 'nested-const')
-    assert.equal(row.startLine, 513)
-    assert.equal(row.endLine, 549)
+    assert.equal(row.startLine, 559)
+    assert.equal(row.endLine, 595)
     assert.equal(row.depth, 1)
     assert.equal(row.nested, true)
     assert.equal(row.container, 'WorktreeMergeArea')
@@ -276,15 +276,15 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(body.depth, 1)
     assert.equal(body.nested, true)
     assert.equal(body.container, 'makeContextView')
-    assert.equal(body.startLine, 777)
-    assert.equal(body.endLine, 1997)
+    assert.equal(body.startLine, 856)
+    assert.equal(body.endLine, 2077)
 
     const depthTwoAnchors: Array<[string, number, number]> = [
-      ['setDnaMode', 867, 870],
-      ['toggleKind', 880, 886],
-      ['load', 1025, 1072],
-      ['applySupervisorAnswer', 1156, 1166],
-      ['refreshSupervisorNow', 1172, 1179],
+      ['setDnaMode', 946, 949],
+      ['toggleKind', 959, 965],
+      ['load', 1104, 1151],
+      ['applySupervisorAnswer', 1235, 1245],
+      ['refreshSupervisorNow', 1251, 1258],
     ]
     for (const [name, startLine, endLine] of depthTwoAnchors) {
       const row = symbolNamed(report, name)
@@ -305,8 +305,8 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
       { file: channelFixture, name: 'watchSampleChannel', startLine: 10, endLine: 14, isAbsolute: true },
       { file: CONTEXT_VIEW, name: 'viewScroll', startLine: 56, endLine: 56 },
       { file: CONTEXT_VIEW, name: 'SUPERVISOR_BLOCK_CATEGORY_SET', startLine: 75, endLine: 82 },
-      { file: CONTEXT_VIEW, name: 'WorktreeMergeArea', startLine: 296, endLine: 737 },
-      { file: CONTEXT_VIEW, name: 'confirmMerge', startLine: 513, endLine: 549 },
+      { file: CONTEXT_VIEW, name: 'WorktreeMergeArea', startLine: 306, endLine: 816 },
+      { file: CONTEXT_VIEW, name: 'confirmMerge', startLine: 559, endLine: 595 },
     ]
 
     for (const anchor of anchors) {
@@ -352,14 +352,14 @@ describe('symbol-index: --json and table output', () => {
     const exported = tableRowFor(rows, 'WorktreeMergeArea')
     assert.equal(exported.cells[0], 'export-function')
     assert.equal(exported.cells[1], '*WorktreeMergeArea')
-    assert.equal(exported.cells[2], '296')
-    assert.equal(exported.cells[3], '737')
-    assert.equal(exported.cells[4], '442')
+    assert.equal(exported.cells[2], '306')
+    assert.equal(exported.cells[3], '816')
+    assert.equal(exported.cells[4], '511')
 
     const nested = tableRowFor(rows, 'confirmMerge')
     assert.equal(nested.cells[0], 'nested-const')
-    assert.equal(nested.cells[2], '513')
-    assert.equal(nested.cells[3], '549')
+    assert.equal(nested.cells[2], '559')
+    assert.equal(nested.cells[3], '595')
     assert.equal(nested.cells[4], '37')
     assert.equal(nested.cells[5], 'WorktreeMergeArea')
   })

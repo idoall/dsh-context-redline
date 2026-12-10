@@ -86,6 +86,17 @@ What each tier adds:
 
 **What is automated vs. pending.** Everything above is covered by the repository tests and scripts listed under Development. None of it has been restarted in production `dsh web`, and no human has accepted the new picker, pre-flight panel, or blocked-reason card on screen. Treat the release as: local automation finished, production acceptance outstanding.
 
+## Run identity, executor default, previous-card diff and post-merge cleanup (v4.2, unreleased)
+
+Four changes that tighten one thing: **a run is a durable identity, and everything else is a view of it**.
+
+- **Run identity is decoupled from the session.** `run.json.sessionId` is the ONE binding between a run and the conversation it is mounted on; the `supervisor/<sessionId>.json` single-slot index is gone. A restart, a closed tab or a handed-off run is found by scanning the ledger, never by a second file that can disagree.
+- **Minted run ids carry 4 random lowercase-base36 characters** (`YYYYMMDD-<ascii-topic>-<4>`, ≤50 chars, `[a-z0-9-]` only). The taken set now also covers the DSH native worktree pool and is compared case-insensitively. A retry after a failure is a **new identity** (new run id, new operation id, new carrier id) — a failed attempt never donates its workspace to the next one. Historical run ids (CJK, uppercase) stay readable.
+- **The executor model follows the source session by default.** The card preselects the model the initiating conversation is using; a pick is remembered only when the human changes it, and "follow this session" clears that memory. Everything else is unchanged: the choice still travels as `payload.executor`.
+- **Merged runs can be cleaned up explicitly.** One click removes the checkout, then the merged `guard/<runId>` branch (safe `branch -d` only) and this run's checkpoint tags — behind four gates: the merge is still contained by the target branch, no turn is running, the checkout is provably this repository, and the worktree is clean (a dirty refusal lists the paths and needs a second confirmation). The ledger directory is kept forever and records `cleaned`; a cleaned run no longer reports a missing worktree. Nothing is ever deleted in the background.
+
+Before every launch the card also compares itself with the **previous handoff card of the same session** (goal / acceptance / discipline / tasks / probes) and shows "same plan" or the differing categories. It is read-only information: it never blocks creation and never reads `runs/` or the chat text.
+
 ## DSH worktrees and human-confirmed merge (v4.1, unreleased)
 
 On this branch the supervised-run worktree option grows up into native DeepSeek Harness worktrees, and a completed run can be merged into a local branch by a human, once. None of it is published, pushed, tagged, installed or restarted in production `dsh web`; the frozen contract is [docs/23](https://github.com/idoall/dsh-context-redline/blob/main/docs/23-dsh-worktree-and-merge-spec.md) and the execution record is [docs/24](https://github.com/idoall/dsh-context-redline/blob/main/docs/24-dsh-worktree-and-merge-execution.md).

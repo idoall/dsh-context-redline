@@ -65,27 +65,31 @@ function event(at: number, taskId = 'T1'): GuardEvent {
 
 describe('goal-supervisor run ids', () => {
   test('translates common Chinese terms and keeps pure ASCII slugs', () => {
-    const id = buildRunId(new Date(2026, 10, 24), '目标:漂移/修复?')
-    assert.equal(id, '20261124-goal-drift-fix')
+    const id = buildRunId(new Date(2026, 10, 24), '目标:漂移/修复?', new Set(), () => 'a1b2')
+    assert.equal(id, '20261124-goal-drift-fix-a1b2')
     assert.equal(ASCII_RUN_ID.test(id), true)
     assert.equal(SAFE_RUN_ID.test(id), true)
   })
 
   test('folds diacritics and strips Chinese from mixed topics into ASCII', () => {
     assert.equal(asciiTopicSlug('café 重构'), 'cafe-refactor')
-    const mixed = buildRunId(new Date(2026, 11, 6), '完成「命盘」到「九宫（9gong.ai）」的品牌与 Logo 全站接入')
+    const mixed = buildRunId(new Date(2026, 11, 6), '完成「命盘」到「九宫（9gong.ai）」的品牌与 Logo 全站接入', new Set(), () => 'q7w8')
     assert.equal(ASCII_RUN_ID.test(mixed), true, mixed)
     assert.match(mixed, /9gong/)
     assert.match(mixed, /brand/)
     assert.match(mixed, /logo/)
+    assert.match(mixed, /-q7w8$/)
   })
 
   test('hashes untranslatable non-ASCII topics deterministically into ASCII', () => {
-    const a = buildRunId(new Date(2026, 10, 24), 'テスト実行')
-    const b = buildRunId(new Date(2026, 10, 24), '別の目標')
-    assert.equal(ASCII_RUN_ID.test(a), true, a)
-    assert.equal(ASCII_RUN_ID.test(b), true, b)
+    // 判定的是 slug 本身（随机尾部不参与"能不能翻译"这件事）。
+    const a = asciiTopicSlug('テスト実行')
+    const b = asciiTopicSlug('別の目標')
+    assert.match(a, /^run-[0-9a-f]{6}$/)
+    assert.match(b, /^run-[0-9a-f]{6}$/)
     assert.notEqual(a, b)
+    const minted = buildRunId(new Date(2026, 10, 24), 'テスト実行', new Set(), () => 'a1b2')
+    assert.equal(ASCII_RUN_ID.test(minted), true, minted)
   })
 
   test('collapses unsafe runs and trims separators', () => {
@@ -95,15 +99,20 @@ describe('goal-supervisor run ids', () => {
   })
 
   test('truncates the topic and keeps the whole id within 50 characters', () => {
-    const id = buildRunId(new Date(2026, 10, 24), '主题'.repeat(40))
+    const id = buildRunId(new Date(2026, 10, 24), '主题'.repeat(40), new Set(), () => 'a1b2')
     assert.ok(id.length <= 50, id)
     assert.ok(id.startsWith('20261124-'))
     assert.equal(ASCII_RUN_ID.test(id), true, id)
+    assert.ok(id.endsWith('-a1b2'), id)
   })
 
-  test('adds a numeric suffix on collision', () => {
-    const taken = new Set(['20261124-demo'])
-    assert.equal(buildRunId(new Date(2026, 10, 24), 'demo', taken), '20261124-demo-2')
+  test('redraws the random tail on collision instead of numbering the id', () => {
+    // 随机源一直给出同一个已占用的尾部：降级到时间戳尾部，但**绝不**返回已占用 id。
+    const taken = new Set(['20261124-demo-aaaa'])
+    const id = buildRunId(new Date(2026, 10, 24), 'demo', taken, () => 'aaaa')
+    assert.notEqual(id, '20261124-demo-aaaa')
+    assert.equal(taken.has(id), false)
+    assert.match(id, /^20261124-demo-[a-z0-9]{4}$/)
   })
 })
 

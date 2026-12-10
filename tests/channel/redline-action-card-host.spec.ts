@@ -20,7 +20,9 @@ import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
+import { attemptOfDecision } from '../../src/host/redline-action-card'
 import { pluginDataRunRoot, pluginDataRunsRoot } from '../../src/host/goal-supervisor/run-location'
+import { stableFingerprint } from '../../src/redline/manifest'
 import { DANGER_FULL_ACCESS, permissionPresetOf } from '../../src/shared/redline-permission'
 import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
 import {
@@ -551,18 +553,35 @@ describe('supervised handoff card — the recorded kind contract', () => {
     })
   })
 
-  test('P2-11 retrying after a failed start reuses the prepared runId instead of creating an orphan run', async () => {
+  /**
+   * G11 —— 失败之后重试是**新身份**（`docs/26` §十九）。
+   *
+   * 旧行为（P2-11）在 `phase === 'failed'` 时把上次的 `runId` 交回 `guard.prepare`，于是
+   * 一次失败的现场被下一张卡继承：陈旧的任务表、陈旧的工作树、陈旧的 `operationId`。
+   * 现在失败现场一律隔离：新 `runId`、新 `attempt`、新 `operationId`（因此新 `carrierId`）。
+   */
+  test('G11 retrying after a failed attempt mints a fresh run, attempt and carrier', async () => {
     const ops = await boot()
     ops.setCreateFails(true)
     const first = await act(ops, 'launch', PAYLOAD)
     assert.equal(first.decision?.phase, 'failed')
+    assert.equal(first.decision?.data?.attempt, 1, '第一次尝试记 1')
     const firstRunId = String(first.decision?.data?.runId)
     assert.ok(firstRunId.length > 0)
 
     ops.setCreateFails(false)
     const second = await act(ops, 'launch', PAYLOAD)
     assert.equal(second.decision?.phase, 'launched')
-    assert.equal(second.decision?.data?.runId, firstRunId)
+    assert.equal(second.decision?.data?.attempt, 2, '失败之后再点，attempt 加一')
+    assert.notEqual(second.decision?.data?.runId, firstRunId, '失败现场绝不被复用')
+    assert.equal(existsSync(runDir(ops, String(second.decision?.data?.runId))), true)
+
+    // `operationId = handoff-<cardId 指纹>-<attempt>`，所以第二次发车指向另一个
+    // 确定性会话 id；这条断言把「新 operationId」变成可观测量（不是读实现里的
+    // 中间变量）。
+    const expected = 'session-anchor-' + stableFingerprint(`handoff-${stableFingerprint('card-1')}-2`).slice(0, 24)
+    assert.equal(String(second.decision?.data?.sessionId), expected)
+    assert.equal(ops.creates.length, 1, '失败那次没有创建会话，成功的这次只创建一次')
   })
 
   test('planned node probe scripts inside the task scope pass preflight; unowned missing scripts stay red', async () => {
@@ -653,5 +672,38 @@ describe('supervised handoff card — permission preset (R1)', () => {
     const onChecks = (on.decision?.data?.checks ?? []) as { id: string }[]
     assert.equal(onChecks.some(check => check.id === 'permission.ledger'), false,
       'a granted permission is not a warning')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// G12 · 发车身份 = cardId + attempt（docs/26 §十九）
+//
+// 为什么必须是纯函数用例：`operationId` 决定确定性会话 id，而「同一次 launching
+// 内的幂等重试」与「失败之后的重试」只差 attempt 这一个输入。把它写成一个可观察
+// 的返回值，比事后从磁盘倒推可靠。
+// ---------------------------------------------------------------------------
+
+describe('supervised handoff card — launch identity (G12)', () => {
+  test('G12 a card that never ran starts at attempt 1', () => {
+    assert.equal(attemptOfDecision(undefined), 1)
+  })
+
+  test('G12 a retry inside one launching keeps the same attempt (idempotent)', () => {
+    const current = { cardId: 'card-1', action: SUPERVISED_HANDOFF_ACTION, phase: 'launching', data: { attempt: 1 } }
+    assert.equal(attemptOfDecision(current), 1)
+    // 一次预检不推进 attempt：它不是一次发车。
+    const preflighted = { cardId: 'card-1', action: SUPERVISED_HANDOFF_ACTION, phase: 'preflight-ok', data: { attempt: 1 } }
+    assert.equal(attemptOfDecision(preflighted), 1)
+  })
+
+  test('G12 a retry after a failure advances the attempt, so the operation id changes', () => {
+    const failed = { cardId: 'card-1', action: SUPERVISED_HANDOFF_ACTION, phase: 'failed', data: { attempt: 1 } }
+    assert.equal(attemptOfDecision(failed), 2)
+    // 没有任何 attempt 记录的历史卡片：仍然算第一次失败，重试进到 2。
+    const legacy = { cardId: 'card-1', action: SUPERVISED_HANDOFF_ACTION, phase: 'failed' }
+    assert.equal(attemptOfDecision(legacy), 2)
+    // 垃圾值不猜：按 1 处理再加一。
+    const junk = { cardId: 'card-1', action: SUPERVISED_HANDOFF_ACTION, phase: 'failed', data: { attempt: -3 } }
+    assert.equal(attemptOfDecision(junk), 2)
   })
 })

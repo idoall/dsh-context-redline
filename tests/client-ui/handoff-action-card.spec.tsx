@@ -14,7 +14,7 @@ import type { ClientCtx } from '../../src/client/services'
 import { SUPERVISED_HANDOFF_ACTION } from '../../src/shared/redline-action-card'
 import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../src/shared/redline-permission'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
-import { click, makeTranslate, mount, query, queryAll, text, until } from '../client/helpers/kit'
+import { click, flush, makeTranslate, mount, query, queryAll, text, until } from '../client/helpers/kit'
 
 const details = {
   firstTask: '先读计划再开工',
@@ -798,5 +798,185 @@ describe('supervised handoff card — preflight feedback placement', () => {
     } finally {
       delete (globalThis.Element.prototype as unknown as Record<string, unknown>).scrollIntoView
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// E2–E9 · 执行模型默认跟随发起会话（docs/26 §二十）
+//
+// 三个可观察量：carrier.models 请求里有没有 sessionId、执行模型控件的
+// data-redline-handoff-value、以及 localStorage 里到底写了什么。
+// ---------------------------------------------------------------------------
+
+interface ModelsCall {
+  readonly op: string
+  readonly sessionId?: string
+}
+
+function stubCatalogWithSession(
+  sessionModel: unknown,
+  calls: ModelsCall[],
+  models: unknown = CATALOG,
+): void {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(String(input), REDLINE_CHANNEL_ROUTE)
+    const body = JSON.parse(String(init?.body ?? '{}')) as { op?: string; sessionId?: string }
+    calls.push({ op: String(body.op), ...(body.sessionId === undefined ? {} : { sessionId: body.sessionId }) })
+    if (body.op === 'guard.supervisor') return Response.json({ ok: true, value: null })
+    if (body.op === 'guard.preflight') {
+      return Response.json({ ok: true, value: { ok: true, checks: [], elapsedMs: 1 } })
+    }
+    assert.equal(body.op, 'carrier.models')
+    return Response.json({ ok: true, value: { ...(models as object), ...(sessionModel === undefined ? {} : { sessionModel }) } })
+  }) as typeof fetch
+}
+
+function execValue(container: HTMLElement): string {
+  return modelTrigger(container, 'exec').dataset.redlineHandoffValue ?? ''
+}
+
+describe('supervised handoff card — the executor follows the source session (docs/26 §二十)', () => {
+  test('E2/E5 the card asks for the source session model and preselects it', async () => {
+    const calls: ModelsCall[] = []
+    stubCatalogWithSession({ provider: 'provider-b', model: 'model-b' }, calls)
+    const view = await render(frameProps())
+    await until(() => execValue(view.container) === '1', 'the session model must be preselected')
+    const modelsCall = calls.find(call => call.op === 'carrier.models')
+    assert.equal(modelsCall?.sessionId, 'source-session', '必须带上发起会话的 id，否则宿主不知道问谁')
+    assert.match(text(view.container), /跟随发起会话的模型/, '跟随是一句可见的事实，不是一个隐藏的默认值')
+  })
+
+  test('E9 merely following writes NOTHING to the preferences', async () => {
+    const calls: ModelsCall[] = []
+    stubCatalogWithSession({ provider: 'provider-b', model: 'model-b' }, calls)
+    const view = await render(frameProps())
+    await until(() => execValue(view.container) === '1', 'the session model must be preselected')
+    assert.equal(localStorage.getItem(HANDOFF_PREFS_KEY), null, '自动跟随不等于把那个模型钉死')
+  })
+
+  test('E3 a session model the catalogue does not list stays unselected and says why', async () => {
+    const calls: ModelsCall[] = []
+    stubCatalogWithSession({ provider: 'provider-gone', model: 'model-gone' }, calls)
+    const view = await render(frameProps())
+    await until(() => calls.some(call => call.op === 'carrier.models'), 'the catalogue must arrive')
+    await until(() => query<HTMLElement>(view.container, '[data-redline-exec-session-model]') !== null, 'the hint must appear')
+    assert.equal(execValue(view.container), '-1', '绝不乱选第一个模型')
+    const hint = query<HTMLElement>(view.container, '[data-redline-exec-session-model]')
+    assert.equal(hint.dataset.redlineExecSessionModel, 'unavailable')
+    assert.match(text(hint), /不可作为执行模型/)
+  })
+
+  test('E7/E8 an explicit pick is remembered; "follow the session" clears it and returns', async () => {
+    const calls: ModelsCall[] = []
+    stubCatalogWithSession({ provider: 'provider-b', model: 'model-b' }, calls)
+    const view = await render(frameProps())
+    await until(() => execValue(view.container) === '1', 'the session model must be preselected')
+
+    // E7 · 显式改选 → 立刻记住。
+    await pickModel(view.container, 'exec', '0')
+    assert.equal(execValue(view.container), '0')
+    const stored = JSON.parse(String(localStorage.getItem(HANDOFF_PREFS_KEY) ?? '{}')) as {
+      executor?: { provider: string; model: string }
+    }
+    assert.deepEqual(stored.executor, { provider: 'provider-a', model: 'model-a' }, '人选的必须写下来')
+
+    // E8 · 菜单顶部的「跟随当前会话」→ 清除偏好、立刻回到会话模型（provider-b）。
+    await click(modelTrigger(view.container, 'exec'))
+    const follow = query<HTMLButtonElement>(document.body,
+      '[data-redline-handoff-menu="exec"] [data-redline-handoff-option="-1"]')
+    assert.match(text(follow), /跟随当前会话/, '菜单顶部必须是"跟随当前会话"，不是干巴巴的"跟随"')
+    await click(follow)
+    assert.equal(execValue(view.container), '1', '清除偏好之后立刻回到会话模型')
+    const cleared = JSON.parse(String(localStorage.getItem(HANDOFF_PREFS_KEY) ?? '{}')) as {
+      executor?: unknown
+      executorEffort?: unknown
+    }
+    assert.equal(cleared.executor, undefined)
+    assert.equal(cleared.executorEffort, undefined)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// K1–K3/K6 · 本会话上一张同类卡的三态比对（docs/26 §二十一）
+//
+// 只观察三样东西：卡面上有没有那条对比、它的 data 值、以及「预检并创建」是否照常可点。
+// ---------------------------------------------------------------------------
+
+/** 与卡片自己的 details 逐字一致的「上一张卡」投影（= same）。 */
+const SAME_PREVIOUS_PLAN = {
+  goal: '把导出功能做成一条可验证的端到端切片',
+  acceptance: 'pnpm exec tsc --noEmit 退出码 0；evidence/ 有报告',
+  discipline: '证据真实；不扩范围',
+  tasks: [
+    { id: 'T1', title: '导出切片', scope: ['src'], dependsOn: [], carryIn: [] },
+    { id: 'T2', title: '门禁全绿', scope: ['src'], dependsOn: ['T1'], carryIn: [] },
+  ],
+  probes: [{ taskId: 'T1', command: 'node --version' }],
+}
+
+function stubPreflightWith(previousPlan: unknown, calls: ModelsCall[]): void {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(String(input), REDLINE_CHANNEL_ROUTE)
+    const body = JSON.parse(String(init?.body ?? '{}')) as { op?: string }
+    calls.push({ op: String(body.op) })
+    if (body.op === 'guard.supervisor') return Response.json({ ok: true, value: null })
+    if (body.op === 'guard.preflight') {
+      return Response.json({
+        ok: true,
+        value: {
+          ok: true,
+          checks: [],
+          elapsedMs: 1,
+          ...(previousPlan === undefined ? {} : { previousPlan }),
+        },
+      })
+    }
+    assert.equal(body.op, 'carrier.models')
+    return Response.json({ ok: true, value: CATALOG })
+  }) as typeof fetch
+}
+
+describe('supervised handoff card — the previous card in this session (docs/26 §二十一)', () => {
+  test('K1 without a previous card nothing is shown at all', async () => {
+    const calls: ModelsCall[] = []
+    stubPreflightWith(undefined, calls)
+    const view = await render(frameProps())
+    await until(() => calls.some(call => call.op === 'guard.preflight'), 'the automatic preflight must run')
+    await flush()
+    assert.equal(view.container.querySelector('[data-redline-card-comparison]'), null, 'fresh 不显示任何对比')
+  })
+
+  test('K2 an identical previous plan is one read-only line', async () => {
+    const calls: ModelsCall[] = []
+    stubPreflightWith(SAME_PREVIOUS_PLAN, calls)
+    const view = await render(frameProps())
+    await until(() => query<HTMLElement>(view.container, '[data-redline-card-comparison]') !== null,
+      'the comparison line must appear')
+    const note = query<HTMLElement>(view.container, '[data-redline-card-comparison]')
+    assert.equal(note.dataset.redlineCardComparison, 'same')
+    assert.match(text(note), /与本会话上一张卡计划一致/)
+  })
+
+  test('K3 a changed field is listed by name and still never blocks creation', async () => {
+    const calls: ModelsCall[] = []
+    stubPreflightWith({ ...SAME_PREVIOUS_PLAN, goal: '上一版的目标', discipline: '上一版的纪律' }, calls)
+    const view = await render(frameProps())
+    await until(() => query<HTMLElement>(view.container, '[data-redline-card-comparison]') !== null,
+      'the comparison must appear')
+    const block = query<HTMLElement>(view.container, '[data-redline-card-comparison]')
+    assert.equal(block.dataset.redlineCardComparison, 'diff')
+    const fields = queryAll<HTMLElement>(view.container, '[data-redline-card-diff]')
+      .map(item => item.dataset.redlineCardDiff)
+    assert.deepEqual(fields, ['goal', 'discipline'], '只列出真正不同的类别')
+    assert.match(text(block), /目标/)
+    assert.match(text(block), /纪律/)
+    // K6：差异不拦截 —— 创建按钮仍在，点下去照样发车。
+    const launch = query<HTMLButtonElement>(view.container, '.redline-handoff-primary')
+    assert.equal(launch.disabled, false)
+    await click(launch)
+    await until(() => calls.length > 0 && query<HTMLButtonElement>(view.container, '.redline-handoff-primary') !== null,
+      'the click must be handled')
+    const acts = queryAll<HTMLButtonElement>(view.container, '.redline-handoff-primary')
+    assert.ok(acts.length > 0)
   })
 })

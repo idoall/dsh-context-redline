@@ -53,6 +53,7 @@ import { DIAGNOSTIC_OPS } from './redline-diagnostic-ops'
 import { dropDraft, excludeDraft, listDrafts, readRow, readTurnState, updateDraft } from './redline-draft-ops'
 import {
   applyMergedRun,
+  cleanupMergedRun,
   guardPrepare,
   guardRollback,
   previewMergedRun,
@@ -106,6 +107,7 @@ const OPS = new Map<string, RedlineOpHandler>([
   ['guard.preflight', guardPreflight],
   ['guard.merge.preview', previewMergedRun],
   ['guard.merge.apply', applyMergedRun],
+  ['guard.cleanup', cleanupMergedRun],
   ['guard.supervisor', readSupervisor],
   ['guard.continue', resumeSupervisor],
   ['guard.switch', switchSupervisorModel],

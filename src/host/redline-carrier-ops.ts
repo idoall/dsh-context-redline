@@ -94,8 +94,6 @@ import { effectiveCwdOf } from './effective-cwd'
 import { anchorCardText, forgetSessionAttachments } from './goal-supervisor/attach'
 import { checkoutUsability } from './goal-supervisor/git'
 import { runDirLabel } from './goal-supervisor/run-location'
-import { forgetSupervisorRun, rememberSupervisorRun } from './goal-supervisor/status'
-import { REDLINE_DATA_DIR_NAME } from '../shared/redline-paths'
 
 interface CarrierPlanValue {
   readonly operationId: string
@@ -1106,7 +1104,6 @@ export async function breatheSupervisorRun(deps: BreatheRunDeps): Promise<Redlin
   const headerCwd = agent?.session?.header?.cwd
   if (agent === undefined || headerCwd === undefined) return fail(REDLINE_ERROR.notLive)
   const cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
-  const home = dshHomeOf(ctx)
   const { store, root } = await guardStoreFor(ctx, cwd, runId)
   const meta = await store.readMeta()
   const state = await store.readState()
@@ -1213,11 +1210,9 @@ export async function breatheSupervisorRun(deps: BreatheRunDeps): Promise<Redlin
   // auditors race the same ledger.
   forgetSessionAttachments(sessionId)
   await pauseGoalOf(ctx, agent)
-  const indexDir = home === null ? null : join(home, REDLINE_DATA_DIR_NAME, 'supervisor')
-  await rememberSupervisorRun(indexDir, { sessionId: targetId, cwd: runCwd, runId })
-  // The old session no longer owns a mount; its index row would only mislead a
-  // later `guard.supervisor` read of a tab that is still open.
-  await forgetSupervisorRun(indexDir, sessionId, runId)
+  // 绑定只有 `run.json.sessionId` 一份（`docs/26` §十九 G17）：上面那次 `updateMeta`
+  // 已经把运行移到新会话，旧会话下次 `guard.supervisor` 反查时自然读不到它 ——
+  // 不需要再维护一个会与台账打架的单槽索引。
   return redlineOk({ sessionId: targetId, runId, reused: false })
 }
 
@@ -1230,8 +1225,43 @@ export const breatheSupervisor: RedlineOpHandler = async ({ ctx, call }) => {
   return await withSessionLock(sessionId, async () => await breatheSupervisorRun({ ctx, sessionId, runId }))
 }
 
+/** 发起会话此刻用的模型；读不到就是 `undefined`，绝不是一个猜出来的默认值。 */
+export interface CarrierSessionModel {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+/**
+ * 发起会话此刻的模型（`docs/26` §二十 E5/E11）。
+ *
+ * 读法与 `anchor.start` 继承模型的读法是**同一份事实**（`confirmedConfigOf`）：卡片预选
+ * 的模型必须就是发车会继承的那个，否则"卡片上写 A、运行在 B"只有跑起来才会被发现。
+ *
+ * 三条都不报错，只是"给不出这个键"：没有 sessionId（旧客户端）、会话没有活跃 agent
+ * （重启/标签关了）、会话配置不全。这份信息是**预选的便利**，不是模型目录的前置条件 ——
+ * 为了它把整个目录弄丢，等于让人连"手动选"都选不了。
+ *
+ * `not-specified` 是 `confirmedConfigOf` 的哨兵（"会话没显式指定等级"），不是等级本身：
+ * 它绝不能被当成一个 effort 发给宿主。
+ */
+function sessionModelOf(ctx: Context, sessionId: string | null): CarrierSessionModel | undefined {
+  if (sessionId === null) return undefined
+  const agents = ctx.get('agents') as { get?: (id: string) => CarrierSourceAgentFace | undefined } | undefined
+  const agent = agents?.get?.(sessionId)
+  if (agent === undefined) return undefined
+  const config = confirmedConfigOf(ctx, agent)
+  if (config === null) return undefined
+  const effort = config.reasoningEffort
+  return {
+    provider: config.provider,
+    model: config.model,
+    ...(effort.startsWith('not-') ? {} : { reasoningEffort: effort }),
+  }
+}
+
 /** Read the live model catalog without changing any session or global default. */
-export const readCarrierModels: RedlineOpHandler = async ({ ctx }) => {
+export const readCarrierModels: RedlineOpHandler = async ({ ctx, call }) => {
   const llm = ctx.get('llm') as CarrierLlmDirectoryFace | undefined
   if (llm === undefined) return fail(REDLINE_ERROR.internal, 'model directory is unavailable')
   const groups = await Promise.all(llm.listProviders().map(async (provider) => {
@@ -1250,7 +1280,12 @@ export const readCarrierModels: RedlineOpHandler = async ({ ctx }) => {
       }
     }))
   }))
-  return redlineOk({ models: groups.flat() })
+  // 只在真的读到时才加这个键：不带 sessionId 的旧客户端拿到的是逐字不变的历史形状。
+  const sessionModel = sessionModelOf(ctx, sessionIdOf(call))
+  return redlineOk({
+    models: groups.flat(),
+    ...(sessionModel === undefined ? {} : { sessionModel }),
+  })
 }
 
 /** Ordinary carrier sessions opened from one source session, from our strict operation ledger. */

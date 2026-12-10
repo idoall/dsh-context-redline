@@ -5,9 +5,15 @@
  * the `skills` registry simply never mounts it.
  *
  * The body is deliberately short: seven rules, the three directories they write
- * in, and the boundary. Anything that would only work as a self-imposed cap on
- * turns, bytes or lines lives in the tests, not in the prose a model must
- * reread every turn.
+ * in, the Action Card review-and-fix loop, and the boundary. Anything that
+ * would only work as a self-imposed cap on turns, bytes or output lives in the
+ * tests, not in the prose a model must reread every turn.
+ *
+ * 正文里的 500 / 800 行与 5 轮不是产出上限：它们是用户要的**派发与熔断规则**
+ * （改动多大派几个审查子代理、循环几轮后停手），只描述「派谁去审」。
+ *
+ * 该技能只给模型调用（`invocation.userInvocable === false`）：用户输入 `/` 时
+ * 只看到交接技能，由后者指引按需加载本技能。
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -15,7 +21,7 @@ import type { Context } from '@deepseek-ai/cordis'
 export const EXECUTION_SKILL_NAME = 'context-redline-execution'
 
 export const EXECUTION_SKILL_DESCRIPTION =
-  'Apply the execution-stage hard rules whenever a long-running task, milestone fan-out, or subagent delegation must keep its goal and evidence intact across turns: the main session plans and dispatches, children return short conclusions with on-disk evidence paths, green is verified rather than manufactured, and milestones pass a user-perspective review before they count as done.'
+  'Apply the execution-stage hard rules whenever a long-running task, milestone fan-out, or subagent delegation must keep its goal and evidence intact across turns: the main session plans and dispatches, children return short conclusions with on-disk evidence paths, green is verified rather than manufactured, and milestones pass a user-perspective review before they count as done. It also carries the Action Card review-and-fix loop: development, review and repair are dispatched as independent fresh subagents, and the loop only converges at zero findings.'
 
 export const EXECUTION_SKILL_WHEN_TO_USE =
   'Use when a task runs long or spans multiple milestones, when the main session fans out subagents, or when the user asks how to keep execution from drifting away from the frozen goal.'
@@ -42,6 +48,18 @@ export const EXECUTION_SKILL_CONTENT = `# 执行期硬纪律（context-redline-e
 - **域 B**（督导台账 \`\${runDir}\`）：只由插件与主会话写，子会话不写台账。
 - **域 C**（跨仓 / 外部）：写绝对路径并标注「只读参考」，不进 scope、不写探针命令。
 
+## 评审与修复闭环（Action Card 必走）
+
+适用：用 Action Card 写功能或改功能时必走；一次性问答、纯搬运不适用。
+
+- **隔离铁律**：开发、审查、修复全部由主会话派发 **fresh \`subagent\`**，**严禁 \`subagent_fork\`**——fork 会继承开发过程，审查者读到的是开发者的自辩，独立审查随即失效。
+- **模型选择**：开发、审查与修复子代理默认用 **Action Card 里的执行模型**；换模型必须写明理由，不许静默降级。
+- **派审前门禁**：基线 ref 必须可解析（\`git rev-parse\` 退出码 0）、基线 diff 或未跟踪文件清单（\`git status --porcelain\`）非空，且开发已跑完最小/全量验证；编译错误与 lint 低级错不许丢给审查者。
+- **审查输入最小集**：审查子代理先加载全局通用 skill \`dsh-code-review\`；主会话只给四样——基线 diff 命令与未跟踪文件清单（\`git status --porcelain\`）、需求原文与判定表、仓库规范文件路径、（复审时）上轮已修与已驳回清单。严禁把开发过程的推理日志或自辩塞给审查者。
+- **分片与 Serena**：跨多端（如同时改 host / client / shared，测试目录不单算一端）优先于行数门槛，一律并行派 2 个（代理 A 专审 Spec + Standards，代理 B 专审 Contract-Composition）；未跨多端时，改动 ≤ 500 行且 ≤ 8 文件，派 1 个审查子代理通审三轴，改动 > 800 行并行派 2 个，介于两者之间按改动面判断，判不准就取并行；主会话按轴汇总、不跨轴混排。环境有 Serena MCP 时优先在当前工作目录（含隔离 worktree）激活并用语义符号查询；没有就回退 grep / read / AST，不阻断评审。
+- **主会话证据裁决**：报告里每条 P0–P3 都回代码核验真实证据；幻觉或误读驳回并记入已驳回清单（不派修、不计入剩余数）；成立的派发新的修复 \`subagent\`；P0 / P1 / P2 必须先补一条会红的测试，再改实现，最后跑验证。
+- **收敛与熔断**：修复后派发新的 fresh 审查 \`subagent\` 复审，循环直到 \`P0=0 P1=0 P2=0 P3=0\`；纯主观品味归 \`Notes\`，不计入 P3、不阻断收敛；最大自动循环 5 轮，超过 5 轮仍未归零就停止自动循环，把剩余项交用户裁决。
+
 ## 边界
 
 - 本技能是运行时规则，不改宿主系统提示词与工具定义。
@@ -54,9 +72,14 @@ export interface ExecutionSkillRegistration {
   readonly name: string
   readonly description: string
   readonly whenToUse: string
-  /** Runtime-layer source; the registry fills invocation and provider itself. */
+  /** Runtime-layer source; the registry fills the provider label itself. */
   readonly source: 'runtime'
   readonly content: string
+  /**
+   * 只给模型调用，不在用户输入 `/` 时露出：执行期纪律由交接技能
+   * （`context-redline-handoff`）指引按需加载，用户侧只看到一个插件 skill。
+   */
+  readonly invocation: { readonly modelInvocable: true; readonly userInvocable: false }
 }
 
 /** The exact runtime registration; exported so the gate can pin the copy. */
@@ -67,6 +90,7 @@ export function executionSkillRegistration(): ExecutionSkillRegistration {
     whenToUse: EXECUTION_SKILL_WHEN_TO_USE,
     source: 'runtime',
     content: EXECUTION_SKILL_CONTENT,
+    invocation: { modelInvocable: true, userInvocable: false },
   }
 }
 
