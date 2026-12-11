@@ -29,7 +29,8 @@ import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { pathInScope } from './git'
 import { DANGER_FULL_ACCESS } from '../../shared/redline-permission'
-import { auditTurn, runningTasks } from './loop'
+import { auditTurn, resumeBlockedRun, runningTasks } from './loop'
+import { HOST_BOOT_ID } from './boot'
 import {
   processScopeRequests, scopeRequestHint, takeUnreportedInvalid, takeUnreportedPending,
 } from './scope'
@@ -1213,6 +1214,8 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   const initial = await store.readState()
   if (initial === null) throw new Error('supervisor run is missing')
   let live = initial
+  /** 一次「会话内继续」正在进行：pre-step 不得重入。 */
+  const revival = { running: false }
   const anchorOptions = { cwd: deps.cwd, runDir: runLabel }
   /**
    * The frozen card lives in the PROMPT, not in a per-step runtime context.
@@ -1814,6 +1817,22 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     }
     registerDisposer(deps.agentCtx.on('agent/pre-step', async (payload: unknown, next: unknown) => {
       if (detached) return typeof next === 'function' ? await (next as () => unknown)() : undefined
+      // 会话内继续：暂停的 run 只有真的有人开口（新回合）才会走到这一步——
+      // 导航用 `inject`，而 `inject` 不唤醒会话。这一步替代面板按钮。
+      if (!revival.running) {
+        revival.running = true
+        try {
+          const outcome = await revivePausedRun({ ctx: deps.ctx as never, agent: deps.agent, cwd: deps.cwd, runId: deps.runId })
+          if (outcome.code === 'resumed') {
+            applyLiveState(await store.readState())
+            injectText('【已按你的指令继续】暂停已解除，按台账推进；已经提交的步骤不要重做。')
+          } else if (outcome.code === 'blocked') {
+            injectText(`【没有自动继续】${outcome.reason ?? ''}：这一步需要你明确放行。`)
+          }
+        } finally {
+          revival.running = false
+        }
+      }
       // A blocked run must not burn a model round on a step the audit refuses
       // anyway: a milestone rejection, a human red line, a dead batch.
       if (stepRejected(live)) return { kind: 'reject' }
@@ -1896,10 +1915,14 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
   const meta = await store.readMeta()
   const state = await store.readState()
   if (meta === null || state === null) return false
-  // A finished, paused or stopped run must not grow a fresh goal: opening its
-  // session to read the record would otherwise arm a goal that nothing ever
-  // completes. A rollback clears `goalBlocked` and sets `active` first.
-  if (state.status !== 'active' || state.goalBlocked !== undefined) return false
+  // A finished or blocked run must not grow a fresh goal: opening its session to
+  // read the record would otherwise arm a goal that nothing ever completes. A
+  // rollback clears `goalBlocked` and sets `active` first.
+  //
+  // `paused` deliberately passes: it can be a real restart's pause (decided
+  // below by the boot id) or one this plugin wrote on a same-process rebuild,
+  // and the second one has to be able to heal itself.
+  if (state.status === 'completed' || state.status === 'blocked' || state.goalBlocked !== undefined) return false
   const goals = goalsOf(deps.ctx)
   if (goals?.create === undefined) return false
   let existing: GoalViewFace | undefined
@@ -1924,11 +1947,28 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
     // restart records `run.paused` and returns above; its `run.json.phase` must
     // NOT be flipped back to 'running' by `markGoalReady`.
     const disarmed = existing.phase === 'active' && existing.activation === 'disarmed'
-    if (disarmed) {
+    // Only a DIFFERENT process is a restart. The same process rebuilds an agent
+    // whenever a session is opened or recycled, and the host disarms the goal it
+    // finds on every `agent/created`; pausing on that signal is what stopped a
+    // scheduled launch 2 minutes in (2026-12-11). A legacy ledger has no boot
+    // id: it is treated as a restart once and stamped, so the next rebuild in
+    // this process heals instead of pausing.
+    const restart = disarmed && (meta.bootId === undefined || meta.bootId !== HOST_BOOT_ID)
+    if (restart) {
       await pauseRunOf(store, RESTART_PAUSE_REASON)
       // The goal step itself is satisfied (the goal already exists on this host),
       // but the run is paused: record that without claiming it is running.
       await markGoalArmed(store)
+      return true
+    }
+    if (disarmed) {
+      // 同一进程里的重建：把“武装”还回去，绝不把 run 停掉。
+      if (!await rearmGoal(goals, deps.agent, existing)) {
+        await markGoalArmed(store)
+        return true
+      }
+      if (state.status === 'paused') await resumeRunOf(store, SAME_BOOT_RESUME_REASON)
+      await markGoalReady(store)
       return true
     }
     // A HUMAN pause is the same run-level fact and gets the same record. Falling
@@ -1951,6 +1991,9 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
         return false
       }
     }
+    // The goal is still armed while the ledger says paused (the model, or another
+    // path, resumed it): a pause must never outlive the goal it was protecting.
+    if (state.status === 'paused') await resumeRunOf(store, SAME_BOOT_RESUME_REASON)
     await markGoalReady(store)
     return true
   }
@@ -1968,11 +2011,39 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
 }
 
 /** Why the run paused itself: the host disarmed a goal it found on `agent/created`. */
+/**
+ * Ask the host to arm an existing goal again, WITHOUT pausing on refusal.
+ *
+ * Only used for a same-process rebuild: the goal was disarmed by the host's
+ * `agent/created` listener, not by a human, so arming it again is restoring the
+ * state the run already had. A service without `resume` answers false and the
+ * caller keeps the ledger as it is instead of pretending the goal is live.
+ */
+async function rearmGoal(goals: GoalsFace, agent: SupervisorAgentFace, goal: GoalViewFace): Promise<boolean> {
+  if (goals.resume === undefined) return false
+  try {
+    await goals.resume(agent, { id: goal.id, revision: goal.revision })
+  } catch {
+    return false
+  }
+  if (typeof goals.get !== 'function') return true
+  try {
+    const after = goals.get(agent)
+    return after !== undefined && after.activation === 'armed'
+  } catch {
+    return false
+  }
+}
+
 const RESTART_PAUSE_REASON = '会话恢复/进程重启后不自动续跑：等待用户点击「继续运行」或明确指令'
 /** Why the run paused itself: the host goal is paused (a human pause, or a cold re-arm). */
 const HOST_PAUSE_REASON = '宿主 goal 已暂停：等待用户点击「继续运行」或明确指令'
 /** Why the run moved back to active: a human asked for it. */
 const RESUME_REASON = '用户点击「继续运行」：恢复督导运行'
+/** Why a same-process rebuild does not pause: it is not a restart. */
+const SAME_BOOT_RESUME_REASON = '同一宿主进程内的会话重建：自动恢复，不是重启'
+/** Why the ledger moved back to active from inside the conversation. */
+const CONVERSATION_RESUME_REASON = '会话内继续：用户在会话里发来消息'
 
 /**
  * Record the run as paused — in the LEDGER, in `run.json` and in the audit log.
@@ -2000,7 +2071,9 @@ async function pauseRunOf(store: GuardStore, reason: string): Promise<void> {
     }
   })
   if (!flip.done || paused === null) return
-  await store.updateMeta(current => ({ ...current, phase: 'paused', updatedAt: Date.now() }))
+  // Stamp the process that decided the pause: the next rebuild in THIS process
+  // must heal instead of pausing again (see `restart` in armSupervisorGoal).
+  await store.updateMeta(current => ({ ...current, phase: 'paused', bootId: HOST_BOOT_ID, updatedAt: Date.now() }))
 }
 
 /** The inverse of `pauseRunOf`: the human said continue, so every surface moves. */
@@ -2111,6 +2184,35 @@ export async function resumeSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> 
   } catch {
     return false
   }
+}
+
+/** 会话内“继续”的结果；`not-paused` 是最常见的无操作。 */
+export type ReviveCode = 'resumed' | 'not-paused' | 'missing' | 'blocked' | 'goal-refused'
+
+/**
+ * 会话内继续：把“暂停”按一次人类指令复活。
+ *
+ * 面板按钮（`guard.continue`）不能是唯一的复位入口——插件正在往“面板可撤”的方向
+ * 走，而台账一旦真的记成 `paused`，审计和回合处理都会直接返回。暂停的 run 只有真的
+ * 有人开口（新回合）才会走到这里：插件的导航用 `inject`，`inject` 不唤醒会话，所以
+ * 一条新回合只能来自人的消息——正是暂停文案里的「明确指令」。
+ *
+ * 与按钮走同一条转换：`resumeBlockedRun` 重开 BLOCKED 任务、清 stall、写
+ * `task.unblocked` / `run.resumed`；随后 `resumeSupervisorGoal` 重新武装宿主 goal。
+ * 里程碑阻塞不会被一句「继续」放行：那是人的决定，不是一条消息。
+ */
+export async function revivePausedRun(deps: ArmGoalDeps): Promise<{ readonly code: ReviveCode; readonly reason?: string }> {
+  const store = (await storeForRun(deps.ctx, deps.cwd, deps.runId)).store
+  const state = await store.readState()
+  if (state === null) return { code: 'missing' }
+  if (state.status !== 'paused') return { code: 'not-paused' }
+  const outcome = await resumeBlockedRun(store, CONVERSATION_RESUME_REASON)
+  if (!outcome.ok && outcome.code !== 'not-blocked') return { code: 'blocked', reason: outcome.reason }
+  // `not-blocked` is the plain restart pause: no BLOCKED row to reopen, and
+  // `resumeSupervisorGoal` flips `paused → active` on its own ledger branch.
+  const armed = await resumeSupervisorGoal(deps)
+  if (!armed) return { code: 'goal-refused' }
+  return { code: 'resumed' }
 }
 
 export interface SupervisorWatcherContext {

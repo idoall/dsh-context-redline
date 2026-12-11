@@ -9,7 +9,7 @@ import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   armSupervisorGoal, attachSupervisor, attachedSupervisorFor, forgetSupervisor, forgetSessionAttachments,
-  nextRunPhase, resumeSupervisorGoal, watchGoalSupervisors,
+  nextRunPhase, resumeSupervisorGoal, revivePausedRun, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../src/shared/redline-carrier'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
@@ -43,6 +43,18 @@ async function prepared(cwd: string): Promise<string> {
     probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
   })
   return run.runId
+}
+
+/**
+ * 把这条 run 伪装成“上一个宿主进程写的”：同一个台账，不同的 bootId。
+ *
+ * `prepareGuardRun` 会写下当前进程的 bootId，所以不伪装的话，arm 看到的是
+ * “同一进程里的重建”，按新规则不该暂停。
+ */
+async function simulateRestart(cwd: string, runId: string): Promise<void> {
+  const path = join(cwd, 'docs', 'guard', runId, 'run.json')
+  const meta = JSON.parse(await readFile(path, 'utf8')) as RunMeta
+  await writeFile(path, `${JSON.stringify({ ...meta, bootId: 'boot-before-restart' }, null, 2)}\n`, 'utf8')
 }
 
 describe('goal-supervisor attach', () => {
@@ -719,6 +731,7 @@ describe('goal-supervisor arming and path hardening', () => {
   test('a cold start that the host disarmed is recorded as PAUSED, never auto-resumed', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
+    await simulateRestart(cwd, runId)
     let resumeCalls = 0
     let createCalls = 0
     const ctx = {
@@ -766,6 +779,7 @@ describe('goal-supervisor arming and path hardening', () => {
   test('继续运行 resumes a run the restart rule paused, on every surface', async () => {
     const cwd = await workspace()
     const runId = await prepared(cwd)
+    await simulateRestart(cwd, runId)
     const goalsOf = (resume: () => void) => ({
       get(name: string) {
         if (name !== 'goals') return undefined
@@ -801,6 +815,69 @@ describe('goal-supervisor arming and path hardening', () => {
       .map(line => JSON.parse(line) as { type: string })
     assert.equal(events.filter(event => event.type === 'run.resumed').length, 1, 'the resume is audited once')
   })
+
+  test('a rebuild in the SAME host process re-arms instead of pausing', async () => {
+    const cwd = await workspace()
+    // `prepared` stamps THIS process's boot id: the host disarming the goal on
+    // `agent/created` is a rebuild, not a restart.
+    const runId = await prepared(cwd)
+    let resumeCalls = 0
+    let armed = false
+    const ctx = {
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: armed ? 'armed' : 'disarmed' }),
+          create: () => { throw new Error('must not create') },
+          resume: () => { resumeCalls += 1; armed = true },
+        }
+      },
+    }
+    assert.equal(await armSupervisorGoal({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId }), true)
+    assert.equal(resumeCalls, 1, 'the goal is armed again: the session was merely re-created')
+    const ledger = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(ledger.status, 'active', 'a same-process rebuild must not pause an unattended run')
+    const meta = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(meta.phase, 'running', 'the run is still driving turns')
+    const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.equal(events.filter(event => event.type === 'run.paused').length, 0, 'no pause record for a rebuild')
+  })
+
+  test('会话内继续 revives a paused run without the panel', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    await simulateRestart(cwd, runId)
+    let armed = false
+    const ctxOf = () => ({
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: armed ? 'armed' : 'disarmed' }),
+          create: () => { throw new Error('must not create') },
+          resume: () => { armed = true },
+        }
+      },
+    })
+    await armSupervisorGoal({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
+    const before = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(before.status, 'paused', 'the restart pause is on disk')
+
+    // 一条人类消息 = 一次明确指令：与面板按钮走同一条转换。
+    const outcome = await revivePausedRun({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
+    assert.equal(outcome.code, 'resumed')
+    const after = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.status, 'active', 'the ledger is live again')
+    const meta = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(meta.phase, 'running')
+    const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(events.some(event => event.type === 'run.resumed'), 'the revival is audited')
+    // 已经 active 时再来一次是空操作。
+    const again = await revivePausedRun({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
+    assert.equal(again.code, 'not-paused')
+  })
+
 
   test('a blocked ledger is never downgraded to paused by a cold start', async () => {
     const cwd = await workspace()

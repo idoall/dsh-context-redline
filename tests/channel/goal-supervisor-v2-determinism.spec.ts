@@ -464,6 +464,11 @@ describe('v2 · a restart pauses instead of resuming', () => {
   test('an active-but-disarmed goal is never resumed and records `run.paused`', async () => {
     const cwd = await repo()
     const { runId, store } = await prepared(cwd)
+    // “重启”的判据是宿主进程代次（`run.json.bootId`），不是 disarm 本身：
+    // 把这条台账伪装成上一个进程写的，才是本用例要复现的“重启”。
+    const beforeRestart = await store.readMeta()
+    assert.ok(beforeRestart !== null)
+    await store.writeMeta({ ...beforeRestart, bootId: 'boot-before-restart' })
     const goals = {
       get: () => ({ id: 'goal-1', revision: 3, phase: 'active', activation: 'disarmed', roundsStarted: 2, maxGoalRounds: 500 }),
       create: () => ({ id: 'goal-1', revision: 1, phase: 'active', activation: 'armed' }),

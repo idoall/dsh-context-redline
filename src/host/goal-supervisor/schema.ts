@@ -498,6 +498,14 @@ export interface RunMeta {
   readonly sourceWorkspace?: string
   /** Reserved for the optional epoch fallback; starts at 1. */
   readonly epoch: number
+  /**
+   * 写这条 run 的宿主进程代次（`boot.ts` 的 `HOST_BOOT_ID`）。
+   *
+   * 「重启 = 暂停」用它区分两件不同的事：同一进程里 agent 被重建（打开会话、回收后
+   * 重开、插件热重载）不是重启，不该停；换了进程才是。缺这个字段的老台账按“重启”
+   * 处理一次，并顺手补上，之后同进程内的重建就不再误停。
+   */
+  readonly bootId?: string
   readonly goalHash: string
   readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'completed' | 'aborted' | 'setup-failed'
   readonly setup: {

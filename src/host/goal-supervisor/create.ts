@@ -25,6 +25,7 @@ import { carrierContentFingerprint } from '../../shared/redline-carrier'
 import { parseGuardTier, type GuardTier } from '../../shared/redline-guard-tier'
 import { splitTaskRow } from '../../shared/redline-supervisor'
 import { GUARD_SCHEMA_VERSION } from './schema'
+import { HOST_BOOT_ID } from './boot'
 import type {
   EnforcementMode,
   EvaluatorRoute,
@@ -1056,6 +1057,7 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
       ? { sourceWorkspace: cwd, worktreeMode: 'dsh' as const, worktreePending: true }
       : {}),
     epoch: (existing?.epoch ?? 0) + 1,
+    bootId: HOST_BOOT_ID,
     goalHash: state.goalHash,
     phase: 'ready',
     setup: { goal: false, anchors: false, guard: false, firstMessage: false },
