@@ -54,6 +54,7 @@
     "pack:check": "pnpm pack --dry-run",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
+    "check:lib-stale": "node scripts/check-lib-stale.mjs",
     "namespace-contract": "node scripts/namespace-contract.mjs",
     "test": "vitest run --project edit --project channel --project client-logic --project client-ui",
     "test:non-gate": "vitest run --project host --project client --project spike",

@@ -57,6 +57,8 @@ This section adds a working protocol on top of the hard constraints above. It re
 3. **One single source of truth (SSOT 单一真相源).** Every number, string, path, or rule the task depends on has exactly one authoritative location. A value in two places is one fact plus a copy: derive it or delete it. Documentation under `docs/` is reference material, never a runtime constraint; when a doc disagrees with code or the run's frozen goal card, code and the frozen goal card win.
 4. **Positive and negative cases plus mutation evidence (正反例 + 变异证据).** Every new rule needs a passing case, a failing case that would catch the mistake, and evidence that a deliberate mutation of the implementation turns that assertion red. An assertion that survives the mutation is decoration, not a guard.
 5. **Dual-perspective review (双视角审查).** Review the finished change twice: from the requirement (does the delivered behavior match the user's words?) and from the implementation (what does the code do that the requirement never asked for?). Attach the probe that proves the second pass.
+6. **Every 现状 cell cites a location (现状必须可指认).** In the requirement table, each row's current-state cell carries a `file:line` or is marked 未核实 (unverified) — never an assertion from memory.
+7. **Deleting an unreachable branch: name where its state lands (删分支先问落点).** Before deleting a branch as unreachable, answer "after the delete, which branch does this state fall into?"; if the answer is a fail-open branch (e.g. degrading to a guard-less session), keep the branch and comment `不可达但 fail-closed` — the removed `childCard` branch is the counter-example, not the pattern.
 
 Read-only inspection has no call budget: `grep`, `read` and symbol search may be run as often as needed to locate the real definitions. `node scripts/symbol-index.mjs <file>` is covered by the same rule, **but only where a classic TypeScript JS API is available**: this repository's root dependency is `typescript@7` (the native rewrite — no `createSourceFile`), so the script reaches into `node_modules/.pnpm/typescript@*` for a `typescript<7`, and that store exists only after dependencies are installed. In a bare checkout (no `node_modules`) it is therefore unavailable: it prints one line saying so — install dependencies, or use `grep` + `read` — and exits `1`. Where it does run it is a compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, when it does not parse, or when no classic parser is available, `2` on a usage error. It never writes to the file it reads.
 
@@ -85,7 +87,7 @@ Three levels, each only degrading, never blocking:
 
 ## Required verification
 
-`pnpm verify` is the one-command entry point: it runs `typecheck`, `lint`, `check-docs`, `namespace-contract`, `css-closure`, `i18n-orphans`, `build` and the four-project test run. That covers 8 of the 15 checks below, so run it first and then the rest — a green `pnpm verify` is not a green gate.
+`pnpm verify` is the one-command entry point: it runs `typecheck`, `lint`, `check-docs`, `namespace-contract`, `css-closure`, `i18n-orphans`, `build` and the four-project test run. That covers 8 required gates and is the fastest first pass, so run it first and then the rest — it does not cover the other commands listed below, so a green `pnpm verify` is not a green gate.
 
 Both test runs are required and neither substitutes for the other: `pnpm test` (and the same four projects inside `pnpm verify`) runs `edit`, `channel`, `client-logic` and `client-ui` only; the plain `vitest run` is what also executes the `host`, `spike` and `client` projects.
 
@@ -109,6 +111,17 @@ For optional composition verification:
 ```bash
 dsh --profile web --dump-config
 ```
+
+- To prove a built artifact carries a change, probe a **runtime string** (an error message, an i18n key); **never** a TypeScript type name — types are erased at compile time.
+- While a change is in flight, the fast path is the affected project only: `./node_modules/.bin/vitest run --project channel` (or one spec file); the full gate list belongs to closing, not to every edit.
+
+**Build freshness before a restart:** run `pnpm run check:lib-stale` before restarting `dsh web` (one entry, defined in `package.json`; it compares `lib/` against the inputs tsdown actually reads — `.ts`, `.tsx`, the imported `.css` stylesheets, `?raw` assets such as the root `icon.svg`, and `tsdown.config.ts` itself — and reports an incomplete build when any published entry (`lib/index.js`, `lib/client.js`, `lib/cli/guard-card-lint.js`) is missing); stale or incomplete → `pnpm run build` first, and the restart itself stays with the user.
+
+## 截图与演示稿
+
+- `file://` is blocked in Playwright MCP: start a throwaway static server in this worktree (`python3 -m http.server <port>`) and load the page over `http://localhost:<port>`.
+- Screenshots land in `.playwright-mcp/` (that directory is the allowed root); copy one into `evidence/` only when a human must look at it.
+- PNG never enters git (git-commit reads it as a suspicious binary) — commit the HTML source that produced the screenshot.
 
 ## Context Diagnostics V1 implementation handoff
 
