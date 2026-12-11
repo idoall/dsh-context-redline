@@ -50,16 +50,22 @@ import { stableFingerprint } from '../redline/manifest'
 /**
  * True when this `anchor.start` owns an L1 rule card (docs/21 §4.2.1).
  *
- * A plain anchored conversation (no supervisor run) is L1 by default. An EXPLICIT
- * tier still decides: `none` stays a clean L0 conversation, `side-eval` always
- * gets the card, and `supervised` gets one only when no run was named (there is no
- * L2 ledger to own it then).
+ * A plain anchored conversation (no supervisor run) is L1 by default: that is the
+ * anchored-conversation product path, so the legacy shape keeps its card. An
+ * EXPLICIT tier decides too: `none` stays a clean L0 conversation, and
+ * `supervised` gets a card only when no run was named (there is no L2 ledger to
+ * own it then).
+ *
+ * `side-eval` never owns a new card: creating that tier is refused in
+ * `anchorStart` (the bypass observer it was named after is gone), so a `true`
+ * here would only be reachable if that refusal were removed — and then it would
+ * silently resurrect a tier with no capability.
  */
 function wantsL1Card(tier: GuardTier | undefined, hasRun: boolean, runtimeAnchor: string): boolean {
   if (runtimeAnchor.trim() === '') return false
   if (tier === undefined) return !hasRun
   if (tier === 'none') return false
-  if (tier === 'side-eval') return true
+  if (tier === 'side-eval') return false
   return !hasRun
 }
 
@@ -194,6 +200,14 @@ export const anchorStart: RedlineOpHandler = async ({ ctx, call }) => {
   // human did not choose. A missing value keeps the legacy shape.
   const tierArg = guardTierArgOf(call)
   if (!tierArg.ok) return fail(REDLINE_ERROR.badRequest, tierArg.message)
+  // L1 is closed for CREATION (2026-12-11 product decision): its only
+  // distinguishing feature, the bypass observer, was deleted and the label no
+  // longer promises one, so a new `side-eval` session would be a tier with no
+  // capability. Existing rule cards are untouched: they still load and cold-start
+  // through `attachL1Anchor`, which never comes through this handler. Refused
+  // here, before any session or ledger write, with a code the dialog can turn
+  // into "use L0 or L2" instead of a generic bad-request.
+  if (tierArg.tier === 'side-eval') return fail(REDLINE_ERROR.l1Retired)
   const gate = await anchorGate(ctx, sessionId)
   if (gate !== null) return gate
   const draft = anchorDraftOf(call)

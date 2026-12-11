@@ -1326,6 +1326,10 @@ async function l1SummaryOf(
     tasks: [],
     pendingRequests: 0,
     updatedAt: card.updatedAt,
+    // **恢复 / 显示路径，不是创建路径**：新建 `guardTier: 'side-eval'` 已自 2026-12-11 起
+    // 在 carrier / anchor 入口被 `redline/l1-retired` 拒绝，但盘上的老卡真实存在，冷启后
+    // 状态卡靠这个字段渲染档位（`contextView` / `supervisorDock` 读 `guardTier` 拼
+    // `guard.tier.side-eval.label`）。删掉它 = 老卡失去档位标题；所以它不是死代码。
     guardTier: 'side-eval',
     ...(card.worktreeBranch === undefined ? {} : { worktreeBranch: card.worktreeBranch }),
     ...(worktreeMissing ? { worktreeMissing: true } : {}),

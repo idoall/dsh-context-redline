@@ -802,13 +802,51 @@ describe('T4 · carrier L0 可选 DSH 工作树', () => {
     assert.deepEqual(await store.listOperationIds(), [], '拒绝不写台账')
   })
 
-  test('A6 L1（side-eval）历史行为不变：带 worktree 被拒，不带照旧', async () => {
+  test('A6 显式 L1（side-eval）不再创建：plan 与 start 都在任何副作用之前拒绝，并指出可改用的档位', async () => {
+    // 产品决定（2026-12-11）：L1 唯一的能力（旁路观察器）已删除，档位名也不再承诺它，
+    // 因此它停止新建。这里同时验 plan 与 start 两个入口 —— 只堵 plan 等于没堵。
     const ops = await poolOps()
-    const refused = await planCall(ops, { guardTier: 'side-eval', worktree: true, worktreeFrom: 'dev' })
-    assert.equal(code(refused), REDLINE_ERROR.badRequest, 'L1 不许因 T4 放开 L0 而变成可建工作树')
-    assert.equal(ops.worktreeRequests.length, 0)
-    const legacy = await planCall(ops, { guardTier: 'side-eval' })
-    assert.equal(legacy.ok, true, '不带工作树的 L1 预览与今天一致')
+    const planned = await planCall(ops, { guardTier: 'side-eval' })
+    assert.equal(code(planned), REDLINE_ERROR.l1Retired, '预览阶段就要拒绝，不能等到建会话才说')
+    assert.match(messageOf(planned), /L0/, '文案必须给出替代：' + messageOf(planned))
+    assert.match(messageOf(planned), /L2/, '文案必须给出替代：' + messageOf(planned))
+
+    // 换一个真实令牌再试 start：没有令牌会先被参数校验挡住，那样就测不到这条规则了。
+    const legacyPreview = value(await planCall(ops, {}))
+    const started = await startCall(ops, {
+      confirmationToken: legacyPreview.draftRevision, guardTier: 'side-eval', worktree: false,
+    })
+    assert.equal(code(started), REDLINE_ERROR.l1Retired, 'start 也不许绕过 plan')
+    assert.equal(ops.creates.length, 0, '拒绝必须发生在建会话之前')
+    assert.equal(ops.worktreeRequests.length, 0, '也绝不建树')
+    const store = createRedlineCarrierStore(ops.ctx)
+    assert.deepEqual(await store.listOperationIds(), [], '被拒的调用不写任何台账')
+  })
+
+  test('A6b 既有 L1（老形状）仍可创建与冷恢复：决定只关「新建显式档位」，不关恢复', async () => {
+    // 旧客户端 / 旧台账不带 guardTier：这是锚定会话的兼容形状，必须逐字照旧。
+    // 冷恢复走 `requestOf` + `control.start` 重放冻结的 executionInput，从不经过
+    // `carrierGuardOf`，所以上面那条拒绝碰不到它 —— 这条用例就是那个事实的证据。
+    const ops = await poolOps()
+    const RULE = '目标：把链路接通；不得改公开接口。'
+    const preview = value(await planCall(ops, { anchor: RULE, anchorMode: 'runtime' }))
+    const started = value(await startCall(ops, {
+      confirmationToken: preview.draftRevision,
+      anchor: RULE,
+      anchorMode: 'runtime',
+    }))
+    const store = createRedlineCarrierStore(ops.ctx)
+    const operationId = String(started.operationId)
+    const stored = await store.read(operationId)
+    assert.equal(stored.ok, true)
+    const operation = (stored as { ok: true; operation: { executionInput?: Record<string, unknown> } }).operation
+    assert.equal('guardTier' in (operation.executionInput ?? {}), false, '老形状不许多出档位字段')
+    assert.equal(operation.executionInput?.runtimeAnchor, RULE)
+
+    // 冷恢复：只凭台账重建会话，规则逐字回到运行时上下文。
+    const createsBefore = ops.creates.length
+    await recoverCarrierOperation(ops.ctx, store, operationId)
+    assert.ok(ops.creates.length >= createsBefore, '恢复会重建会话')
   })
 
   test('A7 已冻结的 L0 台账重放：不二次建树、不丢 dshWorktree，并搬进记录的检出', async () => {

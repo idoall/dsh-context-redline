@@ -1072,6 +1072,15 @@ describe('ContextView — supervisor card', () => {
     const actionRow = m.container.querySelector<HTMLElement>('[data-redline-supervisor-resume], [data-redline-supervisor-rollback]')
     assert.equal(actionRow, null, 'no recovery/rollback action is offered on an L1 card')
     assert.equal(calls.rollback.length, 0)
+    // 这张卡就是「老 L1 台账冷启后看到的东西」：`guardTier` 来自盘上的卡（宿主的
+    // `l1SummaryOf` 合成 `runId: 'l1:…'` + `guardTier: 'side-eval'`）。所以这一档的
+    // 标题必须能被渲染出来 —— 它是**恢复路径**，不是创建路径（创建已在宿主被拒）。
+    // 判据：标题用词典里的现行文案，且渲染结果里不再出现被删机制的旧名。
+    const body = text(card(m.container) as HTMLElement)
+    assert.ok(body.includes(DICT_EN['guard.tier.side-eval.label']), 'L1 恢复后的卡必须显示这一档的标题')
+    for (const retired of ['Side-Eval', '旁路', '护航']) {
+      assert.equal(body.includes(retired), false, '恢复后的卡不得再显示旧机制名：' + retired)
+    }
     await m.unmount()
   })
 

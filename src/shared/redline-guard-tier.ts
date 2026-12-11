@@ -18,7 +18,7 @@ export const GUARD_TIERS: readonly GuardTier[] = Object.freeze(['none', 'side-ev
 /** Human labels (Chinese product copy); the L0/L1/L2 prefix is part of the label. */
 export const GUARD_TIER_LABELS: Readonly<Record<GuardTier, string>> = Object.freeze({
   none: 'L0 · 纯净新会话',
-  'side-eval': 'L1 · 规则 + Side-Eval 护航',
+  'side-eval': 'L1 · 规则护栏（兼容旧卡）',
   supervised: 'L2 · 全托管督导运行',
 })
 

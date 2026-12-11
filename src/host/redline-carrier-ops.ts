@@ -302,14 +302,24 @@ async function carrierGuardOf(
   call: RedlineCall,
   sessionId: string,
   operationId: string,
-): Promise<{ readonly ok: true; readonly guard: CarrierGuardSelection } | { readonly ok: false; readonly message: string }> {
+): Promise<
+  | { readonly ok: true; readonly guard: CarrierGuardSelection }
+  | { readonly ok: false; readonly message?: string; readonly code?: string }
+> {
   const tier = guardTierArgOf(call)
   if (!tier.ok) return { ok: false, message: tier.message }
+  // L1 is closed for CREATION (2026-12-11 product decision, same as `anchor.start`):
+  // the bypass observer it was named after is deleted, so a migration that asked for
+  // it would create a session with no capability under a label that promises none.
+  // Refused BEFORE the worktree/run-id checks so the reason cannot be mistaken for a
+  // parameter typo. Historical carrier operations are unaffected: recovery replays
+  // the frozen execution input and never comes through here.
+  if (tier.tier === 'side-eval') return { ok: false, code: REDLINE_ERROR.l1Retired }
   // ── L0 可选 DSH 工作树（`docs/23` §4.4.3，T4）─────────────────────────────
   // L0 是纯净新会话，没有台账可以解析检出；T4 之后它可以**显式**要求一棵宿主
   // 工作树。只有 `true` 才是意图（`false`/缺省 = 老形状，一个字节都不多发），
-  // 并且只在 L0（tier 缺省或 none）生效：L1 没有台账、也不该因为这次放开而
-  // 突然能建树；L2 的检出由台账决定，客户端的同值残留字段一律忽略。
+  // 并且只在 L0（tier 缺省或 none）生效；L2 的检出由台账决定，客户端的同值残留
+  // 字段一律忽略。L1 不再有单独分支：它在上面的创建拒绝里就被挡住了。
   const worktreeArg = call.worktree
   if (worktreeArg !== undefined && typeof worktreeArg !== 'boolean') {
     return { ok: false, message: 'worktree must be a boolean' }
@@ -320,9 +330,6 @@ async function carrierGuardOf(
   }
   const requestedFrom = typeof worktreeFromArg === 'string' ? worktreeFromArg.trim() : ''
   const wantsL0Worktree = worktreeArg === true && (tier.tier === undefined || tier.tier === 'none')
-  if (worktreeArg === true && tier.tier === 'side-eval') {
-    return { ok: false, message: 'an L1 rule session cannot take a worktree; only L0 supports the optional DSH worktree' }
-  }
   const raw = call.guardRunId
   if (raw !== undefined && raw !== null && typeof raw !== 'string') {
     return { ok: false, message: 'guardRunId must be a string' }
@@ -755,7 +762,7 @@ export const planCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   if (anchorMode === 'runtime' && anchor === '') return fail(REDLINE_ERROR.anchorInvalid, '运行时锚点不能为空')
   const operationId = `redline-op-${randomUUID()}`
   const guard = await carrierGuardOf(ctx, call, sessionId, operationId)
-  if (!guard.ok) return fail(REDLINE_ERROR.badRequest, guard.message)
+  if (!guard.ok) return fail(guard.code ?? REDLINE_ERROR.badRequest, guard.message)
   // §6.4：捕获 → 读决定 → 组 manifest → 算指纹必须同锁，重验到冻结之间不能有 await 窗口。
   return await withSessionLock(sessionId, async () => {
     const prepared = await prepareCarrierPlan(
@@ -813,7 +820,7 @@ export const startCarrier: RedlineOpHandler = async ({ ctx, call }) => {
   } = confirmation
   if (humanTask.trim() === '') return fail(REDLINE_ERROR.emptyTask)
   const guard = await carrierGuardOf(ctx, call, sessionId, operationId)
-  if (!guard.ok) return fail(REDLINE_ERROR.badRequest, guard.message)
+  if (!guard.ok) return fail(guard.code ?? REDLINE_ERROR.badRequest, guard.message)
   // The SAME helper and the same arguments as the preview: a changed base branch
   // or checkout name makes the confirmed token stale (`docs/23` §4.4.3).
   if (carrierTaskFingerprint(

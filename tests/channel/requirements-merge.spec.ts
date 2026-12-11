@@ -1797,11 +1797,11 @@ describe('N4 · 全量向后兼容（docs/23 §1.3-4、§2.2）', () => {
 
     // 反向控制：同一个任务只要多出一个档位字段，令牌就必须不同 —— 证明上面那条不是恒真。
     const tiered = valueOf(await ops.call(planBody(ops, {
-      humanTask: task, guardTier: 'side-eval',
+      humanTask: task, guardTier: 'none',
     })))
     const tieredFingerprint = confirmTokenOf(tiered).taskFingerprint
     assert.notEqual(tieredFingerprint, legacyFingerprint, 'a new field that really takes part must change the token')
-    assert.equal(tieredFingerprint, stableFingerprint(`${task}\u0000guard-tier\u0000side-eval`))
+    assert.equal(tieredFingerprint, stableFingerprint(`${task}\u0000guard-tier\u0000none`))
   })
 
   /**

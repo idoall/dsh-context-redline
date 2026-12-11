@@ -786,7 +786,9 @@ describe('guardTier · 迁移会话的护栏档位', () => {
   test('给了 guardRunId 却不是 supervised 档位是结构化 bad-request', async () => {
     const ops = await boot()
     const run = await prepareRun(ops)
-    for (const guardTier of [undefined, 'none', 'side-eval']) {
+    // 'side-eval' 不在这里：显式选 L1 现在先被 l1Retired 拒绝（见 carrier.spec A6），
+    // 本用例守的是「runId 必须配 supervised」这条参数规则。
+    for (const guardTier of [undefined, 'none']) {
       const reply = await ops.call({
         op: 'carrier.plan',
         sessionId: ops.sessionId,

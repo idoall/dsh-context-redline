@@ -1238,7 +1238,6 @@ describe('C1 · L1 规则会话工作树冷启（docs/24 §4 row 6）', () => {
       snapshotFingerprint: preview.snapshotFingerprint,
       requestFingerprint: preview.requestFingerprint,
       operationId: 'op-w12-c1',
-      guardTier: 'side-eval',
       worktree: true,
       worktreeFrom: 'dev',
     }))

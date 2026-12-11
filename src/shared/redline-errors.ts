@@ -31,6 +31,12 @@ export const REDLINE_ERROR = {
   emptyTask: 'redline/empty-task',
   /** 规则字段或迁移锚点为空/超长：是输入问题，不是插件缺陷（不许套 bad-request 的“请报缺陷”壳子）。 */
   anchorInvalid: 'redline/anchor-invalid',
+  /**
+   * 显式选了 L1（`guardTier: 'side-eval'`）想新建会话。**这是产品决定，不是缺陷，也不是参数笔误**：
+   * 该档位唯一的特征（旁路观察器）已删除，名字也不再承诺它，所以它停止新建，只保留旧卡加载
+   * 与冷启恢复。界面按这个码显示「请改用 L0 或 L2」，因此不能套 bad-request 的“请报缺陷”壳子。
+   */
+  l1Retired: 'redline/l1-retired',
   /** 这台运行时没有可用的子会话服务：别装作能开，如实说"只能人工搬运"。 */
   noSubagents: 'redline/no-subagents',
   /** A child provider returned without the child identity required to prove creation. */
@@ -106,6 +112,7 @@ export const REDLINE_ERROR_MESSAGE: Readonly<Record<RedlineErrorCode, string>> =
   [REDLINE_ERROR.emptyContent]: 'the draft has no content at all',
   [REDLINE_ERROR.emptyTask]: 'the first task must be written by the human',
   [REDLINE_ERROR.anchorInvalid]: 'the anchor fields are invalid',
+  [REDLINE_ERROR.l1Retired]: 'L1 is no longer created: use "none" (L0, no guard) or "supervised" (L2, frozen card + deterministic supervision); existing L1 cards still load',
   [REDLINE_ERROR.noSubagents]: 'this runtime exposes no subagents service',
   [REDLINE_ERROR.childStartUnconfirmed]: 'the child provider did not return a child identity',
   [REDLINE_ERROR.childStartFailed]: 'the child could not be created by either available provider',

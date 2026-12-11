@@ -423,6 +423,9 @@ function dshWorktreeSuffix(name: string, from?: string): string {
   return `\u0000dsh-worktree\u0000${name}\u0000${from ?? ''}`
 }
 
+// 2026-12-11：显式 `guardTier: 'side-eval'` 不再创建（carrier / anchor 两个入口都拒绝，
+// 见 `carrier.spec.ts` A6 与本文件 T2-E0）。这一组验证的是「L1 规则卡 + DSH 工作树」这套
+// 机制本身，因此改用仍然合法的老形状 —— 不带 guardTier 的锚定会话；断言一条没减。
 describe('W05 · L1 规则会话的 DSH 工作树（docs/23 §4.4.1）', () => {
   test('L1 + worktree:true 落卡的 cwd 是宿主创建的 path，并冻结 branch/repositoryRoot', async () => {
     const ops = await boot({ worktrees: true })
@@ -437,7 +440,6 @@ describe('W05 · L1 规则会话的 DSH 工作树（docs/23 §4.4.1）', () => {
 
     const started = value(await startAnchor(ops, {
       operationId: 'op-w05-l1',
-      guardTier: 'side-eval',
       worktree: true,
       worktreeFrom: 'dev',
     }))
@@ -468,7 +470,6 @@ describe('W05 · L1 规则会话的 DSH 工作树（docs/23 §4.4.1）', () => {
     const ops = await boot()
     const reply = await startAnchor(ops, {
       operationId: 'op-w05-l1-noservice',
-      guardTier: 'side-eval',
       worktree: true,
     })
     assert.equal(failure(reply).code, REDLINE_ERROR.badRequest)
@@ -481,7 +482,7 @@ describe('W05 · L1 规则会话的 DSH 工作树（docs/23 §4.4.1）', () => {
     const notBoolean = await startAnchor(ops, { operationId: 'op-w05-l1-bad', worktree: 'yes' })
     assert.equal(failure(notBoolean).code, REDLINE_ERROR.badRequest)
     const badRef = await startAnchor(ops, {
-      operationId: 'op-w05-l1-ref', guardTier: 'side-eval', worktree: true, worktreeFrom: '-evil',
+      operationId: 'op-w05-l1-ref', worktree: true, worktreeFrom: '-evil',
     })
     assert.equal(failure(badRef).code, REDLINE_ERROR.badRequest)
     assert.match(failure(badRef).message, /-evil/)
@@ -1293,7 +1294,7 @@ describe('T2 · anchor.start 在任何会话之前拒绝（E）', () => {
     const homeBefore = treeOf(ops.home)
 
     const refused = failure(await startAnchor(ops, {
-      operationId: 'op-t2-e1', guardTier: 'side-eval', worktree: true, worktreeFrom: 'dev',
+      operationId: 'op-t2-e1', worktree: true, worktreeFrom: 'dev',
     }))
 
     assert.equal(refused.code, REDLINE_ERROR.badRequest)
@@ -1304,11 +1305,27 @@ describe('T2 · anchor.start 在任何会话之前拒绝（E）', () => {
     assert.deepEqual(treeOf(ops.home), homeBefore, '拒绝不得落规则卡或任何台账')
   })
 
+  test('T2-E0 显式 L1（side-eval）不再创建：anchor.start 在建会话之前拒绝，并给出改选方案', async () => {
+    const ops = await boot({ worktrees: true })
+    const homeBefore = treeOf(ops.home)
+    const refused = failure(await startAnchor(ops, {
+      operationId: 'op-t2-e0', guardTier: 'side-eval', worktree: true, worktreeFrom: 'dev',
+    }))
+    // 产品决定（2026-12-11）：L1 唯一的能力（旁路观察器）已删除，名字也不再承诺它，
+    // 所以它停止新建；旧卡仍走 attachL1Anchor 冷启恢复。
+    assert.equal(refused.code, REDLINE_ERROR.l1Retired)
+    assert.match(refused.message, /L0/, '文案必须指出可改用的档位：' + refused.message)
+    assert.match(refused.message, /L2/, '文案必须指出可改用的档位：' + refused.message)
+    assert.equal(ops.creates.length, 0, '拒绝必须发生在 agents.create 之前')
+    assert.equal(ops.worktreeRequests.length, 0, '也绝不建树')
+    assert.deepEqual(treeOf(ops.home), homeBefore, '拒绝不得落规则卡或任何台账')
+  })
+
   test('T2-E2 L1 worktree:false + 脏 → 不拒绝（历史路径不变）', async () => {
     const ops = await boot({ worktrees: true })
     await dirtySource(ops)
     const started = value(await startAnchor(ops, {
-      operationId: 'op-t2-e2', guardTier: 'side-eval', worktree: false,
+      operationId: 'op-t2-e2', worktree: false,
     }))
     assert.equal(typeof started.sessionId, 'string')
     assert.equal(ops.creates.length, 1)
@@ -1348,7 +1365,7 @@ describe('T2 · anchor.start 在任何会话之前拒绝（E）', () => {
       repositoryRoot: ops.cwd,
     })
     const started = value(await startAnchor(ops, {
-      operationId: 'op-t2-e4', guardTier: 'side-eval', worktree: true, worktreeFrom: 'dev',
+      operationId: 'op-t2-e4', worktree: true, worktreeFrom: 'dev',
     }))
     assert.equal(typeof started.sessionId, 'string')
     assert.deepEqual(ops.worktreeRequests, [{ from: 'dev' }])
@@ -1361,7 +1378,7 @@ describe('T2 · anchor.start 在任何会话之前拒绝（E）', () => {
     writeFileSync(join(ops.cwd, hostile), 'hostile\n')
 
     const refused = failure(await startAnchor(ops, {
-      operationId: 'op-t2-e5', guardTier: 'side-eval', worktree: true,
+      operationId: 'op-t2-e5', worktree: true,
     }))
 
     assert.equal(refused.code, REDLINE_ERROR.badRequest)
