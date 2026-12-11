@@ -9,7 +9,7 @@ import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   armSupervisorGoal, attachSupervisor, attachedSupervisorFor, forgetSupervisor, forgetSessionAttachments,
-  nextRunPhase, resumeSupervisorGoal, revivePausedRun, watchGoalSupervisors,
+  mountPhaseOf, nextRunPhase, resumeSupervisorGoal, revivePausedRun, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../src/shared/redline-carrier'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
@@ -877,6 +877,46 @@ describe('goal-supervisor arming and path hardening', () => {
     const again = await revivePausedRun({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
     assert.equal(again.code, 'not-paused')
   })
+
+  test('mounting a paused ledger keeps `run.json.phase` paused', () => {
+    // 挂载不是“开始跑”：一张暂停台账在冷启动挂载后仍然是暂停。无条件写 running
+    // 会让三处磁盘状态再次互相矛盾（2026-12-11 修的就是这类不一致）。
+    assert.equal(mountPhaseOf('paused'), 'paused')
+    assert.equal(mountPhaseOf('active'), 'running')
+    assert.equal(mountPhaseOf('completed'), 'completed')
+  })
+
+  test('a rebuild in the same process never resumes a paused run', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    await simulateRestart(cwd, runId)
+    let resumeCalls = 0
+    const ctx = {
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: 'disarmed' }),
+          create: () => { throw new Error('must not create') },
+          resume: () => { resumeCalls += 1 },
+        }
+      },
+    }
+    // 第一次 arm 是“真重启”：暂停 + 盖本进程的章。
+    await armSupervisorGoal({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    const paused = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(paused.status, 'paused')
+    const stamped = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'run.json'), 'utf8')) as RunMeta
+    assert.ok(stamped.bootId !== undefined && stamped.bootId !== 'boot-before-restart', '重启暂停会盖上本进程的章')
+
+    // 第二次是同一进程内的重建：只承认 goal 已武装，不解除暂停。
+    await armSupervisorGoal({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    const after = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.status, 'paused', '只有人能让暂停解除')
+    assert.equal(resumeCalls, 0, '重建不得自动续跑')
+    const meta = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(meta.phase, 'paused')
+  })
+
 
 
   test('a blocked ledger is never downgraded to paused by a cold start', async () => {

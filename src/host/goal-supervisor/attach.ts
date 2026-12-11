@@ -1199,6 +1199,17 @@ export function nextRunPhase(
 /**
  * Attach anchors, tool guard and the probe audit; throws only when the run is unusable.
  */
+/**
+ * 冷启动挂载时该把 `run.json.phase` 写成什么。
+ *
+ * 挂载**不是**“开始跑”：一个暂停的台账（重启留下的、或人停的）挂载后仍然是暂停。
+ * 无条件写 `running` 会让三处磁盘状态再次互相矛盾——正是 2026-12-11 修掉的那类不一致。
+ */
+export function mountPhaseOf(status: GuardState['status']): RunMeta['phase'] {
+  if (status === 'completed') return 'completed'
+  if (status === 'paused') return 'paused'
+  return 'running'
+}
 export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSupervisor> {
   const key = attachKey(deps.agent.id, deps.cwd, deps.runId)
   const existing = ATTACHED.get(key)
@@ -1251,7 +1262,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     await store.updateMeta(current => ({
       ...current,
       sessionId: deps.agent.id,
-      phase: initial.status === 'completed' ? 'completed' : 'running',
+      phase: mountPhaseOf(initial.status),
       // A successful mount clears the previous failure: a red "mount incomplete"
       // line that never goes away is worse than no line at all.
       setup: { ...current.setup, anchors: anchorsAvailable, guard: true, failedStep: undefined, errorMessage: undefined },
@@ -1962,12 +1973,17 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
       return true
     }
     if (disarmed) {
+      // 已经暂停的 run：同进程重建也不解除暂停——暂停是人（或重启）留下的闸门，
+      // 不是“重建”的产物；解除只有两条路：面板「继续」或会话里一句话。
+      if (state.status === 'paused') {
+        await markGoalArmed(store)
+        return true
+      }
       // 同一进程里的重建：把“武装”还回去，绝不把 run 停掉。
       if (!await rearmGoal(goals, deps.agent, existing)) {
         await markGoalArmed(store)
         return true
       }
-      if (state.status === 'paused') await resumeRunOf(store, SAME_BOOT_RESUME_REASON)
       await markGoalReady(store)
       return true
     }
@@ -2058,21 +2074,18 @@ const CONVERSATION_RESUME_REASON = '会话内继续：用户在会话里发来�
  * restart that finds either one leaves it alone.
  */
 async function pauseRunOf(store: GuardStore, reason: string): Promise<void> {
-  // An object, not a `let`: the assignment happens inside the callback, and a
-  // captured `let` is read as its initializer here (same idiom as the card
-  // scheduler's `stopped` flag).
-  const flip = { done: false }
   const paused = await store.mutate((state) => {
     if (state.status !== 'active') return null
-    flip.done = true
     return {
       state: { ...state, status: 'paused' as const },
       events: [{ type: 'run.paused' as const, at: Date.now(), reason }],
     }
   })
-  if (!flip.done || paused === null) return
-  // Stamp the process that decided the pause: the next rebuild in THIS process
-  // must heal instead of pausing again (see `restart` in armSupervisorGoal).
+  if (paused === null) return
+  // Stamp the process that decided the pause — even when the ledger was ALREADY
+  // paused (a legacy pause, or the second open of the same run). Without the
+  // stamp every open keeps looking like a restart, and a same-process rebuild
+  // can never stop being mistaken for one.
   await store.updateMeta(current => ({ ...current, phase: 'paused', bootId: HOST_BOOT_ID, updatedAt: Date.now() }))
 }
 
