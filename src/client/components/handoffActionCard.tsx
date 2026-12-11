@@ -45,12 +45,16 @@ import {
   type SupervisedHandoffDetails,
 } from '../../shared/redline-action-card'
 import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../shared/redline-permission'
+import { CARD_SCHEDULE_CANCEL_VERB, cardScheduleProblemOf } from '../../shared/redline-card-schedule'
 import { strictModeDecisionOf } from '../../shared/redline-strict-mode'
 import {
   browserStorageOf, preselectExecutorOf, readModelPrefs, resolveEffortForModel, resolvePrefsAgainstCatalog,
   withoutExecutor, writeModelPrefs, type HandoffModelPrefs, type HandoffRoutePref,
 } from '../actionCardPrefs'
 import { handoffCollapsedLineOf, handoffCollapsesForRun } from '../handoffCardCollapse'
+import {
+  scheduleBoundsOf, scheduleInstantOf, scheduleLabelOfDate, scheduleTimeZoneName, utcOffsetTextOf,
+} from '../cardScheduleView'
 import type { Translate } from '../i18n'
 import {
   carrierModelsOf, carrierSessionModelOf, comparablePlanOfWire, preflight as preflightGuard, readCarrierModels,
@@ -126,6 +130,46 @@ export function launchedOfData(data: Readonly<Record<string, unknown>> | undefin
   }
 }
 
+/** 一条排期决定的展示字段（`CardScheduleDecisionData` 的可见部分 + 失败原因）。 */
+interface ScheduleData {
+  readonly scheduleId?: string
+  readonly scheduledAt?: string
+  readonly label?: string
+  /** R3 的那句状态文案：由 Host 的 `scheduleNoticeOf` 生成，客户端只原样上屏。 */
+  readonly notice?: string
+  readonly reason?: string
+}
+
+/**
+ * 逐字段读一条排期决定的 `data`（线上来的，绝不信任）。
+ *
+ * `label` 由发车时的那一端算好（时区换算只做一次）；只有它缺失时才用同一个格式化器
+ * 从 `scheduledAt` 重算，绝不写第二种时区写法。原因只认 `error` / `reason` 这两种
+ * 已有拼写，读不到就让面板说该 phase 的固定句子。
+ */
+export function scheduleOfData(data: Readonly<Record<string, unknown>> | undefined): ScheduleData {
+  const text = (key: string): string | undefined => {
+    const value = data?.[key]
+    return typeof value === 'string' && value !== '' ? value : undefined
+  }
+  const scheduleId = text('scheduleId')
+  const scheduledAt = text('scheduledAt')
+  const at = scheduledAt === undefined ? undefined : new Date(scheduledAt)
+  const label = text('label')
+    ?? (at === undefined || !Number.isFinite(at.getTime()) ? undefined : scheduleLabelOfDate(at))
+  // R3 的句子（`任务已改成定时启动，启动时间 · <label>`）SSOT 在 Host：客户端**不拼**，
+  // 只把 `notice` 原样读出来；缺失时面板才回退到自己的 `⏱ 已排期 · label`。
+  const notice = text('notice')
+  const reason = text('error') ?? text('reason')
+  return {
+    ...(scheduleId === undefined ? {} : { scheduleId }),
+    ...(scheduledAt === undefined ? {} : { scheduledAt }),
+    ...(label === undefined ? {} : { label }),
+    ...(notice === undefined ? {} : { notice }),
+    ...(reason === undefined ? {} : { reason }),
+  }
+}
+
 /** The label key of a recorded phase; null for a phase this card does not know. */
 export function phaseKeyOf(phase: string): string | null {
   if (phase === 'preflight-ok') return 'handoff.phase.preflightOk'
@@ -134,6 +178,11 @@ export function phaseKeyOf(phase: string): string | null {
   if (phase === 'launched') return 'handoff.phase.launched'
   if (phase === 'failed') return 'handoff.phase.failed'
   if (phase === DISMISSED_PHASE) return 'handoff.phase.dismissed'
+  // 排期家族的四个 phase（`docs/29` §二）：它们与上面五个并列，不替换任何一个。
+  if (phase === 'scheduled') return 'handoff.phase.scheduled'
+  if (phase === 'missed') return 'handoff.phase.missed'
+  if (phase === 'launch-failed') return 'handoff.phase.launchFailed'
+  if (phase === 'cancelled') return 'handoff.phase.cancelled'
   return null
 }
 
@@ -213,6 +262,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [prefsNotice, setPrefsNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** 确认态的二选一（`docs/29` R1 / R2）：默认「立即执行」，与今天的请求同形。 */
+  const [scheduleMode, setScheduleMode] = useState<'immediate' | 'once'>('immediate')
+  /** 定时执行的本地墙钟取值；空串 = 人还没选（不替他预填一个「差不多」的时刻）。 */
+  const [scheduleDate, setScheduleDate] = useState('')
+  const [scheduleTime, setScheduleTime] = useState('')
   /** 本会话已有的督导运行（只读一次）；`undefined` = 还没读到。 */
   const [priorRun, setPriorRun] = useState<SupervisorStatusSummary | null | undefined>(undefined)
   /** 收起态只由「本会话已有已完成并合并的运行」自动打开，人点开后就归人。 */
@@ -312,7 +366,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   // 卡片展示时自动做一次纯静态预检（不传评估模型，零 token、纯本地只读），
   // 让探针/scope/工作区问题在点击「预检并创建」前就能被看到并处理。
   const autoPreflightGeneration = useRef(0)
+  // 排期中也跑静态预检没有意义：R6 已经说明这一状态下不会建任何东西。
   const isTerminalOrBusy = phase === 'launched' || phase === DISMISSED_PHASE || phase === 'launching'
+    || phase === 'scheduled' || phase === 'cancelled'
   useEffect(() => {
     autoPreflightGeneration.current += 1
     const mine = autoPreflightGeneration.current
@@ -457,15 +513,49 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const launched = phase === 'launched'
   const dismissed = phase === DISMISSED_PHASE
   const launching = phase === 'launching'
-  const closed = launched || dismissed
+  /** 已经排上、还没到点：卡片只剩「取消排期」（`docs/29` R6）。 */
+  const scheduling = phase === 'scheduled'
+  /** 排期已经结束、但现在还能补发一次（`docs/29` R10 / R11）。 */
+  const resumable = phase === 'missed' || phase === 'launch-failed'
+  /** 取消之后是只读终态：不再提供任何动作（`docs/29` R7）。 */
+  const cancelledPhase = phase === 'cancelled'
+  // 控件整体隐藏的状态：已发车、已忽略、已取消，以及**已经排上** —— 排期中不许有第二个
+  // 创建入口（R6）。`scheduling` 不进 run() 的那层判断：「取消排期」必须仍然可用。
+  const closed = launched || dismissed || cancelledPhase || scheduling
+  /** 连动词都不再接受的状态；`scheduled` 不在此列 —— 它唯一还允许的动词就是取消。 */
+  const verbsClosed = launched || dismissed || cancelledPhase
 
-  const run = useCallback(async (verb: string, withPayload: boolean): Promise<void> => {
-    if (busy !== null || launching || closed) return
+  /** 本地墙钟 → 瞬时；缺字段或越界时是 null（不猜一个替代时刻）。 */
+  const scheduleInstant = useMemo(
+    () => scheduleInstantOf({ date: scheduleDate, time: scheduleTime }),
+    [scheduleDate, scheduleTime],
+  )
+  /** 同一时刻的人类可读写法：`2026-12-13 00:30（UTC+08:00）`。 */
+  const scheduleLabel = scheduleInstant === null ? null : scheduleLabelOfDate(scheduleInstant)
+  /**
+   * 空 = 可以发车；否则就是卡片上要写的那句原因。
+   *
+   * 整句判定来自共享函数（缺字段 / 已过去 / 超 30 天），卡片只把它显示出来并禁用按钮 ——
+   * 这里绝不再写一遍阈值（`docs/29` R4 的单一真相源）。
+   */
+  const scheduleProblem = scheduleMode !== 'once'
+    ? null
+    : (scheduleInstant === null || scheduleLabel === null
+      ? t('handoff.schedule.needTime')
+      : cardScheduleProblemOf({ mode: 'once', scheduledAt: scheduleInstant.toISOString(), label: scheduleLabel }))
+  const scheduleBlocked = scheduleMode === 'once' && scheduleProblem !== null
+
+  /**
+   * 发一个动词。`payload` 原样送出：`undefined` 表示这个动词不带载荷（`dismiss` /
+   * `cancel-schedule`），带了载荷才写回模型偏好（只有 launch / preflight 值得记）。
+   */
+  const run = useCallback(async (verb: string, payload?: Record<string, unknown>): Promise<void> => {
+    if (busy !== null || launching || verbsClosed) return
     setBusy(verb)
     setError(null)
     setChecksStale(false)
     try {
-      const result = await act(verb, withPayload ? payloadOf() : undefined)
+      const result = await act(verb, payload)
       if (result === undefined) {
         setError(t('handoff.transport'))
         return
@@ -481,23 +571,48 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
           : t('handoff.unavailable'))
         return
       }
-      if (withPayload) remember()
+      if (payload !== undefined) remember()
     } catch (caught) {
       setError(caught instanceof Error && caught.message !== '' ? caught.message : t('handoff.unavailable'))
     } finally {
       setBusy(null)
     }
-  }, [act, busy, closed, launching, payloadOf, remember, t])
+  }, [act, busy, launching, remember, t, verbsClosed])
+
+  /**
+   * `launch` 的载荷：两种模式各自原样带上自己的字段（`docs/29` §三）。
+   *
+   * · 立即执行：多带一个 `mode`，**不带**任何定时字段（多带就是调用方搞错了）；
+   * · 定时执行：把浏览器算好的 UTC 瞬时与 label 一起送出 —— 宿主不再做第二次时区换算。
+   */
+  const launchPayloadOf = useCallback((): Record<string, unknown> => {
+    const base = payloadOf()
+    if (scheduleMode !== 'once' || scheduleInstant === null || scheduleLabel === null) {
+      return { ...base, mode: 'immediate' }
+    }
+    return { ...base, mode: 'once', scheduledAt: scheduleInstant.toISOString(), label: scheduleLabel }
+  }, [payloadOf, scheduleInstant, scheduleLabel, scheduleMode])
 
   const launch = useCallback(() => {
+    // 定时输入不合法时主按钮是禁用的；这里再挡一次，免得程序化点击绕过禁用态。
+    if (scheduleBlocked) return
     askedByHuman.current = true
-    void run('launch', true)
-  }, [run])
+    void run('launch', launchPayloadOf())
+  }, [launchPayloadOf, run, scheduleBlocked])
+
+  /** 已错过 / 启动失败后的「立即执行」：一次全新的立即发车，不带任何定时字段（R10 / R11）。 */
+  const launchNow = useCallback(() => {
+    askedByHuman.current = true
+    void run('launch', { ...payloadOf(), mode: 'immediate' })
+  }, [payloadOf, run])
+
   const preflight = useCallback(() => {
     askedByHuman.current = true
-    void run('preflight', true)
-  }, [run])
-  const dismiss = useCallback(() => { void run('dismiss', false) }, [run])
+    void run('preflight', payloadOf())
+  }, [payloadOf, run])
+  const dismiss = useCallback(() => { void run('dismiss') }, [run])
+  /** 取消排期：动词拼写来自共享常量，界面与 Host 不会各写一份（`docs/29` R7）。 */
+  const cancelSchedule = useCallback(() => { void run(CARD_SCHEDULE_CANCEL_VERB) }, [run])
 
   const createdSessionId = data.sessionId
   const openSession = useCallback(() => {
@@ -520,7 +635,6 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const autoHasRed = autoIssues.some(check => check.level === 'red')
   const autoPassed = checkList.length === 0 && autoChecks.length > 0 && autoIssues.length === 0
   const shownChecks = checkList.length > 0 ? checkList : autoIssues
-  const busyKey = busy === 'launch' || launching ? 'handoff.launching' : 'handoff.checking'
   const decisionError = (phase === 'failed' || (phase === 'preflight-failed' && checkList.length === 0))
     ? (data.error ?? null)
     : null
@@ -630,7 +744,154 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   // 严格模式判定（只读展示）：与宿主同一个函数、同一份输入，界面说的就是发车时会做的。
   const strictMode = strictModeDecisionOf({ tasks: details.tasks, useWorktree: worktree })
 
+  /**
+   * 排期与三种终态的展示（`docs/29` R6 / R7 / R10 / R11）。
+   *
+   * 每一块只说一件事：现在是什么状态、唯一还能做的是什么。排期中**根本不渲染**创建
+   * 入口 —— 不是把它藏起来，是这个状态本就没有第二个入口（Host 侧还会再拒一次）。
+   */
+  const scheduleData = scheduleOfData(decision?.data)
+  /**
+   * 这次 launched 是不是**排期来的**（`docs/29` R14 只覆盖「定时到点创建」的那张卡）。
+   *
+   * 判据只用卡片上本来就有的排期证据（`scheduleId` 或 Host 写的 `notice`），不新增协议
+   * 字段。从没排期、走「立即执行」直接创建的卡保持今天的观感：已创建 + 打开会话。
+   */
+  const launchedFromSchedule = launched && (scheduleData.scheduleId !== undefined || scheduleData.notice !== undefined)
+  const schedulePanel = !scheduling ? null : h('div', {
+    className: 'redline-handoff-schedule-panel',
+    'data-redline-handoff-scheduled': '1',
+  },
+  // 这一行是这张卡唯一的状态突变（`docs/29` R3）：给它自己的类与钩子，样式在 CSS 里
+  // 一处定义，折叠状态下也能一眼看出「已经排上了」。
+  h('p', { className: 'redline-handoff-launched-line redline-handoff-schedule-status', role: 'status', 'data-redline-handoff-schedule-status': '1' },
+    // 顺序就是优先级：Host 的 R3 句子在前，本地回退只在前者缺失时出现。
+    scheduleData.notice ?? t('handoff.schedule.scheduledLine', { label: scheduleData.label ?? '—' })),
+  h('p', { className: 'redline-handoff-note' }, t('handoff.schedule.scheduledHint')),
+  h('button', {
+    type: 'button',
+    className: 'redline-handoff-secondary',
+    disabled: busy !== null,
+    'data-redline-handoff-cancel-schedule': '1',
+    onClick: cancelSchedule,
+  }, busy === CARD_SCHEDULE_CANCEL_VERB ? t('handoff.schedule.cancelling') : t('handoff.schedule.cancel')))
 
+  const cancelledPanel = !cancelledPhase ? null : h('p', {
+    className: 'redline-handoff-note',
+    role: 'note',
+    'data-redline-handoff-cancelled': '1',
+  }, t('handoff.schedule.cancelledNote'))
+
+  const resumablePanel = !resumable ? null : h('p', {
+    className: scheduleData.reason === undefined ? 'redline-handoff-note' : 'redline-handoff-error',
+    role: scheduleData.reason === undefined ? 'note' : 'alert',
+    'data-redline-handoff-schedule-reason': phase,
+  }, scheduleData.reason ?? t(phase === 'missed' ? 'handoff.schedule.missedReason' : 'handoff.schedule.failedReason'))
+
+  /** 日期输入的上下限与只读时区行：都跟着「选中的时刻」走，不另设一份状态。 */
+  const scheduleBounds = scheduleBoundsOf()
+  const scheduleZoneName = scheduleTimeZoneName()
+  const scheduleZoneOffset = utcOffsetTextOf(scheduleInstant ?? new Date())
+  const scheduleFields = scheduleMode !== 'once' ? null : h('div', {
+    className: 'redline-handoff-schedule',
+    'data-redline-handoff-schedule-fields': '1',
+  },
+  h('div', { className: 'redline-handoff-schedule-row' },
+    h('label', { className: 'redline-handoff-schedule-label', htmlFor: `${domPrefix}-redline-handoff-schedule-date` },
+      t('handoff.schedule.date')),
+    h('input', {
+      id: `${domPrefix}-redline-handoff-schedule-date`,
+      className: 'redline-handoff-schedule-input',
+      type: 'date',
+      value: scheduleDate,
+      // 浏览器先把明显越界的日期灰掉；真正判定仍在共享函数里（`docs/29` R4）。
+      min: scheduleBounds.min,
+      max: scheduleBounds.max,
+      disabled: controlsLocked,
+      'data-redline-handoff-schedule-date': '1',
+      onChange: (event: { target: { value: string } }) => { setScheduleDate(event.target.value) },
+    }),
+    h('label', { className: 'redline-handoff-schedule-label', htmlFor: `${domPrefix}-redline-handoff-schedule-time` },
+      t('handoff.schedule.time')),
+    h('input', {
+      id: `${domPrefix}-redline-handoff-schedule-time`,
+      className: 'redline-handoff-schedule-input',
+      type: 'time',
+      value: scheduleTime,
+      disabled: controlsLocked,
+      'data-redline-handoff-schedule-time': '1',
+      onChange: (event: { target: { value: string } }) => { setScheduleTime(event.target.value) },
+    })),
+  h('p', { className: 'redline-handoff-schedule-zone', 'data-redline-handoff-schedule-zone': '1' },
+    t('handoff.schedule.timeZone', {
+      zone: scheduleZoneName === '' ? t('handoff.schedule.zoneUnknown') : scheduleZoneName,
+      offset: scheduleZoneOffset,
+    })),
+  scheduleProblem === null ? null : h('p', {
+    className: 'redline-handoff-error',
+    role: 'alert',
+    'data-redline-handoff-schedule-problem': '1',
+  }, scheduleProblem))
+
+  /** 「立即执行 / 仅一次定时执行」二选一：紧贴主按钮上方（`docs/29` R1 / R2）。 */
+  const modeChooser = h('div', {
+    className: 'redline-handoff-switches redline-handoff-schedule',
+    role: 'radiogroup',
+    'aria-label': t('handoff.schedule.modeAria'),
+    'data-redline-handoff-schedule-mode': scheduleMode,
+  },
+  modeRow({
+    domPrefix,
+    id: 'immediate',
+    checked: scheduleMode === 'immediate',
+    disabled: controlsLocked,
+    label: t('handoff.schedule.modeImmediate'),
+    hint: t('handoff.schedule.modeImmediateHint'),
+    onChange: () => { setScheduleMode('immediate') },
+  }),
+  modeRow({
+    domPrefix,
+    id: 'once',
+    checked: scheduleMode === 'once',
+    disabled: controlsLocked,
+    label: t('handoff.schedule.modeOnce'),
+    hint: t('handoff.schedule.modeOnceHint'),
+    onChange: () => { setScheduleMode('once') },
+  }),
+  scheduleFields)
+
+  const actionsNode = h('div', { className: 'redline-handoff-actions' },
+    h('button', {
+      type: 'button',
+      className: 'redline-handoff-primary',
+      // 定时输入不合法时禁用；「已错过 / 启动失败」的「立即执行」不看定时输入。
+      disabled: controlsLocked || (!resumable && scheduleBlocked),
+      onClick: resumable ? launchNow : launch,
+    }, busy === 'launch' || launching
+      ? t(resumable ? 'handoff.schedule.launchingNow' : 'handoff.launching')
+      : t(resumable ? 'handoff.schedule.launchNow' : 'handoff.launch')),
+    h('button', {
+      type: 'button',
+      className: 'redline-handoff-secondary',
+      disabled: busy !== null,
+      onClick: () => { setExpanded(current => !current) },
+    }, expanded ? t('handoff.collapse') : t('handoff.expand')),
+    // 排期已经结束、现在补一次「立即执行」的卡不再提供「暂不创建」：这条路径要么发车，
+    // 要么留在原地 —— 把人引去忽略，会让他以为这次排期还在（R10 / R11）。
+    resumable ? null : h('button', {
+      type: 'button',
+      className: 'redline-handoff-ghost',
+      disabled: controlsLocked,
+      onClick: dismiss,
+    }, t('handoff.dismiss')),
+    expanded && !resumable
+      ? h('button', {
+        type: 'button',
+        className: 'redline-handoff-ghost',
+        disabled: controlsLocked,
+        onClick: preflight,
+      }, busy === 'preflight' ? t('handoff.checking') : t('handoff.preflightOnly'))
+      : null)
 
   return h('div', { className: 'redline-handoff', 'data-redline-handoff-phase': phase ?? 'new' },
     h('div', { className: 'redline-handoff-head' },
@@ -862,11 +1123,20 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     // 按钮正上方，并在拿到新结果时自动滚到可见位置（见 scrollChecksIntoView）。
     preflightResult,
 
+    // 排期 / 终态先说话：这一刻卡片是什么、唯一还能做什么（R6 / R7 / R10 / R11）。
+    schedulePanel,
+    cancelledPanel,
+    resumablePanel,
+
     // 与上一张卡的比对：只读信息，紧贴预检结果（两者都是"关于这张卡本身"的说明）。
     closed ? null : comparisonViewOf(comparison, t),
 
     launched
       ? h('div', { className: 'redline-handoff-launched' },
+        launchedFromSchedule
+          ? h('p', { className: 'redline-handoff-launched-line', role: 'status', 'data-redline-handoff-launched': '1' },
+            t('handoff.schedule.launchedLine'))
+          : null,
         h('p', { className: 'redline-handoff-launched-line' }, t('handoff.created')),
         data.runId === undefined ? null : h('p', { className: 'redline-handoff-launched-line' }, t('handoff.runId', { runId: data.runId })),
         data.branch === undefined ? null : h('p', { className: 'redline-handoff-launched-line' }, t('handoff.branch', { branch: data.branch })),
@@ -877,35 +1147,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
             className: 'redline-handoff-primary',
             onClick: openSession,
           }, t('handoff.openSession')))
-      : dismissed
-        ? null
-        : h('div', { className: 'redline-handoff-actions' },
-          h('button', {
-            type: 'button',
-            className: 'redline-handoff-primary',
-            disabled: controlsLocked,
-            onClick: launch,
-          }, busy === 'launch' || launching ? t(busyKey) : t('handoff.launch')),
-          h('button', {
-            type: 'button',
-            className: 'redline-handoff-secondary',
-            disabled: busy !== null,
-            onClick: () => { setExpanded(current => !current) },
-          }, expanded ? t('handoff.collapse') : t('handoff.expand')),
-          h('button', {
-            type: 'button',
-            className: 'redline-handoff-ghost',
-            disabled: controlsLocked,
-            onClick: dismiss,
-          }, t('handoff.dismiss')),
-          expanded
-            ? h('button', {
-              type: 'button',
-              className: 'redline-handoff-ghost',
-              disabled: controlsLocked,
-              onClick: preflight,
-            }, busy === 'preflight' ? t('handoff.checking') : t('handoff.preflightOnly'))
-            : null),
+      : null,
+
+    // 二选一紧贴主按钮上方（R1 / R2）；排期中（已进 closed）、已忽略与两种终态都不给（R6 / R7）。
+    closed || resumable ? null : modeChooser,
+    closed ? null : actionsNode,
 
     h('p', { className: 'redline-handoff-footnote' }, t('handoff.footnote')))
 }
@@ -1232,6 +1478,41 @@ function ModelPickerRow(options: ModelRowOptions): ReactNode {
             'aria-hidden': 'true',
           }, '▾')))),
     portalMenu)
+}
+
+interface ModeRowOptions {
+  readonly domPrefix: string
+  readonly id: string
+  readonly checked: boolean
+  readonly disabled: boolean
+  readonly label: string
+  readonly hint: string
+  readonly onChange: () => void
+}
+
+/**
+ * 「什么时候开跑」的一行 radio。
+ *
+ * DOM id / name 都带卡片前缀（`useId`）：同一会话里两张卡并排时，radio 不会互相串组。
+ */
+function modeRow(options: ModeRowOptions): ReactNode {
+  const { domPrefix, id, checked, disabled, label, hint, onChange } = options
+  const inputId = `${domPrefix}-redline-handoff-schedule-mode-${id}`
+  return h('label', { className: 'redline-handoff-switch', htmlFor: inputId },
+    h('input', {
+      id: inputId,
+      className: 'redline-handoff-checkbox',
+      type: 'radio',
+      name: `${domPrefix}-redline-handoff-schedule-mode`,
+      value: id,
+      checked,
+      disabled,
+      'data-redline-handoff-schedule-mode-option': id,
+      onChange: () => { onChange() },
+    }),
+    h('span', { className: 'redline-handoff-switch-text' },
+      h('span', { className: 'redline-handoff-switch-label' }, label),
+      h('span', { className: 'redline-handoff-switch-hint' }, hint)))
 }
 
 interface SwitchRowOptions {

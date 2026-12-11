@@ -1,5 +1,10 @@
 # Maintenance guide
 
+## 回复形状（面向用户的每个回答）
+
+- 先一句人话结论，再讲机制；每个术语第一次出现时就地解释它是什么。
+- 长回答以一张单列 `只看这一列` 表收尾：这一列说清楚该看什么、结论是什么。
+
 ## Product contract
 
 `dsh-context-redline` is a DeepSeek Harness plugin that:
@@ -46,7 +51,6 @@ The source session log is append-only and is never rewritten or deleted. A delet
 - When implementation and documentation disagree, the repository behavior and the user's latest instruction win; update both English and Chinese README files together.
 - Stop automation while waiting for user visual/manual acceptance. Do not create continuation goals merely to poll for a user action.
 - Before quoting a past incident in this repository as evidence, re-read the matching section of [docs/26](docs/26-action-card-first.md) (e.g. §十五) and its root cause, and quote the failure mode it actually records — the 2026-12-10 discussion mis-attributed the same root cause twice from memory.
-- User-facing replies open with one plain-language conclusion and only then the mechanism; explain each term the first time it appears; end a long answer with a one-column `只看这一列` table that says what to look at.
 
 ## Developer anti-drift protocol
 
@@ -62,20 +66,11 @@ This section adds a working protocol on top of the hard constraints above. It re
 
 Read-only inspection has no call budget: `grep`, `read` and symbol search may be run as often as needed to locate the real definitions. `node scripts/symbol-index.mjs <file>` is covered by the same rule, **but only where a classic TypeScript JS API is available**: this repository's root dependency is `typescript@7` (the native rewrite — no `createSourceFile`), so the script reaches into `node_modules/.pnpm/typescript@*` for a `typescript<7`, and that store exists only after dependencies are installed. In a bare checkout (no `node_modules`) it is therefore unavailable: it prints one line saying so — install dependencies, or use `grep` + `read` — and exits `1`. Where it does run it is a compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, when it does not parse, or when no classic parser is available, `2` on a usage error. It never writes to the file it reads.
 
-## Code navigation (dsh-code-index first, then rg, then grep)
+## Code navigation — repo-specific additions
 
-Symbol, reference and impact-surface questions go through `dsh-code-index` when the profile has it (`code_search`,
-`code_refs`, `code_symbols`, `code_change_context`, `code_context`, `code_map`). **An installed but empty index is not a
-reason to skip it: build it once first** (`code_index` with `action: "build"`), then query.
+The three-level order itself is global (`~/.dsh/AGENTS.md`): `dsh-code-index` → `rg` → `grep`/`read`, building an
+empty index once before skipping it. What this repository adds on top:
 
-Three levels, each only degrading, never blocking:
-
-1. `dsh-code-index` (build the index when it is empty);
-2. `rg` for text and import specifiers;
-3. `grep` / `read`, plus `node scripts/symbol-index.mjs <file>` where a classic TypeScript API is present (see the
-   paragraph above; a bare checkout does not have one).
-
-- Prefer a semantic query over reading a whole file: search the symbol, read only the body that matters.
 - **Shared-symbol fan-out acceptance:** before changing any symbol that `src/shared/**` exports, report its cross-half
   reference fan-out (code-index references first, otherwise `rg` + `read`). A text rename in this repository always
   misses a half.

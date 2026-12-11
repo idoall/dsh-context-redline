@@ -560,14 +560,17 @@ describe('supervised handoff card — launch', () => {
 })
 
 describe('supervised handoff card — the recorded kind contract', () => {
-  test('the kind publishes exactly the two verbs, the open phases and no dismiss', async () => {
+  test('the kind publishes exactly the three verbs, the open phases and no dismiss', async () => {
     const ops = await boot()
     const kind = ops.kinds[0]
     assert.equal(kind.action, SUPERVISED_HANDOFF_ACTION)
-    assert.deepEqual(Object.keys(kind.verbs).sort(), ['launch', 'preflight'])
+    // `cancel-schedule` 是 `docs/29` R7 的动词，拼写来自共享常量，不是这里另起的名字。
+    assert.deepEqual(Object.keys(kind.verbs).sort(), ['cancel-schedule', 'launch', 'preflight'])
     assert.equal(kind.verbs.launch?.writes, true, 'launch writes and must carry the shared write checks')
+    assert.equal(kind.verbs['cancel-schedule']?.writes, true, 'cancel deletes a record, so it writes too')
     assert.equal(Object.hasOwn(kind.verbs, 'dismiss'), false, 'dismiss is DSH-built-in and must not be declared')
-    assert.deepEqual([...kind.openPhases], ['preflight-ok', 'preflight-failed', 'failed'])
+    // 排期族里只有非终态的三个可点；`cancelled` 与 `launched` 都不再给控件。
+    assert.deepEqual([...kind.openPhases], ['preflight-ok', 'preflight-failed', 'failed', 'scheduled', 'missed', 'launch-failed'])
   })
 
   test('the data directory name the card writes under stays ours', async () => {

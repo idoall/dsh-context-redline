@@ -32,7 +32,6 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { stableFingerprint } from '../redline/manifest'
 import { DANGER_FULL_ACCESS } from '../shared/redline-permission'
 import type { RedlineCall } from '../shared/redline-route'
 import {
@@ -41,8 +40,6 @@ import {
   handoffBlockedByOf,
   handoffPreflightProbesOf,
   handoffPreflightTasksOf,
-  handoffProbeDefsOf,
-  handoffTaskTableOf,
   supervisedHandoffDetailsSchema,
   supervisedHandoffPayloadSchema,
   supervisedHandoffPlanOf,
@@ -50,9 +47,27 @@ import {
   type HandoffComparablePlan,
   type HandoffComparableTask,
   type SupervisedHandoffDetails,
+  type SupervisedHandoffPayload,
+  type SupervisedHandoffPlan,
 } from '../shared/redline-action-card'
-import { anchorPlan, anchorStart } from './redline-anchor-ops'
-import { guardPrepare } from './redline-guard-ops'
+import {
+  CARD_SCHEDULE_CANCEL_VERB,
+  CARD_SCHEDULE_OPEN_PHASES,
+  cardSchedulePayloadSchema,
+  cardScheduleProblemOf,
+  type CardSchedulePayload,
+} from '../shared/redline-card-schedule'
+import { anchorPlan } from './redline-anchor-ops'
+import { CardScheduleStoreError } from './redline-card-schedule-store'
+import {
+  cancelCardSchedule,
+  createHandoffConversation,
+  nudgeCardSchedules,
+  openCardScheduleOfDb,
+  scheduleNoticeOf,
+  writeCardSchedule,
+  type CarryInDigestRow,
+} from './redline-card-schedule'
 import { guardPreflight } from './redline-preflight-ops'
 
 /** The card's own effect label; one constant so a test can find the registration. */
@@ -109,8 +124,20 @@ interface ActionCardsHostFace {
   view(session: unknown): HandoffCardView
 }
 
-/** The two verbs the card offers. `launch` writes, so DSH applies its own checks. */
-const VERBS = { preflight: {}, launch: { writes: true } } as const
+/**
+ * The verbs the card offers. `launch` and `cancel-schedule` write, so DSH applies
+ * its own checks; `preflight` stays read-only.
+ *
+ * `cancel-schedule` 的拼写来自共享契约（`CARD_SCHEDULE_CANCEL_VERB`），卡片 UI 与
+ * Host 用的是同一个常量，不可能是两个词。
+ */
+const VERBS = { preflight: {}, launch: { writes: true }, [CARD_SCHEDULE_CANCEL_VERB]: { writes: true } } as const
+
+/**
+ * 卡片仍可点的 phase：卡片自己的三种未决 + 排期族里**非终态**的三种。
+ * `cancelled` 与 `launched` 是终态，DSH 不再为它保留控件。
+ */
+const OPEN_PHASE_LIST: readonly string[] = [...OPEN_PHASES, ...CARD_SCHEDULE_OPEN_PHASES]
 
 /** Records one decision and returns it as the settled result. */
 function recordOf(
@@ -197,14 +224,6 @@ function checksOf(raw: unknown): HandoffCheckSummary[] | null {
     })
   }
   return checks
-}
-
-/** 一条引入来源的指纹，按 `任务 + 来源 + 落点` 索引（F33）。 */
-interface CarryInDigestRow {
-  readonly taskId: string
-  readonly from: string
-  readonly path: string
-  readonly sha256: string
 }
 
 type PreflightOutcome =
@@ -339,89 +358,173 @@ function digestsOf(raw: unknown): CarryInDigestRow[] {
   return rows
 }
 
-/**
- * 这次预检给这条引入算出的指纹，或 `{}`（没有就整个字段省略，线上形状逐字不变）。
- *
- * 按 `任务 + 来源 + 落点` 三者匹配：只用来源路径会在两条任务引用同一个文件时
- * 张冠李戴，而落点正是「同来源、不同落地位置」唯一能区分它们的东西。
- */
-function digestForOf(
-  digests: readonly CarryInDigestRow[],
-  taskId: string,
-  from: string,
-  path: string,
-): { readonly sha256?: string } {
-  const hit = digests.find(row => row.taskId === taskId && row.from === from && row.path === path)
-  return hit === undefined ? {} : { sha256: hit.sha256 }
-}
-
-/** The `guard.prepare` call: the frozen card, exactly as the dialog freezes it. */
-function prepareCallOf(
-  sessionId: string,
-  details: SupervisedHandoffDetails,
-  plan: NonNullable<Extract<ReturnType<typeof supervisedHandoffPlanOf>, { ok: true }>>['plan'],
-  digests: readonly CarryInDigestRow[] = [],
-): RedlineCall {
-  return {
-    op: 'guard.prepare',
-    sessionId,
-    task: details.firstTask,
-    goal: details.goal,
-    acceptance: details.acceptance,
-    discipline: details.discipline,
-    tasks: handoffTaskTableOf(plan.tasks),
-    probes: handoffProbeDefsOf(plan.probes),
-    // 卡片声明的任务类型（R1）：它走一条与 `scopes` 对称的侧信道，因为四列表本轮
-    // 不扩列（`create.ts` 的解析注释写了为什么）。**一个任务都没写 kind 时不出这个
-    // 键** —— 那样发出去的入参与改动前逐字相同，冻结哈希也不会变。
-    ...(plan.tasks.some(task => task.kind !== undefined)
-      ? {
-        taskKinds: Object.fromEntries(plan.tasks.flatMap(task => (task.kind === undefined
-          ? []
-          : [[task.id, task.kind] as const]))),
-      }
-      : {}),
-    // 引入既有产物：线上是扁平数组，任务归属在这里拼回去。落点已在第四列写域里，
-    // 所以「预检放行」与「发车后真的落地」是同一条声明（docs/26 R1/B1/B4）。
-    ...(plan.tasks.every(task => (task.carryIn ?? []).length === 0)
-      ? {}
-      : {
-        carryIn: plan.tasks.flatMap(task => (task.carryIn ?? [])
-          .map(entry => ({
-            taskId: task.id,
-            from: entry.from,
-            path: entry.path,
-            // 这次预检看到的指纹原样带回：`guard.prepare` 用它证明「人确认之后
-            // 来源没被改过」，不一致就在建检出之前拒绝（F33）。
-            ...digestForOf(digests, task.id, entry.from, entry.path),
-          }))),
-      }),
-    // 严格模式由**形状**判定（`shared/redline-strict-mode`）：载荷里的旧 `strict`
-    // 与卡片的 `recommendations.wantStrict` 都不再是输入。卡片上只读显示的是同一个
-    // 判定值，所以「界面说严格」与「tasks.json 写 enforce」不可能不一致。
-    ...(plan.strictMode.enforce ? { enforcement: 'enforce' as const } : {}),
-    ...(plan.useWorktree ? { worktree: true } : {}),
-    ...(plan.useWorktree && plan.worktreeFrom !== undefined ? { worktreeFrom: plan.worktreeFrom } : {}),
-    ...(plan.executor === undefined ? {} : { executor: plan.executor }),
-    ...(plan.executorFallback === undefined ? {} : { executorFallback: plan.executorFallback }),
-    ...(plan.evaluator === undefined ? {} : { evaluator: plan.evaluator }),
-    ...(plan.evaluatorFallback === undefined ? {} : { evaluatorFallback: plan.evaluatorFallback }),
-    ...(plan.visualEnabled
-      ? {
-        visual: {
-          enabled: true,
-          ...(plan.visual === undefined ? {} : { route: plan.visual }),
-        },
-      }
-      : {}),
-  }
-}
-
 /** A string field of a host answer, or undefined when it is not a non-empty string. */
 function textOf(value: unknown, key: string): string | undefined {
   if (value === null || typeof value !== 'object') return undefined
   const field = (value as Record<string, unknown>)[key]
   return typeof field === 'string' && field !== '' ? field : undefined
+}
+
+/**
+ * 把一次点击拆成「卡片控件」与「排期请求」两部分。
+ *
+ * 两种线上形状都接受，因为两者是同一组键、同一份共享校验，结论不可能不一致：
+ *
+ *   · `{ ...controls, schedule: { mode, scheduledAt?, label? } }`（卡片 UI 的规范形状）
+ *   · `{ ...controls, mode, scheduledAt?, label? }`（同一组键平铺在控件旁边）
+ *
+ * 缺省 = `immediate`：重启前已经加载在浏览器里的旧卡片不带任何排期字段，
+ * 它必须与改动前逐字节同形地发车。
+ */
+function splitSchedulePayload(payload: Readonly<Record<string, unknown>> | undefined):
+  | { readonly handoff: Record<string, unknown>; readonly schedule: CardSchedulePayload }
+  | { readonly error: string } {
+  const rest: Record<string, unknown> = { ...(payload ?? {}) }
+  const nested = rest.schedule
+  delete rest.schedule
+  let raw: unknown = nested
+  if (raw === undefined && (Object.hasOwn(rest, 'mode') || Object.hasOwn(rest, 'scheduledAt') || Object.hasOwn(rest, 'label'))) {
+    raw = {
+      ...(Object.hasOwn(rest, 'mode') ? { mode: rest.mode } : {}),
+      ...(Object.hasOwn(rest, 'scheduledAt') ? { scheduledAt: rest.scheduledAt } : {}),
+      ...(Object.hasOwn(rest, 'label') ? { label: rest.label } : {}),
+    }
+  }
+  delete rest.mode
+  delete rest.scheduledAt
+  delete rest.label
+  if (raw === undefined) return { handoff: rest, schedule: { mode: 'immediate' } }
+  const parsed = cardSchedulePayloadSchema.safeParse(raw)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    return { error: `the clicked schedule does not match the card contract: ${issue.path.join('.')} ${issue.message}`.trim() }
+  }
+  return { handoff: rest, schedule: parsed.data }
+}
+
+interface ScheduleOnceInput {
+  readonly schedule: CardSchedulePayload
+  readonly attempt: number
+  readonly plan: SupervisedHandoffPlan
+  readonly payload: SupervisedHandoffPayload
+  readonly checks: readonly HandoffCheckSummary[]
+  readonly elapsedMs: number
+  readonly digests: readonly CarryInDigestRow[]
+}
+
+/**
+ * R2: 预检通过之后，把卡片冻成一条待执行记录，到此为止。
+ *
+ * 这里**不**碰 `guard.prepare` / `anchor.start`：run 目录、工作树、会话都只在到点
+ * 那一刻才出现（R12）。写进记录的是 `docs/29` §三 的一次定死清单 —— 卡片正文、
+ * 点击选择、两个指纹、引入证明、源会话身份 —— 而不是任何会话内容。
+ */
+async function scheduleOnce(
+  ctx: Context,
+  agent: HandoffCardAgent,
+  proposal: HandoffCardProposal,
+  input: ScheduleOnceInput,
+  record: (phase: string, data?: Record<string, unknown>) => HandoffCardResult,
+): Promise<HandoffCardResult> {
+  const { scheduledAt, label } = input.schedule
+  if (scheduledAt === undefined || label === undefined) return refused('定时执行缺少时间')
+  // 只读：`anchor.plan` 不建会话、不写台账；它给出的两个指纹就是到点时要复验的那两个。
+  const planned = await anchorPlan({
+    ctx,
+    call: {
+      op: 'anchor.plan',
+      sessionId: agent.id,
+      task: proposal.details.firstTask,
+      goal: proposal.details.goal,
+      acceptance: proposal.details.acceptance,
+      discipline: proposal.details.discipline,
+    },
+  })
+  if (!planned.ok) {
+    return record('failed', {
+      stage: 'plan',
+      code: planned.error.code,
+      error: planned.error.message,
+      useWorktree: input.plan.useWorktree,
+      checks: input.checks,
+    })
+  }
+  const snapshotFingerprint = textOf(planned.value, 'snapshotFingerprint')
+  const requestFingerprint = textOf(planned.value, 'requestFingerprint')
+  const workspaceId = textOf(planned.value, 'workspaceId')
+  const cwd = textOf(planned.value, 'cwd')
+  if (snapshotFingerprint === undefined || requestFingerprint === undefined
+    || workspaceId === undefined || cwd === undefined) {
+    return record('failed', {
+      stage: 'plan',
+      error: 'anchor.plan returned no fingerprints',
+      useWorktree: input.plan.useWorktree,
+      checks: input.checks,
+    })
+  }
+  let written
+  try {
+    written = await writeCardSchedule(ctx, {
+      scheduledAt,
+      label,
+      sourceSessionId: agent.id,
+      workspaceId,
+      cwd,
+      cardId: proposal.cardId,
+      attempt: input.attempt,
+      details: proposal.details,
+      payload: input.payload,
+      snapshotFingerprint,
+      requestFingerprint,
+      digests: input.digests,
+    })
+  } catch (error) {
+    // The store refuses a second OPEN record for the same card inside its own lock
+    // (R5). Two concurrent clicks both pass the pre-check above, so the loser must
+    // read as "refused", never as a generic failure.
+    if (error instanceof CardScheduleStoreError && error.code === 'conflict') return refused(error.message)
+    return record('failed', {
+      stage: 'schedule',
+      error: error instanceof Error ? error.message : String(error),
+      useWorktree: input.plan.useWorktree,
+      checks: input.checks,
+    })
+  }
+  // 记录已经落盘：计时器现在就要知道它，而不是等下一次重启补扫。
+  nudgeCardSchedules(ctx)
+  return record('scheduled', {
+    scheduleId: written.scheduleId,
+    scheduledAt: written.scheduledAt,
+    label: written.label,
+    notice: scheduleNoticeOf(written.label),
+    checks: input.checks,
+    elapsedMs: input.elapsedMs,
+  })
+}
+
+/**
+ * R7: 删掉那条记录，落到 `cancelled`。
+ *
+ * 取消不产生会话、台账、工作树或 tag：它只删自己那条 JSON。没有记录、卡片也不在
+ * `scheduled` 时拒绝 —— 一次误点不该改写一张从没排过期的卡。
+ */
+async function cancelScheduleResult(
+  ctx: Context,
+  agent: HandoffCardAgent,
+  proposal: HandoffCardProposal,
+  current: HandoffCardDecision | undefined,
+  record: (phase: string, data?: Record<string, unknown>) => HandoffCardResult,
+): Promise<HandoffCardResult> {
+  if (current?.phase === 'cancelled') return { status: 'settled', decision: current }
+  let outcome: { readonly scheduleId?: string; readonly removed: boolean }
+  try {
+    outcome = await cancelCardSchedule(ctx, { cardId: proposal.cardId, sourceSessionId: agent.id })
+  } catch (error) {
+    return refused(`the plugin data directory is unavailable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (!outcome.removed && current?.phase !== 'scheduled') return refused('this card has no pending schedule')
+  nudgeCardSchedules(ctx)
+  return record('cancelled', outcome.scheduleId === undefined ? {} : { scheduleId: outcome.scheduleId })
 }
 
 /** The host `actionCards` kind for {@link SUPERVISED_HANDOFF_ACTION}. */
@@ -430,13 +533,20 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
     action: SUPERVISED_HANDOFF_ACTION,
     details: supervisedHandoffDetailsSchema,
     verbs: VERBS,
-    openPhases: OPEN_PHASES,
+    openPhases: OPEN_PHASE_LIST,
     statusGuidance:
       'Supervised handoff cards: preflight-ok means the read-only checks passed and nothing was created yet; '
       + 'preflight-failed carries the red lights, so fix them or change the models and retry; '
+      + 'scheduled means the card is waiting for its one-shot time and NOTHING has been created yet — '
+      + 'cancel-schedule deletes that record, and a launch click is refused until it is cancelled; '
+      + 'missed means the host was not running at the time (never caught up) and the card offers an immediate launch; '
+      + 'launch-failed keeps the readable reason from the clock and offers an immediate launch too; '
+      + 'cancelled means the schedule was deleted and the card is terminal; '
       + 'launched means the conversation exists and a second click never creates another; '
       + 'failed keeps the readable reason for a retry; dismissed means the user declined this proposal.',
-    statusFields: ['sessionId', 'runId', 'worktreeBranch', 'stage', 'error'],
+    // 状态行不触发任何一轮模型：这些字段只是下一次 pre-step 的通知文本里的内容。
+    // `notice` 就是 R3 的那一句话（宿主没有可渲染的非 turn 消息时的退路）。
+    statusFields: ['sessionId', 'runId', 'worktreeBranch', 'stage', 'error', 'scheduleId', 'scheduledAt', 'label', 'notice'],
     async act(
       agent: HandoffCardAgent,
       proposal: HandoffCardProposal,
@@ -446,7 +556,6 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       // ── red line 3: a launched card is terminal ────────────────────────────
       const current = decisionOf(cards.view(agent.session), proposal.cardId)
       if (current?.phase === 'launched') return { status: 'settled', decision: current }
-      if (verb !== 'preflight' && verb !== 'launch') return refused(`unknown verb: ${verb}`)
 
       // 每条记录都带上「这是第几次尝试」：失败之后的点击据此推进，同一次点击的幂等
       // 重试据此保持不变（见 {@link attemptOfDecision}）。
@@ -454,7 +563,28 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       const record = (phase: string, data: Record<string, unknown> = {}): HandoffCardResult =>
         recordOf(cards, agent, proposal, phase, { attempt, ...data })
 
-      const parsed = supervisedHandoffPayloadSchema.safeParse(payload ?? {})
+      // ── R7: 取消是排期唯一的出口，它不需要任何预检 ────────────────────────
+      if (verb === CARD_SCHEDULE_CANCEL_VERB) {
+        return await cancelScheduleResult(ctx, agent, proposal, current, record)
+      }
+      if (verb !== 'preflight' && verb !== 'launch') return refused(`unknown verb: ${verb}`)
+
+      // ── R6: 排期中只给「取消排期」；Host 对 launch 也拒绝 ─────────────────
+      // 取消是**终态**：取消之后这张卡不会再有「立即执行」，所以这句话不能指向它。
+      // （docs/29 R7 给出的唯一出口是回到这张卡之前的那轮对话。）
+      if (current?.phase === 'scheduled') {
+        return refused('这张卡已经排期；取消排期会终止这次定时，之后要重新创建，请回到这张卡之前的那轮对话，点击「在新对话中分支」')
+      }
+      // R7 说得很清楚：取消之后要重新创建，请回到这张卡之前的那轮对话。
+      if (current?.phase === 'cancelled') {
+        return refused('这张卡已经取消；要重新创建，请回到这张卡之前的那轮对话，点击「在新对话中分支」')
+      }
+
+      const split = splitSchedulePayload(payload)
+      if ('error' in split) return refused(split.error)
+      const schedule = split.schedule
+
+      const parsed = supervisedHandoffPayloadSchema.safeParse(split.handoff)
       if (!parsed.success) {
         const issue = parsed.error.issues[0]
         return refused(`the clicked controls do not match the card contract: ${issue.path.join('.')} ${issue.message}`.trim())
@@ -462,6 +592,20 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       const merged = supervisedHandoffPlanOf(proposal.details, parsed.data)
       if (!merged.ok) return refused(merged.reason)
       const plan = merged.plan
+
+      // ── R4/R5: 非法时刻与占用在跑探针之前就拒绝（一次非法点击不该跑一遍预检）──
+      if (verb === 'launch' && schedule.mode === 'once') {
+        const problem = cardScheduleProblemOf(schedule, Date.now())
+        if (problem !== null) return refused(problem)
+        try {
+          const open = await openCardScheduleOfDb(ctx, { cardId: proposal.cardId, sourceSessionId: agent.id })
+          if (open !== undefined) {
+            return refused(`这张卡已经排期到 ${open.label}；请先「取消排期」，再重新设定时间`)
+          }
+        } catch (error) {
+          return refused(`the plugin data directory is unavailable: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
 
       // ── the pre-flight runs for BOTH verbs ────────────────────────────────
       const preflight = await preflightOf(ctx, agent.id, proposal.cardId, proposal.details, merged)
@@ -480,124 +624,51 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
         })
       }
 
+      // ── R2: 排期到这里就结束（预检已通过，其余什么都不建）──────────────────
+      if (schedule.mode === 'once') {
+        return await scheduleOnce(ctx, agent, proposal, {
+          schedule,
+          attempt,
+          plan,
+          payload: parsed.data,
+          checks: preflight.checks,
+          elapsedMs: preflight.elapsedMs,
+          digests: preflight.digests,
+        }, record)
+      }
+
       // ── red line 2: only a green pre-flight reaches the write path ────────
       record('launching', { checks: preflight.checks, elapsedMs: preflight.elapsedMs })
 
-      // 失败之后**绝不**把上次的 runId 交回去（`docs/26` §十九 G11）：一次失败留下的是
-      // 陈旧的任务表、可能半建的工作树，和一个已经证明跑不通的现场。重试一律铸新的
-      // runId（`guard.prepare` 会绕开占用集合），"这是新的一次"由上面那个 attempt 记下。
-      const prepared = await guardPrepare({
-        ctx,
-        call: prepareCallOf(agent.id, proposal.details, plan, preflight.digests),
+      // 点击与到点是**同一个**发车函数（`createHandoffConversation`）：同一份卡片正文、
+      // 同一组指纹、同一个 `handoff-<cardId 指纹>-<attempt>` operationId。失败之后
+      // 绝不把上次的现场交回去（`docs/26` §十九 G11）。
+      const created = await createHandoffConversation(ctx, {
+        sessionId: agent.id,
+        cardId: proposal.cardId,
+        attempt,
+        details: proposal.details,
+        payload: parsed.data,
+        digests: preflight.digests,
       })
-      if (!prepared.ok) {
+      if (!created.ok) {
         return record('failed', {
-          stage: 'prepare',
-          code: prepared.error.code,
-          error: prepared.error.message,
-          useWorktree: plan.useWorktree,
-          checks: preflight.checks,
-        })
-      }
-      const runId = textOf(prepared.value, 'runId')
-      if (runId === undefined) {
-        return record('failed', {
-          stage: 'prepare',
-          error: 'guard.prepare returned no run id',
-          useWorktree: plan.useWorktree,
-          checks: preflight.checks,
-        })
-      }
-      const worktreePath = textOf(prepared.value, 'worktreePath')
-      const worktreeBranch = textOf(prepared.value, 'worktreeBranch')
-
-      const draft = {
-        task: proposal.details.firstTask,
-        goal: proposal.details.goal,
-        acceptance: proposal.details.acceptance,
-        discipline: proposal.details.discipline,
-      }
-      // The fingerprints `anchor.start` re-proves are computed from the draft
-      // alone; planning with the same bytes keeps "what the human saw" honest.
-      const planned = await anchorPlan({ ctx, call: { op: 'anchor.plan', sessionId: agent.id, ...draft } })
-      if (!planned.ok) {
-        return record('failed', {
-          stage: 'plan',
-          code: planned.error.code,
-          error: planned.error.message,
-          runId,
-          useWorktree: plan.useWorktree,
-          checks: preflight.checks,
-        })
-      }
-      const snapshotFingerprint = textOf(planned.value, 'snapshotFingerprint')
-      const requestFingerprint = textOf(planned.value, 'requestFingerprint')
-      if (snapshotFingerprint === undefined || requestFingerprint === undefined) {
-        return record('failed', {
-          stage: 'plan',
-          error: 'anchor.plan returned no fingerprints',
-          runId,
-          useWorktree: plan.useWorktree,
-          checks: preflight.checks,
-        })
-      }
-
-      const started = await anchorStart({
-        ctx,
-        call: {
-          op: 'anchor.start',
-          sessionId: agent.id,
-          // Deterministic per CARD, so a retried launch resumes the same session
-          // (`anchoredIds` mints the id from this string) instead of forking one.
-          // 按「卡片 + 第几次尝试」派生（`docs/26` §十九 G11–G12）：
-          //   · 同一次 `launching` 内的幂等重试 → attempt 不变 → 同一个 operationId
-          //     → `anchoredIds` 铸出同一个会话 id，续跑而不是分叉；
-          //   · 失败之后再点 → attempt 加一 → 全新 operationId → 全新会话 id，
-          //     上次失败的现场彻底隔离。
-          operationId: `handoff-${stableFingerprint(proposal.cardId)}-${attempt}`,
-          ...draft,
-          guardRunId: runId,
-          ...(worktreePath === undefined ? {} : { guardWorktreePath: worktreePath }),
-          // 台账是插件数据（在工作区之外）：没有这个预设，运行自己的主会话每写
-          // 一条笔记都要审批一次，回合在第一条笔记上就卡住。
-          ...(plan.dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
-          ...(plan.useWorktree ? { worktree: true } : {}),
-          ...(plan.useWorktree && plan.worktreeFrom !== undefined ? { worktreeFrom: plan.worktreeFrom } : {}),
-          // Forward the human's chosen executor model + reasoning effort so the
-          // created session actually runs with the model selected on the card.
-          ...(plan.executor === undefined ? {} : { config: plan.executor }),
-          snapshotFingerprint,
-          requestFingerprint,
-        },
-      })
-      if (!started.ok) {
-        return record('failed', {
-          stage: 'start',
-          code: started.error.code,
-          error: started.error.message,
-          runId,
-          useWorktree: plan.useWorktree,
-          ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
-          checks: preflight.checks,
-        })
-      }
-      const createdSessionId = textOf(started.value, 'sessionId')
-      if (createdSessionId === undefined) {
-        return record('failed', {
-          stage: 'start',
-          error: 'anchor.start returned no session id',
-          runId,
-          useWorktree: plan.useWorktree,
+          stage: created.stage,
+          ...(created.code === undefined ? {} : { code: created.code }),
+          error: created.error,
+          ...(created.runId === undefined ? {} : { runId: created.runId }),
+          useWorktree: created.useWorktree,
+          ...(created.worktreeBranch === undefined ? {} : { worktreeBranch: created.worktreeBranch }),
           checks: preflight.checks,
         })
       }
       return record('launched', {
-        sessionId: createdSessionId,
-        runId,
-        ...(textOf(started.value, 'title') === undefined ? {} : { title: textOf(started.value, 'title') }),
-        ...(textOf(started.value, 'mode') === undefined ? {} : { mode: textOf(started.value, 'mode') }),
-        ...(textOf(started.value, 'worktreeBranch') === undefined ? {} : { worktreeBranch: textOf(started.value, 'worktreeBranch') }),
-        ...(worktreeBranch === undefined ? {} : { preparedBranch: worktreeBranch }),
+        sessionId: created.sessionId,
+        runId: created.runId,
+        ...(created.title === undefined ? {} : { title: created.title }),
+        ...(created.mode === undefined ? {} : { mode: created.mode }),
+        ...(created.worktreeBranch === undefined ? {} : { worktreeBranch: created.worktreeBranch }),
+        ...(created.preparedBranch === undefined ? {} : { preparedBranch: created.preparedBranch }),
         checks: preflight.checks,
       })
     },

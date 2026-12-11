@@ -75,6 +75,19 @@
 .redline-handoff-switch-label { font-size: 12.5px; font-weight: 500; line-height: 1.4; }
 .redline-handoff-switch-hint { font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-label-tertiary); }
 
+/* 排期：二选一之下的日期 / 时间输入与只读时区行（`docs/29` R2），以及「已排期」面板（R6）。 */
+.redline-handoff-schedule { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+.redline-handoff-schedule-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.redline-handoff-schedule-label { font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.redline-handoff-schedule-input { box-sizing: border-box; height: 28px; padding: 0 8px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; }
+.redline-handoff-schedule-input:disabled { opacity: 0.56; }
+.redline-handoff-schedule-zone { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }
+.redline-handoff-schedule-panel { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1); }
+/* 「任务已改成定时启动…」是这张卡唯一的状态突变：加重、底色、左侧强调条，
+   折叠时也能一眼看出它已经排上了（`docs/29` R3）。颜色全部走既有 token，
+   与浅色/深色主题一起变。 */
+.redline-handoff-schedule-status { align-self: stretch; padding: 8px 11px; font-size: 12.5px; font-weight: 600; line-height: 1.5; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-module-platform); border-left: 3px solid var(--redline-dlg-accent, #4f46e5); border-radius: 6px; }
+
 /* Status lines. */
 .redline-handoff-note { margin: 0; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .redline-handoff-error { margin: 0; padding: 8px 11px; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover-solid); border-left: 2px solid var(--dsw-alias-state-warning-primary, var(--dsw-alias-border-l4)); border-radius: 6px; overflow-wrap: anywhere; }

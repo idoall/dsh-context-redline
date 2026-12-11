@@ -35,6 +35,7 @@ import { createContextHeadersDefinition } from './headers'
 import { watchRedlineChannel } from './redline-channel'
 import { registerHandoffSkill } from './handoff-skill'
 import { registerSupervisedHandoffActionCard } from './redline-action-card'
+import { watchCardSchedules } from './redline-card-schedule'
 import { registerExecutionSkill } from './execution-skill'
 import { watchGoalSupervisors } from './goal-supervisor/attach'
 import { watchCarrierRecovery } from './redline-carrier-recovery'
@@ -64,6 +65,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // 所以不支持卡片的宿主照旧启动、面板零影响。同样在 baseline gate 之前武装：
   // 它只依赖自己的 route 与可选卡片服务，与投影代际无关。
   registerSupervisedHandoffActionCard(ctx)
+  // 一次性排期的时钟（`docs/29`）：等待期只有插件自己的 `setTimeout`（unref）+ 启动
+  // 补扫，**零模型调用**；到点才走与点击同一条 `anchor.start`。没有插件数据目录的
+  // 组合里它什么也不 arm，插件照常工作。
+  watchCardSchedules(ctx)
   // OUR edit-surface channel (redline-channel.ts — the single file of ours that
   // upstream's host entry wires). Armed BEFORE the baseline gate and therefore
   // on BOTH sides of it: it owns its own namespaced route and depends on no
