@@ -31,7 +31,7 @@ It exists because a long autonomous run is only as good as the context it starts
 **A deterministic control surface, not an orchestration engine and not a model.** The claims a neighbouring plugin could not truthfully copy without also copying its invariants:
 
 - **The confirmed final text is the only delivery authority.** Diagnostics, suggestions, an evaluator's verdict — all of them propose; none of them change what is delivered.
-- **The plugin executes the evidence, not the model.** The task's deterministic probes are run by the plugin's own process, an independent evaluator judges the task against a frozen goal card, and a passing task is committed with exactly its declared paths and tagged. Merges stay human-confirmed.
+- **The plugin executes the evidence, not the model.** The task's deterministic probes are run by the plugin's own process and the six deterministic task checks decide acceptance (no model in the loop); a passing task is committed with exactly its declared paths and tagged. A strong model judges only at milestone and final acceptance, from the user's point of view. Merges stay human-confirmed.
 - **The source session is append-only.** Redlining is local and reversible; "delete" means "do not migrate this identity", never "erase history". A neighbouring chat tool cannot make that promise because rewriting history is its core mechanic.
 - **Bounded autonomy.** Every run states its own scope: per-session model and effort, per-task write scope, per-run strict mode (off by default), one local merge target. Autonomy is granted per run, never globally.
 
@@ -52,7 +52,7 @@ It exists because a long autonomous run is only as good as the context it starts
 - Read-only context checkup: capacity pressure, large plain-text blocks, exact duplicates, tool-result share, omitted images, migration blockers — each with evidence and source identity; per-item keep / do-not-migrate / dismiss / undo, decided only by an explicit human choice.
 - Migration to a **zero-history ordinary session** (L0) with its own model and reasoning effort, plus an optional short anchor delivered either as first-message bookends or as a per-request runtime rule.
 - **Anchored conversation** without migration: a task plus a frozen snapshot of goal, acceptance criteria and discipline.
-- **Supervised run (L2, the product path):** frozen card, `tasks.json` as the single source of truth, plugin-run probes, independent evaluator (primary + fallback), optional visual witness, strict mode, pre-flight lights, milestones, rollback, native worktree support, human-confirmed local merge, verbatim result return, and three-state crash recovery.
+- **Supervised run (L2, the product path):** frozen card, `tasks.json` as the single source of truth, plugin-run probes, a six-check deterministic task gate, milestone and final acceptance judged by a strong model (primary + fallback), optional visual witness, strict mode, pre-flight lights, milestones, rollback, native worktree support, human-confirmed local merge, verbatim result return, and three-state crash recovery.
 - Bypass Side-Eval, child-session guarding, executor fallback switching, and a rendered state anchor that survives compaction.
 
 **Hard constraints (must not be relaxed by a design or product decision):**

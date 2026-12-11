@@ -2,8 +2,9 @@
  * One turn-stopping audit: run the declared probes and decide task acceptance.
  *
  * Task-level acceptance is DETERMINISTIC (v2): a fixed list of checks and nothing
- * else — the authoritative list (and its numbering) lives on `taskAcceptanceOf`,
- * never in a second copy here.
+ * else — the canonical keys and their order live in
+ * `shared/redline-acceptance-checklist.ts`, and the self-contained copy is the
+ * `taskAcceptanceOf` docblock below.
  * There is no per-task model call: a strong model judges at MILESTONE / final
  * acceptance only, where it can read the diff, the evidence files and the
  * screenshots itself.
@@ -23,11 +24,13 @@
 
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { readFile, stat, writeFile } from 'node:fs/promises'
+import { open, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Attempt, EvidenceRef, GuardEvent, GuardState, GuardTask, ProbeDef, ProbeResult, RollbackResidueEntry } from './schema'
 import { orderedByCompletion } from './schema'
 import { taskKindOf } from '../../shared/redline-action-card'
+import { acceptanceFilePathsOf } from '../../shared/redline-acceptance-paths'
+import type { AcceptanceCheckKey } from '../../shared/redline-acceptance-checklist'
 import { isDocsTaskChangeAllowed, TASK_KIND_LABELS } from '../../shared/redline-card-plan'
 import { normalizeScopePath } from '../../shared/redline-scope'
 import { checkpointRefOf, guardHashOf, probeSeedOf, taskKindSeedOf } from './create'
@@ -39,6 +42,7 @@ import {
 import { isNetworkUse, PROBE_CONCURRENCY, runCommand as runProbeCommand, runProbe, runWithConcurrency, type ProbeOutcome } from './probes'
 import {
   applyAutoTestScope, decideAutoTestScope, processScopeRequests, takeUnreportedInvalid, writeAutoTestScopeAudit,
+  type ScopeOutcome,
 } from './scope'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
@@ -1372,58 +1376,47 @@ async function blockTask(
 }
 
 /**
- * The path-shaped tokens of one acceptance item.
+ * 验收里「点名了一个要产出的文件」的判据：唯一一份在
+ * `shared/redline-acceptance-paths`（白名单、两条正则、分词都在那里）。
  *
- * Only a path-shaped token counts: "导出按钮旁显示成功文案" is judged by a probe,
- * while `evidence/export/report.json` is a file this task promised to produce.
- *
- * ALL of an item's paths are returned. The old single-token reader stopped at
- * the first hit, so `修改 src/a.ts，证据落盘到 evidence/t1/report.json` checked
- * only `src/a.ts` and accepted the task with the promised evidence file missing.
- *
- * A clause that promises a file is GONE ("删除 src/old.ts", "remove tools/x.sh")
- * is not evidence: the whole point of that acceptance item is that the path no
- * longer exists, so requiring it to be non-empty rejected correct work. Clauses
- * are split on Chinese and ASCII punctuation and on the connectors 并/且, so a
- * removal clause cannot swallow an evidence clause next to it.
+ * 这里只保留审计这一侧的名字：三个读者（审计、导航、卡片预检）调的是同一份规则，
+ * 所以不会再出现「审计说它不是文件、导航却叫它写到仓库根目录」这种两句话。
  */
-const ACCEPTANCE_REMOVAL = /(?<![不别勿未])(?:删除|移除|删掉|删去|清除)|不存在|\bremove(?:d|s|ing)?\b(?![-\w])|\bdelet(?:e|ed|es|ing)\b(?![-\w])/iu
-
-/**
- * 一条验收里所有「像文件/路径」的 token，去重后按出现顺序返回。
- *
- * 分词规则只在这里定义一次：`acceptancePathsOf`（审计口径）与
- * `anchor.ts` 的根目录文件名读取（导航提示）共用它，避免两处各切一遍词。
- */
-export function acceptanceTokensOf(item: string): string[] {
-  const tokens: string[] = []
-  for (const clause of item.split(/[，,；;。！!？?\n]|[并且]/u)) {
-    if (ACCEPTANCE_REMOVAL.test(clause)) continue
-    for (const raw of clause.split(/[\s（()）、，,；;。:：「」"']+/u)) {
-      const token = raw.trim().replace(/[)）,，.。;；:：]+$/u, '')
-      if (token === '') continue
-      if (!tokens.includes(token)) tokens.push(token)
-    }
-  }
-  return tokens
-}
-
-export function acceptancePathsOf(item: string): string[] {
-  // 只认「带目录的路径」：判定权在这里，导航只读它，两边不可能各说一套。
-  return acceptanceTokensOf(item)
-    .filter(token => token.includes('/') && /^[\w.@%+-]+(?:\/[\w.@%+-]+)+\.[A-Za-z0-9]{1,8}$/u.test(token))
-}
+export { acceptanceFilePathsOf as acceptancePathsOf } from '../../shared/redline-acceptance-paths'
 
 /** The item's first path token; kept for callers that only need one. */
 export function acceptancePathOf(item: string): string | undefined {
-  return acceptancePathsOf(item)[0]
+  return acceptanceFilePathsOf(item)[0]
 }
 
-/** `size > 0` for an existing file; `false` for a directory, a missing path or an empty file. */
+/**
+ * 文件里**真的**有内容：至少一个非空白字符。
+ *
+ * 判定表 R11-b：`size > 0` 只证明字节存在 —— 一行空格、一句占位话都能
+ * 过关，所以这里读内容判 /\S/。不存在、是目录、读不动，一律 `false`。
+ *
+ * 大文件不读全：按块读，见到第一个非空白字符就返回。跨块的多字节字符用
+ * `TextDecoder` 的 `stream: true` 拼回来 —— 块边界上的半个字符会被解成 U+FFFD，
+ * 那是一个「非空白字符」，会让一个只装了全角空格的证据文件误判成绿。
+ */
 async function nonEmptyFile(path: string): Promise<boolean> {
   try {
     const info = await stat(path)
-    return info.isFile() && info.size > 0
+    if (!info.isFile()) return false
+    const handle = await open(path, 'r')
+    try {
+      const buffer = Buffer.alloc(64 * 1024)
+      const decoder = new TextDecoder('utf-8')
+      let position = 0
+      for (;;) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, position)
+        if (bytesRead === 0) return false
+        position += bytesRead
+        if (/\S/u.test(decoder.decode(buffer.subarray(0, bytesRead), { stream: true }))) return true
+      }
+    } finally {
+      await handle.close()
+    }
   } catch {
     return false
   }
@@ -1513,6 +1506,16 @@ export interface TaskAcceptance {
   readonly passed: boolean
   /** The first failed check, in the order `taskAcceptanceOf` tests them. */
   readonly reason: string
+  /**
+   * 这条打回属于规范清单里的哪一项（键来自 `shared/redline-acceptance-checklist`）。
+   *
+   * 存在的理由不是记录，而是让「代码新增第七类检查、七份拷贝却还是六项」变成红灯：
+   * 新分支想填一个新键，必须先往类型里加；加了类型，漂移 spec 的「恰好六项」与
+   * 「六个键各被打回过一次」立刻红。通过的那条判定没有这一位。
+   *
+   * 多对一是有意的：探针文件形状不对、探针定义读不到，说的都是 ③。
+   */
+  readonly check?: AcceptanceCheckKey
   /**
    * Concrete items still open (probe ids, acceptance files, or the card hash).
    *
@@ -1639,17 +1642,90 @@ function probeDefsChangedReason(taskIds: readonly string[]): string {
 }
 
 /**
+ * 冻结卡被改动：goal / acceptance / discipline / 任务表 / kind / 探针定义任一被手改。
+ *
+ * 这不是「还差哪一项」：64 位哈希塞进 missing，导航会印一句「差这一项：073c…」并叫
+ * 模型去补 —— 它补不上，也改不了卡。改法只有一个：把卡改回去，重新发车。
+ */
+const FROZEN_CARD_CHANGED_REASON = '冻结目标卡哈希已变：冻结卡被改动，这条任务按卡无法通过验收。怎么改：把卡改回冻结时的内容后重新发车（删掉这次运行、重新发车），不要按被改过的卡继续改代码。'
+
+/** 探针还没跑就能下的结论。 */
+interface PreProbeRejection {
+  readonly reason: string
+  /** 打回原因属于哪一项规范检查（见 {@link TaskAcceptance.check}）。 */
+  readonly check: AcceptanceCheckKey
+}
+
+/**
+ * 不必跑探针就能作出的打回（R14-A）。
+ *
+ * 判定表 F1：冻结卡不一致时这一轮不启动任何探针进程 —— 探针跑完也只会拿到同一条
+ * 打回，却白花每条探针的整段超时。`auditTask`（跑探针之前）与 `taskAcceptanceOf`
+ * 共用这一个函数，所以「提不提早」不改变结论：同一轮判两次也只可能得到同一条理由。
+ *
+ * 三条的顺序是有意的：形状坏 → 声明过却读不到 → 冻结哈希。文件存在且能解析时说
+ * 「缺失或解析不了」会指错方向；文件被删掉时，哈希会把「读不到」读成「没东西要跑」。
+ */
+function preProbeRejectionOf(input: {
+  readonly state: GuardState
+  readonly task: GuardTask
+  readonly probes: readonly ProbeDef[]
+  readonly probeSeed?: string
+  readonly probeFileMalformed?: boolean
+  readonly probeChangedTaskIds?: readonly string[]
+}): PreProbeRejection | undefined {
+  // 形状不对的文件不是「没有探针」：先判红，理由能定位到任务与文件。形状不对的探针
+  // 文件在运行目录里，子会话改不到它：这条打回交给发车人（review-4 W1）。
+  if (input.probeFileMalformed === true) {
+    return { reason: probeFileShapeReason(input.task.id), check: 'probes' }
+  }
+  // 「台账声明过探针、定义却读不到」= 未知，不是「没有探针可跑」。
+  const declaredProbeIds = [...new Set([...input.task.probes, ...input.task.requiredProbes])]
+  const loadedProbeIds = new Set(input.probes.map(probe => probe.id))
+  const unreadableProbes = declaredProbeIds.filter(id => !loadedProbeIds.has(id))
+  if (unreadableProbes.length > 0) {
+    // 缺的是运行目录里的 probes/<任务>.json，不是「这条任务还差哪一项」：理由里已经
+    // 点名了哪几条探针读不到，missing 必须为空，否则导航会叫子会话「只补上面差这一项」
+    // —— 它补不上，只会一直改代码烧到 ATTEMPT_LIMIT（review-4 W1）。
+    return { reason: unreadableProbeDefsReason(input.task.id, unreadableProbes), check: 'probes' }
+  }
+  if (!frozenCardOk(input.state, input.probeSeed)) {
+    // 探针文件被改与「卡里其它内容被改」用同一份哈希，但说给执行者的话要能直接动手：
+    // 读到的定义与冻结的那份不同，就点名探针，而不是只报一句哈希不一致。
+    const probeDefsChanged = input.state.probeSeed !== undefined && input.probeSeed !== input.state.probeSeed
+    return {
+      reason: probeDefsChanged
+        ? probeDefsChangedReason(input.probeChangedTaskIds ?? [])
+        : FROZEN_CARD_CHANGED_REASON,
+      check: 'frozen-card',
+    }
+  }
+  return undefined
+}
+
+/**
  * The six deterministic task-level checks, in one place.
+ *
+ * The keys, their order and their meaning come from
+ * `shared/redline-acceptance-checklist.ts` (the canonical list); this is the
+ * self-contained copy an implementer reads. The numbering is the order every
+ * reader's copy uses, not the order the branches below happen to run in.
  *
  * ① the changed set stays inside the declared scope (computed by the caller:
  *    sibling/upcoming/rollback exclusions live there), ② every acceptance item
- *    that names a file has one that is non-empty, ③ every configured probe ran
- *    and exited 0 — and a task that DECLARED a probe whose definition cannot be
- *    read is red, never probe-free (unknown is not a pass), ④ the frozen
- *    goal-card hash still matches, probe definitions included, ⑤ the project-level
- *    smoke command (when the card declares one) passed in THIS audit, and ⑥ this
- *    task really changed something outside `evidence/` — and a task declared
- *    `kind:'docs'` only changed `.md` documents or files under `evidence/`.
+ *    that names a file has one that exists and is non-empty (at least one
+ *    non-whitespace character), ③ every configured probe is judged as passing —
+ *    the results this audit ran, or the last results carried over on an unchanged
+ *    workspace, all exited 0 (a repeat audit does not re-run a heavy probe whose
+ *    workspace did not move) — and a task that DECLARED a probe whose definition
+ *    cannot be read is red, never probe-free (unknown is not a pass), ④ the
+ *    project-level smoke command (when the card declares one) passed in THIS
+ *    audit, ⑤ the frozen goal-card hash still matches, probe definitions
+ *    included, and ⑥ this task really changed something outside `evidence/` —
+ *    and a task declared `kind:'docs'` only changed `.md` documents or files
+ *    under `evidence/`. A task that changed NOTHING at all (empty diff) is not
+ *    red here: a cleanup or retry that restores a file to HEAD still has to pass,
+ *    and the probes plus the acceptance files decide that case.
  */
 export async function taskAcceptanceOf(input: {
   readonly cwd: string
@@ -1689,51 +1765,20 @@ export async function taskAcceptanceOf(input: {
    */
   readonly probeChangedTaskIds?: readonly string[]
 }): Promise<TaskAcceptance> {
-  const { cwd, runRoot, state, task, probes, results, outsideScope, changed, probeSeed } = input
-  // 形状不对的文件不是「没有探针」：先判红，理由能定位到任务与文件。排在「声明过
-  // 探针却读不到」之前 —— 文件存在且能解析，说「缺失或解析不了」会指错方向。
-  if (input.probeFileMalformed === true) {
-    // 形状不对的探针文件在运行目录里，子会话改不到它：这条打回交给发车人（review-4 W1）。
-    return { passed: false, reason: probeFileShapeReason(task.id), missing: [], humanOnly: true, outsideScope }
-  }
-  // 「台账声明过探针、定义却读不到」= 未知，不是「没有探针可跑」。这一条必须排在
-  // 冻结哈希与零探针判定之前：文件被删掉时，后两者都会把「读不到」读成「没东西要跑」。
-  const declaredProbeIds = [...new Set([...task.probes, ...task.requiredProbes])]
-  const loadedProbeIds = new Set(probes.map(probe => probe.id))
-  const unreadableProbes = declaredProbeIds.filter(id => !loadedProbeIds.has(id))
-  if (unreadableProbes.length > 0) {
-    // 缺的是运行目录里的 probes/<任务>.json，不是「这条任务还差哪一项」：理由里已经点名了
-    // 哪几条探针读不到，missing 必须为空，否则导航会叫子会话「只补上面差这一项」——
-    // 它补不上，只会一直改代码烧到 ATTEMPT_LIMIT（review-4 W1）。
-    return {
-      passed: false,
-      reason: unreadableProbeDefsReason(task.id, unreadableProbes),
-      missing: [],
-      humanOnly: true,
-      outsideScope,
-    }
-  }
-  if (!frozenCardOk(state, probeSeed)) {
-    // 探针文件被改与「卡里其它内容被改」用同一份哈希，但说给执行者的话要能直接动手：
-    // 读到的定义与冻结的那份不同，就点名探针，而不是只报一句哈希不一致。
-    const probeDefsChanged = state.probeSeed !== undefined && probeSeed !== state.probeSeed
-    return {
-      passed: false,
-      reason: probeDefsChanged
-        ? probeDefsChangedReason(input.probeChangedTaskIds ?? [])
-        : '冻结目标卡哈希已变：冻结卡被改动，这条任务按卡无法通过验收。怎么改：把卡改回冻结时的内容后重新发车（删掉这次运行、重新发车），不要按被改过的卡继续改代码。',
-      // 冻结卡不是「还差哪一项」：这 64 位哈希塞进 missing，导航就会印一句
-      // 「差这一项：073c…」并叫模型「只补上面差这一项」—— 它补不上，也改不了卡。
-      // 改法只有一个：把卡改回去，重新发车（review-2 新发现 4）。
-      missing: [],
-      humanOnly: true,
-      outsideScope,
-    }
+  const { cwd, runRoot, state, task, probes, results, outsideScope, changed } = input
+  // 探针还没跑就能下的结论：形状坏 / 定义读不到 / 冻结卡不一致。三条判定只有一份
+  // （preProbeRejectionOf），审计在跑探针之前也用它（R14-A），所以「提不提早」不会
+  // 让同一轮判出两种理由。
+  const preProbe = preProbeRejectionOf(input)
+  if (preProbe !== undefined) {
+    // 这三条都不是「还差哪一项」：missing 必须为空，否则导航会叫子会话去补它补不上的东西。
+    return { passed: false, reason: preProbe.reason, check: preProbe.check, missing: [], humanOnly: true, outsideScope }
   }
   if (outsideScope.length > 0) {
     return {
       passed: false,
       reason: `有 ${String(outsideScope.length)} 个改动不在本任务 scope 内`,
+      check: 'scope',
       missing: outsideScope.slice(0, 8),
       outsideScope,
     }
@@ -1744,6 +1789,7 @@ export async function taskAcceptanceOf(input: {
     return {
       passed: false,
       reason: '探针未全部通过',
+      check: 'probes',
       missing: failedProbes,
       outsideScope,
     }
@@ -1755,14 +1801,20 @@ export async function taskAcceptanceOf(input: {
     return {
       passed: false,
       reason: '冒烟命令未通过',
+      check: 'smoke',
       missing: ['smoke'],
       outsideScope,
     }
   }
   const missingFiles: string[] = []
   for (const item of task.acceptance) {
-    for (const declared of acceptancePathsOf(item)) {
-      const candidates = declared.startsWith('/') ? [declared] : [join(cwd, declared), join(runRoot, declared)]
+    for (const declared of acceptanceFilePathsOf(item)) {
+      // 两个候选任一非空即通过，顺序只影响读盘次数（判定表 T2）：「产出 report.md」这类
+      // 裸文件名可能落在这次运行的目录里，也可能在仓库根目录。
+      //
+      // 没有绝对路径分支：`acceptanceFilePathsOf` 的两条正则都以 `[\w.@%+-]` 开头，
+      // 返回的 token 不可能以 `/` 开头 —— 验收声明不了绝对路径，所以这里不存在第三种候选。
+      const candidates = [join(runRoot, declared), join(cwd, declared)]
       let ok = false
       for (const candidate of candidates) {
         if (await nonEmptyFile(candidate)) { ok = true; break }
@@ -1773,7 +1825,10 @@ export async function taskAcceptanceOf(input: {
   if (missingFiles.length > 0) {
     return {
       passed: false,
-      reason: '验收项对应的证据文件缺失或为空',
+      // 三种都点到：文件不存在、零字节、以及「只有空格也算没写」——不点名第三种，
+      // 被打回的人会以为「我明明建了文件」。
+      reason: '验收项对应的证据文件缺失、为空、或只有空白字符',
+      check: 'evidence-files',
       missing: missingFiles,
       outsideScope,
     }
@@ -1791,6 +1846,7 @@ export async function taskAcceptanceOf(input: {
     return {
       passed: false,
       reason: noRealChangeReason(changed, task),
+      check: 'real-change',
       // 没有「还没做的项」：要补的是「改回来」（去改代码，或按 docs 白名单把文档写成
       // .md），改法都写在 reason 里。
       missing: [],
@@ -1806,6 +1862,7 @@ export async function taskAcceptanceOf(input: {
       return {
         passed: false,
         reason: docsTouchedCodeReason(notDocs),
+        check: 'real-change',
         // 同上：这些是「多改」的路径，不是「还差」的项。
         missing: [],
         outsideScope,
@@ -1873,7 +1930,20 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   const probeChangedTaskIds = state.probeSeed === undefined
     ? []
     : probeChangedTaskIdsOf(state.probeSeed, probeRead.groups)
-  const light = probes.filter(probe => probe.enabled && probe.weight === 'light')
+  // R14-A：冻结卡（含探针定义）不一致时，这一轮一条探针都不启动 —— 探针跑完也只会
+  // 拿到同一条打回，却白花每条探针的整段超时。判定与 taskAcceptanceOf 是同一个函数，
+  // 所以提前判不会给出第二种结论。
+  const preProbeRejection = preProbeRejectionOf({
+    state,
+    task,
+    probes,
+    probeSeed,
+    probeFileMalformed: probeRead.malformed.has(task.id),
+    probeChangedTaskIds,
+  })
+  const light = preProbeRejection === undefined
+    ? probes.filter(probe => probe.enabled && probe.weight === 'light')
+    : []
   // Measured per probe, not per batch: `durationMs` is what tells a reviewer that
   // a silent probe actually ran. Bounded concurrency keeps independent probes fast.
   const probeDurations: Record<string, number> = {}
@@ -1893,7 +1963,19 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   const siblingScopesForScope = state.tasks
     .filter(item => item.id !== task.id && (state.activeTaskIds.includes(item.id) || batchIds.includes(item.id)))
     .map(item => item.scope)
-  const scopeOutcome = await processScopeRequests(deps.store, state, base, siblingScopesForScope)
+  // 冻结卡打回的一轮（`preProbeRejection`）**不碰**范围申请：
+  //
+  // `processScopeRequests` 会在这里就把「可自动批准」的申请落成 approved —— 改任务写域、
+  // 记一条 `scope.approved`、把申请文件改写成 approved。而这一轮一条探针都没跑，判定只有
+  // 「按卡无法通过」一条：让它改掉运行台账里唯一的真相源，等于用一次「本轮无法判定」的
+  // 回合替发车人做了扩域决定。下面两个出口（等待人工批准 / 申请刚批完的空工作区 resume）
+  // 同样不能执行 —— 否则这一轮要么被一句「范围变更等待人工批准」抢先挡住，要么静默
+  // resume 回去，那条 `humanOnly` 打回一条都不会被记，导航还停在上一轮。
+  //
+  // 申请文件原样留在盘上：把卡改回去之后，下一轮照常处理它们。
+  const scopeOutcome: ScopeOutcome = preProbeRejection === undefined
+    ? await processScopeRequests(deps.store, state, base, siblingScopesForScope)
+    : { state, events: [], pending: [], approved: [], invalid: [] }
   state = scopeOutcome.state
   events.push(...scopeOutcome.events)
   // 一个谁都读不了的申请文件**不等于**「无事可做」：它会被连原因一起记一次，
@@ -1947,7 +2029,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     : undefined
   const scopeMoved = earlyFingerprint !== undefined && earlyFingerprint !== task.lastEvalScopeHash
   const runHeavy = !priorRequiredPass || scopeMoved
-  if (runHeavy) {
+  if (preProbeRejection === undefined && runHeavy) {
     const heavyProbes = probes.filter(item => item.enabled && item.weight === 'heavy')
     const heavyMeasured = await runWithConcurrency(heavyProbes, PROBE_CONCURRENCY, async (probe) => {
       const startedAt = Date.now()
@@ -1994,7 +2076,8 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // that before it looks at the smoke key. Running the full smoke command on top
   // spends up to its whole timeout (120 s by default) to learn nothing new.
   const probesPassGreen = probes.every(probe => !probe.enabled || results[probe.id] === 'pass')
-  if (state.smokeCommand !== undefined && probesPassGreen) {
+  // 冻结卡打回的这一轮同样不跑冒烟命令：它的结论也只有「按卡无法通过」一条。
+  if (preProbeRejection === undefined && state.smokeCommand !== undefined && probesPassGreen) {
     const smokeAt = Date.now()
     const smoke = await runSmoke(deps.cwd, state.smokeCommand)
     const smokeResult: ProbeResult = smoke.ok ? 'pass' : 'fail'
@@ -2033,13 +2116,17 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     probeResults.smoke = task.probeResults.smoke
   }
   const scopedTask = state.tasks.find(item => item.id === task.id) ?? base
+  // 冻结卡打回的这一轮一条探针都没跑：不许把「没跑」写成 unknown 的探针结论，也不许
+  // 留下证据文件引用（判定表 F1）。打回本身照旧由下面的 rejected 路径记账。
   state = {
     ...state,
-    tasks: updateTask(state, task.id, {
-      status: 'IN_PROGRESS',
-      probeResults,
-      ...(evidenceRefs.length === 0 ? {} : { evidence: [...scopedTask.evidence, ...evidenceRefs].slice(-20) }),
-    }),
+    tasks: updateTask(state, task.id, preProbeRejection === undefined
+      ? {
+        status: 'IN_PROGRESS',
+        probeResults,
+        ...(evidenceRefs.length === 0 ? {} : { evidence: [...scopedTask.evidence, ...evidenceRefs].slice(-20) }),
+      }
+      : { status: 'IN_PROGRESS' }),
   }
 
   const liveTask = state.tasks.find(item => item.id === task.id) ?? base
@@ -2086,7 +2173,15 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // only when every probe already passes. It widens the task's scope by the
   // test files it actually touched, then re-runs the same deterministic checks.
   let changed = changedInScope
-  if (!acceptance.passed && acceptance.outsideScope.length > 0 && state.enforcement === 'enforce') {
+  // 冻结卡打回的一轮（`humanOnly`）**不得**自动扩域：这一轮一条探针都没跑，`results`
+  // 会回退到台账里上一次的结论（上面的 `?? prior`），所以 `probesAllPass` 仍可能为真，
+  // G2 于是把写域改了、写了审批文件、记了 `scope.auto_approved` —— 一条「本轮无法判定、
+  // 只能由发车人处理」的轮次单方面改了运行台账里唯一的真相源（评审 P1-1）。
+  // 判定只看这一处前置条件，不动 `decideAutoTestScope` 自己的规则。
+  if (acceptance.humanOnly !== true
+    && !acceptance.passed
+    && acceptance.outsideScope.length > 0
+    && state.enforcement === 'enforce') {
     events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: [...outside], enforcement: state.enforcement })
     const probesAllPass = probes.every(probe => !probe.enabled || results[probe.id] === 'pass')
       && (state.smokeCommand === undefined
