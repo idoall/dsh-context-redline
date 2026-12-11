@@ -16,7 +16,7 @@
  * 判定表：`docs/26-action-card-first.md` §四（R1–R6 与 B1–B10）。
  */
 
-import { acceptanceFilePathsOf } from './redline-acceptance-paths'
+import { ACCEPTANCE_READ_ONLY_MARKERS, ACCEPTANCE_WRITE_MARKERS, acceptanceEvidenceRefsOf } from './redline-acceptance-paths'
 import {
   globsOverlap,
   isBroadScopePath,
@@ -548,16 +548,8 @@ export function cardPlanProblemsOf(
  * R3 · 验收点名的路径必须在该任务写域内
  * ------------------------------------------------------------------------- */
 
-/** 出现这些词的从句是在**要求写入**一个路径。 */
-const WRITE_MARKERS = /产出|生成|写出|写入|写进|写到|新建|创建|修改|改动|更新|编辑|输出|落盘|保存|追加|添加|删除|提交|补齐/
-/**
- * 出现这些词的从句是**只读参考**或**明确禁止修改**，绝不能要求进写域。
- *
- * 「不得修改 `src/legacy.ts`」如果把 `src/legacy.ts` 算成必须进写域，就把一条
- * 约束读成了授权 —— 这是这条规则唯一能造成的严重误伤，所以豁免清单独立成一张
- * 表，并且优先于写入词判定。
- */
-const READ_ONLY_MARKERS = /只读|参考|阅读|不得修改|禁止修改|不要修改|不可修改|不应修改|不修改|不改动|不要动|保持不动|无需改动|无需修改|之外|以外/
+// 写入 / 只读两张词表已搬进 `redline-acceptance-paths`：审计与导航也要问同一句话
+// （“这句话是不是在要求产出文件”），一份表两个读者读，才不会各说一套。
 
 /** 从句里像一个工作区相对路径的词（至少含一个 `/`，不含中文）。 */
 const PATH_TOKEN = /[A-Za-z0-9_.@~\-]+(?:\/[A-Za-z0-9_.@~\-*]+)+/g
@@ -587,15 +579,19 @@ export function acceptanceScopeProblemsOf(tasks: readonly CardPlanTaskView[]): C
     const scope = writeScopeOf(task)
     for (const item of task.acceptance ?? []) {
       for (const clause of item.split(/[，,。；;、\n]/)) {
-        if (READ_ONLY_MARKERS.test(clause)) continue
-        if (!WRITE_MARKERS.test(clause)) continue
+        if (ACCEPTANCE_READ_ONLY_MARKERS.test(clause)) continue
+        if (!ACCEPTANCE_WRITE_MARKERS.test(clause)) continue
         // 候选来自两处，回答的是两个不同的问题，都得问：
         //   · `pathTokensOf`：这个落点（可以是目录、可以粘连在文字里）写域盖不盖得住；
-        //   · `acceptanceFilePathsOf`：这个 token 是不是「验收点名的文件」——判据只有一份，
-        //     在 `shared/redline-acceptance-paths`（与审计、导航同一个读者）。少了这一路，
+        //   · `acceptanceEvidenceRefsOf`：这个 token 是不是**本任务欠下的证据**——判据只有
+        //     一份，在 `shared/redline-acceptance-paths`（与审计、导航同一个读者）。它已经把
+        //     “裸名指向写域内已有文件”解析掉了，所以这里只报真正落在写域外的那些：
         //     「验收点名 `report.md`、写域 `src/**`」出卡时是绿的，执行期写它越界、不写缺文件，
         //     两条都不可点掉（评审 P1-2 / P2-②）。
-        const candidates = [...new Set([...pathTokensOf(clause), ...acceptanceFilePathsOf(clause)])]
+        const outOfScope = acceptanceEvidenceRefsOf(clause, scope)
+          .filter(ref => ref.scopedPath === undefined)
+          .map(ref => ref.token)
+        const candidates = [...new Set([...pathTokensOf(clause), ...outOfScope])]
         for (const token of candidates) {
           if (!isSafeScopePath(token)) continue
           if (pathInScope(normalizeScopePath(token), scope)) continue

@@ -23,7 +23,7 @@
  */
 
 import type { GuardState, GuardTask } from './schema'
-import { acceptanceFilePathsOf, acceptanceRootFileNamesOf } from '../../shared/redline-acceptance-paths'
+import { acceptanceEvidenceRefsOf, type AcceptanceEvidenceRef } from '../../shared/redline-acceptance-paths'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { runningTasks } from './loop'
 
@@ -61,11 +61,12 @@ export function frozenCardText(state: Pick<GuardState, 'goal' | 'acceptance' | '
  */
 export function evidenceDirsOf(task: GuardTask): string[] {
   const dirs = new Set<string>()
-  for (const item of task.acceptance) {
-    for (const declared of acceptanceFilePathsOf(item)) {
-      const slash = declared.lastIndexOf('/')
-      dirs.add(declared.slice(0, slash + 1))
-    }
+  for (const ref of evidenceRefsOf(task)) {
+    // 写域里解析得到的文件是“改”，不是“造证据”：导航不该叫子会话在源码目录里新建文件。
+    if (ref.scopedPath !== undefined) continue
+    const slash = ref.token.lastIndexOf('/')
+    if (slash < 0) continue
+    dirs.add(ref.token.slice(0, slash + 1))
   }
   // 根目录文件（`REPORT.md`）没有任何 `/`：它的目录就是根目录，用 `''` 表示。
   if (evidenceRootFilesOf(task).length > 0) dirs.add('')
@@ -91,10 +92,17 @@ export function evidenceDirOf(task: GuardTask): string | undefined {
  */
 export function evidenceRootFilesOf(task: GuardTask): string[] {
   const files = new Set<string>()
-  for (const item of task.acceptance) {
-    for (const name of acceptanceRootFileNamesOf(item)) files.add(name)
+  for (const ref of evidenceRefsOf(task)) {
+    if (ref.scopedPath !== undefined) continue
+    if (ref.token.includes('/')) continue
+    files.add(ref.token)
   }
   return [...files].sort()
+}
+
+/** 本任务真正欠下的证据文件；判定只有一份（`acceptanceEvidenceRefsOf`，scope 感知）。 */
+function evidenceRefsOf(task: GuardTask): AcceptanceEvidenceRef[] {
+  return task.acceptance.flatMap(item => acceptanceEvidenceRefsOf(item, task.scope))
 }
 
 /** Where one task's free-form notes live inside the run directory. */

@@ -29,7 +29,7 @@ import { join } from 'node:path'
 import type { Attempt, EvidenceRef, GuardEvent, GuardState, GuardTask, ProbeDef, ProbeResult, RollbackResidueEntry } from './schema'
 import { orderedByCompletion } from './schema'
 import { taskKindOf } from '../../shared/redline-action-card'
-import { acceptanceFilePathsOf } from '../../shared/redline-acceptance-paths'
+import { acceptanceEvidenceRefsOf, acceptanceFilePathsOf } from '../../shared/redline-acceptance-paths'
 import type { AcceptanceCheckKey } from '../../shared/redline-acceptance-checklist'
 import { isDocsTaskChangeAllowed, TASK_KIND_LABELS } from '../../shared/redline-card-plan'
 import { normalizeScopePath } from '../../shared/redline-scope'
@@ -1808,18 +1808,17 @@ export async function taskAcceptanceOf(input: {
   }
   const missingFiles: string[] = []
   for (const item of task.acceptance) {
-    for (const declared of acceptanceFilePathsOf(item)) {
-      // 两个候选任一非空即通过，顺序只影响读盘次数（判定表 T2）：「产出 report.md」这类
-      // 裸文件名可能落在这次运行的目录里，也可能在仓库根目录。
-      //
-      // 没有绝对路径分支：`acceptanceFilePathsOf` 的两条正则都以 `[\w.@%+-]` 开头，
-      // 返回的 token 不可能以 `/` 开头 —— 验收声明不了绝对路径，所以这里不存在第三种候选。
-      const candidates = [join(runRoot, declared), join(cwd, declared)]
+    for (const ref of acceptanceEvidenceRefsOf(item, task.scope)) {
+      // 写域解析得到的那条路径就查它（裸名指向的正是 `apps/web/app/app-shell.tsx` 这种
+      // 写域内文件）；解析不到才回到“运行目录 / 仓库根目录”这两个历史候选。
+      const candidates = ref.scopedPath === undefined
+        ? [join(runRoot, ref.token), join(cwd, ref.token)]
+        : [join(cwd, ref.scopedPath)]
       let ok = false
       for (const candidate of candidates) {
         if (await nonEmptyFile(candidate)) { ok = true; break }
       }
-      if (!ok && !missingFiles.includes(declared)) missingFiles.push(declared)
+      if (!ok && !missingFiles.includes(ref.token)) missingFiles.push(ref.token)
     }
   }
   if (missingFiles.length > 0) {

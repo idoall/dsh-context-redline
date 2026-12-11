@@ -1925,13 +1925,17 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
     // NOT be flipped back to 'running' by `markGoalReady`.
     const disarmed = existing.phase === 'active' && existing.activation === 'disarmed'
     if (disarmed) {
-      await store.appendEvents([{
-        type: 'run.paused',
-        at: Date.now(),
-        reason: '会话恢复/进程重启后不自动续跑：等待用户点击「继续运行」或明确指令',
-      }])
+      await pauseRunOf(store, RESTART_PAUSE_REASON)
       // The goal step itself is satisfied (the goal already exists on this host),
       // but the run is paused: record that without claiming it is running.
+      await markGoalArmed(store)
+      return true
+    }
+    // A HUMAN pause is the same run-level fact and gets the same record. Falling
+    // through to `markGoalReady` for a paused goal wrote `phase: 'running'` over a
+    // goal nobody re-armed: a run that read as alive and could never drive a turn.
+    if (existing.phase === 'paused') {
+      await pauseRunOf(store, HOST_PAUSE_REASON)
       await markGoalArmed(store)
       return true
     }
@@ -1963,6 +1967,57 @@ export async function armSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> {
   return true
 }
 
+/** Why the run paused itself: the host disarmed a goal it found on `agent/created`. */
+const RESTART_PAUSE_REASON = '会话恢复/进程重启后不自动续跑：等待用户点击「继续运行」或明确指令'
+/** Why the run paused itself: the host goal is paused (a human pause, or a cold re-arm). */
+const HOST_PAUSE_REASON = '宿主 goal 已暂停：等待用户点击「继续运行」或明确指令'
+/** Why the run moved back to active: a human asked for it. */
+const RESUME_REASON = '用户点击「继续运行」：恢复督导运行'
+
+/**
+ * Record the run as paused — in the LEDGER, in `run.json` and in the audit log.
+ *
+ * The pause used to be one `state.jsonl` line: `tasks.json` kept saying `active`
+ * and the rendered `TASKS.md` repeated it, so the only place a human could read
+ * the truth was the session card (and the card had to guess the split state).
+ * One commit now moves all three. A repeated arm of the same paused run is a
+ * no-op instead of a second record, so the ledger keeps exactly one pause.
+ *
+ * `blocked` and `completed` are stronger facts and are never overwritten: a
+ * restart that finds either one leaves it alone.
+ */
+async function pauseRunOf(store: GuardStore, reason: string): Promise<void> {
+  // An object, not a `let`: the assignment happens inside the callback, and a
+  // captured `let` is read as its initializer here (same idiom as the card
+  // scheduler's `stopped` flag).
+  const flip = { done: false }
+  const paused = await store.mutate((state) => {
+    if (state.status !== 'active') return null
+    flip.done = true
+    return {
+      state: { ...state, status: 'paused' as const },
+      events: [{ type: 'run.paused' as const, at: Date.now(), reason }],
+    }
+  })
+  if (!flip.done || paused === null) return
+  await store.updateMeta(current => ({ ...current, phase: 'paused', updatedAt: Date.now() }))
+}
+
+/** The inverse of `pauseRunOf`: the human said continue, so every surface moves. */
+async function resumeRunOf(store: GuardStore, reason: string): Promise<void> {
+  const flip = { done: false }
+  const resumed = await store.mutate((state) => {
+    if (state.status !== 'paused') return null
+    flip.done = true
+    return {
+      state: { ...state, status: 'active' as const },
+      events: [{ type: 'run.resumed' as const, at: Date.now(), reason }],
+    }
+  })
+  if (!flip.done || resumed === null) return
+  await store.updateMeta(current => ({ ...current, phase: 'running', updatedAt: Date.now() }))
+}
+
 /** Persist "the goal is armed" onto the latest `run.json` under the store lock. */
 async function markGoalReady(store: GuardStore): Promise<void> {
   await store.updateMeta(current => ({
@@ -1976,10 +2031,12 @@ async function markGoalReady(store: GuardStore): Promise<void> {
 /**
  * Record that the goal step found its goal, WITHOUT changing `run.json.phase`.
  *
- * A restart leaves the run paused. `markGoalReady` writes `phase: 'running'`,
+ * A restart leaves the run paused, and `markGoalReady` writes `phase: 'running'`,
  * which made the card and the cold start believe a run that recorded
  * `run.paused` was still driving turns — the exact state inconsistency the
- * restart rule exists to prevent.
+ * restart rule exists to prevent. The pause is now also a ledger fact
+ * (`pauseRunOf`), so this path must not touch `phase` and must not be reached
+ * for a paused goal or a paused ledger.
  */
 async function markGoalArmed(store: GuardStore): Promise<void> {
   await store.updateMeta(current => ({
@@ -2018,7 +2075,11 @@ export async function resumeSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> 
   const goals = goalsOf(deps.ctx)
   const store = (await storeForRun(deps.ctx, deps.cwd, deps.runId)).store
   const state = await store.readState()
-  if (state === null || state.status !== 'active' || state.goalBlocked !== undefined) return false
+  // A paused ledger is the run's own record of "a human has to say continue".
+  // Refusing it here made 「继续运行」 a no-op on exactly the runs this plugin's
+  // restart rule had paused — the one action the card offers did nothing.
+  if (state === null || (state.status !== 'active' && state.status !== 'paused') || state.goalBlocked !== undefined) return false
+  const ledgerPaused = state.status === 'paused'
   let current: GoalViewFace | undefined
   try {
     current = goals?.get?.(deps.agent)
@@ -2026,14 +2087,26 @@ export async function resumeSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> 
     current = undefined
   }
   // No goal, or a completed one: only `create` can put the run back in motion.
-  if (current === undefined || current.phase === 'complete') return await armSupervisorGoal(deps)
-  if (current.phase === 'active' && current.activation === 'armed') return true
+  if (current === undefined || current.phase === 'complete') {
+    const armed = await armSupervisorGoal(deps)
+    if (armed && ledgerPaused) await resumeRunOf(store, RESUME_REASON)
+    return armed
+  }
+  if (current.phase === 'active' && current.activation === 'armed') {
+    if (ledgerPaused) await resumeRunOf(store, RESUME_REASON)
+    return true
+  }
   if (goals?.resume === undefined) return false
   try {
     // An exhausted round budget is the one case `resume` cannot fix: raise the
     // cap through `edit` and resume on the revision it returns.
-    if (goalExhausted(current)) return await extendAndResume(goals, deps.agent, current)
+    if (goalExhausted(current)) {
+      const resumed = await extendAndResume(goals, deps.agent, current)
+      if (resumed && ledgerPaused) await resumeRunOf(store, RESUME_REASON)
+      return resumed
+    }
     await goals.resume(deps.agent, { id: current.id, revision: current.revision })
+    if (ledgerPaused) await resumeRunOf(store, RESUME_REASON)
     return true
   } catch {
     return false

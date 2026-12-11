@@ -499,7 +499,7 @@ export interface RunMeta {
   /** Reserved for the optional epoch fallback; starts at 1. */
   readonly epoch: number
   readonly goalHash: string
-  readonly phase: 'creating' | 'ready' | 'running' | 'completed' | 'aborted' | 'setup-failed'
+  readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'completed' | 'aborted' | 'setup-failed'
   readonly setup: {
     readonly goal: boolean
     readonly anchors: boolean

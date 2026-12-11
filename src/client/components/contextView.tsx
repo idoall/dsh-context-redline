@@ -1191,7 +1191,12 @@ export function makeContextView(
     const hostStopped = supervisor !== null && supervisor.status === 'active'
       && hostGoal !== undefined
       && (hostGoal.phase !== 'active' || hostGoal.activation !== 'armed')
-    const recoverable = blockedRun || hostStopped
+    // A paused LEDGER is the same "nothing drives another turn" fact, and it is
+    // what this plugin's own restart rule writes now. `hostStopped` only covers
+    // the SPLIT state (ledger active, host stopped), so without this the run that
+    // recorded its own pause lost the one action a human needs: 继续运行.
+    const ledgerPaused = supervisor !== null && supervisor.status === 'paused'
+    const recoverable = blockedRun || hostStopped || ledgerPaused
     const effectiveStatus = supervisor === null || supervisor.status !== 'active' || hostGoal === undefined
       ? supervisor?.status ?? 'active'
       : hostGoal.phase === 'blocked'
@@ -1485,6 +1490,11 @@ export function makeContextView(
         // sibling is a DIFFERENT fact (a parallel batch can have both), so only
         // hide this line when it would repeat the same sentence.
         hostGoalRow,
+        ledgerPaused
+          ? h('div', {
+            className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-ledger-paused': '1',
+          }, t('supervisor.pausedNote'))
+          : null,
         supervisor.blockedReason === undefined || blocked?.blockedReason === supervisor.blockedReason
           ? null
           : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'status' },

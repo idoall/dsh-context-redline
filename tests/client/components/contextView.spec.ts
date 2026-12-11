@@ -1708,6 +1708,24 @@ describe('ContextView — supervisor card', () => {
     await m.unmount()
   })
 
+  test('a ledger that recorded its own pause still offers 继续运行', async () => {
+    const calls: Calls = { supervisor: 0, rollback: [], resume: [] }
+    // This is the shape the restart rule writes now: the run paused itself and
+    // said so in `tasks.json`. Before the card learned this status, the pause
+    // was visible but the one button that repairs it was not.
+    stubSupervisor(summaryOf({ status: 'paused' }), calls)
+    const m = await mountRich('sv-supervisor-ledger-paused')
+    await until(() => card(m.container) !== null, 'the card appears')
+    // The chip class is locale-free; the label is not (`paused` / `已暂停`).
+    assert.ok(m.container.querySelector('.redline-guard-chip-paused') !== null, 'the chip names the pause')
+    assert.ok(m.container.querySelector('[data-redline-supervisor-ledger-paused]') !== null,
+      'the card says the pause is a recorded fact, not a guess')
+    const resume = m.container.querySelector<HTMLButtonElement>('[data-redline-supervisor-resume]')
+    assert.ok(resume !== null, 'continue is the one action a paused run needs')
+    assert.equal(resume.disabled, false, 'a paused run has no open turn to wait for')
+    await m.unmount()
+  })
+
   test('a continue whose host goal was not re-armed keeps warning after the poll', async () => {
     const polls: (() => void)[] = []
     const realSetInterval = globalThis.setInterval

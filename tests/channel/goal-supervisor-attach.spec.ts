@@ -741,14 +741,87 @@ describe('goal-supervisor arming and path hardening', () => {
     assert.equal(createCalls, 0, 'an existing goal is never replaced')
     const meta = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'run.json'), 'utf8')) as RunMeta
     assert.equal(meta.setup.goal, true, 'the goal step is satisfied: the goal already exists on this host')
-    // The pause is the state of this run. Marking run.json 'running' here made
-    // the card and the cold start disagree with the run.paused event below.
-    assert.equal(meta.phase, 'ready', 'a paused restart must not claim the run is driving turns')
+    // The pause is the state of this run: `run.json`, the ledger and the rendered
+    // page must all say it. A lone `run.paused` line left `tasks.json` on
+    // `active` and TASKS.md repeating it, so the only surface telling the truth
+    // was the session card.
+    assert.equal(meta.phase, 'paused', 'a paused restart must not claim the run is driving turns')
+    const ledger = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(ledger.status, 'paused', 'the ledger is the source of truth and must carry the pause')
+    const rendered = await readFile(join(cwd, 'docs', 'guard', runId, 'TASKS.md'), 'utf8')
+    assert.match(rendered, /^- 状态：paused$/m, 'the page repeats the ledger, never a stale active')
     const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; reason?: string })
     const paused = events.filter(event => event.type === 'run.paused')
     assert.equal(paused.length, 1, 'exactly one pause record per restart')
     assert.match(paused[0]?.reason ?? '', /不自动续跑|等待用户/)
+    // Opening the session a second time must not append a second pause: the run
+    // is already paused, and the ledger keeps exactly one record of why.
+    await armSupervisorGoal({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    const again = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.equal(again.filter(event => event.type === 'run.paused').length, 1, 'a repeated arm is a no-op')
+  })
+
+  test('继续运行 resumes a run the restart rule paused, on every surface', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    const goalsOf = (resume: () => void) => ({
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: 'disarmed' }),
+          create: () => { throw new Error('must not create') },
+          resume,
+        }
+      },
+    })
+    await armSupervisorGoal({ ctx: goalsOf(() => {}) as never, agent: { id: 's' } as never, cwd, runId })
+    const paused = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(paused.status, 'paused')
+    let resumeCalls = 0
+    // The human presses 继续运行 on a paused LEDGER: this used to be refused
+    // (`status !== 'active'`), so the button that exists for this state was a
+    // no-op.
+    const resumed = await resumeSupervisorGoal({
+      ctx: goalsOf(() => { resumeCalls += 1 }) as never,
+      agent: { id: 's' } as never,
+      cwd,
+      runId,
+    })
+    assert.equal(resumed, true)
+    assert.equal(resumeCalls, 1, 'the host goal is resumed, not recreated')
+    const ledger = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(ledger.status, 'active', 'the ledger is active again')
+    const meta = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'run.json'), 'utf8')) as RunMeta
+    assert.equal(meta.phase, 'running', 'and so is the meta the cold start reads')
+    const rendered = await readFile(join(cwd, 'docs', 'guard', runId, 'TASKS.md'), 'utf8')
+    assert.match(rendered, /^- 状态：active$/m)
+    const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.equal(events.filter(event => event.type === 'run.resumed').length, 1, 'the resume is audited once')
+  })
+
+  test('a blocked ledger is never downgraded to paused by a cold start', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+    await store.mutate(state => ({
+      state: { ...state, status: 'blocked' as const },
+      events: [{ type: 'run.blocked' as const, at: Date.now(), reason: '人工判定' }],
+    }))
+    const ctx = {
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return { get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: 'disarmed' }) }
+      },
+    }
+    await armSupervisorGoal({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    const ledger = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(ledger.status, 'blocked', 'a stronger run-level fact is never overwritten by a pause')
+    const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.equal(events.filter(event => event.type === 'run.paused').length, 0, 'no pause record either')
   })
 
   test('a paused goal is not auto-resumed on cold start', async () => {

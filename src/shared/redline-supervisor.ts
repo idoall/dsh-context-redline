@@ -9,7 +9,7 @@ export interface SupervisorTaskSummary {
 
 export interface SupervisorSummary {
   readonly runId: string
-  readonly phase: 'creating' | 'ready' | 'running' | 'completed' | 'aborted' | 'setup-failed'
+  readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'completed' | 'aborted' | 'setup-failed'
   readonly status: 'active' | 'paused' | 'completed' | 'blocked'
   readonly goal: string
   readonly parallel: number
