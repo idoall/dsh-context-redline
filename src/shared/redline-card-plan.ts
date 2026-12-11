@@ -16,6 +16,7 @@
  * 判定表：`docs/26-action-card-first.md` §四（R1–R6 与 B1–B10）。
  */
 
+import { acceptanceFilePathsOf } from './redline-acceptance-paths'
 import {
   globsOverlap,
   isBroadScopePath,
@@ -588,7 +589,14 @@ export function acceptanceScopeProblemsOf(tasks: readonly CardPlanTaskView[]): C
       for (const clause of item.split(/[，,。；;、\n]/)) {
         if (READ_ONLY_MARKERS.test(clause)) continue
         if (!WRITE_MARKERS.test(clause)) continue
-        for (const token of pathTokensOf(clause)) {
+        // 候选来自两处，回答的是两个不同的问题，都得问：
+        //   · `pathTokensOf`：这个落点（可以是目录、可以粘连在文字里）写域盖不盖得住；
+        //   · `acceptanceFilePathsOf`：这个 token 是不是「验收点名的文件」——判据只有一份，
+        //     在 `shared/redline-acceptance-paths`（与审计、导航同一个读者）。少了这一路，
+        //     「验收点名 `report.md`、写域 `src/**`」出卡时是绿的，执行期写它越界、不写缺文件，
+        //     两条都不可点掉（评审 P1-2 / P2-②）。
+        const candidates = [...new Set([...pathTokensOf(clause), ...acceptanceFilePathsOf(clause)])]
+        for (const token of candidates) {
           if (!isSafeScopePath(token)) continue
           if (pathInScope(normalizeScopePath(token), scope)) continue
           problems.push({

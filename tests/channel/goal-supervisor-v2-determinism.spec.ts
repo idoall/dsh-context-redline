@@ -157,7 +157,7 @@ describe('v2 · task acceptance is deterministic (no model judge)', () => {
     const task = after?.tasks.find(item => item.id === 'T1')
     assert.notEqual(task?.status, 'DONE')
     assert.equal(task?.lastAcceptance?.passed, false)
-    assert.match(String(task?.lastAcceptance?.reason), /证据文件缺失或为空/)
+    assert.match(String(task?.lastAcceptance?.reason), /证据文件缺失/)
     assert.deepEqual(task?.lastAcceptance?.missing, ['src/report.md'])
   })
 
@@ -172,7 +172,7 @@ describe('v2 · task acceptance is deterministic (no model judge)', () => {
     const task = after?.tasks.find(item => item.id === 'T1')
     assert.notEqual(task?.status, 'DONE')
     assert.equal(task?.lastAcceptance?.passed, false)
-    assert.match(String(task?.lastAcceptance?.reason), /证据文件缺失或为空/)
+    assert.match(String(task?.lastAcceptance?.reason), /证据文件缺失/)
   })
 
   test('positive: a removal acceptance item does not require the deleted path to exist', async () => {
@@ -207,7 +207,7 @@ describe('v2 · task acceptance is deterministic (no model judge)', () => {
     const after = await auditTask(depsOf(silentCtx, cwd, runId, store), 'T1')
     const task = after?.tasks.find(item => item.id === 'T1')
     assert.notEqual(task?.status, 'DONE')
-    assert.match(String(task?.lastAcceptance?.reason), /证据文件缺失或为空/)
+    assert.match(String(task?.lastAcceptance?.reason), /证据文件缺失/)
     assert.deepEqual(task?.lastAcceptance?.missing, ['evidence/t1/report.json'])
   })
 
@@ -394,7 +394,7 @@ describe('v2 · the completion-declaration ritual is dead', () => {
     assert.equal(claimTask?.status, plainTask?.status)
     assert.equal(claimTask?.lastAcceptance?.passed, false)
     assert.equal(claimTask?.lastAcceptance?.reason, plainTask?.lastAcceptance?.reason)
-    assert.equal(plainTask?.lastAcceptance?.reason, '验收项对应的证据文件缺失或为空')
+    assert.equal(plainTask?.lastAcceptance?.reason, '验收项对应的证据文件缺失、为空、或只有空白字符')
   })
 
   test('no `src/` file still mentions the removed ritual', async () => {

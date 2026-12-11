@@ -17,14 +17,15 @@
  *
  * ── 证据路径来自任务本身，而不是某个约定 ─────────────────────────────────
  * 任务的证据目录过去一律拼成 `evidence/<id>/<id>/`，不管任务承诺了什么。验收
- * 检查读的是验收条目**点名**的路径（`loop.ts` → `acceptancePathsOf`），于是
- * 导航可能指向检查根本不看的目录。{@link evidenceDirsOf} 从同一个读取器派生
- * 指针，一个事实而不是两个。
+ * 检查读的是验收条目**点名**的路径（判据只有一份，在
+ * `shared/redline-acceptance-paths`），于是导航可能指向检查根本不看的目录。
+ * {@link evidenceDirsOf} 从同一个读取器派生指针，一个事实而不是两个。
  */
 
 import type { GuardState, GuardTask } from './schema'
+import { acceptanceFilePathsOf, acceptanceRootFileNamesOf } from '../../shared/redline-acceptance-paths'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
-import { acceptancePathsOf, acceptanceTokensOf, runningTasks } from './loop'
+import { runningTasks } from './loop'
 
 /** Where the run's record files live; only the model-visible label is needed. */
 export interface AnchorRenderOptions {
@@ -50,9 +51,9 @@ export function frozenCardText(state: Pick<GuardState, 'goal' | 'acceptance' | '
 /**
  * 这个任务**自己的验收**指向的目录。
  *
- * 与验收检查共用同一个读者（`acceptancePathsOf`），所以「告诉子会话往哪写」与
- * 「审计往哪看」是同一个目录，不会各说一套。空数组表示验收没有点名任何文件——
- * 这时不凭空造一个证据目录。
+ * 与验收检查共用同一个读者（`shared/redline-acceptance-paths`），所以「告诉子会话
+ * 往哪写」与「审计往哪看」是同一个目录，不会各说一套。空数组表示验收没有点名任何
+ * 文件——这时不凭空造一个证据目录。
  *
  * 没有 `/` 的声明（`REPORT.md`）落在**仓库根目录**，它的目录就是空串：这一项要保留
  * （渲染成「仓库根目录」），因为把它丢掉正是「验收明明点了名，导航却说没点名任何文件」
@@ -61,7 +62,7 @@ export function frozenCardText(state: Pick<GuardState, 'goal' | 'acceptance' | '
 export function evidenceDirsOf(task: GuardTask): string[] {
   const dirs = new Set<string>()
   for (const item of task.acceptance) {
-    for (const declared of acceptancePathsOf(item)) {
+    for (const declared of acceptanceFilePathsOf(item)) {
       const slash = declared.lastIndexOf('/')
       dirs.add(declared.slice(0, slash + 1))
     }
@@ -76,28 +77,22 @@ export function evidenceDirOf(task: GuardTask): string | undefined {
   return evidenceDirsOf(task)[0]
 }
 
-/** 裸文件名（仓库根目录下的那种）：扩展名以字母开头、2–8 位。 */
-const ROOT_FILE_TOKEN = /^[\w.@%+-]+\.[A-Za-z][A-Za-z0-9]{1,7}$/u
-
 /**
  * 验收点名的「仓库根目录文件名」：没有 `/`，但确实是文件名（`REPORT.md`）。
  *
- * 为什么单独一个读者：`acceptancePathsOf` 只认带 `/` 的路径（审计口径，放宽会让
- * `e.g`、`v0.10.0` 这类文字被当成必须存在的文件，从而把正确的任务判红），而
- * 导航必须如实说「验收点名了 REPORT.md」，不能改口说「没点名任何文件」。
+ * 口径与审计同一张（`shared/redline-acceptance-paths` 的 `acceptanceRootFileNamesOf`）：
+ * 导航必须如实说「验收点名了 REPORT.md」，但不能自己发明第三条规则。过去这里有一条
+ * 只属于导航的正则（扩展名以字母开头、2–8 位，**含 `.js`**），于是「用 Node.js 实现
+ * 导出」在审计侧不是文件、在导航侧却成了「要写到仓库根目录的 Node.js」—— 子会话照做
+ * 就造出一个不在写域里的文件，然后因为「越界改动」被打回（评审 P1-1）。
  *
- * 规则刻意收窄：扩展名必须以字母开头且至少两位（`md`/`json`/`ts`），所以
- * `e.g`、`v0.10.0`、`1.2.3` 都不会被误认成文件。分词仍走 `acceptanceTokensOf`，
- * 和审计那条读的是同一份文字切法。
+ * 收窄的理由仍在那一份里：白名单只收真正作为产出出现的扩展名，`e.g`、`v0.10.0`、
+ * `1.2.3` 因此不会被误认成文件。
  */
 export function evidenceRootFilesOf(task: GuardTask): string[] {
   const files = new Set<string>()
   for (const item of task.acceptance) {
-    for (const token of acceptanceTokensOf(item)) {
-      // 带目录的路径由 `acceptancePathsOf` 负责，这里只看裸文件名。
-      if (token.includes('/') || !ROOT_FILE_TOKEN.test(token)) continue
-      files.add(token)
-    }
+    for (const name of acceptanceRootFileNamesOf(item)) files.add(name)
   }
   return [...files].sort()
 }

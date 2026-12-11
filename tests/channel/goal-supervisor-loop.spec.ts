@@ -3390,8 +3390,29 @@ describe('goal-supervisor loop: scope-approval skip (F4) & empty-stdout probe ev
     }, null, 2))
     const initial = await store.readState()
     assert.ok(initial !== null)
+    // 上面刚换掉的 `probes/<任务>.json` 属于冻结卡（R14-A）：发车之后再改它就是改卡，
+    // 那一轮一条探针都不跑、也不会处理扩域申请。这条用例要测的是「申请刚批完、工作区还
+    // 空的时侯静默 resume」，所以换过的定义必须**一起冻进台账**（种子与哈希同时更新），
+    // 模拟「发车时就确认了 C1」。产品代码不为此让步。
+    const frozenProbes: ProbeDef[] = [{
+      id: 'C1',
+      taskId: 'T1',
+      weight: 'heavy',
+      spec: { kind: 'command', cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+      enabled: true,
+    }]
+    const probeSeed = probeSeedOf([{ taskId: 'T1', probes: frozenProbes }])
     await store.update({
       ...initial,
+      probeSeed,
+      goalHash: guardHashOf({
+        goal: initial.goal,
+        acceptance: initial.acceptance,
+        discipline: initial.discipline,
+        tasks: initial.taskTable ?? '',
+        kinds: taskKindSeedOf(initial.tasks),
+        probes: probeSeed,
+      }),
       tasks: initial.tasks.map(t => (t.id === 'T1' ? { ...t, scope: ['a.ts'], probes: ['C1'], requiredProbes: ['C1'] } : t)),
     })
     await mkdir(join(store.root, 'requests'), { recursive: true })
@@ -3505,8 +3526,28 @@ describe('goal-supervisor loop: scope-approval skip (F4) & empty-stdout probe ev
     }, null, 2))
     const initial = await store.readState()
     assert.ok(initial !== null)
+    // R14-A：`probes/<任务>.json` 属于冻结卡。发车之后才改它 = 改卡，那一轮一条探针
+    // 都不会跑；这条用例要测的是「沉默的重探针照样留证据」，所以改过的定义必须
+    // **一起冻进台账**（种子与哈希同时更新），模拟「发车时就确认了 C1」。
+    const frozenProbes: ProbeDef[] = [{
+      id: 'C1',
+      taskId: 'T1',
+      weight: 'heavy',
+      spec: { kind: 'command', cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+      enabled: true,
+    }]
+    const probeSeed = probeSeedOf([{ taskId: 'T1', probes: frozenProbes }])
     await store.update({
       ...initial,
+      probeSeed,
+      goalHash: guardHashOf({
+        goal: initial.goal,
+        acceptance: initial.acceptance,
+        discipline: initial.discipline,
+        tasks: initial.taskTable ?? '',
+        kinds: taskKindSeedOf(initial.tasks),
+        probes: probeSeed,
+      }),
       tasks: initial.tasks.map(t => (t.id === 'T1' ? { ...t, probes: ['C1'], requiredProbes: ['C1'] } : t)),
     })
     await writeFile(join(cwd, 'a.ts'), 'export const silentOk = true\n')

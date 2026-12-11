@@ -1,0 +1,255 @@
+{
+  "restored": true,
+  "results": [
+    {
+      "mutation": "m1-missing-sixth-item",
+      "violates": "D1",
+      "runner": "spec",
+      "files": [
+        "docs/12-user-guide.md"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > user-guide · docs/12-user-guide.md（zh）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m2-swapped-3-4",
+      "violates": "D2",
+      "runner": "spec",
+      "files": [
+        "README.md"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > readme-en · README.md（en）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m3-retired-phrase",
+      "violates": "D3",
+      "runner": "spec",
+      "files": [
+        "AGENTS.md"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > agents-contract · AGENTS.md（en）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m4-copy-dropped-from-registry",
+      "violates": "D4",
+      "runner": "spec",
+      "files": [
+        "tests/channel/acceptance-checklist-drift.spec.ts"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 20 passed (21)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > 拷贝清单恰好七份，七份都被覆盖"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m5-design-doc-missing-sixth",
+      "violates": "D1 (docs/17)",
+      "runner": "spec",
+      "files": [
+        "docs/17-goal-supervisor-design.md"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > design-doc · docs/17-goal-supervisor-design.md（zh）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m6-reason-wording-reverted",
+      "violates": "R3",
+      "runner": "spec",
+      "files": [
+        "src/host/goal-supervisor/loop.ts"
+      ],
+      "exitCode": 1,
+      "summary": "2 failed | 20 passed (22)",
+      "failedTests": [
+        "打回文案 · 证据文件缺失 / 为空 / 只有空白字符 > R1 文件不存在：文案含「缺失」，missing 点名该路径",
+        "打回文案 · 证据文件缺失 / 为空 / 只有空白字符 > R3 只有空白字符：文案含「只有空白字符」，只有空格也算没写"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m7-copy-compressed-to-pointer",
+      "violates": "W2 自含性",
+      "runner": "spec",
+      "files": [
+        "docs/12-user-guide.md"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > user-guide · docs/12-user-guide.md（zh）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m8-reason-reworded-not-literal",
+      "violates": "W5 逐字守卫",
+      "runner": "spec",
+      "files": [
+        "src/host/goal-supervisor/loop.ts"
+      ],
+      "exitCode": 1,
+      "summary": "2 failed | 20 passed (22)",
+      "failedTests": [
+        "六项验收 · 六个打回各触发一次（拷贝落后于代码时这里先红） > 六个规范键各被打回过一次，没有一个是死的",
+        "打回文案 · 证据文件缺失 / 为空 / 只有空白字符 > R1 文件不存在：文案含「缺失」，missing 点名该路径"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m9-seventh-check-and-key",
+      "violates": "W1 长度",
+      "runner": "spec",
+      "files": [
+        "src/shared/redline-acceptance-checklist.ts"
+      ],
+      "exitCode": 1,
+      "summary": "8 failed | 14 passed (22)",
+      "failedTests": [
+        "六项验收 · 规范清单本身 > 规范键恰好六项，顺序就是判定表里的顺序",
+        "六项验收 · 七份拷贝 > user-guide · docs/12-user-guide.md（zh）按规范顺序点全六项，且每一项都说得清",
+        "六项验收 · 七份拷贝 > design-doc · docs/17-goal-supervisor-design.md（zh）按规范顺序点全六项，且每一项都说得清",
+        "六项验收 · 七份拷贝 > readme-en · README.md（en）按规范顺序点全六项，且每一项都说得清",
+        "六项验收 · 七份拷贝 > readme-zh · README.zh.md（zh）按规范顺序点全六项，且每一项都说得清",
+        "六项验收 · 七份拷贝 > agents-contract · AGENTS.md（en）按规范顺序点全六项，且每一项都说得清",
+        "六项验收 · 七份拷贝 > runtime-skill · src/host/handoff-skill.ts（zh）按规范顺序点全六项，且每一项都说得清",
+        "六项验收 · 七份拷贝 > implementation-comment · src/host/goal-supervisor/loop.ts（en）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m10-seventh-check-without-key",
+      "violates": "W1 类型",
+      "runner": "typecheck",
+      "files": [
+        "src/shared/redline-acceptance-checklist.ts"
+      ],
+      "exitCode": 1,
+      "summary": "",
+      "failedTests": [],
+      "firstError": "src/shared/redline-acceptance-checklist.ts(99,5): error TS2322: Type '\"seventh\"' is not assignable to type '\"evidence-files\" | \"frozen-card\" | \"probes\" | \"real-change\" | \"scope\" | \"smoke\"'.",
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m11-exemption-word-comes-back",
+      "violates": "R13b-W2 方向 (b)",
+      "runner": "spec",
+      "files": [
+        "src/shared/redline-acceptance-checklist.ts"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 退休说法名单 > 豁免判定表 H1–H11：引用旧说法放过，讲现状的那几句照样红"
+      ],
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m12-first-item-hollowed",
+      "violates": "R13b-W3 ① 窗口",
+      "runner": "spec",
+      "files": [
+        "docs/12-user-guide.md"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > user-guide · docs/12-user-guide.md（zh）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "messageMatched": true,
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m13-last-item-hollowed",
+      "violates": "R13b-W3 ⑥ 窗口",
+      "runner": "spec",
+      "files": [
+        "docs/12-user-guide.md"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 七份拷贝 > user-guide · docs/12-user-guide.md（zh）按规范顺序点全六项，且每一项都说得清"
+      ],
+      "messageMatched": true,
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m14-two-branch-keys-swapped",
+      "violates": "R13b-W4 夹具键",
+      "runner": "spec",
+      "files": [
+        "src/host/goal-supervisor/loop.ts"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 六个打回各触发一次（拷贝落后于代码时这里先红） > 六个规范键各被打回过一次，没有一个是死的"
+      ],
+      "messageMatched": true,
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m15-readme-evaluator-sentence-back",
+      "violates": "R13b-W1 事实陈述",
+      "runner": "specAndDocs",
+      "files": [
+        "README.md"
+      ],
+      "exitCode": 0,
+      "summary": "22 passed (22)",
+      "failedTests": [],
+      "expectGreen": "只有人读",
+      "expectGreenMatched": true
+    },
+    {
+      "mutation": "m16-quote-pairing-reverted",
+      "violates": "R13c-1 引号配对",
+      "runner": "spec",
+      "files": [
+        "src/shared/redline-acceptance-checklist.ts"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 退休说法名单 > 豁免判定表 H1–H11：引用旧说法放过，讲现状的那几句照样红"
+      ],
+      "messageMatched": true,
+      "expectRedMatched": true
+    },
+    {
+      "mutation": "m17-symmetric-quote-parity-reverted",
+      "violates": "R13c-2 对称引号奇偶",
+      "runner": "spec",
+      "files": [
+        "src/shared/redline-acceptance-checklist.ts"
+      ],
+      "exitCode": 1,
+      "summary": "1 failed | 21 passed (22)",
+      "failedTests": [
+        "六项验收 · 退休说法名单 > 豁免判定表 H1–H11：引用旧说法放过，讲现状的那几句照样红"
+      ],
+      "messageMatched": true,
+      "expectRedMatched": true
+    }
+  ]
+}

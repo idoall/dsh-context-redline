@@ -417,11 +417,19 @@ describe('context handoff skill (slim card)', () => {
       'a raw log is never pasted into the card',
     )
     // Task acceptance is deterministic only; milestone and final acceptance are
-    // the strong model's user-perspective review.
+    // the strong model's user-perspective review. This is the copy the model
+    // actually reads, so pin all six items in order AND the empty-diff boundary:
+    // a skill stricter than the gate makes a session edit files to satisfy a red
+    // light that does not exist.
     assert.match(
       content,
-      /确定性核对[\s\S]{0,80}scope[\s\S]{0,20}证据文件[\s\S]{0,20}探针退出码[\s\S]{0,20}冻结卡哈希/,
-      'a task is accepted by deterministic checks: scope, evidence files, probe exit codes, frozen-card hash',
+      /确定性核对[\s\S]{0,40}scope[\s\S]{0,60}证据文件存在且非空[\s\S]{0,90}探针由插件自己跑[\s\S]{0,90}冒烟命令[^。\n]{0,12}通过[\s\S]{0,40}冻结卡哈希未变[\s\S]{0,90}diff 为空时[^。\n]{0,20}不在这里判红/,
+      'a task is accepted by the six deterministic checks, in order, with the empty-diff exception',
+    )
+    assert.match(
+      content,
+      /判定权归探针与验收文件/,
+      'the empty-diff exception names who decides that case',
     )
   })
 

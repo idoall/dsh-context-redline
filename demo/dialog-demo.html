@@ -626,7 +626,7 @@ T3 | 门禁全绿 | typecheck、oxlint、vitest、css-closure 全通过 | .</tex
 
       <section class="field">
         <label class="field-label" for="probes">探针命令</label>
-        <p class="field-hint">一行一条：任务 ID | 命令。插件自己执行，退出码 0 才算通过；不填就只靠评估器判定。</p>
+        <p class="field-hint">一行一条：任务 ID | 命令。插件自己执行，退出码 0 才算通过；不填也照样按六项确定性核对收尾（插件自己判，不看模型）。</p>
         <textarea class="input mono" id="probes" rows="2">T1 | node scripts/css-closure.mjs
 T3 | pnpm test</textarea>
         <div class="templates">
