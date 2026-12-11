@@ -1062,7 +1062,6 @@ describe('N1 · 单一工作树池', () => {
   test('N1.1 L1 + worktree:true 走宿主 worktrees.create 恰 1 次，零 .guard/worktrees，规则卡落在检出', async () => {
     const ops = await bootChannel({ worktrees: true })
     const started = value(await startAnchorL1(ops, {
-      guardTier: 'side-eval',
       operationId: 'req-n11',
       worktree: true,
       worktreeFrom: 'dev',
@@ -1927,7 +1926,6 @@ describe('N8 · 可选 forgePanel 点亮（T1）', () => {
   test('N8.1 L1 发车：requestWorktree 先于 create，参数为 (session, refs/heads/dev, null, signal)', async () => {
     const ops = await bootChannel({ worktrees: true, forge: true })
     value(await startAnchorL1(ops, {
-      guardTier: 'side-eval',
       operationId: 'req-n81',
       worktree: true,
       worktreeFrom: 'dev',
@@ -1952,7 +1950,6 @@ describe('N8 · 可选 forgePanel 点亮（T1）', () => {
   test('N8.2 无 forgePanel 宿主：L1 发车照常成功，零面板调用（兼容路径）', async () => {
     const ops = await bootChannel({ worktrees: true })
     const started = value(await startAnchorL1(ops, {
-      guardTier: 'side-eval',
       operationId: 'req-n82',
       worktree: true,
       worktreeFrom: 'dev',

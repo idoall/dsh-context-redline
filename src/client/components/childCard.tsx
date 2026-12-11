@@ -2033,6 +2033,13 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
             ? await (childWorktreeIntent === undefined
               ? props.start(...head, childRuleText, 'runtime', 'supervised', childRunId)
               : props.start(...head, childRuleText, 'runtime', 'supervised', childRunId, childWorktreeIntent))
+            // L1 不在这条创建路径上：`childTier` 初值是 `none`，唯一写入口是上面那个
+            // 两档选择器（`MIGRATION_GUARD_TIERS`），所以它永远到不了 `'side-eval'`。
+            // 保留而不删是 **fail-closed**：万一将来有人把它重新接上，宿主会用
+            // `redline/l1-retired` 明确拒绝（`redline-carrier-ops.ts`），比在这里静默
+            // 回落成 L0 好。**恢复路径不经过这里** —— 老卡的档位由宿主 `l1SummaryOf`
+            // 合成 summary（`runId: 'l1:…'`, `guardTier: 'side-eval'`），再由状态卡渲染
+            // （`contextView` / `supervisorDock`）。所以这一档的标题必须留着。
             : childTier === 'side-eval'
               ? await (childWorktreeIntent === undefined
                 ? props.start(...head, childRuleText, 'runtime', 'side-eval')

@@ -362,7 +362,7 @@ export interface AttachedSupervisor {
   readonly checkTool: (exec: Record<string, unknown>) => string | undefined
   /** The exact live agent object this attachment belongs to. */
   readonly agent: SupervisorAgentFace
-  /** Release the attachment: abort any in-flight bypass call and drop listeners. */
+  /** Release the attachment: drop every listener and the card contribution. */
   readonly detach: () => void
 }
 
@@ -392,8 +392,9 @@ export function attachedSupervisorFor(sessionId: string, runId?: string): Attach
 
 export function forgetSupervisor(sessionId: string, cwd: string, runId: string): void {
   const key = attachKey(sessionId, cwd, runId)
-  // Dispose BEFORE dropping the slot: a bypass call still in flight must be
-  // aborted, or its late verdict would be delivered into a dead session.
+  // Dispose BEFORE dropping the slot: the listeners must be gone while the
+  // slot is still theirs, so a late event cannot be delivered into a dead
+  // session.
   ATTACHED.get(key)?.detach()
   ATTACHED.delete(key)
 }
@@ -401,8 +402,8 @@ export function forgetSupervisor(sessionId: string, cwd: string, runId: string):
 /**
  * Drop every attachment owned by one session id (used on `agent/disposed`).
  *
- * This is also the `agent/disposed` hook the bypass controller needs: dropping
- * the map entry alone left the controller alive with a pending request.
+ * This is also the `agent/disposed` hook: dropping the map entry alone left the
+ * attachment's listeners alive on a disposed session.
  */
 export function forgetSessionAttachments(sessionId: string): void {
   for (const key of [...ATTACHED.keys()]) {
@@ -411,8 +412,9 @@ export function forgetSessionAttachments(sessionId: string): void {
     ATTACHED.get(key)?.detach()
     ATTACHED.delete(key)
   }
-  // L1 has no attach slot of its own: its listeners and bypass controller are the
-  // only live state, and a disposed session must not keep a timers/inject path.
+  // L1 has no attach slot of its own: its listeners, card contribution and
+  // executor fallback are the only live state, and a disposed session must not
+  // keep a live listener path.
   const l1 = ATTACHED_L1.get(sessionId)
   if (l1 !== undefined) {
     l1.detach()
@@ -448,9 +450,10 @@ function systemPromptOf(agentCtx: SupervisorDeps['agentCtx']): SystemPromptFace 
 /**
  * Re-declare the frozen card after a process restart.
  *
- * Without it the model only sees the supervisor's short state block (first goal
- * line, current task) and silently loses the acceptance criteria and the
- * discipline it was created with. It is a SECTION, not a runtime context: the
+ * The section lives on the live session's prompt face, so a restart loses the
+ * registration even though the card on disk is untouched; without this the
+ * model silently loses the acceptance criteria and the discipline it was
+ * created with. It is a SECTION, not a runtime context: the
  * card never changes for the life of the run, so it belongs in the prompt
  * (written once, rebuilt after compaction) instead of being re-sent as a
  * user-role message on every single step.
@@ -927,8 +930,8 @@ export function installExecutorFallback(
  * Everything the session needs is mounted from it here:
  *   - the frozen card, as a SECTION (the prompt, once, rebuilt after compaction)
  *     and only as a CONTEXT on a host without a section face;
- *   - one SideEvalController, the same observer L2 uses, fed by `session/event`;
- *   - the closing pull-back (`installL1TurnStopping`) on the same controller;
+ *   - the goal-only tool rule: `create_goal` and the four self-serving
+ *     `update_goal` actions are refused, everything else is allowed;
  *   - the executor fallback, persisting `activeExecutor` back onto the card so a
  *     second restart resumes on the route the first one switched to.
  *
@@ -946,8 +949,8 @@ export function attachL1Anchor(deps: L1AttachDeps): AttachedL1 {
  *
  * `anchor.start` freezes the card only after the session exists (the write must
  * never strand a creation), which is later than `agent/created`. Without this
- * entry point the first process of an L1 conversation had no Side-Eval, no
- * turn-stopping and no executor fallback until the next restart.
+ * entry point the first process of an L1 conversation had no frozen card, no
+ * goal-only tool rule and no executor fallback until the next restart.
  *
  * The frozen card is NOT re-declared here: first creation already delivered it
  * through the carrier's runtime context, and a section of the same name would
@@ -1172,7 +1175,8 @@ export function attachedL1For(sessionId: string): AttachedL1 | undefined {
  *
  * `run.json.phase` is sticky only while the run is finished. A rollback turns a
  * completed run back into `active`, and keeping the old `completed` phase would
- * silence side-eval forever (P2 review). Pure so the transition is testable
+ * keep the finished-run silence forever (P2 review). Pure so the transition is
+ * testable
  * without mounting a whole session.
  */
 export function nextRunPhase(
@@ -1182,8 +1186,9 @@ export function nextRunPhase(
 ): RunMeta['phase'] | undefined {
   // `tasks.json.status === 'completed'` is one half of the OR; a freshly read
   // `run.json.phase` is the other. When both disagree, either one saying
-  // completed keeps side-eval silent. A rollback writes `phase: 'running'`, and
-  // that observation is what lifts the silence — never infer it from `active`
+  // completed keeps a finished run quiet (no navigation, no audit). A rollback
+  // writes `phase: 'running'`, and that observation is what lifts the silence —
+  // never infer it from `active`
   // alone, which would also suppress a genuine split state.
   if (status === 'completed') return 'completed'
   if (observed !== undefined) return observed

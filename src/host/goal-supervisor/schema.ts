@@ -650,14 +650,19 @@ export type GuardEvent =
     readonly skipped?: readonly string[]
   }
   | { readonly type: 'mirror.synced' | 'mirror.skipped' | 'mirror.failed'; readonly at: number; readonly reason?: string }
-  // ── Side-Eval bypass trace (U13) ─────────────────────────────────────────
+  // ── Side-Eval bypass trace (U13) — legacy shapes, no producer ────────────
   //
-  // The three shapes `side-eval.ts` emits, appended under the run's store lock
-  // through the controller's `onEvent` sink. Fields stay plain, serializable
-  // primitives (a `side_eval` line must never carry a live object), and the
-  // string-valued status/confidence/alignment are re-validated by the
-  // controller before it records anything. `trigger` names the contract
-  // trigger (`steps` / `subagent-completed` / `drift` / `manual`).
+  // These three shapes are kept ONLY so a ledger written before 2026-12-08
+  // stays readable: `state.jsonl` is append-only, so old runs still carry such
+  // lines and a reader must be able to name what it sees. Nothing in this
+  // repository emits `side_eval.*` any more — the emitter (`side-eval.ts`) and
+  // the whole bypass observer were deleted, and `docs/17` §9 lists the
+  // mechanism among those that must not be revived. Emitting one of these
+  // events would be a new mechanism, not a bug fix.
+  //
+  // Fields stay plain, serializable primitives (a `side_eval` line must never
+  // carry a live object); `trigger` used to name the contract trigger
+  // (`steps` / `subagent-completed` / `drift` / `manual`).
   | {
     readonly type: 'side_eval.done'
     readonly at: number

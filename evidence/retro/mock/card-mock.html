@@ -1,0 +1,33 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><style>
+body{margin:0;background:#f4f6fa;font:14px/1.6 -apple-system,"PingFang SC",sans-serif;color:#1f2937;padding:24px}
+.card{max-width:1080px;margin:0 auto;background:#fff;border:1px solid #e3e8f0;border-radius:12px;box-shadow:0 2px 10px rgba(16,24,40,.06);overflow:hidden}
+.hd{padding:16px 20px;border-bottom:1px solid #eef2f7;display:flex;justify-content:space-between;align-items:center}
+.hd h1{margin:0;font-size:16px;font-weight:600}.tag{font-size:12px;background:#eef4ff;color:#2b5bd7;border-radius:999px;padding:3px 10px}
+.sec{padding:14px 20px;border-bottom:1px solid #f2f5f9}.lbl{font-size:12px;color:#6b7280;margin-bottom:4px}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px 10px;border-bottom:1px solid #f1f4f8;vertical-align:top}
+th{font-size:12px;color:#6b7280;font-weight:500;background:#fafbfd}td code{background:#f4f6fa;border-radius:4px;padding:1px 5px;font-size:12px}
+.ok{color:#0f7b3f;font-weight:500}.no{color:#b42318;font-weight:500}.warn{color:#b54708;font-weight:500}
+.row-no{background:#fffbfa}.pills{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.pill{font-size:12px;border:1px solid #dbe3ef;border-radius:6px;padding:2px 8px;background:#fbfcfe}
+.foot{padding:12px 20px;font-size:12px;color:#6b7280;background:#fafbfd}
+</style></head><body><div class="card">
+<div class="hd"><h1>督导运行 · 任务卡（新版：按功能点判范围）</h1><span class="tag">演示稿 · 假数据</span></div>
+<div class="sec"><div class="lbl">目标</div>用户能修改自己的用户名：长度 3–20，不允许与他人重复；列表页与搜索页的昵称同步更新。</div>
+<div class="sec"><div class="lbl">功能点（人界定，粒度由人一锤定音）</div>
+<div class="pills"><span class="pill">F1 · 资料页编辑用户名</span><span class="pill">F2 · 保存时校验唯一性</span><span class="pill">F3 · 昵称展示跟随</span></div></div>
+<div class="sec"><div class="lbl">任务与范围</div><table>
+<tr><th style="width:14%">任务</th><th style="width:20%">功能点 / 入口</th><th style="width:34%">影响面（工具算出，人确认）</th><th style="width:32%">判定</th></tr>
+<tr><td>T1 改资料页与保存链路</td><td>F1+F2<br><code>profile.tsx</code><br><code>api/user.ts</code></td><td>引用上述入口的地方：<br><code>UserList.tsx</code>、<code>SearchResult.tsx</code>、<code>notify.ts</code></td><td><span class="ok">允许</span>：入口 + 影响面内<br><span class="lbl" style="margin:0">改动逐条记账，事后可核对影响面算得对不对</span></td></tr>
+<tr><td>T2 昵称展示跟随</td><td>F3<br><code>UserList.tsx</code></td><td><code>SearchResult.tsx</code> 同样引用昵称</td><td><span class="ok">允许</span>：影响面内</td></tr>
+<tr class="row-no"><td>（反例）顺手改 Email 校验</td><td>—<br><code>api/user.ts</code> 同一文件</td><td>属于另一个功能点 F4 · 邮箱修改</td><td><span class="no">越界</span>：同文件不同功能点也要批准</td></tr>
+<tr class="row-no"><td>（反例）改短消息模型</td><td>—<br><code>api/message.ts</code></td><td>与本需求无关的模块</td><td><span class="no">越界</span>：直接拒绝</td></tr>
+</table></div>
+<div class="sec"><div class="lbl">两道闸，方向相反：越界 = 干多了；覆盖 = 干少了</div><table>
+<tr><th style="width:22%">检查</th><th style="width:46%">问题</th><th style="width:32%">现在的结果</th></tr>
+<tr><td>越界（做好没）</td><td>有没有改到本功能点以外的东西</td><td><span class="no">2 处越界</span> → 需批准或撤回</td></tr>
+<tr><td>覆盖（做全没）</td><td>影响面里有几处该跟着改、是否都真的改了</td><td><span class="warn">3 / 4 处已改</span>，<code>notify.ts</code> 未处理 → 不算完成</td></tr>
+</table></div>
+<div class="sec"><div class="lbl">验收（探针逐条跑）</div>
+① 资料页能改并保存（试 3–20 边界）　② 重名被拒并给出原因　③ 列表页昵称同步更新　④ 搜索页命中新昵称</div>
+<div class="foot">老卡（只有目录写域）依旧按老规则跑，不受影响；两种卡片并存，插件看卡片里有没有「功能点」这一栏决定用哪套规则。</div>
+</div></body></html>

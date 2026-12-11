@@ -390,6 +390,26 @@ if (/closest\('\[data-explain\]'\)/.test(js) && !/badge\.addEventListener/.test(
   }
 }
 
+/* 20) 弹窗演示稿（`dialog-demo.html`）的文案契约：**已删除机制的说法与「L1 可选」都不许回来**。
+ *
+ * 为什么单独扫这一份：`redline-panel.html` 有上面 1–19 的渲染契约兜着，而 `dialog-demo.html` 是
+ * 手写的一次性拷贝，一直没有机器守护 —— 2026-12-11 之前它就落后于产品（还在写「L1 · 规则 +
+ * 旁路护航」、还把 L1 列成可勾选项）。现在 L1 已停止新建（carrier / anchor 两个入口都拒绝，
+ * 见 `src/host/redline-*-ops.ts` 与 `tests/channel/carrier.spec.ts` A6），档位名也不再承诺护航。
+ *
+ * 判据用整串而不是模糊关键词：`旁路` / `Side-Eval` / `护航` 在文案里只有那一个含义（删除前的旧句），
+ * `value="l1"` 是「L1 又变成可选项」的机械特征。
+ */
+{
+  const dialog = rd('dialog-demo.html');
+  for (const phrase of ['Side-Eval', '旁路', '护航']) {
+    if (dialog.includes(phrase)) {
+      problems.push(`弹窗演示稿仍写着已删除机制的旧说法：${phrase}（L1 旁路观察器已删除，见 docs/12「旁路观察器（已移除）」）`);
+    }
+  }
+  if (/value="l1"/.test(dialog)) problems.push('弹窗演示稿又把 L1 当成可选项（value="l1"）：L1 已停止新建，只保留旧卡显示与恢复');
+}
+
 /* 打印结论 */
 console.log(`检查：${idsUsed.length} 个 id · ${jsClasses.length} 个 class · ${usedExplain.length} 个讲解键`);
 if (problems.length === 0) {

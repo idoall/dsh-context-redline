@@ -269,7 +269,7 @@ describe('guard tier vocabulary', () => {
 
   test('Chinese labels and ordinal levels follow the frozen table', () => {
     assert.equal(guardTierLabel('none'), 'L0 · 纯净新会话')
-    assert.equal(guardTierLabel('side-eval'), 'L1 · 规则 + Side-Eval 护航')
+    assert.equal(guardTierLabel('side-eval'), 'L1 · 规则护栏（兼容旧卡）')
     assert.equal(guardTierLabel('supervised'), 'L2 · 全托管督导运行')
     assert.deepEqual(GUARD_TIERS.map(tier => guardTierLevel(tier)), [0, 1, 2])
   })

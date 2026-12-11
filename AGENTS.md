@@ -142,6 +142,7 @@ dsh --profile web --dump-config
 - `docs/25-file-layout-and-anti-drift-spec.md`: three-domain file layout reference (Domain A / Domain B / Domain C).
 - `docs/26-action-card-first.md`: the live backlog and decision record — Action Card first, panel cleanup deferred.
 - `docs/27-rule-enforcement-table.md`: which rule is enforced by which gate, which rules are only prose, and the size budget for the runtime skill text.
+- `docs/28-feature-point-card.md`: scope a supervised task by product feature points and their computed impact surface (coverage + out-of-scope gates), not by directory globs.
 - `docs/releases/`: per-version release notes (`v0.1.0`–`v0.10.0`), historical.
 - `docs/archive/README.md`: index of archived historical specs, execution logs, and the defect register (never runtime constraints).
 - `docs/archive/anti-drift-gates.md`: archived notes on the anti-drift gates.

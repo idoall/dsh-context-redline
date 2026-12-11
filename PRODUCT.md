@@ -53,7 +53,7 @@ It exists because a long autonomous run is only as good as the context it starts
 - Migration to a **zero-history ordinary session** (L0) with its own model and reasoning effort, plus an optional short anchor delivered either as first-message bookends or as a per-request runtime rule.
 - **Anchored conversation** without migration: a task plus a frozen snapshot of goal, acceptance criteria and discipline.
 - **Supervised run (L2, the product path):** frozen card, `tasks.json` as the single source of truth, plugin-run probes, a six-check deterministic task gate, milestone and final acceptance judged by a strong model (primary + fallback), optional visual witness, strict mode, pre-flight lights, milestones, rollback, native worktree support, human-confirmed local merge, verbatim result return, and three-state crash recovery.
-- Bypass Side-Eval, child-session guarding, executor fallback switching, and a rendered state anchor that survives compaction.
+- Child-session guarding, executor fallback switching, and the frozen goal card declared once as a prompt section, so it survives compaction without a per-turn state block. (A per-turn bypass evaluator, Side-Eval, existed on the v4.0 line and was deleted before release; it is never claimed here.)
 
 **Hard constraints (must not be relaxed by a design or product decision):**
 

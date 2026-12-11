@@ -1638,6 +1638,11 @@ async function worktreeCheckOf(
   // ledger, so there is nothing to mount inside `.guard/worktrees/<runId>` and the
   // host refuses the start. Promising the fallback here would be the yellow light
   // of a dead option — this tier needs the service, so say so.
+  //
+  // 这是**只读复核**路径，不是创建路径：自 2026-12-11 起新建 L1 会在 carrier / anchor
+  // 入口被 `redline/l1-retired` 拒绝（它的唯一能力已随旁路观察器删除）。这里仍然要给出
+  // 准确的红灯，因为旧卡与旧调用方的请求真实存在，体检必须如实回答，而不是假装这一档
+  // 不存在（假绿灯比红灯更糟）。
   if (request.guardTier === 'side-eval') {
     return {
       id,

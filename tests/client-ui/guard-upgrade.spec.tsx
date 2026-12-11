@@ -26,7 +26,7 @@ import {
   type GuardPrepareInput, type GuardPreflightInput, type PreflightReport, type SupervisorBlockCategory,
 } from '../../src/client/redlineChannel'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
-import { click, makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
+import { click, makeKit, makeTranslate, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 const kit = makeKit()
 const Card = makeChildCard(kit)
@@ -152,6 +152,58 @@ describe('U18 · 迁移弹窗护栏档位（L0/L2；L1 已从界面移除）', (
     await clickAndSettle(query<HTMLInputElement>(picker, '[data-redline-guard-tier="supervised"]'))
     assert.deepEqual(queryAll<HTMLInputElement>(picker, '[data-redline-guard-tier]').filter(r => r.checked).map(r => r.value), ['supervised'])
     await m.unmount()
+  })
+
+  test('L1 档位标题与提示都讲现状：只提兼容旧卡，不承诺护航', () => {
+    // 档位已从界面移除，但这一档仍会被旧会话 / 旧 run 的「本次护栏」行读到，
+    // 所以标题和提示说的都必须是现在会发生的事（`docs/12`「旁路观察器（已移除）」）。
+    // 标题比提示更短更致命：用户常常只看标题。负例是删除前的原文，恢复任一句这里必须红。
+    const copies = [
+      ['zh.label', DICT_ZH['guard.tier.side-eval.label'] ?? ''],
+      ['en.label', DICT_EN['guard.tier.side-eval.label'] ?? ''],
+      ['zh.hint', DICT_ZH['guard.tier.side-eval.hint'] ?? ''],
+      ['en.hint', DICT_EN['guard.tier.side-eval.hint'] ?? ''],
+    ] as const
+    assert.ok(copies[2][1].includes('仅兼容旧卡'), '中文提示必须点明「仅兼容旧卡」')
+    assert.ok(copies[3][1].includes('Compatibility only'), '英文提示必须点明 “Compatibility only”')
+    // 判定表：任一处渲染这一档的标题 / 提示，都不得再出现「Side-Eval / 护航 / 旁路」。
+    for (const [where, copy] of copies) {
+      for (const banned of ['Side-Eval', '护航', '旁路']) {
+        assert.equal(copy.includes(banned), false, where + ' 不得再出现「' + banned + '」')
+      }
+    }
+  })
+
+  test('L1 的拒绝文案可执行：两种语言都点名 L0 与 L2', () => {
+    // 拒绝码是 `redline/l1-retired`，界面按它取本地化文案（宿主那条英文 wire message 只是兜底）。
+    // 判据：用户读完必须知道下一步点哪个档位 —— 只写「已停用」等于把人晾在原地。
+    for (const [locale, dict] of [['zh', DICT_ZH], ['en', DICT_EN]] as const) {
+      const copy = dict['redline.err.l1-retired'] ?? ''
+      assert.ok(copy.includes('L0'), locale + ' 的拒绝文案必须给出 L0：' + copy)
+      assert.ok(copy.includes('L2'), locale + ' 的拒绝文案必须给出 L2：' + copy)
+      assert.ok(copy.includes('L1'), locale + ' 的拒绝文案必须点明是 L1 停用：' + copy)
+    }
+  })
+
+  test('默认档位列表渲染 L1 时，标题与提示同样不出现「Side-Eval / 护航 / 旁路」', async () => {
+    // 为什么渲染一遍：`GuardTierPicker` 不传 `tiers` 时默认就是三档，加上旧 L1 卡片的
+    // 「本次护栏」行，这一档随时可能被摆到用户面前 —— 只看词典不等于界面上看不到。
+    for (const locale of ['zh', 'en'] as const) {
+      const t = makeTranslate(locale)
+      const m = await mount(h(GuardTierPicker, {
+        value: 'side-eval', onChange: () => undefined, t, name: 'sideeval-' + locale,
+      }))
+      const picker = query(m.container, '[data-redline-guard-tier-picker="sideeval-' + locale + '"]')
+      const option = queryAll(picker, '[data-redline-guard-tier-option]')
+        .find(el => el.getAttribute('data-redline-guard-tier-option') === 'side-eval')
+      assert.ok(option !== undefined, '默认三档里应当渲染出 L1 这一档')
+      const copy = text(option as HTMLElement)
+      assert.ok(copy.includes(t('guard.tier.side-eval.label')), locale + ' 标题用词典里的现行文案')
+      for (const banned of ['Side-Eval', '护航', '旁路']) {
+        assert.equal(copy.includes(banned), false, locale + ' 渲染出的 L1 标题/提示不得出现「' + banned + '」')
+      }
+      await m.unmount()
+    }
   })
 
   test('L2 需要目标/验收/纪律与任务表：缺失时主按钮禁用并点名缺哪一项', async () => {
