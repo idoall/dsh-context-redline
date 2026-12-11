@@ -318,22 +318,22 @@ describe('context redline execution skill (slim hard rules)', () => {
     assert.match(section, /Spec \+ Standards/, 'reviewer A owns spec and standards')
     assert.match(section, /Contract-Composition/, 'reviewer B owns contract and composition')
     assert.match(section, /不跨轴混排/, 'the main session merges by axis, never across axes')
-    // Serena 优先，缺失时回退，但不阻断评审。
-    assert.match(section, /Serena MCP 时优先/, 'Serena is preferred when present')
-    assert.match(section, /语义符号查询/, 'the semantic query is named')
-    assert.match(section, /回退 grep \/ read \/ AST/, 'the fallback is grep / read / AST')
-    // 本节有两处「不阻断」（Serena 的不阻断评审、Notes 的不阻断收敛），松散匹配
-    // /不阻断/ 会被任意一处兜底：收窄到 Serena 同一句，删掉那句才真的变红。
-    const serenaFallback = /回退 grep \/ read \/ AST[^。\n]{0,8}不阻断评审/
-    assert.match(section, serenaFallback, 'a missing Serena never blocks the review')
+    // dsh-code-index 优先，三级降级，缺任何一级都只降级、不阻断评审。
+    assert.match(section, /dsh-code-index/, 'code-index is the first choice')
+    assert.match(section, /三级降级/, 'the three-level fallback is named')
+    assert.match(section, /索引为空|先建/, 'an empty index is built, not skipped')
+    // 本节有两处「不阻断」（导航的降级不阻断评审、Notes 的不阻断收敛），松散匹配会被兜底：
+    // 收窄到导航那一句，删掉那句才真的变红。
+    const navFallback = /三级降级[^。\n]{0,30}不阻断评审/
+    assert.match(section, navFallback, 'a missing code index never blocks the review')
     assert.ok(
-      !serenaFallback.test('回退 grep / read / AST 缺失，不阻断收敛'),
+      !navFallback.test('三级降级缺失，不阻断收敛'),
       'the tightened matcher must not be satisfied by the Notes copy',
     )
     forbidden(
-      /没有 Serena[^。\n]{0,10}(?:就)?(?:跳过|终止|不审)/,
-      '没有 Serena 就跳过评审',
-      'a missing Serena is not a reason to skip the review',
+      /没有\s*dsh-code-index[^。\n]{0,10}(?:就)?(?:跳过|终止|不审)/,
+      '没有 dsh-code-index 就跳过评审',
+      'a missing code index is not a reason to skip the review',
     )
   })
 
@@ -490,17 +490,18 @@ describe('context redline execution skill (slim hard rules)', () => {
     assert.ok(content.includes('不限制次数'), 'read-only search is explicitly uncapped')
   })
 
-  test('prefers Serena semantic navigation when available and falls back cleanly when absent', () => {
-    assert.match(content, /Serena/, 'the optional Serena semantic path is named')
-    assert.match(content, /若当前会话存在\s*Serena|存在\s*Serena[^。\n]{0,20}优先/, 'Serena is conditional on session availability')
-    assert.match(content, /worktree/, 'isolated worktree activation is called out')
-    assert.match(content, /引用扇出|扇出/, 'shared-symbol fan-out is part of the rule')
-    assert.match(content, /不存在|未安装/, 'missing Serena is handled explicitly')
-    assert.match(content, /回退|原有/, 'absent Serena falls back to the original path')
+  test('prefers dsh-code-index and degrades through rg to grep without blocking', () => {
+    assert.match(content, /dsh-code-index/, 'code-index is the preferred navigation tool')
+    assert.match(content, /索引为空|先建索引/, 'an empty index is built before querying')
+    assert.match(content, /\brg\b/, 'rg is the second level')
+    assert.match(content, /grep/, 'grep is the last level')
+    assert.match(content, /worktree/, 'isolated worktree scope is called out')
+    assert.match(content, /扇出/, 'shared-symbol fan-out is part of the rule')
+    assert.match(content, /不阻断/, 'a missing level degrades instead of blocking')
     forbidden(
-      /必须安装\s*Serena|未安装\s*Serena[^。\n]{0,12}(?:阻断|报错|失败)/,
-      '必须安装 Serena，未安装 Serena 直接报错',
-      'Serena stays optional for third-party users and never blocks execution when absent',
+      /必须安装\s*dsh-code-index|未安装\s*dsh-code-index[^。\n]{0,12}(?:阻断|报错|失败)/,
+      '必须安装 dsh-code-index，未安装直接报错',
+      'code-index stays optional for third-party users and never blocks execution when absent',
     )
   })
 

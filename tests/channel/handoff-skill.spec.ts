@@ -225,6 +225,12 @@ describe('context handoff skill (slim card)', () => {
       '每题给一个推荐答案',
       '由你自己查',
       '只有决定才问人',
+      '全新上下文的子代理',
+      '术语对质',
+      '锐化词义',
+      '编场景逼边界',
+      '拿代码对质',
+      '问不清就不出卡',
       '点头',
       '没点头不出卡',
       '不许编造答案',
@@ -545,18 +551,19 @@ describe('context handoff skill (slim card)', () => {
     }
   })
 
-  test('Step 1 prefers Serena when available and falls back cleanly when absent', () => {
-    assert.match(content, /Serena/, 'the optional Serena path is named in the handoff skill')
-    assert.match(content, /若当前会话存在\s*Serena|存在\s*Serena[^。\n]{0,20}优先/, 'Serena use is conditional on availability')
-    assert.match(content, /worktree/, 'worktree activation is noted')
+  test('Step 1 prefers dsh-code-index and degrades through rg to grep without blocking', () => {
+    assert.match(content, /dsh-code-index/, 'code-index is the preferred navigation tool in the handoff skill')
+    assert.match(content, /索引为空|先建一次索引/, 'an empty index is built before querying')
+    assert.match(content, /\brg\b/, 'rg is the second level')
+    assert.match(content, /grep/, 'grep is the last level')
+    assert.match(content, /worktree/, 'worktree scope is noted')
     assert.match(content, /扇出/, 'shared-symbol fan-out acceptance is noted')
-    assert.match(content, /不存在|未安装/, 'absent Serena is explicitly covered')
-    assert.match(content, /回退|原有/, 'absent Serena falls back to standard grep/read')
+    assert.match(content, /不阻断/, 'a missing level degrades instead of blocking')
     forbidden(
       content,
-      /必须安装\s*Serena|未安装\s*Serena[^。\n]{0,12}(?:阻断|报错|失败)/,
-      '必须安装 Serena，未安装 Serena 则阻断',
-      'Serena must stay optional for third-party users',
+      /必须安装\s*dsh-code-index|未安装\s*dsh-code-index[^。\n]{0,12}(?:阻断|报错|失败)/,
+      '必须安装 dsh-code-index，未安装则阻断',
+      'code-index must stay optional for third-party users',
     )
   })
 

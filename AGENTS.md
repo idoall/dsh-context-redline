@@ -60,38 +60,28 @@ This section adds a working protocol on top of the hard constraints above. It re
 
 Read-only inspection has no call budget: `grep`, `read` and symbol search may be run as often as needed to locate the real definitions. `node scripts/symbol-index.mjs <file>` is covered by the same rule, **but only where a classic TypeScript JS API is available**: this repository's root dependency is `typescript@7` (the native rewrite — no `createSourceFile`), so the script reaches into `node_modules/.pnpm/typescript@*` for a `typescript<7`, and that store exists only after dependencies are installed. In a bare checkout (no `node_modules`) it is therefore unavailable: it prints one line saying so — install dependencies, or use `grep` + `read` — and exits `1`. Where it does run it is a compiler AST reader, not a regex scan: it reports the exact start/end line of top-level exports, shared state, functions, classes, methods, and nested handlers, prints a human-readable table by default and the same data as one JSON document with `--json`, and exits `0` on success, `1` when the file is missing or unreadable, when it does not parse, or when no classic parser is available, `2` on a usage error. It never writes to the file it reads.
 
-## Code navigation (Serena)
+## Code navigation (dsh-code-index first, then rg, then grep)
 
-Serena is an **optional** machine-local MCP server (often exposed behind a hub such as Magpie in REPL mode, where the only agent-visible tools are `activate_project`, `initial_instructions` and `serena_repl`, and symbol work runs as `s.lsp.*` with 0-based line numbers).
+Symbol, reference and impact-surface questions go through `dsh-code-index` when the profile has it (`code_search`,
+`code_refs`, `code_symbols`, `code_change_context`, `code_context`, `code_map`). **An installed but empty index is not a
+reason to skip it: build it once first** (`code_index` with `action: "build"`), then query.
 
-- **Capability check & fallback (public-plugin rule):** If Serena is available in the current session (direct MCP tools or via `mcp__magpie__call_tool`), prefer it for TypeScript symbol work. If Serena is **not** available in the user's environment, fall back directly to `grep` and `read` with no error — plus `node scripts/symbol-index.mjs <file>` where a classic TS API is present (see the paragraph above; a bare checkout does not have one).
-- Prefer a semantic query over reading a whole file: `get_symbols_overview` → `find_symbol` (`include_body=False` first) → read only the body that matters.
-- **Shared-symbol fan-out acceptance:** Before changing any symbol that `src/shared/**` exports, report its cross-half reference fan-out (via `find_referencing_symbols` when Serena is available; otherwise via `grep` + `read`, plus `node scripts/symbol-index.mjs` where it runs). A text rename in this repository always misses a half.
-- `rename_symbol` / `safe_delete_symbol` are reference-aware; prefer them over hand edits when Serena is active.
-- Serena only sees TypeScript: locale keys, CSS/Tailwind, `.mjs` scripts, docs and string matches still belong to `grep` (and to `scripts/symbol-index.mjs` where a classic TS API is present). Read-only inspection has no call budget on either path.
-- The symbol view is hot (a file-system poll runs before every call), so no re-index step exists after a code change. A stale view after a `tsconfig.json` `include` change or a branch switch is fixed by `restart_language_server`, never by deleting `.serena/cache`.
-- `.serena/memories/` is gitignored and machine-local: durable, team-facing knowledge belongs in `AGENTS.md` and `docs/`, never only in a memory.
+Three levels, each only degrading, never blocking:
 
-One-call activation inside `run_code` (replaces three separate round-trips; also activates an isolated `.agents/worktrees/<name>` or `.guard-worktrees/*` checkout as its own project, and falls back cleanly when Serena is absent):
+1. `dsh-code-index` (build the index when it is empty);
+2. `rg` for text and import specifiers;
+3. `grep` / `read`, plus `node scripts/symbol-index.mjs <file>` where a classic TypeScript API is present (see the
+   paragraph above; a bare checkout does not have one).
 
-```ts
-// Run once per session/worktree inside run_code:
-try {
-  const cwd = process.cwd();
-  const init = await tools.mcp__magpie__call_tool({ name: "serena__initial_instructions" });
-  const text = (init.content as { text?: string }[]).map(c => c.text ?? "").join("\n");
-  const session = text.match(/session[_ ]?id["':\s]+([a-f0-9-]+)/i)?.[1];
-  await tools.mcp__magpie__call_tool({
-    name: "serena__activate_project",
-    arguments: session ? { project: cwd, session } : { project: cwd },
-  });
-  inspect({ serenaReady: true, cwd, session });
-} catch {
-  inspect({ serenaReady: false, fallback: "grep + read" });
-}
-```
-
-Then run symbol queries via `serena__serena_repl` with that `session`. Inside any isolated worktree checkout, activate that worktree directory first — the root project's symbols do not cover it.
+- Prefer a semantic query over reading a whole file: search the symbol, read only the body that matters.
+- **Shared-symbol fan-out acceptance:** before changing any symbol that `src/shared/**` exports, report its cross-half
+  reference fan-out (code-index references first, otherwise `rg` + `read`). A text rename in this repository always
+  misses a half.
+- The index only sees TypeScript: locale keys, CSS/Tailwind, `.mjs` scripts, docs and string matches still belong to
+  `rg` / `grep`.
+- When all three levels are unavailable, say "impact surface not computed" out loud. Never pretend it was: a silently
+  missing impact surface is a false green.
+- Serena is retired (2026-12-11). Do not reintroduce it as a dependency or as a preferred path.
 
 ## Required verification
 
