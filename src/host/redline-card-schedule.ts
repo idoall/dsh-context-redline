@@ -24,6 +24,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { DANGER_FULL_ACCESS } from '../shared/redline-permission'
 import type { RedlineCall } from '../shared/redline-route'
 import type { CardSchedulePhase } from '../shared/redline-card-schedule'
+import { examReportOf, type ExamReport } from '../shared/redline-exam'
 import {
   SUPERVISED_HANDOFF_ACTION,
   handoffProbeDefsOf,
@@ -85,6 +86,14 @@ export interface FrozenHandoffLaunch {
   /** Present when the launch was scheduled: the fingerprints must still match. */
   readonly snapshotFingerprint?: string
   readonly requestFingerprint?: string
+  /**
+   * 体检报告（双绿门）：卡片点击与到点发车读的是同一份。
+   *
+   * 点击路径把它原样交给 `guard.prepare`；排期路径把它冻进记录，到点再读回来。
+   * 缺失 = 没有可证明的体检（老记录）—— 宿主会按「这张卡还没体检」拒绝，绝不静默
+   * 放行，也绝不在这里补一份假报告。
+   */
+  readonly exam?: ExamReport
   /** A run `guard.prepare` already minted for this launch; a retry must reuse it (R11). */
   readonly runId?: string
   /**
@@ -124,10 +133,16 @@ export function prepareCallOf(
   plan: SupervisedHandoffPlan,
   digests: readonly CarryInDigestRow[] = [],
   runId?: string,
+  cardId?: string,
+  exam?: ExamReport,
 ): RedlineCall {
   return {
     op: 'guard.prepare',
     sessionId,
+    // 卡片身份是宿主兜底门的分支键：带了它，宿主就要求这份载荷必须带 exam。
+    // 到点发车与点击发车必须发同一个键，否则定时会绕开双绿门。
+    ...(cardId === undefined || cardId === '' ? {} : { cardId }),
+    ...(exam === undefined ? {} : { exam }),
     ...(runId === undefined ? {} : { runId }),
     task: details.firstTask,
     goal: details.goal,
@@ -217,7 +232,7 @@ export async function createHandoffConversation(
     ctx,
     // A frozen run id is handed back so a retry lands on the SAME ledger (and the
     // same checkout): `prepareGuardRun` is idempotent for an unbound run.
-    call: prepareCallOf(input.sessionId, input.details, plan, input.digests, input.runId),
+    call: prepareCallOf(input.sessionId, input.details, plan, input.digests, input.runId, input.cardId, input.exam),
   })
   if (!prepared.ok) {
     return {
@@ -385,6 +400,8 @@ export interface CardScheduleWrite {
   readonly snapshotFingerprint: string
   readonly requestFingerprint: string
   readonly digests: readonly CarryInDigestRow[]
+  /** 发车口要的双绿证明；缺省 = 没体检过（到点由宿主拒绝）。 */
+  readonly exam?: ExamReport
 }
 
 /** The record still waiting for its moment: `pending` (or a crash leftovers). */
@@ -418,6 +435,8 @@ export async function writeCardSchedule(
       snapshotFingerprint: input.snapshotFingerprint,
       requestFingerprint: input.requestFingerprint,
       carryInDigests: [...input.digests],
+      // 报告不是卡片正文：单独进冻结块，但不参与冻结哈希（哈希由 details/payload 派生）。
+      ...(input.exam === undefined ? {} : { exam: input.exam }),
     },
     now,
   })
@@ -700,6 +719,9 @@ export async function fireCardSchedule(ctx: Context, record: CardScheduleRecord)
     }
   }
 
+  // 到点发车与点击发车是同一个函数、同一份体检报告：记录里读不懂的报告按「没带」
+  // 处理（宿主会用「这张卡还没体检」拒绝），绝不拼一份看起来像绿的报告。
+  const frozenExam = examReportOf(claimed.frozen.exam)
   let created
   try {
     created = await createHandoffConversation(ctx, {
@@ -710,6 +732,7 @@ export async function fireCardSchedule(ctx: Context, record: CardScheduleRecord)
       payload: claimed.frozen.payload,
       snapshotFingerprint: claimed.frozen.snapshotFingerprint,
       requestFingerprint: claimed.frozen.requestFingerprint,
+      ...(frozenExam === null ? {} : { exam: frozenExam }),
       // R11: a crash after `guard.prepare` must reuse THIS run, not mint a second.
       ...(claimed.runId === undefined ? {} : { runId: claimed.runId }),
       onPrepared: async (runId: string) => { await store.update(claimed.scheduleId, { runId }) },

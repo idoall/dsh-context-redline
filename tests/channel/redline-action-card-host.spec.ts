@@ -102,10 +102,15 @@ function detailsOf(over: Record<string, unknown> = {}): SupervisedHandoffDetails
   const candidate = {
     firstTask: '先读计划；建任务清单并把第一个任务派给子会话；不要直接写代码',
     goal: '把导出功能做成可验证的一条端到端切片',
-    acceptance: 'pnpm exec tsc --noEmit 退出码 0；evidence/ 有报告',
+    // 每个从句都要有机器锚点：`evidence/ 有报告` 没有可复核的锚点（斜杠后没有落点），
+    // 体检第 2 项会判红。卡面验收因此写成命令 + 具体路径。
+    acceptance: 'pnpm exec tsc --noEmit 退出码 0；src/export.csv 存在',
     discipline: '证据真实；不扩范围；状态以磁盘为准',
+    // 体检 8 项是硬判：验收要带机器锚点、落点要在写域内、卡上要有成本量级。
+    // 这三样都是**卡片内容**，不是测试旁路；缺任何一样，发车口都会按红灯拒绝。
+    costEstimate: '约 5 万 tokens / 半天',
     tasks: [
-      { id: 'T1', title: '导出切片', acceptance: ['CSV 文件存在'], scope: ['src'] },
+      { id: 'T1', title: '导出切片', acceptance: ['src/export.csv 存在'], scope: ['src'] },
       { id: 'T2', title: '门禁全绿', acceptance: ['命令退出码 0'], scope: ['src'], dependsOn: ['T1'] },
     ],
     probes: [{ taskId: 'T1', command: 'node --version' }],
@@ -442,7 +447,7 @@ describe('supervised handoff card — launch', () => {
   test('H6 严格模式由卡片形状判定：载荷里的 strict 既不能加严也不能放松', async () => {
     // 单任务、无引入、不用工作树 → 仅警告；载荷写 `strict: true` 也不改变。
     const single = detailsOf({
-      tasks: [{ id: 'T1', title: '单任务切片', acceptance: ['CSV 文件存在'], scope: ['src'] }],
+      tasks: [{ id: 'T1', title: '单任务切片', acceptance: ['src/export.csv 存在'], scope: ['src'] }],
       probes: [],
       recommendations: { wantStrict: true, wantWorktree: true },
     })

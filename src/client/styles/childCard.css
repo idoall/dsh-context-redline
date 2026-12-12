@@ -298,6 +298,14 @@
 .redline-guard-preflight-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .redline-guard-preflight-note { flex: 1 1 180px; font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }
 .redline-guard-preflight-error { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 11px; line-height: 1.55; color: var(--dsw-alias-state-error-primary); }
+/* 体检红灯清单（docs/30）：逐条列在「发车」按钮上方 —— 标题 + 一句怎么改。 */
+.redline-exam-block { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; padding: var(--redline-dlg-pad-panel); border: 1px solid var(--dsw-alias-state-error-primary); border-radius: var(--redline-dlg-radius); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent); }
+.redline-exam-missing { border-color: var(--dsw-alias-state-warn-primary); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent); font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }
+.redline-exam-block-title { font-size: 12px; font-weight: 600; line-height: 1.45; color: var(--dsw-alias-label-primary); }
+.redline-exam-red-list { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 16px; }
+.redline-exam-red-item { font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }
+.redline-exam-red-title { font-weight: 600; color: var(--dsw-alias-label-primary); }
+.redline-exam-red-fix { display: block; color: var(--dsw-alias-label-secondary); }
 .redline-guard-probe-templates { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 2px; }
 .redline-guard-probe-hint { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
 .redline-guard-probe-template { font: inherit; font-size: 11px; line-height: 1; padding: 4px 8px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); cursor: pointer; }

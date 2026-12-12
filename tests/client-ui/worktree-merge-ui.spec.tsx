@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { PREFLIGHT_FIXABLE, makeChildCard, type ChildCardProps } from '../../src/client/components/childCard'
+import { REDLINE_EXAM_ITEMS, examReportOfItems, type ExamItem } from '../../src/shared/redline-exam'
 import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeSummary } from '../../src/client/components/contextView'
 import {
   DICT_EN, DICT_ZH,
@@ -25,6 +26,11 @@ import type {
   RepoFacts,
 } from '../../src/client/redlineChannel'
 import { keydown, makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
+
+/** 全绿体检：客户端只看 level，8 项标题来自共享常量。 */
+const EXAM_GREEN = examReportOfItems(REDLINE_EXAM_ITEMS.map(item => ({
+  id: item.id, level: 'green' as const, title: item.title, detail: '通过',
+} as ExamItem)))
 
 const kit = makeKit()
 const Card = makeChildCard(kit)
@@ -538,7 +544,7 @@ describe('W11 · 工作树选项（L0 可选、L2 恒有、无 L1）', () => {
         return Promise.resolve({
           ok: true as const,
           value: {
-            ok: true as const, elapsedMs: 12,
+            ok: true as const, elapsedMs: 12, exam: EXAM_GREEN,
             checks: [{
               id: 'worktree.service', level: 'yellow', title: '工作树服务', detail: '基础分支不存在',
               fix: '换一个本地分支',
@@ -1510,7 +1516,7 @@ describe('T4-C6 · 迁移弹窗 L0 可选 DSH 工作树', () => {
       },
       preflight: (input: GuardPreflightInput) => {
         preflights.push(input)
-        return Promise.resolve({ ok: true as const, value: { ok: true as const, checks: [], elapsedMs: 3 } })
+        return Promise.resolve({ ok: true as const, value: { ok: true as const, checks: [], elapsedMs: 3, exam: EXAM_GREEN } })
       },
     })
     const dialog = await openChildDialog(m)

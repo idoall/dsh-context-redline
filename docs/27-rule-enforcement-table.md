@@ -20,7 +20,7 @@
 | 4 | `kind=docs` 的每一处改动只能是 `.md` 或落在 `evidence/` 里 | **闸机**：白名单只有一处（`isDocsTaskChangeAllowed`），标签与 reason 引用同一常量 | `src/shared/redline-card-plan.ts`、`loop.ts` |
 | 5 | `kind=refactor` 至少一条探针 | **闸机**：卡片 schema / 自检 CLI / 发车预检**以及发车 prepare** 同一条纯函数、同一句文案 | `src/shared/redline-card-plan.ts` 的 `cardPlanProblemsOf`（`task.refactor.probe`） |
 | 6 | 写域重叠又没有依赖，必须拦 | **闸机**：四个入口同结论 | `docs/26` §四 B7、§十 F22 |
-| 6b | 发车前体检 8 项：目标可读 / 验收可机器判 / 写域可写 / 依赖现在就有 / 无人工或 CI 动作 / 自动检查真跑过一次 / 有成本量级 / 判据同源；**有红不发车** | **闸机**：`guard.preflight` 恒算一份 8 项报告（`exam`，additive）；`guard.prepare` 的载荷带 `exam` 时校验指纹 + 8 项无红，带红灯或旧指纹直接拒绝；报告落运行目录 `preflight.json` / `preflight.md`。不带 `exam` 的老调用方保持历史行为（兼容，见洞 13） | [docs/30](30-preflight-exam.md)、`src/shared/redline-exam.ts`、`src/host/preflight-exam.ts` |
+| 6b | 发车前体检 8 项：目标可读 / 验收可机器判 / 写域可写 / 依赖现在就有 / 无人工或 CI 动作 / 自动检查真跑过一次 / 有成本量级 / 判据同源；**有红不发车** | **闸机**：`guard.preflight` 恒算一份 8 项报告（`exam`，additive）；`guard.prepare` 对带卡片身份（`cardId`）的发车**强制要求** `exam`，缺失直接拒绝且不落运行目录，再校验指纹 + 8 项无红；报告落运行目录 `preflight.json` / `preflight.md`。客户端（Action Card 点击/定时 + 两个对话框）把本轮报告带进发车口，并按 `items[].level` 在红灯时禁用「发车」并列红灯。不带卡片身份、也不带 `exam` 的老调用方保持历史行为（兼容，见已闭合的洞 13） | [docs/30](30-preflight-exam.md)、`src/shared/redline-exam.ts`、`src/host/preflight-exam.ts`、`src/host/redline-guard-ops.ts` |
 | 7 | 不许改冻结卡 | **闸机**：哈希覆盖 goal / 验收 / 纪律 / 任务表 / `kind` / 探针定义；探针被改会点名是哪条任务；卡被改动、探针文件读不到、探针文件形状不对 → 一律走 `humanOnly`（导航只说「等发车人处理」，**不交子会话去补**；原因逐字写在那条「没过」里，探针两类说的是「未知不等于通过」）。**运行不会真停**，见洞 8；老台账没有 `probeSeed` 时不追溯 | `src/host/goal-supervisor/create.ts` 的 `guardHashOf`；`loop.ts` 的 `frozenCardOk` 与 `probeChangedTaskIdsOf` |
 | 8 | `kind=refactor` 默认不改 `tests/**`；非要动就把文件写进该任务 `scope` | **闸机（写域）**：测试不在 scope 里就改不了——**例外**：`enforce` 模式下「越界集合全是基线里已存在的 `tests/**/*.spec.ts(x)`、探针全过、不撞他人写域、未满 3 次」时插件会自动并入写域再重判（G2 适配，`scope.ts` 的 `decideAutoTestScope`，`loop.ts` 调用）；**但本轮是 humanOnly 打回时不得自动扩域** | 技能正文「督导运行参数」 |
 | 8b | 改测试要「在验收里写清为什么」 | **未强制**：没有字段也没有判定，靠评审读那行字 | 同上 |
@@ -48,8 +48,6 @@
 7. **`kind=docs` 的白名单按扩展名，不按目录**：任何 `.md` 都算文档，`src/x.md` 也算合规。这是有意的（写 `.md` 就是文档），但别把它读成「只许写 docs/ 目录」。
 8. **冻结卡被改动时运行不会真停（R14-B 未做）**：本轮已止血——不再跑探针、不再自动扩域、只交发车人处理；但没有任何一处改 `state.status`，子会话继续改文件时审计仍会一轮轮跑下去。真停机要改 supervisor 的 status 语义。
 
-13. **体检报告要由调用方带进发车口，客户端还没接**：`guard.prepare` 的双绿门只对「载荷里带 `exam`」的调用生效；今天的对话框与 Action Card 点击路径仍按历史载荷发车（因此 `guard.preflight` 的 `exam` 只展示、不阻塞）。把 `exam` 从预检结果透传到 `guard.prepare` 需要把「先 prepare 再预检」的对话框顺序倒过来，这是下一步；在那之前，新路径的契约测试（`tests/channel/guard-preflight.spec.ts` 的 P1 组）是唯一保证。
-
 9. **预检只覆盖「带写动词」的验收条目**：验收写成「新增 `report.md`」会被出卡期拦下（路径不在写域），但写成「`report.md` 里有三条结论」这类没有写动词的句子会被跳过；再加上已冻结的老卡根本不会被重判，执行期仍会落到「写也红、不写也红」。唯一出路是发车人扩域或改卡重发——审计侧不会替它把写域悄悄变宽。
 
 10. **六项验收的漂移测试只守「项数」，不守「分支数」**：`taskAcceptanceOf` 每类打回都带回一个规范键，新增一类检查时编译器与漂移用例会拦住；但同一项里再拆一个分支、复用已有的键，那组用例看不见（要守分支数得给每条 return 独立编号，那会变成第二份顺序真相源）。
@@ -57,6 +55,16 @@
 11. **退休说法的豁免是行级的，且只看第一处命中**：一行里只要出现引号包住的退休短语（或「旧口径 / 旧版 / 曾用」这类明说过去的词），整行就按「在引用」放过——同一行再混进一句裸漂移扫不到；同一行里同一说法出现两次时，也只判第一次。判定表 H4（「旧版曾用五条确定性」必须绿）要求「旧…」这一档不能强求引号，这是那条约定的代价。
 
 12. **逐项自含性按「本项锚点 → 下一项锚点」切窗口，可被绕过**：前一项只要在自己的解释里写出下一项的锚点词、中间隔够 12 个实字，后一项就能被掏空仍判绿；反向也会假红（某项解释只有四五个字时窗口过窄）。现实里的删除与压缩仍能抓住；要根治得按 `①`–`⑥` 枚举切项，代价是七份排版各异的拷贝会产出一片假红。
+
+## 已闭合的洞（保留历史）
+
+- **洞 13 · 体检报告要由调用方带进发车口（已闭合）**：`guard.prepare` 现在对带 `cardId`
+  的发车强制要求 `exam`；缺失 → `这张卡还没体检：先跑一次发车体检，8 项没有红灯才能发车`，
+  且拒绝发生在任何写盘之前。Action Card 点击与定时、迁移 L2 与「新建带规则对话」两个对话框
+  都把本轮报告带进发车口（定时路径冻进 `frozen.exam`），客户端在红灯时禁用「发车」并逐条
+  列出红灯。契约测试：`tests/channel/guard-preflight.spec.ts` 的 L1–L4 与
+  `tests/client-ui/guard-upgrade.spec.tsx` 的 L5–L6。判据与顺序见
+  [docs/30](30-preflight-exam.md)「生产发车路径怎么带报告」。
 
 ## 技能正文体积（加规则前先掂量这个预算）
 

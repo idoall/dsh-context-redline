@@ -72,6 +72,17 @@ export const frozenCardLaunchSchema = z.object({
   snapshotFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   requestFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   carryInDigests: z.array(carryInDigestSchema).max(200),
+  /**
+   * 体检报告原样冻结（docs/30）。
+   *
+   * 形状判定只有一份：shared/redline-exam 的 examReportOf。这里用 unknown 而不是
+   * zod 再写一份 8 项结构——那就是第二份判据；读回时由 examReportOf 严格校验，
+   * 读不懂 = 没带（宿主拒绝、文案说人话），绝不补齐、绝不猜等级。
+   *
+   * 缺省 = 这一版之前排的期：到点仍会发车请求，但因为没有报告而被宿主拒绝——
+   * 这正是 fail-closed 的落点，用户重新点一次发车即可拿到新报告。
+   */
+  exam: z.unknown().optional(),
 }).strict()
 export type FrozenCardLaunch = z.infer<typeof frozenCardLaunchSchema>
 
@@ -303,6 +314,9 @@ export function createCardScheduleStore(ctx: CardScheduleStoreContext): CardSche
         snapshotFingerprint: input.frozen.snapshotFingerprint,
         requestFingerprint: input.frozen.requestFingerprint,
         carryInDigests: [...input.frozen.carryInDigests],
+        // 体检报告必须真的落进记录：只写进类型、不写进这个对象，到点就只剩
+        // 「这张卡还没体检」。缺省 = 调用方没跑过体检（老调用），记录照写。
+        ...(input.frozen.exam === undefined ? {} : { exam: input.frozen.exam }),
       },
       createdAt: at,
       updatedAt: at,

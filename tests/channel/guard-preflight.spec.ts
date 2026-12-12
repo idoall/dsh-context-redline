@@ -2250,6 +2250,115 @@ describe('P1 · 发车双绿门（体检 8 项）', () => {
     assert.equal(prepared.examFiles, undefined)
   })
 
+  // ── L1–L4：来自 Action Card 的发车必须带体检报告（宿主兜底）──────────────
+  //
+  // 卡片身份用真实字段 `cardId`：`guard.preflight` 早就在读它（同一张卡的
+  // 可比投影），Action Card 的点击路径也一直有 `proposal.cardId`。这里把它接到
+  // 发车口：**带身份 = 这张卡，必须自证体检过**；不带身份 = 历史调用方，逐字不变。
+  const CARD_ID = 'card-preflight-1'
+
+  function runsRootOf(ops: Ops): string {
+    return join(ops.home, REDLINE_DATA_DIR_NAME, 'runs')
+  }
+
+  test('L1 · 带卡片身份但没有 exam → 拒绝，且不留下运行目录', async () => {
+    const ops = await boot()
+    const reply = await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS, cardId: CARD_ID,
+    })
+    assert.equal(reply.ok, false, JSON.stringify(reply))
+    const refusal = reply.error as { code?: string, message?: string }
+    assert.equal(refusal.code, REDLINE_ERROR.badRequest)
+    // 文案说人话：用户读完知道下一步是「跑一次发车体检」。
+    assert.match(refusal.message ?? '', /这张卡还没体检/)
+    assert.match(refusal.message ?? '', /8 项没有红灯/)
+    assert.equal(existsSync(runsRootOf(ops)), false, '被拒的发车不许留下运行目录')
+  })
+
+  test('L2 · 带卡片身份 + 全绿 exam → 放行并落 preflight.json / preflight.md', async () => {
+    const ops = await boot()
+    const exam = await greenExam(ops.cwd)
+    assert.equal(exam.ok, true, JSON.stringify(exam.items))
+    const prepared = value(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS, cardId: CARD_ID, exam,
+    }))
+    const root = String(prepared.root)
+    assert.deepEqual(prepared.examFiles, [EXAM_REPORT_JSON, EXAM_REPORT_MD])
+    assert.equal(existsSync(join(root, EXAM_REPORT_JSON)), true)
+    assert.equal(existsSync(join(root, EXAM_REPORT_MD)), true)
+    // 报告里记的是这份卡的指纹：发车后回头查得到当时按哪套判据过的。
+    const json = JSON.parse(readFileSync(join(root, EXAM_REPORT_JSON), 'utf8')) as {
+      readonly fingerprint?: string
+      readonly items?: readonly unknown[]
+    }
+    assert.equal(json.fingerprint, exam.fingerprint)
+    assert.equal(json.items?.length, 8)
+  })
+
+  test('L3 · 带卡片身份 + 一项红 → 拒绝，且不留下运行目录', async () => {
+    const ops = await boot()
+    // 缺预估花费 = 第 7 项红（判据本身不再另写一份，直接跑共享的 runExam）。
+    const redExam = await runExam({
+      cwd: ops.cwd,
+      goal: EXAM_CARD.goal,
+      acceptance: EXAM_CARD.acceptance,
+      tasks: [{ id: 'T1', scope: ['src/**'], acceptance: EXAM_CARD.acceptance }],
+    })
+    assert.equal(redExam.ok, false)
+    const reply = await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS, cardId: CARD_ID, exam: redExam,
+    })
+    assert.equal(reply.ok, false, JSON.stringify(reply))
+    assert.equal((reply.error as { code?: string }).code, REDLINE_ERROR.badRequest)
+    assert.match((reply.error as { message?: string }).message ?? '', /体检有 1 项红灯/)
+    assert.equal(existsSync(runsRootOf(ops)), false, '红灯发车不许留下运行目录')
+  })
+
+  test('L4 · 不带卡片身份的老调用 → 行为逐字不变（无 exam 也照旧建目录）', async () => {
+    const ops = await boot()
+    const prepared = value(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS,
+    }))
+    assert.ok(existsSync(String(prepared.root)), '老调用仍要能建运行目录')
+    assert.equal(prepared.examFiles, undefined, '老调用不许多写体检文件')
+  })
+
+  test('L4b · 空白 cardId 视同没有卡片身份（老载荷的空串不升级成硬门）', async () => {
+    const ops = await boot()
+    const prepared = value(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS, cardId: '   ',
+    }))
+    assert.ok(existsSync(String(prepared.root)))
+    assert.equal(prepared.examFiles, undefined)
+  })
+
+  test('L4c · cardId 形状不对 → 调用方的错，不是静默当成老调用', async () => {
+    const ops = await boot()
+    const reply = await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS, cardId: 42,
+    })
+    assert.equal(reply.ok, false, JSON.stringify(reply))
+    assert.equal((reply.error as { code?: string }).code, REDLINE_ERROR.badRequest)
+    assert.match((reply.error as { message?: string }).message ?? '', /cardId/)
+    assert.equal(existsSync(runsRootOf(ops)), false)
+  })
+
+  test('L4d · 带卡片身份 + 读不懂的 exam → 拒绝且无运行目录（缺一项不等于绿）', async () => {
+    const ops = await boot()
+    const green = await greenExam(ops.cwd)
+    const reply = await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      ...EXAM_CARD,
+      tasks: EXAM_TASKS,
+      cardId: CARD_ID,
+      exam: { ...green, items: green.items.slice(0, 7) },
+    })
+    assert.equal(reply.ok, false, JSON.stringify(reply))
+    assert.match((reply.error as { message?: string }).message ?? '', /complete pre-flight report|re-run the pre-flight/)
+    assert.equal(existsSync(runsRootOf(ops)), false)
+  })
+
   test('E11 · 卡带 exam 且第 3 项红 → 拒绝发车，且不落任何台账', async () => {
     const ops = await boot()
     const redExam = await runExam({
