@@ -689,10 +689,22 @@ export type GuardEvent =
    */
   | { readonly type: 'stall.paused'; readonly at: number; readonly diffHash: string; readonly probeHash: string; readonly streak: number }
   /**
-   * A navigation message was appended to the END of the session: only on a task
-   * switch or an acceptance rejection, never per step.
+   * A numbered supervisor instruction was appended to the END of the session.
+   *
+   * `switch` / `rejected` are navigation (task switch, acceptance rejection);
+   * `notice` is the same class of instruction (pause release, scope decision).
+   * All of them share ONE number sequence, and the sequence's high-water mark is
+   * this event's count on disk — a process counter would restart at 1 after a
+   * host restart and collide with the history. `seq` is absent on old ledgers.
    */
-  | { readonly type: 'navigation.appended'; readonly at: number; readonly taskId?: string; readonly reason: 'switch' | 'rejected'; readonly message: string }
+  | {
+    readonly type: 'navigation.appended'
+    readonly at: number
+    readonly taskId?: string
+    readonly reason: 'switch' | 'rejected' | 'notice'
+    readonly seq?: number
+    readonly message: string
+  }
   | { readonly type: 'scope.violation'; readonly at: number; readonly taskId: string; readonly paths: readonly string[]; readonly enforcement: EnforcementMode }
   | { readonly type: 'scope.request' | 'scope.approved' | 'scope.rejected'; readonly at: number; readonly requestId: string; readonly taskId: string; readonly paths: readonly string[]; readonly by?: 'adjudicator' | 'human' }
   | {

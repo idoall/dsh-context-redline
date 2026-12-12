@@ -17,7 +17,7 @@
  */
 
 import { lstatSync, realpathSync } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -30,7 +30,7 @@ import {
 } from './subagent-ledger'
 import { failureAction } from './failure-policy'
 import { judgeRouteLabel } from './judge-runtime'
-import { frozenCardText, renderNavigation } from './anchor'
+import { frozenCardText, renderInstruction, renderNavigation } from './anchor'
 import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL } from './budget'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
@@ -1263,6 +1263,36 @@ export function mountPhaseOf(status: GuardState['status']): RunMeta['phase'] {
   if (status === 'blocked') return 'blocked'
   return 'running'
 }
+
+/**
+ * 磁盘上已经落盘的督导指令条数（也就是下一次编号的前一条）。
+ *
+ * 为什么数**事件**而不是读进程变量：宿主重启后新进程没有任何历史，从 1 重新
+ * 编号会让两条不同的指令都自称「第 1 条」，模型和人都不知哪条还有效。`state.jsonl`
+ * 是只追加的指令流水，数它就是数「已经说出去过多少条」。
+ *
+ * 没有这份流水（老台账）读成 0 条，第一条仍从 1 开始；坏行跳过，不清零、不抛错。
+ */
+async function instructionCountOnDisk(root: string): Promise<number> {
+  let raw: string
+  try {
+    raw = await readFile(join(root, 'state.jsonl'), 'utf8')
+  } catch {
+    return 0
+  }
+  let count = 0
+  for (const line of raw.split('\n')) {
+    if (line.trim() === '') continue
+    try {
+      const event = JSON.parse(line) as { readonly type?: unknown }
+      if (event.type === 'navigation.appended') count += 1
+    } catch {
+      /* 一行坏 JSON 不能吞掉其余流水，也不能被算成一条指令 */
+    }
+  }
+  return count
+}
+
 export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSupervisor> {
   const key = attachKey(deps.agent.id, deps.cwd, deps.runId)
   const existing = ATTACHED.get(key)
@@ -1278,6 +1308,14 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   const initial = await store.readState()
   if (initial === null) throw new Error('supervisor run is missing')
   let live = initial
+  /**
+   * 督导指令编号器：起点是磁盘上已落盘的指令条数，之后每次注入同步 +1。
+   *
+   * 不用进程内从 1 开始的计数器，正是为了重启续号；也不在注入时每次重读整份
+   * 流水（导航一回合最多一次，但状态卡是在事件循环里被调用的）。同一回合注入多条
+   * 时的连续性由「注入前在同一同步调用里取号」保证，不依赖异步落盘顺序。
+   */
+  const instructionSeq = { value: await instructionCountOnDisk(root) }
   /** 一次「会话内继续」正在进行：pre-step 不得重入。 */
   const revival = { running: false }
   const anchorOptions = { cwd: deps.cwd, runDir: runLabel }
@@ -1432,6 +1470,40 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   }
 
   /**
+   * 注入一条**编号**督导指令，并把逐字相同的字节记进审计流水。
+   *
+   * 编号与事件放在同一个函数里，是因为编号的唯一来源就是已落盘的
+   * `navigation.appended` 条数：注入的消息与落盘的消息必须是同一段字节，
+   * 否则重启续出的号会与模型看到的历史对不上。取号在注入前的同步调用里完成，
+   * 所以同一回合连续注入的多条消息按实际顺序拿到连续编号。
+   *
+   * 注入失败（会话收不了消息）不消耗号、也不落事件：没有说出去的指令不该占号。
+   */
+  const injectInstruction = (
+    body: string,
+    reason: 'switch' | 'rejected' | 'notice',
+    taskId?: string,
+  ): void => {
+    if (typeof deps.agent.inject !== 'function') return
+    const seq = instructionSeq.value + 1
+    const message = renderInstruction(seq, body)
+    try {
+      deps.agent.inject(createUserMessage({ content: [{ type: 'text', text: message }], source: { kind: 'user' } }))
+    } catch {
+      return
+    }
+    instructionSeq.value = seq
+    void store.appendEvents([{
+      type: 'navigation.appended',
+      at: Date.now(),
+      ...(taskId === undefined ? {} : { taskId }),
+      reason,
+      seq,
+      message,
+    }]).catch(() => undefined)
+  }
+
+  /**
    * Append ONE navigation message to the end of the session.
    *
    * Two triggers only — a task switch and an acceptance rejection — because the
@@ -1441,20 +1513,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
    */
   const navigate = (reason: 'switch' | 'rejected'): void => {
     if (typeof deps.agent.inject !== 'function') return
-    const message = renderNavigation(live, reason, anchorOptions)
-    try {
-      deps.agent.inject(createUserMessage({ content: [{ type: 'text', text: message }], source: { kind: 'user' } }))
-    } catch {
-      return
-    }
-    const taskId = runningTasks(live).at(0)?.id
-    void store.appendEvents([{
-      type: 'navigation.appended',
-      at: Date.now(),
-      ...(taskId === undefined ? {} : { taskId }),
-      reason,
-      message,
-    }]).catch(() => undefined)
+    injectInstruction(renderNavigation(live, reason, anchorOptions), reason, runningTasks(live).at(0)?.id)
   }
 
   const auditLock = new SerialLock()
@@ -1505,14 +1564,14 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     })
   }
 
-  /** 在对话末尾追加一条短消息，但绝不因此唤醒会话。 */
+  /**
+   * 在对话末尾追加一条短消息（同样是编号督导指令），但绝不因此唤醒会话。
+   *
+   * 解除暂停、继续运行、扩域结论都是同一类指令：它们会改变模型下一步做什么，
+   * 所以与导航共用一条编号序列，也必须落盘 —— 否则重启后号会撞上历史。
+   */
   const injectText = (text: string): void => {
-    if (typeof deps.agent.inject !== 'function') return
-    try {
-      deps.agent.inject(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
-    } catch {
-      /* 收不了消息的会话不能把审计搞崩 */
-    }
+    injectInstruction(text, 'notice')
   }
 
   /**
