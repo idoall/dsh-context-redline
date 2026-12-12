@@ -338,4 +338,21 @@ export default defineConfig([
       alwaysBundle: (specifier: string) => !isBuiltin(specifier) && !isProductionDependency(specifier),
     },
   },
+  {
+    // 发车前体检 CLI（doctor）：与 guard-card-lint 同样随插件发布、单独成一个
+    // 可被 `node` 直接执行的文件。`clean:false` 保证它不删掉 Host 与 client 产物。
+    name: `${pkg.name}/doctor`,
+    entry: { 'cli/doctor': 'src/cli/doctor.ts' },
+    outDir: 'lib',
+    format: ['esm'],
+    platform: 'node',
+    target: 'es2024',
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+    deps: {
+      neverBundle: isProductionDependency,
+      alwaysBundle: (specifier: string) => !isBuiltin(specifier) && !isProductionDependency(specifier),
+    },
+  },
 ])

@@ -42,6 +42,7 @@ import { watchCarrierRecovery } from './redline-carrier-recovery'
 import { watchStepIdentity } from './stepIdentity'
 import { createContextTimelineDefinition } from './timeline'
 import { detectHarnessVersion } from './version'
+import { versionNoticeOf } from './version-notice'
 import { meetsBaseline } from '../shared/version'
 
 export const name = 'dsh-context-redline'
@@ -90,6 +91,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // UNDETECTABLE version is not a gate: detection failure fails open into
   // the normal composition below.
   const harnessVersion = detectHarnessVersion(ctx)
+  // 加载时的软提示（只有一条，且只在高于支持上限时）：DSH 已经允许本插件
+  // 加载，所以这里**不**抛错、**不**改行为；说的是「版本越界、重启后可能整个
+  // 插件被跳过、界面不会有提示」，以及去哪看解法。
+  const versionNotice = versionNoticeOf(harnessVersion)
+  if (versionNotice !== undefined) console.warn(versionNotice)
   if (harnessVersion !== undefined && !meetsBaseline(harnessVersion)) {
     // Even fallback projections must finish registering before activation.
     await ctx.sessionProjections.register(createFallbackTimelineDefinition(harnessVersion) as never)

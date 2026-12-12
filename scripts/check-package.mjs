@@ -21,6 +21,7 @@ const EXPECTED_FILES = [
   'icon.svg',
   'lib/client.js',
   'lib/client.js.map',
+  'lib/cli/doctor.js',
   'lib/cli/guard-card-lint.js',
   'lib/index.d.ts',
   'lib/index.js',
