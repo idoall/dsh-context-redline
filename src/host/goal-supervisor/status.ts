@@ -12,6 +12,7 @@ import { checkoutUsability, hasRef, repoFacts, targetBranchCheckout } from './gi
 import { runningTasks } from './loop'
 import { gateMatrixLine, gateMatrixOf, type GateMatrix } from './gates'
 import { subagentStatsOf } from './subagent-ledger'
+import { recordedAttributionOf, type StopAttributionKind } from './attribution'
 
 async function readJson<T>(path: string): Promise<T | null> {
   try {
@@ -152,6 +153,31 @@ export function blockClassificationOf(
   return { category, suggestedAction: suggestedActionOf(category) }
 }
 
+/**
+ * 这轮停机已经落盘的归因档位。
+ *
+ * 读的顺序与写的地方一一对应：任务的 `blocked.attribution` 最具体，其次是运行记录的
+ * `attribution`，最后是 `state.jsonl` 里最近一条停机事件。三处都没有（旧台账 / 旧事件）
+ * 就是 `unknown` —— 没记录不等于任何一类原因，也不抛错。
+ */
+export function recordedAttributionFor(
+  state: Pick<GuardState, 'tasks' | 'attribution'>,
+  events: readonly unknown[],
+): StopAttributionKind {
+  const blockedTask = state.tasks.find(task => task.status === 'BLOCKED')
+  const fromTask = recordedAttributionOf(blockedTask?.blocked)
+  if (fromTask !== 'unknown') return fromTask
+  const fromRun = recordedAttributionOf(state)
+  if (fromRun !== 'unknown') return fromRun
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const bag = plainRecord(events[index])
+    if (bag === null || typeof bag.type !== 'string' || !BLOCK_EVENT_TYPES.has(bag.type)) continue
+    const kind = recordedAttributionOf(bag)
+    if (kind !== 'unknown') return kind
+  }
+  return 'unknown'
+}
+
 function plainRecord(value: unknown): Record<string, unknown> | null {
   return value === null || typeof value !== 'object' || Array.isArray(value)
     ? null
@@ -222,6 +248,12 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   readonly suggestedAction?: string
   /** 稳定动作 id（switch-evaluator / switch-executor / resume / rollback / review）。 */
   readonly suggestedActionId?: SuggestedActionId
+  /**
+   * 这轮停机按 `attribution.ts` 归到哪一档；没有阻塞时缺省。
+   *
+   * 旧台账 / 旧事件没有记录时是 `unknown`（没判出来），不是第五类原因。
+   */
+  readonly attribution?: StopAttributionKind
   /**
    * 这段运行用的隔离检出由谁准备（`docs/23` §4.1/§4.2）。
    *
@@ -361,6 +393,7 @@ function summaryOf(
         blockCategory: block.category,
         suggestedAction: block.suggestedAction.label,
         suggestedActionId: block.suggestedAction.id,
+        attribution: recordedAttributionFor(state, events),
       }),
     ...(goalBlockKind === undefined ? {} : { goalBlockKind }),
     done,

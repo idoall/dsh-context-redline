@@ -478,6 +478,7 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
     // The block's source travels with `goalBlocked`: a stale `milestone` kind
     // would make the reopened run refuse every later resume.
     goalBlockKind: undefined,
+    attribution: undefined,
     status: 'active',
     updatedAt: at,
   }
@@ -511,7 +512,12 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
       activeExecutor: current.activeExecutor,
       visual: current.visual,
       ...(keepMilestoneGate(current)
-        ? { goalBlocked: current.goalBlocked, goalBlockKind: current.goalBlockKind, status: 'blocked' as const }
+        ? {
+          goalBlocked: current.goalBlocked,
+          goalBlockKind: current.goalBlockKind,
+          attribution: current.attribution,
+          status: 'blocked' as const,
+        }
         : {}),
     },
     events: [{

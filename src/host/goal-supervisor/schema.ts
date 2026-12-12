@@ -14,6 +14,7 @@
 import type { SupervisedHandoffTaskKind } from '../../shared/redline-action-card'
 import type { GuardTier } from '../../shared/redline-guard-tier'
 import type { ProgressSignals } from './progress'
+import type { StopAttributionKind } from './attribution'
 
 export const GUARD_SCHEMA_VERSION = 1 as const
 
@@ -161,6 +162,12 @@ export interface GuardTask {
     readonly next: string
     readonly remainingCandidates: readonly string[]
     readonly at: number
+    /**
+     * 这条停机的归因档位（`attribution.ts` 的 `StopAttributionKind`）。
+     *
+     * 可选：旧台账没有这一位，读的人用 `recordedAttributionOf` 读成 `unknown`，不报错。
+     */
+    readonly attribution?: StopAttributionKind
   }
   /** Git HEAD at task start; the base of the scope diff. */
   readonly baseCommit?: string
@@ -477,6 +484,12 @@ export interface GuardState {
    * (a task outage, nothing startable) that a human may clear.
    */
   readonly goalBlockKind?: 'milestone' | 'unrunnable' | 'spend-limit'
+  /**
+   * 运行级停机的归因档位；与 `goalBlocked` 同时写、同时清。
+   *
+   * 可选：旧台账没有这一位 = 未记录，读成 `unknown`，绝不按 `goalBlocked` 的文案猜一类。
+   */
+  readonly attribution?: StopAttributionKind
   /** 卡里声明过花费口径时，最近一次审计读到的花费事实。 */
   readonly spend?: {
     /** 会话累计的账单 token（供应商上报口径）；未知时不写这个字段。 */
@@ -718,7 +731,7 @@ export type GuardEvent =
   | { readonly type: 'commit.done'; readonly at: number; readonly taskId: string; readonly sha: string; readonly checkpointRef: string }
   | { readonly type: 'commit.failed'; readonly at: number; readonly taskId: string; readonly message: string }
   | { readonly type: 'task.done'; readonly at: number; readonly taskId: string; readonly checkpointRef: string }
-  | { readonly type: 'task.blocked'; readonly at: number; readonly taskId: string; readonly reason: string }
+  | { readonly type: 'task.blocked'; readonly at: number; readonly taskId: string; readonly reason: string; readonly attribution?: StopAttributionKind }
   | { readonly type: 'task.unblocked'; readonly at: number; readonly taskId: string; readonly note: string }
   | { readonly type: 'run.resumed'; readonly at: number; readonly reason: string }
   /** A restart does not auto-continue: the run waits for an explicit human continue. */
@@ -768,7 +781,7 @@ export type GuardEvent =
     readonly trigger: string
     readonly frames: readonly string[]
   }
-  | { readonly type: 'run.blocked'; readonly at: number; readonly reason: string }
+  | { readonly type: 'run.blocked'; readonly at: number; readonly reason: string; readonly attribution?: StopAttributionKind }
   /**
    * 花费超过卡里预估 2 倍：只提醒，绝不因为这个事件停机。
    * 只在第一次跨过阈值时追加，免得每一轮都刷一行；台账里的 `spend.alert`

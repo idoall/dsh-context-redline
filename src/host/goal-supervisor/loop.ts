@@ -51,6 +51,7 @@ import { goalBudgetLow, goalRounds, nextGoalRounds } from './budget'
 import { nextProgressOf, PROGRESS_FUSE_LIMIT, type ProgressSignals } from './progress'
 import { phaseOfRunState } from './run-phase'
 import { spendDecisionOf, spendPolicyOf } from './spend'
+import { attributionLineOf, recordedAttributionOf, stopAttributionOf } from './attribution'
 import {
   attemptLimitCopyOf, blockedStopCopyOf, progressFuseCopyOf, reviewBlockedCopyOf, type StopCopy,
 } from './runtime-copy'
@@ -447,6 +448,7 @@ export function mergeRuntimeConfig(
   let doneOrder = next.doneOrder
   let goalBlocked = next.goalBlocked
   let goalBlockKind = next.goalBlockKind
+  let attribution = next.attribution
   if (base !== undefined && auditedTaskId !== undefined && current.updatedAt !== base.updatedAt) {
     const baseById = new Map(base.tasks.map(task => [task.id, task]))
     const currentById = new Map(current.tasks.map(task => [task.id, task]))
@@ -483,6 +485,7 @@ export function mergeRuntimeConfig(
       doneOrder = current.doneOrder
       goalBlocked = current.goalBlocked
       goalBlockKind = current.goalBlockKind
+      attribution = current.attribution
     }
   }
   return {
@@ -493,6 +496,7 @@ export function mergeRuntimeConfig(
     ...(doneOrder === undefined ? {} : { doneOrder }),
     ...(goalBlocked === undefined ? { goalBlocked: undefined } : { goalBlocked }),
     ...(goalBlockKind === undefined ? { goalBlockKind: undefined } : { goalBlockKind }),
+    ...(attribution === undefined ? { attribution: undefined } : { attribution }),
     evaluator: current.evaluator,
     evaluatorFallback: current.evaluatorFallback,
     executor: current.executor,
@@ -540,8 +544,15 @@ export async function syncRunPhase(
   }).catch(() => undefined)
 }
 
-function blockedTask(reason: string, next: string): GuardTask['blocked'] {
-  return { reason, next, remainingCandidates: [], at: Date.now() }
+function blockedTask(copy: StopCopy): GuardTask['blocked'] {
+  return {
+    reason: copy.reason,
+    next: copy.next,
+    remainingCandidates: [],
+    at: Date.now(),
+    // 归因随停机一起落盘；只抄档位，整行文案已经在 reason 末尾。
+    attribution: copy.attribution.kind,
+  }
 }
 
 /** Next attempt index; the window on `attempts` must never hide the 50-attempt ceiling. */
@@ -888,6 +899,7 @@ async function finalizeCompletion(
       activeTaskIds: [],
       goalBlocked: undefined,
       goalBlockKind: undefined,
+      attribution: undefined,
       updatedAt: Date.now(),
     }
   })
@@ -1196,18 +1208,22 @@ async function maybeMilestoneReview(
   // is kept for a human but the tasks and the completion merge stay unlocked
   // (docs/17 §23.3 M1).
   if (!review.blocking) return state
-  const reason = reviewBlockedCopyOf({ final, round, completed, path: review.path }).reason
+  const copy = reviewBlockedCopyOf({ final, round, completed, path: review.path })
+  const reason = copy.reason
   const blocked: GuardState = {
     ...state,
     status: 'blocked',
     goalBlocked: reason,
     goalBlockKind: 'milestone',
+    attribution: copy.attribution.kind,
     updatedAt: Date.now(),
   }
   // Persist FIRST: stopping the host goal is a consequence of a recorded block.
   // If the ledger vanished, there is no block to enforce and the goal must stay
   // untouched instead of being stopped by a write that never happened.
-  const blockedSaved = await persist(deps, blocked, [{ type: 'run.blocked', at: Date.now(), reason }])
+  const blockedSaved = await persist(deps, blocked, [{
+    type: 'run.blocked', at: Date.now(), reason, attribution: copy.attribution.kind,
+  }])
   if (blockedSaved === null) return null
   blockGoal(deps, reason)
   return blockedSaved
@@ -1293,10 +1309,20 @@ async function settle(deps: LoopDeps, state: GuardState): Promise<GuardState | n
     if (state.goalBlocked === undefined) return state
     // A run that has work again is not blocked any more, whatever stopped it
     // before: leaving the kind behind made a later block look like the old one.
-    const cleared: GuardState = { ...state, goalBlocked: undefined, goalBlockKind: undefined, updatedAt: Date.now() }
+    const cleared: GuardState = {
+      ...state, goalBlocked: undefined, goalBlockKind: undefined, attribution: undefined, updatedAt: Date.now(),
+    }
     return await persist(deps, cleared)
   }
-  const reason = stuckReason(state)
+  const firstBlocked = state.tasks.find(task => task.status === 'BLOCKED')
+  // 有 BLOCKED 任务时，stuckReason 已经把任务那句（含归因行）逐字带出来；
+  // 没有任务行（空任务表 / 依赖未完成）时才由这里补一行归因。
+  const attribution = firstBlocked === undefined
+    ? stopAttributionOf({ reason: stuckReason(state) }).kind
+    : recordedAttributionOf(firstBlocked.blocked)
+  const reason = firstBlocked === undefined
+    ? `${stuckReason(state)}\n${attributionLineOf(attribution)}`
+    : stuckReason(state)
   if (state.goalBlocked === reason) return state
   // Same status the milestone block writes. Leaving the run `active` while its
   // goal was stopped made the card show "in progress + blocked" at once.
@@ -1305,12 +1331,15 @@ async function settle(deps: LoopDeps, state: GuardState): Promise<GuardState | n
     status: 'blocked',
     goalBlocked: reason,
     goalBlockKind: 'unrunnable',
+    attribution,
     updatedAt: Date.now(),
   }
   // Persist FIRST: a host-side block is only honest once the ledger records it.
   // The old order stopped the goal even when the write answered null (a ledger
   // that vanished mid-audit), leaving a dead goal with a live-looking run.
-  const blockedSaved = await persist(deps, blocked, [{ type: 'run.blocked', at: Date.now(), reason }])
+  const blockedSaved = await persist(deps, blocked, [{
+    type: 'run.blocked', at: Date.now(), reason, attribution,
+  }])
   if (blockedSaved === null) return null
   blockGoal(deps, reason)
   await syncMirror(deps, blockedSaved, `运行暂停：${reason}`)
@@ -1464,6 +1493,7 @@ export async function resumeBlockedRun(
         status: 'active',
         goalBlocked: undefined,
         goalBlockKind: undefined,
+        attribution: undefined,
         // Keep any sibling that is still running (parallel batches share the ledger).
         activeTaskIds: [...new Set([
           ...state.activeTaskIds,
@@ -1523,12 +1553,14 @@ async function blockTask(
     tasks: updateTask(state, task.id, {
       status: 'BLOCKED',
       ...(attempts === undefined ? {} : { attempts }),
-      blocked: blockedTask(copy.reason, copy.next),
+      blocked: blockedTask(copy),
     }),
     activeTaskIds: state.activeTaskIds.filter(id => id !== task.id),
     updatedAt: Date.now(),
   }
-  events.push({ type: 'task.blocked', at: Date.now(), taskId: task.id, reason: copy.reason })
+  events.push({
+    type: 'task.blocked', at: Date.now(), taskId: task.id, reason: copy.reason, attribution: copy.attribution.kind,
+  })
   return await persist(deps, blocked, events, mergeOptions)
 }
 
@@ -2085,10 +2117,11 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
       status: 'blocked',
       goalBlocked: spend.stop.reason,
       goalBlockKind: 'spend-limit',
+      attribution: spend.stop.attribution.kind,
       updatedAt: Date.now(),
     }
     const saved = await persist(deps, blocked, [
-      { type: 'run.blocked', at: Date.now(), reason: spend.stop.reason },
+      { type: 'run.blocked', at: Date.now(), reason: spend.stop.reason, attribution: spend.stop.attribution.kind },
     ])
     if (saved !== null) blockGoal(deps, spend.stop.reason)
     return saved
