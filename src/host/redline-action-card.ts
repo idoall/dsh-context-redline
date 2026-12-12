@@ -68,7 +68,8 @@ import {
   writeCardSchedule,
   type CarryInDigestRow,
 } from './redline-card-schedule'
-import { guardPreflight } from './redline-preflight-ops'
+import { guardPreflightWithExam } from './preflight-exam'
+import { examReportOf, type ExamReport } from '../shared/redline-exam'
 
 /** The card's own effect label; one constant so a test can find the registration. */
 export const CARD_EFFECT_LABEL = 'dsh-context-redline: supervised handoff card'
@@ -240,6 +241,8 @@ type PreflightOutcome =
      * 自动跑的那一次才看得到。
      */
     readonly previousPlan?: HandoffComparablePlan
+    /** 体检 8 项（additive）：卡片预检与对话框读的是同一份判据。 */
+    readonly exam?: ExamReport
   }
   | { readonly ok: false; readonly reason: string }
 
@@ -272,6 +275,10 @@ async function preflightOf(
     worktree: plan.plan.useWorktree,
     ...(plan.plan.worktreeFrom === undefined ? {} : { worktreeFrom: plan.plan.worktreeFrom }),
     acceptance: details.acceptance,
+    // 体检 8 项的两项新输入：目标原文与预估花费。卡片永远有目标；成本是可选字段，
+    // 缺省时第 7 项在自己的判据里记红（不是在这里补一个假值）。
+    goal: details.goal,
+    ...(details.costEstimate === undefined ? {} : { costEstimate: details.costEstimate }),
     // A card always launches an L2 supervised run, so the tier row is exact.
     guardTier: 'supervised',
     // 权限那一行（`permission.ledger`）依赖人的勾选：运行的台账在工作区**之外**
@@ -279,18 +286,22 @@ async function preflightOf(
     // （绝不给 `undefined`），与对话框自己的预检完全一致。
     ...(plan.plan.dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
   }
-  const answer = await guardPreflight({ ctx, call })
+  const answer = await guardPreflightWithExam({ ctx, call })
   if (!answer.ok) return { ok: false, reason: `${answer.error.code}: ${answer.error.message}` }
   const report = answer.value
   if (report === null || typeof report !== 'object') return { ok: false, reason: 'the pre-flight answer is unreadable' }
   const checks = checksOf((report as { checks?: unknown }).checks)
   if (checks === null) return { ok: false, reason: 'the pre-flight answer is unreadable' }
   const elapsedMs = (report as { elapsedMs?: unknown }).elapsedMs
+  // 体检报告读不懂就**丢掉这一条**，不让整份预检失效：checks 才是发车判据，exam 是
+  // 新增的 8 项汇总。这与客户端对 previousPlan 的宽容一致（多一句信息，不改结论）。
+  const exam = examReportOf((report as { exam?: unknown }).exam)
   return {
     ok: true,
     checks,
     elapsedMs: typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) ? elapsedMs : 0,
     digests: digestsOf((report as { carryInDigests?: unknown }).carryInDigests),
+    ...(exam === null ? {} : { exam }),
     ...(previousPlanOf((report as { previousPlan?: unknown }).previousPlan) === undefined
       ? {}
       : { previousPlan: previousPlanOf((report as { previousPlan?: unknown }).previousPlan) }),
@@ -621,6 +632,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           // 上一张同类卡的可比投影随预检一起回来（`docs/26` §二十一）：手动"仅预检"
           // 与卡片挂载时的自动预检因此说的是同一件事。
           ...(preflight.previousPlan === undefined ? {} : { previousPlan: preflight.previousPlan }),
+          ...(preflight.exam === undefined ? {} : { exam: preflight.exam }),
         })
       }
 

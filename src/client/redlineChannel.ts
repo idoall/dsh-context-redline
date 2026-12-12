@@ -28,6 +28,7 @@ import type { TurnState } from '../shared/redline-turn'
 import type { SupervisorSummary } from '../shared/redline-supervisor'
 import type { HandoffComparablePlan, HandoffComparableTask } from '../shared/redline-action-card'
 import { isGuardTier, type GuardTier } from '../shared/redline-guard-tier'
+import { examReportOf, type ExamReport } from '../shared/redline-exam'
 import {
   parseDiagnosticMutationValue,
   parseDiagnosticReadValue,
@@ -393,6 +394,11 @@ export interface GuardPrepareInput {
   readonly runId?: string
   /** Deterministic probes, executed by the plugin before any evaluation. */
   readonly probes?: readonly GuardProbeInput[]
+  /**
+   * 发车前体检报告（双绿门）：带了这个键，宿主先校验指纹与 8 项无红，再建运行目录。
+   * 不带 = 历史调用方，行为逐字不变。
+   */
+  readonly exam?: ExamReport
 }
 
 export interface GuardPrepared {
@@ -400,6 +406,8 @@ export interface GuardPrepared {
   readonly root: string
   readonly files: readonly string[]
   readonly worktreePath?: string
+  /** 本次落盘的体检报告文件名（`preflight.json` / `preflight.md`）；不带 exam 时缺席。 */
+  readonly examFiles?: readonly string[]
 }
 
 /**
@@ -1183,6 +1191,11 @@ export interface PreflightReport {
   readonly elapsedMs: number
   /** 本会话上一张同类卡的可比投影；缺失 = 没有可比对象（`docs/26` §二十一 K10）。 */
   readonly previousPlan?: HandoffComparablePlan
+  /**
+   * 体检 8 项（additive）。老宿主不返回这个键，旧报告照常解析（缺失 ≠ 通过：
+   * `checks` 仍是发车判据；体检是新增的一层归并）。
+   */
+  readonly exam?: ExamReport
 }
 
 /** 判官路由（与宿主 `PreflightRoute` 同形）。 */
@@ -1219,6 +1232,14 @@ export interface GuardPreflightInput {
   readonly evaluatorFallback?: PreflightRoute
   readonly visualEnabled?: boolean
   readonly acceptance: string
+  /** 卡片目标原文：体检第 1 项要判「外人能听懂、有完成的样子」。 */
+  readonly goal?: string
+  /** 预估花费：体检第 7 项只提醒不设上限。 */
+  readonly costEstimate?: string
+  /** 显式真跑探针（体检第 6 项）；缺省保持零副作用。 */
+  readonly dryRun?: boolean
+  /** 卡上自带的判据指纹（体检第 8 项）。 */
+  readonly expectedExamFingerprint?: string
   /**
    * 对话框的权限勾选，原样转发，好让 `guard.preflight` 报出
    * `permission.ledger` 那一行。没勾时省略：「缺省」绝不能被读成「已批准」。
@@ -1335,7 +1356,16 @@ export function preflightReportOf(raw: unknown): PreflightReport | null {
   // 可比投影读不懂就**丢掉这一条**，绝不让整份报告失效：那会把一次只读体检变成
   // "预检失败"，而对比只是卡面上的一句话（`docs/26` §二十一 K10）。
   const previousPlan = comparablePlanOfWire(bag.previousPlan)
-  return { ok: true, checks, elapsedMs: bag.elapsedMs, ...(previousPlan === undefined ? {} : { previousPlan }) }
+  // 体检报告读不懂就**丢掉这一条**，不让整份预检失效：会阻塞发车的是 checks，体检是
+  // 新增的 8 项归并（与 previousPlan 同一条宽容原则）。
+  const exam = bag.exam === undefined ? null : examReportOf(bag.exam)
+  return {
+    ok: true,
+    checks,
+    elapsedMs: bag.elapsedMs,
+    ...(previousPlan === undefined ? {} : { previousPlan }),
+    ...(exam === null ? {} : { exam }),
+  }
 }
 
 /**
@@ -1382,6 +1412,13 @@ export async function preflight(
     // 权限档位也是体检输入：工作区外台账 + 未开全权限 = 主会话写笔记会被审批卡住。
     ...(input.permissionPreset === undefined ? {} : { permissionPreset: input.permissionPreset }),
     ...(input.cardId === undefined || input.cardId === '' ? {} : { cardId: input.cardId }),
+    // 体检的新输入：只在有值时出现，老调用方的请求形状逐字节不变。
+    ...(input.goal === undefined || input.goal.trim() === '' ? {} : { goal: input.goal }),
+    ...(input.costEstimate === undefined || input.costEstimate.trim() === '' ? {} : { costEstimate: input.costEstimate }),
+    ...(input.dryRun === undefined ? {} : { dryRun: input.dryRun }),
+    ...(input.expectedExamFingerprint === undefined || input.expectedExamFingerprint.trim() === ''
+      ? {}
+      : { expectedExamFingerprint: input.expectedExamFingerprint }),
     acceptance: input.acceptance,
   })
   if (!answer.ok) return answer
