@@ -48,7 +48,7 @@ import { findRunForSession } from '../../src/host/goal-supervisor/attach'
 import { requestOf } from '../../src/host/redline-carrier-recovery'
 import type { PreflightCheck, PreflightReport } from '../../src/host/redline-channel'
 import { runExam } from '../../src/host/preflight-exam'
-import { EXAM_REPORT_JSON, EXAM_REPORT_MD, examFingerprint } from '../../src/shared/redline-exam'
+import { EXAM_REPORT_JSON, EXAM_REPORT_MD, examFingerprint, examReportOf } from '../../src/shared/redline-exam'
 
 type RouteFetch = (request: Request) => Promise<Response>
 interface CapturedRoute { readonly path: string, readonly methods: readonly string[], fetch: RouteFetch }
@@ -2225,6 +2225,20 @@ async function greenExam(cwd: string) {
 }
 
 describe('P1 · 发车双绿门（体检 8 项）', () => {
+  test('guard.preflight 的响应新增 exam（additive），旧 checks 一条不少', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight', sessionId: ops.sessionId, tasks: [], probes: [],
+    })) as unknown as Record<string, unknown>
+    const exam = examReportOf(report.exam)
+    assert.ok(exam !== null, 'the response must carry a complete 8-item exam')
+    assert.equal(exam.items.length, 8)
+    assert.deepEqual(
+      (report.checks as { id: string }[]).map(check => check.id).sort(),
+      [...PREFLIGHT_IDS].sort(),
+    )
+  })
+
   test('E12 · 不带 exam 的老调用方：发车行为不变，也不多写体检文件', async () => {
     const ops = await boot()
     const prepared = value(await ops.call({
