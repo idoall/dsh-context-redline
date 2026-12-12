@@ -207,7 +207,7 @@ export interface DoctorReport {
 }
 
 const ABSENT_STEPS = Object.freeze([
-  '排查顺序：① 看启动日志有没有 `dsh: skipping profile bundle "dsh-context-redline"`（有就是版本/平台被拒，按上面的版本结论处理）；② 确认 profile 还选着它：`dsh plugin --profile {profile} list` 与 `$DSH_HOME/profiles/{profile}/package.json` 的 `dsh.profile.bundles`；③ 重装：`dsh plugin --profile {profile} add dsh-context-redline`；④ 若日志写的是 `disabling profile plugin row` 则是单行被禁用，仍按版本结论处理。',
+  '排查顺序：① 看启动日志有没有 `dsh: skipping profile bundle "dsh-context-redline"`（有就是版本/平台被拒，按上面的版本结论处理）；② 确认 profile 还选着它：`dsh plugin --profile {profile} list` 与 profile 目录里 `package.json` 的 `dsh.profile.bundles`；③ 重装：`dsh plugin --profile {profile} add dsh-context-redline`；④ 若日志写的是 `disabling profile plugin row` 则是单行被禁用，仍按版本结论处理。',
 ])
 
 /** 这条命令为什么是唯一的提示面：被跳过时插件的界面代码根本不会加载。 */
