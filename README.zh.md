@@ -257,6 +257,10 @@ pnpm pack --dry-run
 
 推送 `v*` tag 后，GitHub Actions 会校验版本和双语发布说明、测试、打包，并通过 npm Trusted Publishing（OIDC，无 `NPM_TOKEN`）发布，再创建 GitHub Release。
 
+## 故障排查
+
+DSH 变过版本、准备重启之前，先跑这一条：`dsh-context-redline doctor`（在本仓库里是 `pnpm run doctor`）。它会打印本机 DSH 版本、支持区间、插件有没有进 profile 的组合配置，以及一条可执行的修法——退出码 `0` 能发车，`1` 不能发车但给了解法，`2` 体检查不完（**不要**把 `2` 当成支持）。插件被 DSH 整包跳过时，插件自己的界面根本不会加载：问题只会在这条命令里露头，不在界面上。
+
 ## 文档
 
 **已实现**：只读的「上下文体检 V1」卡，位于上下文浏览器与承载会话卡之间。逐条决定只保存在插件本地，未接受的建议不改变投递。
@@ -277,6 +281,7 @@ pnpm pack --dry-run
 - [问题档案：跨版本缺陷与防回归](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [上下文体检 V1 合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
 - [上下文体检 V1 执行清单与交接](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)
+- [发车前调研协议（五问、六段、三种结论）](https://github.com/idoall/dsh-context-redline/blob/main/docs/31-preflight-research-protocol.md)
 - [上游来源与修改记录](https://github.com/idoall/dsh-context-redline/blob/main/UPSTREAM.md)
 
 ## 许可

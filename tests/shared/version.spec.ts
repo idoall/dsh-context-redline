@@ -4,7 +4,15 @@
 
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import { BASELINE_DSH_VERSION, compareVersions, meetsBaseline, parseVersion } from '../../src/shared/version'
+import {
+  BASELINE_DSH_VERSION,
+  compareVersions,
+  exceedsSupportedUpperBound,
+  meetsBaseline,
+  parseVersion,
+  SUPPORTED_DSH_RANGE,
+  SUPPORTED_DSH_UPPER_BOUND,
+} from '../../src/shared/version'
 
 describe('parseVersion', () => {
   test('parses plain releases, channels, serials, v-prefixes and build metadata', () => {
@@ -78,5 +86,28 @@ describe('meetsBaseline', () => {
   test('accepts an explicit baseline', () => {
     assert.equal(meetsBaseline('0.1.5-rc.1', '0.2.0'), false)
     assert.equal(meetsBaseline('0.2.0', '0.2.0-alpha.1'), true)
+  })
+})
+
+describe('exceedsSupportedUpperBound', () => {
+  test('the supported line stays inside', () => {
+    for (const version of ['0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.9', '0.3.9+build.1']) {
+      assert.equal(exceedsSupportedUpperBound(version), false, version)
+    }
+  })
+
+  test('the exclusive upper bound and anything above it is outside', () => {
+    // 上界从区间派生（不在这里写第二份区间）：这些是**被观测到的版本**，
+    // 它们的期望值来自「区间右开」这条契约。
+    assert.equal(SUPPORTED_DSH_UPPER_BOUND, /^>=\S+\s+<(\S+)$/.exec(SUPPORTED_DSH_RANGE)?.[1])
+    for (const version of ['0.4.0-0', '0.4.0-alpha.1', '0.4.0', '0.4.1', '0.5.0', 'v0.4.0-0']) {
+      assert.equal(exceedsSupportedUpperBound(version), true, version)
+    }
+  })
+
+  test('an unparseable version fails open (never invented as out of range)', () => {
+    for (const version of ['', 'dev-build', '0.0.0-dev', 'not-a-version']) {
+      assert.equal(exceedsSupportedUpperBound(version), false, version)
+    }
   })
 })

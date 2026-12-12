@@ -21,6 +21,9 @@
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": {
+    "dsh-context-redline": "lib/cli/doctor.js"
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -37,6 +40,7 @@
     "lib/client.js.map",
     "lib/index.js",
     "lib/cli/guard-card-lint.js",
+    "lib/cli/doctor.js",
     "lib/index.d.ts",
     "cordis.patch.yml",
     "README.md",
@@ -56,6 +60,7 @@
     "lint": "oxlint",
     "check:lib-stale": "node scripts/check-lib-stale.mjs",
     "check:version-ssot": "node scripts/check-version-ssot.mjs",
+    "doctor": "node scripts/doctor.mjs",
     "sync:version-ssot": "node scripts/sync-version-ssot.mjs",
     "namespace-contract": "node scripts/namespace-contract.mjs",
     "test": "vitest run --project edit --project channel --project client-logic --project client-ui",

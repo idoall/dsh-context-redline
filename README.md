@@ -257,6 +257,10 @@ pnpm pack --dry-run
 
 Pushing a `v*` tag runs the version and bilingual-release-note gate, tests, package creation, npm Trusted Publishing over OIDC (no `NPM_TOKEN`), and GitHub Release creation.
 
+## Troubleshooting
+
+Before restarting after a DSH change, run one command: `dsh-context-redline doctor` (in this repository: `pnpm run doctor`). It prints the DSH version it found, the supported range, whether this plugin is composed into your profile, and one executable fix — exit `0` means go, `1` means stop with a fix, `2` means the check itself is incomplete (never read that as support). When DSH skips the plugin bundle, the plugin's own UI never loads: this command, not the interface, is where the problem shows up.
+
 ## Documentation
 
 **Implemented**: the read-only **Context Diagnostics V1** card, placed between the context browser and the carrier card. Its per-item decisions stay plugin-local, and an unaccepted suggestion never changes delivery.
@@ -277,6 +281,7 @@ The v4.0 guard upgrade on this branch is implemented and covered by automated te
 - [Problem register: cross-version defects and regression guards](https://github.com/idoall/dsh-context-redline/blob/main/docs/18-problem-register.md)
 - [Context Diagnostics V1 contract](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
 - [Context Diagnostics V1 execution and handoff](https://github.com/idoall/dsh-context-redline/blob/main/docs/20-context-diagnostics-execution.md)
+- [Preflight research protocol (five questions, six sections, three verdicts)](https://github.com/idoall/dsh-context-redline/blob/main/docs/31-preflight-research-protocol.md)
 - [Upstream provenance and modifications](https://github.com/idoall/dsh-context-redline/blob/main/UPSTREAM.md)
 
 ## License

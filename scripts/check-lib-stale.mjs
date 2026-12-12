@@ -41,10 +41,11 @@ const STRICT = process.argv.includes('--strict')
 
 /**
  * 产物入口，逐条对应 tsdown 的构建配置（host: tsdown.config.ts:241 -> lib/index.js，
- * client: :258 -> lib/client.js，cli: :328 -> lib/cli/guard-card-lint.js；第三条同样随包发布，
- * 见 package.json 的 bin/files）。缺任一条 = 构建没跑完，见文件头「产物完整性」。
+ * client: :258 -> lib/client.js，两条 cli: :328 -> lib/cli/guard-card-lint.js、
+ * 其后 -> lib/cli/doctor.js；cli 同样随包发布，见 package.json 的 bin/files）。
+ * 缺任一条 = 构建没跑完，见文件头「产物完整性」。
  */
-const BUILT_ENTRIES = ['lib/index.js', 'lib/client.js', 'lib/cli/guard-card-lint.js']
+const BUILT_ENTRIES = ['lib/index.js', 'lib/client.js', 'lib/cli/guard-card-lint.js', 'lib/cli/doctor.js']
 const SOURCE_DIR = 'src'
 /** 编译期读入的文件类型。CSS 与 TS 一样是构建输入，见文件头第 1 条。 */
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.css'])
