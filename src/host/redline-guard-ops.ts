@@ -39,6 +39,8 @@ import type { SupervisorSummary } from '../shared/redline-supervisor'
 import { redlineOk, type RedlineCall, type RedlineEnvelope } from '../shared/redline-route'
 import type { AnchorDraft } from '../shared/redline-anchor'
 import { prepareGuardRun, type PrepareRunInput } from './goal-supervisor/create'
+import { examGateOf, examReportOf, type ExamReport } from '../shared/redline-exam'
+import { writeExamReport } from './preflight-exam'
 import type { CarryInEntry } from './goal-supervisor/carry-in'
 import type { GateSpec } from './goal-supervisor/schema'
 import { effectiveCwdOf } from './effective-cwd'
@@ -430,6 +432,19 @@ export const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
     // know the service exists before it picks `'dsh'` (`docs/23` §4.2 item 4).
     dshWorktreeAvailable: dshWorktreeServiceOf(ctx) !== undefined,
   }
+  // ── 双绿门（体检 8 项）───────────────────────────────────────────────────
+  // 卡携带 exam 时：指纹必须与当前判据一致，且 8 项无红；否则一张按旧判据出、
+  // 或带着红灯的卡永远不该拿到运行目录。**兼容**：不带 exam 的老调用方一个字节都
+  // 不走这里，发车行为与改动前逐字相同（E12）。
+  let exam: ExamReport | null = null
+  if (call.exam !== undefined && call.exam !== null) {
+    exam = examReportOf(call.exam)
+    if (exam === null) {
+      return fail(REDLINE_ERROR.badRequest, 'exam must be a complete pre-flight report (8 items); re-run the pre-flight')
+    }
+    const gate = examGateOf(exam)
+    if (gate !== null) return fail(REDLINE_ERROR.badRequest, gate.message)
+  }
   const resolved = await resolveAnchorSource(ctx, sessionId)
   if (!resolved.ok) return resolved.envelope
   // ── A new worktree copies the source checkout's CURRENT state ─────────────
@@ -459,6 +474,20 @@ export const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
   if (invalid !== null) return fail(REDLINE_ERROR.badRequest, invalid)
   try {
     const prepared = await withSessionLock(sessionId, async () => await prepareGuardRun(resolved.source.cwd, prepareInput))
+    // 报告写在**运行目录里**（docs/30）：发车后回头查这张卡当时被怎么判，不必再跑
+    // 一遍体检。写失败不回滚已建好的台账，但必须如实报错，绝不能静默少两个文件。
+    let examFiles: readonly string[] = []
+    if (exam !== null) {
+      try {
+        examFiles = await writeExamReport(prepared.root, exam)
+      } catch (error) {
+        return fail(
+          REDLINE_ERROR.internal,
+          'run was created but the pre-flight exam report could not be written: '
+            + (error instanceof Error ? error.message : String(error)),
+        )
+      }
+    }
     return redlineOk({
       runId: prepared.runId,
       root: prepared.root,
@@ -469,6 +498,7 @@ export const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
       ...(prepared.worktreeMode === undefined ? {} : { worktreeMode: prepared.worktreeMode }),
       ...(prepared.worktreePending === undefined ? {} : { worktreePending: prepared.worktreePending }),
       ...(prepared.worktreeBranch === undefined ? {} : { worktreeBranch: prepared.worktreeBranch }),
+      ...(examFiles.length === 0 ? {} : { examFiles }),
     })
   } catch (error) {
     return fail(REDLINE_ERROR.badRequest, error instanceof Error ? error.message : 'run creation failed')
