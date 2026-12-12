@@ -39,6 +39,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { detectHarnessVersion } from '../../src/host/version'
+import { BASELINE_DSH_VERSION } from '../../src/shared/version'
 
 const HOMES = fileURLToPath(new URL('./fixtures/version/homes', import.meta.url))
 
@@ -249,7 +250,7 @@ describe('detectHarnessVersion — home anchor', () => {
   test('reads the CLI package manifest of the running installation', () => {
     const ctx = (home: string) => ctxWithHome(homeResolver(home))
     assert.equal(detectHarnessVersion(ctx('old'), NO_RUNNING), '0.1.1-rc.2')
-    assert.equal(detectHarnessVersion(ctx('baseline'), NO_RUNNING), '0.2.3-alpha.4')
+    assert.equal(detectHarnessVersion(ctx('baseline'), NO_RUNNING), BASELINE_DSH_VERSION)
     assert.equal(detectHarnessVersion(ctx('future'), NO_RUNNING), '0.2.3-alpha.5')
     assert.equal(detectHarnessVersion(ctx('dev'), NO_RUNNING), '0.0.0-dev')
   })

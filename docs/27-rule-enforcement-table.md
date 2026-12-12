@@ -27,6 +27,7 @@
 | 9 | 每片必须是垂直切片，不许按层横切 | **未强制**：没有门；里程碑评审会读卡，但它的验收项里没有「这一片是不是横切」 | 技能正文 §垂直切片铁律（`src/host/handoff-skill.ts:123`） |
 | 10 | 首条任务只能写会话自己干得了的事 | **未强制**：靠人发车前读一遍 | 技能正文 §首条任务（同文件 :153） |
 | 11 | 大文件先索引再切片 | **一行纪律**：写在执行纪律那一行里，没人核对 | 同文件 :150 |
+| 12 | 支持哪些 DSH 版本只写一处；`package.json`（`engines.dsh` + DSH peers）与 README / PRODUCT 的区间全部由它派生 | **闸机**：真相源只有 `src/shared/version.ts` 的 `SUPPORTED_DSH_RANGE` / `DSH_PEER_PACKAGES` / 派生基线；`scripts/check-version-ssot.mjs` 在 `pnpm verify`、`scripts/release-check.mjs` 与 `scripts/check-release-ready.mjs` 都会跑到，任一派生处手写或与真相源不一致 → 退出 1 并点名文件:行 | `src/shared/version.ts`、`scripts/sync-version-ssot.mjs`、`scripts/check-version-ssot.mjs` |
 
 ## 文案规则（没有闸机，但按准入规则必须记账）
 

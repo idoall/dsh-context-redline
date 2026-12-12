@@ -20,7 +20,7 @@
 
 > A DeepSeek Harness community plugin. It does not modify DSH source or rewrite the source session log.
 >
-> **Version `0.10.1` — supports DSH `>=0.2.3-alpha.4 <0.4.0-0`.** Built and regression-tested against `0.2.3-alpha.4`; the `0.3.0` prerelease line is supported since `0.10.1`. Node.js `^24.22.3 || >=26.13.1` is required.
+> **Version `0.10.1` — supports DSH <!-- dsh-range:start -->`>=0.2.3-alpha.4 <0.4.0-0`<!-- dsh-range:end -->.** Built and regression-tested against <!-- dsh-baseline:start -->`0.2.3-alpha.4`<!-- dsh-baseline:end -->; the `0.3.0` prerelease line is supported since `0.10.1`. Node.js `^24.22.3 || >=26.13.1` is required.
 
 Edits stay local until confirmation. The plugin then opens a zero-history ordinary session in the current workspace and sends the exact final message you approved. When the task finishes, its bound result returns verbatim to the source session.
 
@@ -144,7 +144,7 @@ Stage 3 makes a long supervised run cheaper to keep alive and cheaper to continu
 
 ## Install
 
-Requires DeepSeek Harness `0.2.3-alpha.4` or a newer supported `0.2.x`, plus Node.js `24.22.3+` (or `26.13.1+` on the 26.x line). Older DSH installations should stay on plugin `0.8.4` until upgrading DSH.
+Requires DeepSeek Harness in <!-- dsh-range:start -->`>=0.2.3-alpha.4 <0.4.0-0`<!-- dsh-range:end --> (oldest supported: <!-- dsh-baseline:start -->`0.2.3-alpha.4`<!-- dsh-baseline:end -->), plus Node.js `24.22.3+` (or `26.13.1+` on the 26.x line). Older DSH installations should stay on plugin `0.8.4` until upgrading DSH.
 
 Install or upgrade to this exact release:
 
@@ -200,7 +200,7 @@ See the [user guide](https://github.com/idoall/dsh-context-redline/blob/main/doc
 
 - Never rewrites or deletes source history.
 - System prompts and tool schemas come from the target preset; migrated prose never pretends to alter those layers.
-- Supervised (L2) runs keep the source session's agent preset. On DSH `0.2.3-alpha.4`, `ptc` (Code Mode) sessions are supervised directly: the outer `run_code` program is admitted in strict mode while every nested `tools.*` call is still guarded, a destructive git command that the program can actually execute is refused (the text scan only covers programs with an execution entry point, so documentation writes are not misflagged), and the turn-end git diff scope check still rejects out-of-scope writes. Plain L0 migrations and non-PTC presets are unchanged.
+- Supervised (L2) runs keep the source session's agent preset. On DSH <!-- dsh-baseline:start -->`0.2.3-alpha.4`<!-- dsh-baseline:end -->, `ptc` (Code Mode) sessions are supervised directly: the outer `run_code` program is admitted in strict mode while every nested `tools.*` call is still guarded, a destructive git command that the program can actually execute is refused (the text scan only covers programs with an execution entry point, so documentation writes are not misflagged), and the turn-end git diff scope check still rejects out-of-scope writes. Plain L0 migrations and non-PTC presets are unchanged.
 - Tool results require a matching call identity.
 - No history/version UI, rollback, compaction, team task board, or session deletion UI.
 - A supervised run's strict mode is **decided by the host from the card's shape**, not by a switch: a carry-in declaration, two or more tasks or an isolated worktree turn it on; a single plain task leaves it off and only records verdicts. The card shows the verdict read-only, so the mode is never started silently.
