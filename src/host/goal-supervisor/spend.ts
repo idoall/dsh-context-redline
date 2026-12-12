@@ -49,7 +49,7 @@ function firstAmountOf(text: string, pattern: RegExp): number | undefined {
   return amountOf(match[1], unit)
 }
 
-const AMOUNT = String.raw`(\d[\d,_]*(?:\.\d+)?)\s*([kKmM千万元]?)(?![年月日时分秒轮次个条步天周])`
+const AMOUNT = String.raw`(\d[\d,_]*(?:\.\d+)?)\s*([kKmM千万元]?)(?!\s*[年月日时分秒轮次个条步天周])`
 
 /** 硬上限：只认「最多花 / 花费上限 / 成本上限」这三种明确写法。 */
 const LIMIT_PATTERNS: readonly RegExp[] = [

@@ -198,6 +198,13 @@ describe('S4–S6 · spend is an alert by default and a stop only when the card 
     assert.match(decision.alert ?? '', /1,000,000/)
   })
 
+  test('S6 guard: a time phrase is not a spend cap', () => {
+    assert.equal(spendPolicyOf('最多花 5 分钟').limit, undefined)
+    const mixed = spendPolicyOf('最多花 5 分钟；预估花费 100k')
+    assert.equal(mixed.limit, undefined, '5 分钟 must never become a hard cost limit')
+    assert.equal(mixed.estimate, 100000)
+  })
+
   test('S6 pure: an explicit 最多花 500k stops at 600k and names both numbers', () => {
     const policy = spendPolicyOf('预估花费 500k；最多花 500k tokens')
     assert.equal(policy.limit, 500000)
