@@ -13,6 +13,7 @@
 
 import type { SupervisedHandoffTaskKind } from '../../shared/redline-action-card'
 import type { GuardTier } from '../../shared/redline-guard-tier'
+import type { ProgressSignals } from './progress'
 
 export const GUARD_SCHEMA_VERSION = 1 as const
 
@@ -216,18 +217,22 @@ export interface GuardTask {
     readonly at: number
   }
   /**
-   * The real-stall fuse: consecutive audits whose `git diff` hash AND probe
-   * results are BOTH byte-identical to the previous audit.
+   * 效率熔断状态（旧名 `stall`，为读老台账保留）。
    *
-   * A single round with any real change resets it to zero, so ordinary work
-   * never trips it. At {@link STALL_LIMIT} the run pauses and reports the
-   * blocker instead of spinning host rounds forever.
+   * 判定只看 {@link ProgressSignals}：连续 {@link PROGRESS_FUSE_LIMIT} 轮没有
+   * 新改动 / 新证据文件 / 新命令执行才停。`diffHash` / `probeHash` 仍然写，
+   * 但只作为旧读者与排障用的旁证，不再参与判定。
+   *
+   * 旧台账没有 `signals`：下一轮按基线迁移（连击从 1 重新起算），不会
+   * 拿旧计数直接误停一次。
    */
   readonly stall?: {
     readonly diffHash: string
     readonly probeHash: string
     readonly streak: number
     readonly at: number
+    /** 本轮的三类信号快照；缺省 = 这次改动之前写下的老台账。 */
+    readonly signals?: ProgressSignals
   }
 }
 
@@ -401,7 +406,21 @@ export interface GuardState {
    * must not be skipped by simply continuing. `unrunnable` is an ordinary stall
    * (a task outage, nothing startable) that a human may clear.
    */
-  readonly goalBlockKind?: 'milestone' | 'unrunnable'
+  readonly goalBlockKind?: 'milestone' | 'unrunnable' | 'spend-limit'
+  /** 卡里声明过花费口径时，最近一次审计读到的花费事实。 */
+  readonly spend?: {
+    /** 会话累计的账单 token（供应商上报口径）；未知时不写这个字段。 */
+    readonly actual: number
+    /** 卡里写的预估花费；缺省 = 没写。 */
+    readonly estimate?: number
+    /** 卡里显式写的硬上限；缺省 = 永远不因花费停。 */
+    readonly limit?: number
+    /** 超过预估 2 倍时的提醒文案；只提醒不停。 */
+    readonly alert?: string
+    /** 硬上限命中时的停机原因；与 `goalBlocked` 是同一句。 */
+    readonly stopReason?: string
+    readonly at: number
+  }
   readonly status: 'active' | 'paused' | 'completed' | 'blocked'
   readonly createdAt: number
   readonly updatedAt: number
@@ -507,7 +526,7 @@ export interface RunMeta {
    */
   readonly bootId?: string
   readonly goalHash: string
-  readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'completed' | 'aborted' | 'setup-failed'
+  readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'blocked' | 'completed' | 'aborted' | 'setup-failed'
   readonly setup: {
     readonly goal: boolean
     readonly anchors: boolean
@@ -641,6 +660,12 @@ export type GuardEvent =
    */
   | { readonly type: 'review.milestone'; readonly at: number; readonly round: number; readonly verdict: Verdict; readonly path?: string; readonly reason?: string; readonly severity?: 'pass' | 'advisory' | 'blocking' | 'insufficient'; readonly blocking?: boolean; readonly final?: boolean }
   | { readonly type: 'run.blocked'; readonly at: number; readonly reason: string }
+  /**
+   * 花费超过卡里预估 2 倍：只提醒，绝不因为这个事件停机。
+   * 只在第一次跨过阈值时追加，免得每一轮都刷一行；台账里的 `spend.alert`
+   * 会随实际花费更新到最新数字。
+   */
+  | { readonly type: 'spend.alert'; readonly at: number; readonly actual: number; readonly estimate: number; readonly message: string }
   | { readonly type: 'task.reopened'; readonly at: number; readonly taskId: string; readonly reason: string }
   | {
     readonly type: 'checkpoint.rollback'

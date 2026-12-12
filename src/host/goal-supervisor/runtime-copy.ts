@@ -1,0 +1,122 @@
+/**
+ * 运行期停机和花费提醒的**唯一文案来源**。
+ *
+ * 三条硬规则：
+ *   1. 每一条都回答「发生了什么 + 缺什么 + 下一步怎么办」；
+ *   2. 不许出现「原地打转」「stall」「unknown」这类内部词（`stopCopyProblemsOf` 是词表闸门）；
+ *   3. `state.jsonl` 的 reason、台账里的 `blocked.reason` / `blocked.next`、界面摘要
+ *      都从这里的返回值读，不再各写一套。
+ */
+
+/** 一条停机文案的两个落点：原因与下一步。 */
+export interface StopCopy {
+  readonly reason: string
+  readonly next: string
+}
+
+/** 内部词表：只用来判定，不用来生成文案。 */
+const STOP_COPY_TERMS: readonly { readonly term: string; readonly pattern: RegExp }[] = [
+  { term: '原地打转', pattern: /原地打转/ },
+  { term: 'stall', pattern: /\bstall\b/i },
+  { term: 'unknown', pattern: /\bunknown\b/i },
+  { term: 'spinning', pattern: /\bspinning\b/i },
+]
+
+/**
+ * 这条文案里出现的内部词；空数组 = 通过。
+ * 英文用词边界，避免 `install` 里的 `stall` 被误判。
+ */
+export function stopCopyProblemsOf(text: string): string[] {
+  return STOP_COPY_TERMS.filter(entry => entry.pattern.test(text)).map(entry => entry.term)
+}
+
+/** `1234567` → `1,234,567`；只用于人读文案，不参与判定。 */
+export function tokenCountText(value: number): string {
+  const rounded = Math.round(value)
+  return String(rounded).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+function compose(what: string, missing: string, next: string): StopCopy {
+  return {
+    reason: `发生了什么：${what}。缺什么：${missing}。下一步：${next}`,
+    next,
+  }
+}
+
+/** 三类检查结果，S2 的文案必须逐项说清。 */
+export interface ProgressFuseFacts {
+  readonly rounds: number
+  readonly newChange: boolean
+  readonly newEvidence: boolean
+  readonly newCommand: boolean
+  readonly reason: string
+  readonly missing: readonly string[]
+}
+
+/** 效率熔断的停机文案（连续两轮没有新东西）。 */
+export function progressFuseCopyOf(input: ProgressFuseFacts): StopCopy {
+  const checks = '检查结果：① 工作区/提交 diff：' + (input.newChange ? '有新改动' : '没有新改动')
+    + '；② 证据文件：' + (input.newEvidence ? '有新增' : '没有新增')
+    + '；③ 命令执行：' + (input.newCommand ? '有新记录' : '没有新记录')
+  const what = `连续 ${String(input.rounds)} 轮没有产生新东西（${checks}）`
+  const missing = input.missing.length > 0
+    ? `验收还差：${input.missing.join('、')}`
+    : `最近一次打回的原因：${input.reason}`
+  const next = '先补一件真东西（改代码、补证据或跑一条新命令），然后在会话里说一句继续；'
+    + '如果卡本身要求人来做，先处理卡上写明的前置条件'
+  return compose(what, missing, next)
+}
+
+/** 尝试次数上限的停机文案。 */
+export function attemptLimitCopyOf(input: {
+  readonly limit: number
+  readonly taskId: string
+  readonly reason: string
+  readonly missing: readonly string[]
+}): StopCopy {
+  const what = `单任务 ${input.taskId} 的尝试达到 ${String(input.limit)} 次上限`
+  const missing = input.missing.length > 0
+    ? `验收还差：${input.missing.join('、')}`
+    : `还差一个可执行的新办法（最近一次打回：${input.reason}）`
+  const next = '检查目标与验收是否可执行，补充新方法；也可以回滚到最近检查点再试，或改卡后重新发车'
+  return compose(what, missing, next)
+}
+
+/** 普通任务阻塞（扩域等待、检查点冲突、探针/验收打回）的统一包装。 */
+export function blockedStopCopyOf(what: string, next: string, missing: readonly string[] = []): StopCopy {
+  const gap = missing.length > 0
+    ? missing.join('、')
+    : '没有额外缺口；这是卡上写明需要人工处理的前置条件'
+  return compose(what, gap, next)
+}
+
+/** 里程碑 / 最终验收未通过的停机文案。 */
+export function reviewBlockedCopyOf(input: {
+  readonly final: boolean
+  readonly round: number
+  readonly completed: number
+  readonly path: string
+}): StopCopy {
+  const what = input.final
+    ? `最终验收未通过（已完成 ${String(input.completed)} 个任务）：见 ${input.path}`
+    : `里程碑审阅未通过（第 ${String(input.round)} 轮）：见 ${input.path}`
+  const missing = '审阅报告点名的功能缺陷还没修完'
+  const next = '按审阅报告回退并重开相关任务修复，修复后重新验收；不能直接继续'
+  return compose(what, missing, next)
+}
+
+/** 硬上限停机文案：只有卡里显式写了「最多花 N」才会走到这里。 */
+export function spendLimitCopyOf(input: { readonly limit: number; readonly actual: number }): StopCopy {
+  const what = `花费超过卡里写的上限：上限 ${tokenCountText(input.limit)}，实际已花 ${tokenCountText(input.actual)}`
+  const missing = `超出上限 ${tokenCountText(input.actual - input.limit)}`
+  const next = '由发车人确认是否提高上限，或拆小任务后重新发车；没有新的上限之前不要继续'
+  return compose(what, missing, next)
+}
+
+/** 花费异常提醒：只提醒不停，所以它不是 `StopCopy`。 */
+export function spendAlertCopyOf(input: { readonly estimate: number; readonly actual: number }): string {
+  const ratio = Math.round((input.actual / input.estimate) * 10) / 10
+  return `花费异常：卡里预估 ${tokenCountText(input.estimate)}，实际已花 ${tokenCountText(input.actual)}`
+    + `（约 ${String(ratio)} 倍）。建议换策略：缩小任务范围、换更便宜的模型，或先把已完成的结论收口。`
+    + '运行不会因为这条提醒停下。'
+}

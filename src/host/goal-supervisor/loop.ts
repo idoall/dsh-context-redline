@@ -17,9 +17,9 @@
  *   - the ledger is written BEFORE the commit and rolled back to IN_PROGRESS
  *     when the commit or the checkpoint tag fails, so a `DONE` row always has a
  *     matching commit and tag behind it;
- *   - the stall fuse only fires on a REAL loop: three consecutive audits in
- *     which both the `git diff` hash and the probe results are byte-identical.
- *     Any single round with a real change resets it.
+ *   - the progress fuse only fires after two consecutive audits that produced
+ *     nothing new: no change to the worktree/commit diff, no new evidence file
+ *     and no new command record. Any one of the three resets it.
  */
 
 import { createHash } from 'node:crypto'
@@ -48,18 +48,22 @@ import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
 import { goalBudgetLow, goalRounds, nextGoalRounds } from './budget'
+import { nextProgressOf, PROGRESS_FUSE_LIMIT, type ProgressSignals } from './progress'
+import { phaseOfRunState } from './run-phase'
+import { spendDecisionOf, spendPolicyOf } from './spend'
+import {
+  attemptLimitCopyOf, blockedStopCopyOf, progressFuseCopyOf, reviewBlockedCopyOf, type StopCopy,
+} from './runtime-copy'
 
 /** A task that cannot make progress after this many attempts needs a human. */
 export const ATTEMPT_LIMIT = 50
 /**
- * The real-stall fuse: consecutive audits in which the `git diff` hash AND the
- * probe results are BOTH byte-identical.
+ * 旧名字（等于 {@link PROGRESS_FUSE_LIMIT}），只保留给既有导入。
  *
- * This replaces the old attempt/progress/idle kills, which fired on slow work.
- * It can only fire on a genuine loop: any single round that changes a byte or
- * flips a probe result resets the streak to zero.
+ * 旧语义（diff 哈希 + 探针结果连续 3 轮完全不变）已经在 `progress.ts` 里迁移成
+ * 三类信号（改动 / 证据 / 命令）连续 2 轮都没有；仓库里没有第二套判定。
  */
-export const STALL_LIMIT = 3
+export { PROGRESS_FUSE_LIMIT, STALL_LIMIT } from './progress'
 const MIRROR_RETRY_MS = 60_000
 
 export interface LoopAgent {
@@ -154,6 +158,9 @@ function runLabelOf(deps: LoopDeps): string {
 function digest(text: string | Buffer): string {
   return createHash('sha256').update(text).digest('hex')
 }
+
+/** `scopeFingerprint` 在“一处改动也没有”时返回的稳定值；用它区分“空 diff”。 */
+const EMPTY_SCOPE_FINGERPRINT = digest('')
 
 /**
  * Tasks this turn is actually working on: every live id, not just the first.
@@ -376,7 +383,9 @@ async function recordProbeEvidence(
     kind: 'probe',
     path: `tasks/${taskId}/evidence/${name}`,
     probeId,
-    ...(outcome.sha256 === undefined ? {} : { sha256: outcome.sha256 }),
+    // 证据身份用内容哈希，不用文件名里的时钟：同一个探针重复跑出同样的输出
+    // 不算“新证据文件”，否则效率熔断会被每轮新建的日志文件永久顶住。
+    sha256: outcome.sha256 ?? digest(body),
     ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
     summary: outcome.detail.slice(0, 200),
     at,
@@ -406,8 +415,8 @@ function probeVector(task: GuardTask, results: Readonly<Record<string, ProbeResu
   const vector: Record<string, ProbeResult> = {}
   for (const id of task.probes) vector[id] = results[id] ?? 'unknown'
   // The project-level smoke command is a required check too: without it here, a
-  // stalled run whose ONLY change was the smoke verdict kept the same probe hash
-  // and was declared "not moving" even though the tree had just started building.
+  // run whose ONLY change was the smoke verdict kept the same probe hash and was
+  // declared "not moving" even though the tree had just started building.
   if (Object.hasOwn(results, 'smoke')) vector.smoke = results.smoke
   return vector
 }
@@ -499,10 +508,33 @@ async function persist(
   events: readonly GuardEvent[] = [],
   mergeOptions?: { readonly base?: GuardState; readonly auditedTaskId?: string },
 ): Promise<GuardState | null> {
-  return await deps.store.mutate(current => ({
+  const saved = await deps.store.mutate(current => ({
     state: mergeRuntimeConfig(next, current, mergeOptions),
     ...(events.length === 0 ? {} : { events }),
   }))
+  if (saved !== null) await syncRunPhase(deps.store, saved)
+  return saved
+}
+
+/**
+ * 把台账的「已阻塞 / 运行中」同步到 `run.json.phase`。
+ *
+ * 只在 `ready` / `running` / `blocked` 之间移动：`paused` / `completed` /
+ * `creating` / `aborted` / `setup-failed` 是更强的状态，只有各自的入口能改写
+ * （`pauseRunOf` / `markRunCompleted` / 发车流程）。任务级 BLOCKED 也写成
+ * `blocked`，因为界面要能回答「为什么现在没在跑」。
+ */
+export async function syncRunPhase(
+  store: Pick<GuardStore, 'updateMeta'>,
+  state: Pick<GuardState, 'status' | 'tasks'>,
+): Promise<void> {
+  const desired = phaseOfRunState(state)
+  if (desired !== 'running' && desired !== 'blocked') return
+  await store.updateMeta((current) => {
+    if (current.phase === desired) return null
+    if (current.phase !== 'ready' && current.phase !== 'running' && current.phase !== 'blocked') return null
+    return { ...current, phase: desired, updatedAt: Date.now() }
+  }).catch(() => undefined)
 }
 
 function blockedTask(reason: string, next: string): GuardTask['blocked'] {
@@ -512,6 +544,114 @@ function blockedTask(reason: string, next: string): GuardTask['blocked'] {
 /** Next attempt index; the window on `attempts` must never hide the 50-attempt ceiling. */
 function nextAttemptIndex(task: GuardTask): number {
   return (task.attempts.at(-1)?.index ?? 0) + 1
+}
+
+function asRecordOf(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null
+}
+
+/** `redlineTimeline.cost` → 全部 provider/model/时段桶的 token 总数；读不到 = undefined。 */
+function billedTokensOf(value: unknown): number | undefined {
+  const state = asRecordOf(value)
+  const cost = state === null ? null : asRecordOf(state.cost)
+  if (cost === null) return undefined
+  let total = 0
+  let seen = false
+  for (const models of Object.values(cost)) {
+    const modelBag = asRecordOf(models)
+    if (modelBag === null) continue
+    for (const usage of Object.values(modelBag)) {
+      const periods = asRecordOf(usage)
+      if (periods === null) continue
+      for (const period of Object.values(periods)) {
+        const buckets = asRecordOf(period)
+        if (buckets === null) continue
+        for (const key of ['uncached', 'cacheRead', 'cacheWrite', 'output']) {
+          const count = buckets[key]
+          if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+            total += count
+            seen = true
+          }
+        }
+      }
+    }
+  }
+  return seen ? total : undefined
+}
+
+/**
+ * 本会话累计的账单 token。
+ *
+ * 首选 `sessionProjections.stateOf(session, 'redlineTimeline')`（同进程、零 I/O），
+ * 读不到再退回 `sessionQuery.observeSession` 的投影。两条都读不到 = undefined，
+ * 绝不记 0：未知花费不能证明超限，也就不能停机。
+ */
+async function billedTokensOfSession(deps: LoopDeps): Promise<number | undefined> {
+  try {
+    const projections = deps.ctx.get('sessionProjections') as
+      | { stateOf?(session: unknown, key: string): unknown }
+      | undefined
+    const sessions = deps.ctx.get('sessions') as { get?(id: string): unknown } | undefined
+    if (typeof projections?.stateOf === 'function' && typeof sessions?.get === 'function') {
+      const session = sessions.get(deps.agent.id)
+      if (session !== undefined) {
+        const total = billedTokensOf(projections.stateOf(session, 'redlineTimeline'))
+        if (total !== undefined) return total
+      }
+    }
+  } catch { /* fall through to the observation path */ }
+  try {
+    const query = deps.ctx.get('sessionQuery') as
+      | { observeSession?(id: string, options?: unknown): Promise<unknown> }
+      | undefined
+    if (typeof query?.observeSession !== 'function') return undefined
+    const observation = asRecordOf(await query.observeSession(deps.agent.id, { projectionMode: 'all' }))
+    const projections = observation === null ? null : asRecordOf(observation.projections)
+    const values = projections === null ? null : asRecordOf(projections.values)
+    const timeline = asRecordOf(values?.redlineTimeline) ?? asRecordOf(projections?.redlineTimeline)
+    return billedTokensOf(timeline)
+  } catch {
+    return undefined
+  }
+}
+
+interface SpendRound {
+  readonly record: NonNullable<GuardState['spend']>
+  readonly alertEvent?: GuardEvent
+  readonly stop?: StopCopy
+}
+
+/**
+ * 读一次花费并给出本轮要落盘的事实。
+ *
+ * 卡里既没有预估也没有上限时整个返回 undefined：没有花费口径的 run 台账逐字不变。
+ * 实际花费未知时同样不写、不停。
+ */
+async function spendRoundOf(deps: LoopDeps, state: GuardState): Promise<SpendRound | undefined> {
+  const policy = spendPolicyOf([state.goal, state.acceptance, state.discipline].join('\n'))
+  if (policy.estimate === undefined && policy.limit === undefined) return undefined
+  const actual = await billedTokensOfSession(deps)
+  if (actual === undefined) return undefined
+  const decision = spendDecisionOf(policy, actual)
+  const at = Date.now()
+  const record: NonNullable<GuardState['spend']> = {
+    actual,
+    ...(policy.estimate === undefined ? {} : { estimate: policy.estimate }),
+    ...(policy.limit === undefined ? {} : { limit: policy.limit }),
+    ...(decision.alert === undefined ? {} : { alert: decision.alert }),
+    ...(decision.stop === undefined ? {} : { stopReason: decision.stop.reason }),
+    at,
+  }
+  const alertEvent: GuardEvent | undefined = decision.alert !== undefined && state.spend?.alert === undefined
+    ? { type: 'spend.alert', at, actual, estimate: policy.estimate ?? 0, message: decision.alert }
+    : undefined
+  return {
+    record,
+    ...(alertEvent === undefined ? {} : { alertEvent }),
+    ...(decision.stop === undefined ? {} : { stop: decision.stop }),
+  }
 }
 
 /** Per-run serial background queues for async mirror syncing. */
@@ -785,10 +925,10 @@ function blockGoal(deps: LoopDeps, reason: string): void {
 /**
  * Roll the host goal's round budget forward while the run is making progress.
  *
- * Only a RUN WITH NO STALLED TASK earns an extension: a non-zero `stall.streak`
- * means the last audits saw the same diff and the same probe results, so growing
- * the budget would just pay for more spinning. A run at the stall limit is paused
- * by the audit itself.
+ * Only a run with NO task already on a no-progress streak earns an extension: a
+ * non-zero `stall.streak` means the last audits produced no new change, evidence or
+ * command, so growing the budget would just pay for more empty rounds. A run at
+ * the fuse limit is paused by the audit itself.
  *
  * Best effort: a host without `edit` keeps its original cap, and the ledger is
  * the authority either way.
@@ -1052,9 +1192,7 @@ async function maybeMilestoneReview(
   // is kept for a human but the tasks and the completion merge stay unlocked
   // (docs/17 §23.3 M1).
   if (!review.blocking) return state
-  const reason = final
-    ? `最终验收未通过（${String(completed)} 个任务已完成）：见 ${review.path}`
-    : `里程碑审阅未通过（第 ${round} 轮）：见 ${review.path}`
+  const reason = reviewBlockedCopyOf({ final, round, completed, path: review.path }).reason
   const blocked: GuardState = {
     ...state,
     status: 'blocked',
@@ -1114,14 +1252,19 @@ function stuckReason(state: GuardState): string {
   const blocked = state.tasks.filter(task => task.status === 'BLOCKED')
   if (blocked.length > 0) {
     const first = blocked[0]
-    const detail = first.blocked === undefined ? '' : `：${first.blocked.reason}`
-    return `${blocked.map(task => task.id).join('、')} 已阻塞${detail}`
+    // 任务自己的 blocked.reason 已经是「发生了什么 + 缺什么 + 下一步」的完整文案；
+    // 运行级只点名是哪几条任务，不再复述一遍。
+    const detail = first.blocked === undefined ? '原因见 tasks.json' : first.blocked.reason
+    return `${blocked.map(task => task.id).join('、')} 已阻塞：${detail}`
   }
   const waiting = state.tasks.filter(task => task.status === 'TODO' && !depsDone(state, task))
   if (waiting.length > 0) {
-    return `${waiting.map(task => task.id).join('、')} 的依赖未完成`
+    return `可执行任务的前置依赖还没完成：${waiting.map(task => task.id).join('、')}。`
+      + '下一步：先完成依赖，或改任务表后重新发车'
   }
-  return state.tasks.length === 0 ? '任务表为空' : '没有可执行的任务'
+  return state.tasks.length === 0
+    ? '任务表为空。下一步：补一条可执行任务后重新发车'
+    : '没有可执行的任务。下一步：检查依赖与任务表后重新发车'
 }
 
 /**
@@ -1200,7 +1343,7 @@ export interface ProgressDecision {
 }
 
 /** Why a resume was refused, machine-readable so callers never parse prose. */
-export type ResumeBlockedCode = 'missing' | 'completed' | 'not-blocked' | 'milestone-pending'
+export type ResumeBlockedCode = 'missing' | 'completed' | 'not-blocked' | 'milestone-pending' | 'spend-limit'
 
 /** A refusal that is a property of the ledger, not of the store. */
 export type ResumeRefusalCode = Exclude<ResumeBlockedCode, 'missing'>
@@ -1254,6 +1397,14 @@ export function canResume(
   // answered with `not-blocked` (that made the button a permanent no-op).
   if (state.status !== 'blocked' && state.goalBlocked === undefined && blockedTasks.length === 0) {
     return { ok: false, code: 'not-blocked', reason: 'run 当前没有被阻断' }
+  }
+  // 花费硬上限不是一句“继续”能解除的：上限还在，继续只会立刻再次停机。
+  if (state.goalBlockKind === 'spend-limit') {
+    return {
+      ok: false,
+      code: 'spend-limit',
+      reason: '花费超过卡里写的上限：先由发车人提高上限或拆小任务后重新发车，不能直接继续',
+    }
   }
   // The milestone gate is a RUN-level fact. Checking it only when no task is
   // BLOCKED let a parallel batch bypass it: a failed review alongside a blocked
@@ -1320,10 +1471,10 @@ export async function resumeBlockedRun(
               ...task,
               status: 'IN_PROGRESS' as const,
               blocked: undefined,
-              // The stall fuse counts CONSECUTIVE unchanged rounds. A human
+              // The progress fuse counts CONSECUTIVE empty rounds. A human
               // "继续" is a fresh decision, so the streak has to start over:
-              // keeping it re-blocked the run on the very next unchanged round
-              // with the same 原地打转 reason the human had just cleared.
+              // keeping it re-blocked the run on the very next empty round with
+              // the same no-progress reason the human had just cleared.
               stall: undefined,
             }
             : task
@@ -1338,6 +1489,9 @@ export async function resumeBlockedRun(
   })
   if (box.refusal !== null) return { ok: false, ...box.refusal }
   if (next === null) return { ok: false, code: 'missing', reason: 'run ledger is missing' }
+  // 台账已经回到 active / 没有 BLOCKED 行；run.json 必须同时回到 running，
+  // 否则卡片会继续拿旧 phase 说这个 run 还没在跑。
+  await syncRunPhase(store, next)
   return { ok: true, state: next }
 }
 
@@ -1355,8 +1509,7 @@ async function blockTask(
   deps: LoopDeps,
   state: GuardState,
   task: GuardTask,
-  reason: string,
-  next: string,
+  copy: StopCopy,
   events: GuardEvent[],
   attempts?: readonly Attempt[],
   mergeOptions?: { readonly base?: GuardState; readonly auditedTaskId?: string },
@@ -1366,12 +1519,12 @@ async function blockTask(
     tasks: updateTask(state, task.id, {
       status: 'BLOCKED',
       ...(attempts === undefined ? {} : { attempts }),
-      blocked: blockedTask(reason, next),
+      blocked: blockedTask(copy.reason, copy.next),
     }),
     activeTaskIds: state.activeTaskIds.filter(id => id !== task.id),
     updatedAt: Date.now(),
   }
-  events.push({ type: 'task.blocked', at: Date.now(), taskId: task.id, reason })
+  events.push({ type: 'task.blocked', at: Date.now(), taskId: task.id, reason: copy.reason })
   return await persist(deps, blocked, events, mergeOptions)
 }
 
@@ -1420,6 +1573,31 @@ async function nonEmptyFile(path: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/**
+ * 验收点名的证据里，磁盘上真实存在且非空的那几条（相对路径）。
+ *
+ * 用于效率熔断的“新证据文件”信号：探针证据看内容哈希，验收证据看这条路径。
+ * 只读，不改任何判定。
+ */
+async function presentAcceptanceEvidenceOf(
+  task: GuardTask,
+  runRoot: string,
+  cwd: string,
+): Promise<string[]> {
+  const found = new Set<string>()
+  for (const item of task.acceptance) {
+    for (const ref of acceptanceEvidenceRefsOf(item, task.scope)) {
+      for (const candidate of evidenceCandidatesOf(ref, runRoot, cwd)) {
+        if (await nonEmptyFile(candidate)) {
+          found.add(ref.scopedPath ?? ref.token)
+          break
+        }
+      }
+    }
+  }
+  return [...found].sort()
 }
 
 /**
@@ -1727,6 +1905,23 @@ function preProbeRejectionOf(input: {
  *    red here: a cleanup or retry that restores a file to HEAD still has to pass,
  *    and the probes plus the acceptance files decide that case.
  */
+/**
+ * 验收点名的一条证据在磁盘上的候选路径（纯、不读盘）。
+ *
+ * 写域解析得到的那条路径就查它（裸名指向的正是 `apps/web/app/app-shell.tsx` 这种
+ * 写域内文件）；解析不到才回到“运行目录 / 仓库根目录”这两个历史候选。
+ * 判定（taskAcceptanceOf）与进度快照（presentAcceptanceEvidenceOf）共用这一份。
+ */
+function evidenceCandidatesOf(
+  ref: { readonly token: string; readonly scopedPath?: string },
+  runRoot: string,
+  cwd: string,
+): string[] {
+  return ref.scopedPath === undefined
+    ? [join(runRoot, ref.token), join(cwd, ref.token)]
+    : [join(cwd, ref.scopedPath)]
+}
+
 export async function taskAcceptanceOf(input: {
   readonly cwd: string
   /** The run directory: an acceptance item may also name a file inside it. */
@@ -1809,11 +2004,7 @@ export async function taskAcceptanceOf(input: {
   const missingFiles: string[] = []
   for (const item of task.acceptance) {
     for (const ref of acceptanceEvidenceRefsOf(item, task.scope)) {
-      // 写域解析得到的那条路径就查它（裸名指向的正是 `apps/web/app/app-shell.tsx` 这种
-      // 写域内文件）；解析不到才回到“运行目录 / 仓库根目录”这两个历史候选。
-      const candidates = ref.scopedPath === undefined
-        ? [join(runRoot, ref.token), join(cwd, ref.token)]
-        : [join(cwd, ref.scopedPath)]
+      const candidates = evidenceCandidatesOf(ref, runRoot, cwd)
       let ok = false
       for (const candidate of candidates) {
         if (await nonEmptyFile(candidate)) { ok = true; break }
@@ -1880,6 +2071,24 @@ export async function taskAcceptanceOf(input: {
 export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: readonly string[] = []): Promise<GuardState | null> {
   const initial = await deps.store.readState()
   if (initial === null || initial.status !== 'active') return initial
+  // 花费口径在跑任何探针之前读一次：硬上限命中时，这一轮不该再花一分钱。
+  // 卡里没写预估/上限、或实际花费读不到，都返回 undefined，台账逐字不变。
+  const spend = await spendRoundOf(deps, initial)
+  if (spend?.stop !== undefined) {
+    const blocked: GuardState = {
+      ...initial,
+      spend: spend.record,
+      status: 'blocked',
+      goalBlocked: spend.stop.reason,
+      goalBlockKind: 'spend-limit',
+      updatedAt: Date.now(),
+    }
+    const saved = await persist(deps, blocked, [
+      { type: 'run.blocked', at: Date.now(), reason: spend.stop.reason },
+    ])
+    if (saved !== null) blockGoal(deps, spend.stop.reason)
+    return saved
+  }
   const guardDir = guardDirOf(deps)
   const task = taskId === undefined
     ? currentTask(initial)
@@ -1908,6 +2117,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   const events: GuardEvent[] = []
   let state: GuardState = {
     ...initial,
+    ...(spend === undefined ? {} : { spend: spend.record }),
     activeTaskIds: initial.activeTaskIds.includes(task.id) ? initial.activeTaskIds : [...initial.activeTaskIds, task.id],
     tasks: updateTask(initial, task.id, base),
     updatedAt: Date.now(),
@@ -1915,6 +2125,8 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   if (starting) {
     events.push({ type: 'task.started', at: Date.now(), taskId: task.id, ...(head === null ? {} : { baseCommit: head }) })
   }
+  // 提醒只在第一次跨过 2 倍阈值时记一条事件；台账里的 spend.alert 会继续更新数字。
+  if (spend?.alertEvent !== undefined) events.push(spend.alertEvent)
   const cache: AuditCache = {}
   const mergeOptions = { base: initial, auditedTaskId: task.id }
   // 探针文件存在却解析不了、或形状不对也是「定义坏掉」，不是「没有探针」。读取处
@@ -1989,7 +2201,11 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   }
   if (scopeOutcome.pending.length > 0) {
     const currentTask = state.tasks.find(item => item.id === task.id) ?? base
-    return await blockTask(deps, state, currentTask, '范围变更等待人工批准', '在界面上批准或拒绝该请求', events, undefined, mergeOptions)
+    return await blockTask(
+      deps, state, currentTask,
+      blockedStopCopyOf('范围变更等待人工批准', '在界面上批准或拒绝该请求', ['人工批准或拒绝这份扩域申请']),
+      events, undefined, mergeOptions,
+    )
   }
   const at = Date.now()
   for (const [probeId, outcome] of Object.entries(lightOutcomes)) {
@@ -2243,8 +2459,10 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
       // writing the snapshot back over them.
       return await blockTask(
         deps, state, liveTask,
-        `检查点 tag ${checkpointRef} 已存在`,
-        '确认后删除旧 tag，或把任务改成新的 id 再重试',
+        blockedStopCopyOf(
+          `检查点 tag ${checkpointRef} 已存在`,
+          '确认后删除旧 tag，或把任务改成新的 id 再重试',
+        ),
         events,
         undefined,
         mergeOptions,
@@ -2293,10 +2511,31 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
 
   // ── rejected: record what is missing, and only pause on a REAL loop ─────
   const probeHash = digest(JSON.stringify(probeVector(liveTask, results)))
-  const previous = task.stall
-  const streak = previous !== undefined && previous.diffHash === diffHash && previous.probeHash === probeHash
-    ? previous.streak + 1
-    : 0
+  // ── efficiency fuse: only a round with NOTHING new counts ───────────────
+  // 三类信号的身份必须稳定：改动看内容指纹，证据看内容哈希/路径，命令看
+  // “命令 id + 结果”。同一个失败探针重复跑出同样的输出，不是新进展。
+  const changeHash = diffHash === EMPTY_SCOPE_FINGERPRINT ? undefined : diffHash
+  const presentEvidence = await presentAcceptanceEvidenceOf(liveTask, deps.store.root, deps.cwd)
+  const evidence = [...new Set([
+    ...liveTask.evidence.map(ref => `probe:${ref.probeId ?? ref.id}:${ref.sha256 ?? ref.summary ?? ''}`),
+    ...presentEvidence.map(path => `file:${path}`),
+  ])].sort()
+  const commands = [...new Set([
+    ...Object.entries(outcomes)
+      .filter((entry): entry is [string, ProbeOutcome] => entry[1] !== undefined)
+      .map(([id, outcome]) => `${id}:${outcome.result}`),
+    ...(smokeRun === undefined ? [] : [`smoke:${smokeRun.result}`]),
+  ])].sort()
+  const signals: ProgressSignals = {
+    ...(changeHash === undefined ? {} : { changeHash }),
+    evidence,
+    commands,
+  }
+  const previous = liveTask.stall
+  const previousProgress = previous?.signals === undefined
+    ? undefined
+    : { signals: previous.signals, streak: previous.streak }
+  const progress = nextProgressOf(previousProgress, signals)
   const attempt: Attempt = {
     index: nextAttemptIndex(task),
     at: Date.now(),
@@ -2324,21 +2563,24 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         ...(acceptance.humanOnly === true ? { humanOnly: true } : {}),
         at: Date.now(),
       },
-      stall: { diffHash, probeHash, streak, at: Date.now() },
+      stall: { diffHash, probeHash, streak: progress.streak, at: Date.now(), signals },
     }),
     updatedAt: Date.now(),
   }
-  if (streak >= STALL_LIMIT) {
-    events.push({ type: 'stall.paused', at: Date.now(), diffHash, probeHash, streak })
+  if (progress.streak >= PROGRESS_FUSE_LIMIT) {
+    events.push({ type: 'stall.paused', at: Date.now(), diffHash, probeHash, streak: progress.streak })
     return await blockTask(
       deps,
       rejected,
       liveTask,
-      `连续 ${String(STALL_LIMIT)} 轮同一原因（判定为原地打转）：${acceptance.reason}`
-        + (acceptance.missing.length === 0 ? '' : `；缺：${acceptance.missing.join('、')}`)
-        + '。卡本身可能有人工前置（部署要人点头、证据要人先提交、或验收写的是只有人才能做的事）——'
-        + `先看 tasks/${liveTask.id}/notes.md 里执行者记的解除条件，处理完在会话里说一句即可继续`,
-      '人工处理完前置条件后，在会话里说一句继续（例如「可以部署了」）；里程碑阻塞仍要显式放行',
+      progressFuseCopyOf({
+        rounds: progress.streak,
+        newChange: progress.newChange,
+        newEvidence: progress.newEvidence,
+        newCommand: progress.newCommand,
+        reason: acceptance.reason,
+        missing: acceptance.missing,
+      }),
       events,
       undefined,
       mergeOptions,
@@ -2347,8 +2589,12 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   if (nextAttemptIndex(task) >= ATTEMPT_LIMIT) {
     return await blockTask(
       deps, rejected, liveTask,
-      `单任务尝试达到 ${String(ATTEMPT_LIMIT)} 次上限`,
-      '检查目标与验收是否可执行，或由用户补充新方法',
+      attemptLimitCopyOf({
+        limit: ATTEMPT_LIMIT,
+        taskId: liveTask.id,
+        reason: acceptance.reason,
+        missing: acceptance.missing,
+      }),
       events, attempts, mergeOptions,
     )
   }

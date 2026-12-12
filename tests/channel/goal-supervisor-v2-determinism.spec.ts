@@ -9,7 +9,8 @@ import { afterEach, describe, test } from 'vitest'
 import { frozenCardText } from '../../src/host/goal-supervisor/anchor'
 import { armSupervisorGoal, attachSupervisor, forgetSessionAttachments } from '../../src/host/goal-supervisor/attach'
 import { guardHashOf, prepareGuardRun } from '../../src/host/goal-supervisor/create'
-import { STALL_LIMIT, acceptancePathsOf, auditTask, auditTurn } from '../../src/host/goal-supervisor/loop'
+import { PROGRESS_FUSE_LIMIT, acceptancePathsOf, auditTask, auditTurn } from '../../src/host/goal-supervisor/loop'
+import { stopCopyProblemsOf } from '../../src/host/goal-supervisor/runtime-copy'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
 
@@ -296,7 +297,7 @@ describe('v2 · task acceptance is deterministic (no model judge)', () => {
 })
 
 describe('v2 · the closed-loop stall fuse fires only on a genuinely unchanged tree', () => {
-  test('positive: three consecutive unchanged rounds pause the run', async () => {
+  test('positive: two consecutive empty rounds pause the run', async () => {
     const cwd = await repo()
     const { runId, store } = await prepared(cwd)
     await mkdir(join(cwd, 'src'), { recursive: true })
@@ -306,16 +307,18 @@ describe('v2 · the closed-loop stall fuse fires only on a genuinely unchanged t
     const deps = depsOf(silentCtx, cwd, runId, store)
 
     let state = await stateOf(store)
-    for (let round = 0; round < STALL_LIMIT + 2 && state.status === 'active'; round += 1) {
+    for (let round = 0; round < PROGRESS_FUSE_LIMIT + 2 && state.status === 'active'; round += 1) {
       const next = await auditTurn(deps)
       assert.ok(next !== null)
       state = next
     }
 
     assert.equal(state.status, 'blocked')
-    assert.match(String(state.goalBlocked), /原地打转/)
+    const reason = String(state.goalBlocked)
+    assert.match(reason, /连续 2 轮没有产生新东西/)
+    assert.deepEqual(stopCopyProblemsOf(reason), [], `stop copy must stay human: ${reason}`)
     const events = await eventsOf(store)
-    assert.ok(events.some(event => event.type === 'stall.paused'), 'a stall must be recorded as an event')
+    assert.ok(events.some(event => event.type === 'stall.paused'), 'the fuse must be recorded as an event')
     assert.ok(events.some(event => event.type === 'run.blocked'), 'the run-level pause must be recorded')
   })
 
@@ -326,7 +329,7 @@ describe('v2 · the closed-loop stall fuse fires only on a genuinely unchanged t
     const deps = depsOf(silentCtx, cwd, runId, store)
 
     let state = await stateOf(store)
-    for (let round = 0; round < STALL_LIMIT + 3; round += 1) {
+    for (let round = 0; round < PROGRESS_FUSE_LIMIT + 3; round += 1) {
       // The acceptance still fails (no evidence file), but the tree really moves.
       await writeFile(join(cwd, 'src', 'a.ts'), `export const a = ${String(round)}\n`)
       const next = await auditTurn(deps)
@@ -359,7 +362,7 @@ describe('v2 · the closed-loop stall fuse fires only on a genuinely unchanged t
     const deps = depsOf(silentCtx, cwd, runId, store)
 
     let state = await stateOf(store)
-    for (let round = 0; round < STALL_LIMIT + 2; round += 1) {
+    for (let round = 0; round < PROGRESS_FUSE_LIMIT + 2; round += 1) {
       if (round % 2 === 0) await rm(flag, { force: true })
       else await writeFile(flag, 'ok')
       const next = await auditTurn(deps)

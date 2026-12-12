@@ -426,7 +426,7 @@ export interface SupervisorStatusFields {
   readonly suggestedAction?: string
   /** 稳定动作 id：界面据此绑按钮，不解析文案。 */
   readonly suggestedActionId?: string
-  readonly goalBlockKind?: 'milestone' | 'unrunnable'
+  readonly goalBlockKind?: 'milestone' | 'unrunnable' | 'spend-limit'
 }
 
 export type SupervisorStatusSummary = SupervisorSummary & SupervisorStatusFields
@@ -437,6 +437,8 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'suggestedAction',
   'suggestedActionId',
   'goalBlockKind',
+  // 花费口径：只接受真正读到的事实（actual 必填，其余逐字段证明）。
+  'spend',
   // W10 · DSH 工作树与完工合并（`docs/23` §4.6-2）。它们是**白名单**的一部分，
   // 所以既不会随 `rest` 原样透传，也不会被静默丢掉：下面逐字段重新证明后才回填。
   'worktreeMode',
@@ -479,6 +481,34 @@ function mergedRecordOf(raw: unknown): SupervisorSummary['merged'] {
   }
 }
 
+/**
+ * 花费口径的线形状：`actual` 必须是有限的非负数；其余字段逐项证明。
+ * 缺 `actual` 整块丢掉（“没读到”不能渲染成一个 0）。
+ */
+function spendSummaryOf(raw: unknown): SupervisorSummary['spend'] {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  const actual = typeof bag.actual === 'number' && Number.isFinite(bag.actual) && bag.actual >= 0
+    ? bag.actual
+    : undefined
+  if (actual === undefined) return undefined
+  const estimate = typeof bag.estimate === 'number' && Number.isFinite(bag.estimate) && bag.estimate >= 0
+    ? bag.estimate
+    : undefined
+  const limit = typeof bag.limit === 'number' && Number.isFinite(bag.limit) && bag.limit >= 0
+    ? bag.limit
+    : undefined
+  const alert = boundedString(bag.alert)
+  const stopReason = boundedString(bag.stopReason)
+  return {
+    actual,
+    ...(estimate === undefined ? {} : { estimate }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(alert === undefined ? {} : { alert }),
+    ...(stopReason === undefined ? {} : { stopReason }),
+  }
+}
+
 /** 摘要里一行短文案的上限（建议动作的原样透传）。 */
 const SUMMARY_TEXT_LIMIT = 200
 
@@ -515,9 +545,12 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     : undefined
   const suggestedAction = boundedString(bag.suggestedAction)
   const suggestedActionId = boundedString(bag.suggestedActionId)
-  const goalBlockKind: 'milestone' | 'unrunnable' | undefined = bag.goalBlockKind === 'milestone'
+  const goalBlockKind: 'milestone' | 'unrunnable' | 'spend-limit' | undefined = bag.goalBlockKind === 'milestone'
     ? 'milestone'
-    : bag.goalBlockKind === 'unrunnable' ? 'unrunnable' : undefined
+    : bag.goalBlockKind === 'unrunnable'
+      ? 'unrunnable'
+      : bag.goalBlockKind === 'spend-limit' ? 'spend-limit' : undefined
+  const spend = spendSummaryOf(bag.spend)
   // W10 · 工作树与合并五件：逐字段重新证明，缺省就是"老宿主没有这个能力"，
   // 界面据此不画选项，而不是拿一个猜出来的值渲染。
   //
@@ -550,6 +583,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(suggestedAction === undefined ? {} : { suggestedAction }),
     ...(suggestedActionId === undefined ? {} : { suggestedActionId }),
     ...(goalBlockKind === undefined ? {} : { goalBlockKind }),
+    ...(spend === undefined ? {} : { spend }),
     ...(worktreeMode === undefined ? {} : { worktreeMode }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
     ...(worktreeMissing === undefined ? {} : { worktreeMissing }),
