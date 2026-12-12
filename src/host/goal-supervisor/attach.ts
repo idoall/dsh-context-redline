@@ -30,6 +30,7 @@ import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { pathInScope } from './git'
 import { DANGER_FULL_ACCESS } from '../../shared/redline-permission'
 import { auditTurn, resumeBlockedRun, runningTasks } from './loop'
+import { phaseOfRunState } from './run-phase'
 import { HOST_BOOT_ID } from './boot'
 import {
   processScopeRequests, scopeRequestHint, takeUnreportedInvalid, takeUnreportedPending,
@@ -1192,7 +1193,14 @@ export function nextRunPhase(
   // never infer it from `active`
   // alone, which would also suppress a genuine split state.
   if (status === 'completed') return 'completed'
-  if (observed !== undefined) return observed
+  if (observed !== undefined) {
+    if (observed === 'completed') return 'completed'
+    // 台账已经写 blocked 时，一个更旧的 running 观测不能把它说回去；
+    // aborted / setup-failed 这类终态仍然按观测值保留。
+    if (status === 'blocked') return 'blocked'
+    return observed
+  }
+  if (status === 'blocked') return 'blocked'
   return current
 }
 
@@ -1208,6 +1216,7 @@ export function nextRunPhase(
 export function mountPhaseOf(status: GuardState['status']): RunMeta['phase'] {
   if (status === 'completed') return 'completed'
   if (status === 'paused') return 'paused'
+  if (status === 'blocked') return 'blocked'
   return 'running'
 }
 export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSupervisor> {
@@ -1262,7 +1271,9 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     await store.updateMeta(current => ({
       ...current,
       sessionId: deps.agent.id,
-      phase: mountPhaseOf(initial.status),
+      // 任务级 BLOCKED 也要挂成 blocked：只看 run.status 会把“卡住的任务”
+      // 在冷启动时重新说成 running。
+      phase: phaseOfRunState(initial),
       // A successful mount clears the previous failure: a red "mount incomplete"
       // line that never goes away is worse than no line at all.
       setup: { ...current.setup, anchors: anchorsAvailable, guard: true, failedStep: undefined, errorMessage: undefined },

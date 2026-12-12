@@ -9,7 +9,7 @@ export interface SupervisorTaskSummary {
 
 export interface SupervisorSummary {
   readonly runId: string
-  readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'completed' | 'aborted' | 'setup-failed'
+  readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'blocked' | 'completed' | 'aborted' | 'setup-failed'
   readonly status: 'active' | 'paused' | 'completed' | 'blocked'
   readonly goal: string
   readonly parallel: number
@@ -21,6 +21,20 @@ export interface SupervisorSummary {
   readonly pendingRequests: number
   /** Set when the plugin asked the host goal to stop because nothing could run. */
   readonly blockedReason?: string
+  /**
+   * 卡里声明过花费口径时，最近一次审计读到的花费事实。
+   *
+   * `alert` 是「超过预估 2 倍」的提醒，只提醒不停；`stopReason` 只在卡里
+   * 显式写了「最多花 N」且真的超过时才出现。没有声明花费口径的 run 不出现
+   * 这个键，老宿主与老卡片逐字不变。
+   */
+  readonly spend?: {
+    readonly actual: number
+    readonly estimate?: number
+    readonly limit?: number
+    readonly alert?: string
+    readonly stopReason?: string
+  }
   /** A mount step that failed, rendered as `step: message`. */
   readonly setupError?: string
   readonly mirror?: {

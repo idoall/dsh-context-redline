@@ -57,15 +57,21 @@
 任一不过则任务保持 `IN_PROGRESS`，并把「哪一条、缺什么」写进 `lastAcceptance` 与
 `state.jsonl`，同时追加一条导航消息。
 
-## 4. 原地打转保险丝
+## 4. 效率熔断（连续 2 轮没有新东西）
 
-只看两个事实：本任务的 `git diff` 哈希与探针结果向量。
+一轮结束只看三类信号，任一出现即算有进展：
 
-- 连续 3 轮**两者都完全未变** → 运行暂停（`status: blocked` + `stall.paused` 事件 + 阻塞原因），
-  等人工处理；
-- 任意一轮有一字节改动或一条探针翻转 → 连击归零。
+1. 工作区/提交 diff 的内容指纹变了（`changeHash`）；
+2. 出现新的证据文件（探针证据按内容哈希，验收点名的证据按路径）；
+3. 出现新的命令执行记录（`probeId:result` / `smoke:result`）。
+
+- 第一轮没有信号记 1 连击；连续 `PROGRESS_FUSE_LIMIT`（2）轮都没有 → 任务 `BLOCKED`，
+  运行在 `settle` 里写成 `blocked`，并追加 `stall.paused` 事件；
+- 任意一轮有一类新信号 → 连击归零。
 
 它不是「尝试次数上限」，也不是「多久没说话」：正常开发和调试永远不会触发。
+旧的 `STALL_LIMIT` 只作为 `PROGRESS_FUSE_LIMIT` 的别名保留；旧语义（diff 哈希 +
+探针结果连续 3 轮完全不变）已经迁移到 `progress.ts` 的三类信号，代码里没有第二套判定。
 
 ## 5. 里程碑与最终收口：强模型验收
 
@@ -137,7 +143,7 @@
 
 | # | 入口 | 判据 | 写到 | 恢复者 |
 | --- | --- | --- | --- | --- |
- | 1 | 原地打转 | 连续 `STALL_LIMIT`（3）轮同一原因未变 | `blocked` | 人点「继续」或会话里说一句（先处理前置） |
+ | 1 | 效率熔断 | 连续 `PROGRESS_FUSE_LIMIT`（2）轮没有新改动 / 新证据文件 / 新命令记录 | `blocked` | 人点「继续」或会话里说一句（先补一件真东西） |
 | 2 | 等扩域批准 | 越界改动不能自动并入 | `blocked` | 人批准 / 拒绝 |
 | 3 | 人工暂停 | 面板或指令 | `paused` | 人点「继续」 |
  | 4 | 重启 | 换了宿主进程（`bootId` 变） | `paused`（台账 + `run.json.phase` + `run.paused`） | 人点「继续」或会话里说一句 |
@@ -150,7 +156,7 @@
    「改卡 → 自动恢复」就会变成一条绕过路径，所以恢复**必须保持为人**。
 2. **暂停不等于停止调度。** 第 1 条的 `paused` 是「人尚未确认」，审计循环仍在；第 5 条要真停的是**调度**
    （本轮直接返回、不再排下一轮）——只写 `status` 而没有停调度等于什么都没做。
-3. **两条暂停同时成立时谁赢。** 打转与卡被改可能落在同一轮；必须收敛到**同一处写入、按优先级取一个原因**，
+3. **两条暂停同时成立时谁赢。** 熔断与卡被改可能落在同一轮；必须收敛到**同一处写入、按优先级取一个原因**，
    不能两个地方各写一次。
 
 ## 8. 三个写域
@@ -184,3 +190,15 @@
   事件落盘（状态卡据此计数），并通过 `visual_witnesses` 字段与 `- 视觉取证：` 摘要随 MATERIAL
   交给审阅者与裁决者。视觉验收没有可用取证时，插件自己把 `pass` 改判 `insufficient`，不靠提示词
   自觉；未开启视觉取证时完全不调用，也不会把视觉规则注入审阅提示词。
+
+## 11. 运行期纪律：2 轮熔断 / 花费只提醒 / 硬上限默认关 / phase 语义
+
+| 主题 | 代码 | 契约 |
+| --- | --- | --- |
+| 2 轮熔断 | `progress.ts` 的 `nextProgressOf` / `PROGRESS_FUSE_LIMIT`；`loop.ts` 的 rejected 分支 | 一轮三类信号（改动 / 证据 / 命令）任一新增 = 有进展；第一轮没有信号记 1；连续 2 轮没有 → `blockTask` + `stall.paused`。旧 `STALL_LIMIT` 只是别名。 |
+| 停机文案 | `runtime-copy.ts` | 熔断 / 尝试上限 / 普通阻塞 / 里程碑 / 花费上限都走 `StopCopy`，格式是「发生了什么 + 缺什么 + 下一步怎么办」；`state.jsonl` 的 `task.blocked.reason`、台账 `blocked.reason`、摘要 `blockedReason` 读同一句。`stopCopyProblemsOf` 是词表闸门，禁止「原地打转」「stall」「unknown」「spinning」。 |
+| 花费只提醒 | `spend.ts` + `loop.ts` 的 `spendRoundOf` | 卡里写 `预估花费 N` / `预计成本 N` / `预算 N` 时，实际账单 token 超过 2 倍 → 台账 `spend.alert` + 一次 `spend.alert` 事件；运行继续，phase 不变。没有预估就不提醒。 |
+| 硬上限默认关 | `spend.ts` 的 `spendPolicyOf` / `spendDecisionOf` | 只有 `最多花 N` / `花费上限 N` / `成本上限 N` 才产生 `limit`；没有写 → 永远不因花费停（10 倍也不停）。命中上限 → `status: blocked`、`goalBlockKind: 'spend-limit'`、`run.blocked`；`canResume` 拒绝普通「继续」。 |
+| 花费读不到 | `billedTokensOfSession` | 读 `redlineTimeline.cost`；读不到 = `undefined`，不写 `spend`、不停机（未知不是 0）。 |
+| phase 语义 | `run-phase.ts` 的 `phaseOfRunState`；`loop.ts` 的 `syncRunPhase`；`attach.ts` 的 `mountPhaseOf` / `nextRunPhase` | `run.json.phase` 在 run 级或任务级阻塞时为 `blocked`，恢复后回 `running`；`paused` / `completed` / `creating` / `aborted` / `setup-failed` 不被审计改写。`state.jsonl` 只追加，旧行不改写。 |
+

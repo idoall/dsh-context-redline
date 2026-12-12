@@ -9,7 +9,8 @@ import { afterEach, describe, test } from 'vitest'
 import { guardHashOf, markFirstMessageDelivered, prepareGuardRun, probeSeedOf, taskKindSeedOf } from '../../src/host/goal-supervisor/create'
 import { renderNavigation } from '../../src/host/goal-supervisor/anchor'
 import { attachSupervisor } from '../../src/host/goal-supervisor/attach'
-import { STALL_LIMIT, auditTask, auditTurn, canResume, frozenCardOk, mergeRuntimeConfig, resumeBlockedRun, taskAcceptanceOf, type TaskAcceptance } from '../../src/host/goal-supervisor/loop'
+import { PROGRESS_FUSE_LIMIT, auditTask, auditTurn, canResume, frozenCardOk, mergeRuntimeConfig, resumeBlockedRun, taskAcceptanceOf, type TaskAcceptance } from '../../src/host/goal-supervisor/loop'
+import { stopCopyProblemsOf } from '../../src/host/goal-supervisor/runtime-copy'
 import { rollbackRun } from '../../src/host/goal-supervisor/rollback'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import { findSupervisorRun } from '../../src/host/goal-supervisor/status'
@@ -299,28 +300,35 @@ describe('goal-supervisor loop', () => {
     assert.ok((state.tasks[0]?.attempts.length ?? 0) >= 1)
   })
 
-  test('the stall fuse blocks after STALL_LIMIT identical audits, and not before', async () => {
+  test('the progress fuse blocks after two consecutive rounds with nothing new, and not before', async () => {
     const cwd = await repo()
     const runId = await prepared(cwd, 'missing.ts')
     const attached = await attachRun(deps(cwd, runId, () => {}), cwd, runId)
     const read = async (): Promise<GuardState> =>
       JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
 
-    // The first audit only establishes the baseline; the fuse counts identical
-    // REPEATS, so STALL_LIMIT audits with no byte changed must not block yet.
-    for (let round = 1; round <= STALL_LIMIT; round += 1) {
-      await attached.handler()
-      const state = await read()
-      assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', `round ${String(round)} must keep the task open`)
-      assert.equal(state.tasks[0]?.stall?.streak, round - 1, `round ${String(round)} records the streak`)
-    }
+    // 第一轮探针第一次跑，命令记录是新的 → streak 0。之后连续
+    // PROGRESS_FUSE_LIMIT 轮没有新改动/证据/命令，最后一轮熔断。
     await attached.handler()
+    let state = await read()
+    assert.equal(state.tasks[0]?.status, 'IN_PROGRESS')
+    assert.equal(state.tasks[0]?.stall?.streak, 0, 'the first probe run is new information')
+    for (let round = 1; round <= PROGRESS_FUSE_LIMIT; round += 1) {
+      await attached.handler()
+      state = await read()
+      if (round < PROGRESS_FUSE_LIMIT) {
+        assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', `round ${String(round)} must keep the task open`)
+        assert.equal(state.tasks[0]?.stall?.streak, round, `round ${String(round)} records the streak`)
+      }
+    }
     const blocked = await read()
-    assert.equal(blocked.tasks[0]?.status, 'BLOCKED', 'a real loop pauses the task instead of spinning')
-    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /打转/)
+    assert.equal(blocked.tasks[0]?.status, 'BLOCKED', 'two empty rounds pause the task instead of spinning')
+    const reason = blocked.tasks[0]?.blocked?.reason ?? ''
+    assert.match(reason, /连续 2 轮没有产生新东西/)
+    assert.deepEqual(stopCopyProblemsOf(reason), [], `stop copy must stay human: ${reason}`)
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string; streak?: number })
-    assert.ok(events.some(event => event.type === 'stall.paused' && event.streak === STALL_LIMIT))
+    assert.ok(events.some(event => event.type === 'stall.paused' && event.streak === PROGRESS_FUSE_LIMIT))
   })
 
   test('a failed commit keeps the task IN_PROGRESS and records the failure', async () => {
@@ -3239,7 +3247,7 @@ describe('goal-supervisor audit turn and null ledgers', () => {
 // A supervised run must survive thousands of rounds without a human, and must
 // NOT burn them on a task that produces nothing. These tests pin both halves.
 describe('goal-supervisor long-run budget and idle convergence', () => {
-  test('the stall fuse pauses a task whose diff and probes never change', async () => {
+  test('the progress fuse pauses a task whose diff, evidence and commands never change', async () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
       goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
@@ -3249,15 +3257,22 @@ describe('goal-supervisor long-run budget and idle convergence', () => {
     const store = new GuardStore(join(cwd, 'docs/guard', runId))
     const d = { ...deps(cwd, runId, {}), cwd, runId, store }
 
-    for (let round = 0; round < STALL_LIMIT; round += 1) await auditTask(d, 'T1')
-    let state = await store.readState()
-    assert.equal(state?.tasks[0]?.status, 'IN_PROGRESS', 'a few identical rounds are not a loop yet')
-    assert.equal(state?.tasks[0]?.stall?.streak, STALL_LIMIT - 1)
-
+    // 第一轮 heavy 探针首次执行 = 新命令记录；之后才是连续空轮。
     await auditTask(d, 'T1')
-    state = await store.readState()
+    let state = await store.readState()
+    assert.equal(state?.tasks[0]?.stall?.streak, 0, 'the first probe run is new information')
+    for (let round = 1; round <= PROGRESS_FUSE_LIMIT; round += 1) {
+      await auditTask(d, 'T1')
+      state = await store.readState()
+      if (round < PROGRESS_FUSE_LIMIT) {
+        assert.equal(state?.tasks[0]?.status, 'IN_PROGRESS', 'a few identical rounds are not a fuse yet')
+        assert.equal(state?.tasks[0]?.stall?.streak, round)
+      }
+    }
     assert.equal(state?.tasks[0]?.status, 'BLOCKED', 'an unchanged task blocks instead of spinning forever')
-    assert.match(state?.tasks[0]?.blocked?.reason ?? '', /打转/)
+    const reason = state?.tasks[0]?.blocked?.reason ?? ''
+    assert.match(reason, /连续 2 轮没有产生新东西/)
+    assert.deepEqual(stopCopyProblemsOf(reason), [], `stop copy must stay human: ${reason}`)
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
       .map(line => JSON.parse(line) as { type: string })
     assert.ok(events.some(event => event.type === 'stall.paused'))
@@ -3334,7 +3349,7 @@ describe('goal-supervisor long-run budget and idle convergence', () => {
     assert.equal(extended, 3000, 'the cap grows by one step')
 
     // Drive identical rounds until the stall fuse pauses the run.
-    for (let round = 0; round < STALL_LIMIT + 2; round += 1) await auditTurn(d)
+    for (let round = 0; round < PROGRESS_FUSE_LIMIT + 2; round += 1) await auditTurn(d)
     const paused = await store.readState()
     assert.equal(paused?.status, 'blocked', 'the fuse pauses the run')
 

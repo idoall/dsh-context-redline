@@ -1453,14 +1453,14 @@ describe('goal-supervisor turn-stopping skips premature audit while background s
     const attached = attachedSupervisorFor('s-nav-blocked', runId)
     assert.ok(attached !== undefined)
 
-    // STALL_LIMIT = 3 CONSECUTIVE unchanged rounds after the first attempt, so
-    // the fourth audit is the one that pauses the run.
+    // 第一轮探针首次执行是新的命令记录；接下来连续两轮没有新东西，第三次
+    // 审计触发熔断。熔断本身不再导航，所以只有前两次打回各一条。
     for (let round = 0; round < 4; round += 1) await attached.handler()
 
     const state = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.status, 'blocked', 'identical rejections must eventually pause the run')
     const texts = injected.map(message => (message.content ?? []).map(block => block.text ?? '').join(''))
-    assert.equal(texts.length, 3, 'only the three real rejections navigate; the block itself does not')
+    assert.equal(texts.length, 2, 'only the two real rejections navigate; the fuse itself does not')
     assert.ok(texts.every(text => text.includes('【督导导航 · 验收打回】')))
     assert.ok(!texts.some(text => /等待督导收口/.test(text)), 'a stopped run must not be told to wait for close-out')
   })

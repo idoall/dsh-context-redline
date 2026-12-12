@@ -216,7 +216,7 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   /** 结构化中断分类；没有阻塞时缺省。 */
   readonly blockCategory?: BlockCategory
   /** 运行级阻塞来源（`milestone` 需显式人工放行或回退，不能无确认直接继续）。 */
-  readonly goalBlockKind?: 'milestone' | 'unrunnable'
+  readonly goalBlockKind?: 'milestone' | 'unrunnable' | 'spend-limit'
   /** 一键建议动作的展示文案；与 blockCategory 同生同灭。 */
   readonly suggestedAction?: string
   /** 稳定动作 id（switch-evaluator / switch-executor / resume / rollback / review）。 */
@@ -412,6 +412,19 @@ function summaryOf(
           ...(meta.mirror.issueUrl === undefined ? {} : { issueUrl: meta.mirror.issueUrl }),
           ...(meta.mirror.reason === undefined ? {} : { reason: meta.mirror.reason }),
           ...(meta.mirror.lastError === undefined ? {} : { lastError: meta.mirror.lastError }),
+        },
+      }),
+    // 卡里声明过花费口径时才有这个键：actual 是账单 token，alert 只提醒不停，
+    // stopReason 只在显式硬上限命中时出现。逐字段复制，未来字段不搭车。
+    ...(state.spend === undefined
+      ? {}
+      : {
+        spend: {
+          actual: state.spend.actual,
+          ...(state.spend.estimate === undefined ? {} : { estimate: state.spend.estimate }),
+          ...(state.spend.limit === undefined ? {} : { limit: state.spend.limit }),
+          ...(state.spend.alert === undefined ? {} : { alert: state.spend.alert }),
+          ...(state.spend.stopReason === undefined ? {} : { stopReason: state.spend.stopReason }),
         },
       }),
     updatedAt: state.updatedAt,
