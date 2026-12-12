@@ -2334,8 +2334,11 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
       deps,
       rejected,
       liveTask,
-      `连续 ${String(STALL_LIMIT)} 轮 git diff 哈希与探针结果完全未变（${acceptance.reason}）：判定为原地打转`,
-      '换一种做法改真实代码或补证据；若确实卡住，把阻塞原因写进任务记录后停下等人工',
+      `连续 ${String(STALL_LIMIT)} 轮同一原因（判定为原地打转）：${acceptance.reason}`
+        + (acceptance.missing.length === 0 ? '' : `；缺：${acceptance.missing.join('、')}`)
+        + '。卡本身可能有人工前置（部署要人点头、证据要人先提交、或验收写的是只有人才能做的事）——'
+        + `先看 tasks/${liveTask.id}/notes.md 里执行者记的解除条件，处理完在会话里说一句即可继续`,
+      '人工处理完前置条件后，在会话里说一句继续（例如「可以部署了」）；里程碑阻塞仍要显式放行',
       events,
       undefined,
       mergeOptions,

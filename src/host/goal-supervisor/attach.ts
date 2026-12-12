@@ -1833,7 +1833,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       if (!revival.running) {
         revival.running = true
         try {
-          const outcome = await revivePausedRun({ ctx: deps.ctx as never, agent: deps.agent, cwd: deps.cwd, runId: deps.runId })
+          const outcome = await reviveRunFromConversation({ ctx: deps.ctx as never, agent: deps.agent, cwd: deps.cwd, runId: deps.runId })
           if (outcome.code === 'resumed') {
             applyLiveState(await store.readState())
             injectText('【已按你的指令继续】暂停已解除，按台账推进；已经提交的步骤不要重做。')
@@ -2199,26 +2199,38 @@ export async function resumeSupervisorGoal(deps: ArmGoalDeps): Promise<boolean> 
   }
 }
 
-/** 会话内“继续”的结果；`not-paused` 是最常见的无操作。 */
-export type ReviveCode = 'resumed' | 'not-paused' | 'missing' | 'blocked' | 'goal-refused'
+/** 会话内“继续”的结果；`not-paused`/`not-blocked` 是最常见的无操作。 */
+export type ReviveCode = 'resumed' | 'not-paused' | 'not-blocked' | 'missing' | 'blocked' | 'goal-refused'
+
+/** 里程碑阻塞的记号：它只能被显式放行，不能被一句「继续」解除。 */
+const MILESTONE_BLOCK_MARKERS = ['里程碑审阅未通过', '最终验收未通过', '里程碑']
 
 /**
- * 会话内继续：把“暂停”按一次人类指令复活。
+ * 会话内继续：把「暂停」或「任务级阻塞」按一次人类指令复活。
  *
- * 面板按钮（`guard.continue`）不能是唯一的复位入口——插件正在往“面板可撤”的方向
- * 走，而台账一旦真的记成 `paused`，审计和回合处理都会直接返回。暂停的 run 只有真的
- * 有人开口（新回合）才会走到这里：插件的导航用 `inject`，`inject` 不唤醒会话，所以
+ * 面板按钮（`guard.continue`）不能是唯一的复位入口——插件正在往“面板可撤”的方向走，
+ * 而台账一旦真的记成 `paused` / `blocked`，审计和回合处理都会直接返回。这样的 run 只有
+ * 真的有人开口（新回合）才会走到这里：插件的导航用 `inject`，`inject` 不唤醒会话，所以
  * 一条新回合只能来自人的消息——正是暂停文案里的「明确指令」。
  *
  * 与按钮走同一条转换：`resumeBlockedRun` 重开 BLOCKED 任务、清 stall、写
  * `task.unblocked` / `run.resumed`；随后 `resumeSupervisorGoal` 重新武装宿主 goal。
- * 里程碑阻塞不会被一句「继续」放行：那是人的决定，不是一条消息。
+ *
+ * 边界（有意）：**任务级**阻塞（停顿熔断、任务被判阻塞）可被一句话解除；**里程碑 /
+ * 最终验收**阻塞不行——那是人的单独决定，消息不能替代它。
  */
-export async function revivePausedRun(deps: ArmGoalDeps): Promise<{ readonly code: ReviveCode; readonly reason?: string }> {
+export async function reviveRunFromConversation(deps: ArmGoalDeps): Promise<{ readonly code: ReviveCode; readonly reason?: string }> {
   const store = (await storeForRun(deps.ctx, deps.cwd, deps.runId)).store
   const state = await store.readState()
   if (state === null) return { code: 'missing' }
-  if (state.status !== 'paused') return { code: 'not-paused' }
+  if (state.status !== 'paused' && state.status !== 'blocked') return { code: 'not-paused' }
+  if (state.status === 'blocked') {
+    const milestone = state.goalBlockKind === 'milestone'
+      || MILESTONE_BLOCK_MARKERS.some(marker => state.goalBlocked?.includes(marker) === true)
+    if (milestone) {
+      return { code: 'blocked', reason: '里程碑/最终验收阻塞需要显式放行，一条消息不能替代这个决定' }
+    }
+  }
   const outcome = await resumeBlockedRun(store, CONVERSATION_RESUME_REASON)
   if (!outcome.ok && outcome.code !== 'not-blocked') return { code: 'blocked', reason: outcome.reason }
   // `not-blocked` is the plain restart pause: no BLOCKED row to reopen, and

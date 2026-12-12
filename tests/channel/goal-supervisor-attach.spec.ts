@@ -9,7 +9,7 @@ import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   armSupervisorGoal, attachSupervisor, attachedSupervisorFor, forgetSupervisor, forgetSessionAttachments,
-  mountPhaseOf, nextRunPhase, resumeSupervisorGoal, revivePausedRun, watchGoalSupervisors,
+  mountPhaseOf, nextRunPhase, resumeSupervisorGoal, reviveRunFromConversation, watchGoalSupervisors,
 } from '../../src/host/goal-supervisor/attach'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../src/shared/redline-carrier'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
@@ -864,7 +864,7 @@ describe('goal-supervisor arming and path hardening', () => {
     assert.equal(before.status, 'paused', 'the restart pause is on disk')
 
     // 一条人类消息 = 一次明确指令：与面板按钮走同一条转换。
-    const outcome = await revivePausedRun({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
+    const outcome = await reviveRunFromConversation({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
     assert.equal(outcome.code, 'resumed')
     const after = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(after.status, 'active', 'the ledger is live again')
@@ -874,9 +874,73 @@ describe('goal-supervisor arming and path hardening', () => {
       .map(line => JSON.parse(line) as { type: string })
     assert.ok(events.some(event => event.type === 'run.resumed'), 'the revival is audited')
     // 已经 active 时再来一次是空操作。
-    const again = await revivePausedRun({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
+    const again = await reviveRunFromConversation({ ctx: ctxOf() as never, agent: { id: 's' } as never, cwd, runId })
     assert.equal(again.code, 'not-paused')
   })
+
+  test('会话内继续 also clears a TASK-level block (stall) — no panel needed', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+    await store.mutate(state => ({
+      state: {
+        ...state,
+        status: 'blocked' as const,
+        goalBlocked: 'T1 已阻塞：连续 3 轮同一原因（判定为原地打转）：验收项对应的证据文件缺失',
+        tasks: state.tasks.map(task => task.id === 'T1' ? { ...task, status: 'BLOCKED' as const } : task),
+      },
+      events: [{ type: 'run.blocked' as const, at: Date.now(), reason: 'T1 已阻塞：原地打转' }],
+    }))
+    let armed = false
+    const ctx = {
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'active', activation: armed ? 'armed' : 'disarmed' }),
+          create: () => { throw new Error('must not create') },
+          resume: () => { armed = true },
+        }
+      },
+    }
+    const outcome = await reviveRunFromConversation({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    assert.equal(outcome.code, 'resumed')
+    const after = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.status, 'active', '任务级阻塞可以被一句人话解除')
+    assert.equal(after.tasks.find(task => task.id === 'T1')?.status, 'IN_PROGRESS')
+    assert.equal(after.goalBlocked, undefined)
+  })
+
+  test('one message never clears a milestone block', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+    await store.mutate(state => ({
+      state: {
+        ...state,
+        status: 'blocked' as const,
+        goalBlockKind: 'milestone' as const,
+        goalBlocked: '里程碑审阅未通过：交付验收未过',
+      },
+      events: [{ type: 'run.blocked' as const, at: Date.now(), reason: '里程碑审阅未通过' }],
+    }))
+    const ctx = {
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => ({ id: 'goal-1', revision: 2, phase: 'blocked', activation: 'disarmed' }),
+          create: () => { throw new Error('must not create') },
+          resume: () => { throw new Error('must not resume a milestone block') },
+        }
+      },
+    }
+    const outcome = await reviveRunFromConversation({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    assert.equal(outcome.code, 'blocked')
+    assert.match(outcome.reason ?? '', /显式放行/)
+    const after = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.status, 'blocked', '里程碑阻塞必须由人显式放行')
+    assert.match(String(after.goalBlocked), /里程碑/)
+  })
+
 
   test('mounting a paused ledger keeps `run.json.phase` paused', () => {
     // 挂载不是“开始跑”：一张暂停台账在冷启动挂载后仍然是暂停。无条件写 running
