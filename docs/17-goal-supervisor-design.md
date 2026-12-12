@@ -202,6 +202,22 @@
 | 花费读不到 | `billedTokensOfSession` | 读 `redlineTimeline.cost`；读不到 = `undefined`，不写 `spend`、不停机（未知不是 0）。 |
 | phase 语义 | `run-phase.ts` 的 `phaseOfRunState`；`loop.ts` 的 `syncRunPhase`；`attach.ts` 的 `mountPhaseOf` / `nextRunPhase` | `run.json.phase` 在 run 级或任务级阻塞时为 `blocked`，恢复后回 `running`；`paused` / `completed` / `creating` / `aborted` / `setup-failed` 不被审计改写。`state.jsonl` 只追加，旧行不改写。 |
 
+### 11.1 界面：停机与异常必须看得见
+
+运行期纪律算得再对，只要界面上只剩「暂停/继续」，人仍然不知道发生了什么。客户端契约只有一条：
+**读摘要字段，不复制判据，不另写文案**。
+
+| 事实 | 摘要字段（唯一判据） | 卡片上的样子 |
+| --- | --- | --- |
+| 已停止 | `phase === 'blocked'` | 「已停止」区域：停在 `T2 · 标题`、为什么停（`task.blockedReason` → `blockedReason` → `spend.stopReason` 的第一句可用者）、怎么继续。原因与下一步**逐字**来自宿主 `runtime-copy.ts` 的 `StopCopy`（客户端只在「下一步：」处换行）；摘要没有原因时说「宿主没有记录停机原因」，不编。 |
+| 花费异常 | `spend.alert` | 一条警告：预估 vs 实际 + 「运行不会因为这条提醒停下」。客户端不拿 `estimate/actual` 自己算倍数。 |
+| 子代理被销毁 | `subagentDisposed`（`true`，或未来直接给条数） | 一条警告：「有 N 个子代理被销毁，它们的会话已结束；台账里有调用栈」。宿主今天只知道「有」，此时不编造 N。 |
+
+- 渲染点：会话输入框上方的 dock（`supervisorDock.tsx`）与面板状态卡（`contextView.tsx`）**同一份组件**（`supervisorStop.tsx`），不各写一套。
+- 这三种事实出现时 dock 自动展开一次；用户手动收起后不再抢焦点。
+- 旧摘要没有这些键 = 这三块都不画，卡片保持原历史渲染（`phase` 缺失时绝不按 `status` 猜「已停止」）。
+- 回归：`tests/client-ui/supervisor-stop.spec.tsx` 的 P1–P6；宿主侧判据在 `tests/channel/goal-supervisor-runtime-discipline.spec.ts` 的 S1–S9。
+
 ## 12. 台账记录一切：子代理 / 销毁溯源 / 判定者
 
 > 2026-12-12 14:40 的事故：宿主被看门狗重启，5 个在跑的子代理同一秒被 disposed，会话日志

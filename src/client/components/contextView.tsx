@@ -35,6 +35,7 @@ import type { SupervisorSummary } from '../../shared/redline-supervisor'
 import { REDLINE_ERROR } from '../../shared/redline-errors'
 import { useChildSessions } from '../childSessions'
 import { makeChildCard } from './childCard'
+import { SupervisorDisposedNoticeView, SupervisorSpendAlertView, SupervisorStopNoticeView, supervisorStopNoticeOf } from './supervisorStop'
 import { useEscapeClose } from './escapeClose'
 import { makeEventList } from './events'
 import { makeUpgradeGate } from './upgradeGate'
@@ -1420,6 +1421,9 @@ export function makeContextView(
     const supervisorCard = supervisor === null ? null : (() => {
       const currentTask = supervisor.tasks.find(task => task.id === supervisor.currentTaskId)
       const blocked = supervisor.tasks.find(task => task.status === 'BLOCKED')
+      // 停机块（phase=blocked）：同一句原因不再用旧的两行重复一遍；
+      // 运行级原因与任务级原因不同（里程碑 + 任务阻塞）时两行都留。
+      const stopNotice = supervisorStopNoticeOf(supervisor)
       const pickedSwitch = switchModels.find(model => `${model.provider}/${model.model}` === switchTarget)
       // Once a role already runs on its fallback route, "switch to the fallback"
       // is a no-op button that only looks like a recovery action.
@@ -1457,6 +1461,10 @@ export function makeContextView(
           h('span', { className: chip }, t(`supervisor.status.${effectiveStatus}`)),
           h('span', { className: 'redline-guard-progress' }, `${supervisor.done}/${supervisor.total}`)),
         h('div', { className: 'redline-guard-run', title: supervisor.runId }, t('supervisor.run', { runId: supervisor.runId })),
+        // 停机 / 花费异常 / 子代理被销毁：三块可见事实，文案全部来自宿主同一份 copy。
+        h(SupervisorStopNoticeView, { summary: supervisor, t }),
+        h(SupervisorSpendAlertView, { summary: supervisor, t }),
+        h(SupervisorDisposedNoticeView, { summary: supervisor, t }),
         // 工作树被外部移除 / 归档回收：醒目只读提示，且合并区与回滚按钮都消失
         // （`docs/23` §4.6-2 第 5 条）——对不存在的目录做合并/回滚只会更糟。
         h(WorktreeMissingNotice, { summary: supervisor, t }),
@@ -1483,7 +1491,7 @@ export function makeContextView(
           t('supervisor.task', { id: currentTask.id, title: currentTask.title })),
         // A block is the one thing a human must act on: give it a callout, not a
         // red sentence lost among the metadata rows.
-        blocked === undefined ? null : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'alert' },
+        blocked === undefined || stopNotice !== undefined ? null : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'alert' },
           t('supervisor.blocked', { reason: blocked.blockedReason ?? '' })),
         // A run-level block is the plugin telling the host goal to stop; without
         // it on the card a stalled run looks identical to an idle one. A BLOCKED
@@ -1495,7 +1503,9 @@ export function makeContextView(
             className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-ledger-paused': '1',
           }, t('supervisor.pausedNote'))
           : null,
-        supervisor.blockedReason === undefined || blocked?.blockedReason === supervisor.blockedReason
+        supervisor.blockedReason === undefined
+          || blocked?.blockedReason === supervisor.blockedReason
+          || (stopNotice !== undefined && stopNotice.reason === supervisor.blockedReason)
           ? null
           : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'status' },
             h('div', { className: 'redline-guard-alert-body' }, t('supervisor.runBlocked', { reason: supervisor.blockedReason }))),

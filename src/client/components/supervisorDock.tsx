@@ -27,6 +27,14 @@ import {
 } from '../redlineChannel'
 import { handoffCollapsesForRun } from '../handoffCardCollapse'
 import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeAreaProps } from './contextView'
+import {
+  SupervisorDisposedNoticeView,
+  SupervisorSpendAlertView,
+  SupervisorStopNoticeView,
+  supervisorDisposedNoticeOf,
+  supervisorSpendAlertOf,
+  supervisorStopNoticeOf,
+} from './supervisorStop'
 
 const DOCK_POLL_MS = 3_000
 
@@ -41,6 +49,11 @@ const DOCK_POLL_MS = 3_000
  */
 export function shouldAutoExpandSupervisorDock(summary: SupervisorStatusSummary): boolean {
   if (summary.worktreeMissing === true) return true
+  // 停机 / 花费异常 / 子代理被销毁：这三件事必须当场可见，不能只躺在展开后的正文里。
+  // 判据只读摘要字段（与卡片渲染同一份），展开后不会再一次次抢回焦点（只展开一次）。
+  if (supervisorStopNoticeOf(summary) !== undefined) return true
+  if (supervisorSpendAlertOf(summary) !== undefined) return true
+  if (supervisorDisposedNoticeOf(summary) !== undefined) return true
   if (summary.blockedReason !== undefined) return true
   if (summary.tasks.some(task => task.status === 'BLOCKED')) return true
   if (summary.status === 'blocked') return true
@@ -168,7 +181,13 @@ export function makeSupervisorDock(
 
     const currentTask = summary.tasks.find(task => task.id === summary.currentTaskId)
     const blockedTask = summary.tasks.find(task => task.status === 'BLOCKED')
-    const chip = `redline-guard-chip redline-guard-chip-${summary.status}`
+    // 停机块是更具体的说法：同一句原因不再用旧的两行重复一遍；
+    // 运行级原因与任务级原因不同（里程碑 + 任务阻塞）时两行都留。
+    const stopNotice = supervisorStopNoticeOf(summary)
+    const stopped = stopNotice !== undefined
+    const chip = stopped
+      ? 'redline-guard-chip redline-guard-chip-blocked'
+      : `redline-guard-chip redline-guard-chip-${summary.status}`
 
     return h('div', {
       className: expanded ? 'redline-supervisor-dock redline-supervisor-dock-open' : 'redline-supervisor-dock',
@@ -177,7 +196,10 @@ export function makeSupervisorDock(
     },
     h('div', { className: 'redline-supervisor-dock-bar' },
       h('span', { className: 'redline-guard-title' }, t('supervisor.title')),
-      h('span', { className: chip }, t(`supervisor.status.${summary.status}`)),
+      h('span', {
+        className: chip,
+        ...(stopped ? { 'data-redline-supervisor-dock-stopped': '1' } : {}),
+      }, t(stopped ? 'supervisor.stopped' : `supervisor.status.${summary.status}`)),
       h('span', { className: 'redline-guard-progress' }, `${summary.done}/${summary.total}`),
       !expanded && currentTask !== undefined
         ? h('span', { className: 'redline-supervisor-dock-brief', title: `${currentTask.id} ${currentTask.title}` },
@@ -194,6 +216,11 @@ export function makeSupervisorDock(
       ? null
       : h('div', { className: 'redline-supervisor-dock-body', 'data-redline-supervisor-dock-body': '1' },
         h('div', { className: 'redline-guard-run', title: summary.runId }, t('supervisor.run', { runId: summary.runId })),
+        // 三块「看得见」的事实放在正文最前面：停在哪、为什么停、怎么继续；
+        // 花费提醒与子代理销毁各自独立，都不是停机（不画成「已停止」）。
+        h(SupervisorStopNoticeView, { summary, t }),
+        h(SupervisorSpendAlertView, { summary, t }),
+        h(SupervisorDisposedNoticeView, { summary, t }),
         h(WorktreeMissingNotice, { summary, t }),
         h('div', {
           className: 'redline-guard-eval',
@@ -204,11 +231,13 @@ export function makeSupervisorDock(
         currentTask === undefined
           ? null
           : h('div', { className: 'redline-guard-task' }, t('supervisor.task', { id: currentTask.id, title: currentTask.title })),
-        blockedTask === undefined
+        blockedTask === undefined || stopped
           ? null
           : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'alert' },
             t('supervisor.blocked', { reason: blockedTask.blockedReason ?? '' })),
-        summary.blockedReason === undefined || blockedTask?.blockedReason === summary.blockedReason
+        summary.blockedReason === undefined
+          || blockedTask?.blockedReason === summary.blockedReason
+          || (stopped && stopNotice.reason === summary.blockedReason)
           ? null
           : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'status' },
             h('div', { className: 'redline-guard-alert-body' }, t('supervisor.runBlocked', { reason: summary.blockedReason }))),
