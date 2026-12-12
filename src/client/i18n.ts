@@ -312,6 +312,16 @@ export const DICT_ZH: Record<string, string> = {
   'supervisor.task': '当前任务：{id} {title}',
   'supervisor.blocked': '阻塞：{reason}',
   'supervisor.runBlocked': '运行已暂停：{reason}',
+  // 停机看得见（P1/P6）：这三行是**排版**，原因与下一步来自宿主 runtime-copy.ts。
+  'supervisor.stopped': '已停止',
+  'supervisor.stopped.task': '停在：{task}',
+  'supervisor.stopped.task.unknown': '停在整轮运行（没有点名某条任务）',
+  'supervisor.stopped.why': '为什么停：{reason}',
+  'supervisor.stopped.next': '怎么继续：{next}',
+  'supervisor.stopped.noReason': '宿主没有记录停机原因（旧台账）',
+  // 子代理被销毁（P3）：条数未知时也要说，但不编造数字。
+  'supervisor.subagentDisposed': '有子代理被销毁，它们的会话已结束；台账里有调用栈。',
+  'supervisor.subagentDisposed.count': '有 {count} 个子代理被销毁，它们的会话已结束；台账里有调用栈。',
   'supervisor.setupError': '挂载未完成：{reason}',
   'supervisor.mirror': '查看镜像 issue',
   'supervisor.executorBridgeWarn': '执行模型是 CLI 桥接型：子代理留在它自己的 CLI 里，编队页与督导都看不到委派；视觉/画面任务建议显式派给多模态子代理。',
@@ -1062,6 +1072,16 @@ export const DICT_EN: Record<string, string> = {
   'supervisor.task': 'Current task: {id} {title}',
   'supervisor.blocked': 'Blocked: {reason}',
   'supervisor.runBlocked': 'Run paused: {reason}',
+  // Stop visibility (P1/P6): layout only — reason and next come from the host copy.
+  'supervisor.stopped': 'Stopped',
+  'supervisor.stopped.task': 'Stopped at: {task}',
+  'supervisor.stopped.task.unknown': 'The whole run stopped (no single task is named)',
+  'supervisor.stopped.why': 'Why: {reason}',
+  'supervisor.stopped.next': 'How to continue: {next}',
+  'supervisor.stopped.noReason': 'The host recorded no stop reason (legacy ledger)',
+  // Disposed subagents (P3): say it even when the count is unknown; never invent a number.
+  'supervisor.subagentDisposed': 'Subagents were disposed; their sessions have ended; the ledger holds the call stack.',
+  'supervisor.subagentDisposed.count': '{count} subagents were disposed; their sessions have ended; the ledger holds the call stack.',
   'supervisor.setupError': 'Mount incomplete: {reason}',
   'supervisor.mirror': 'Open the mirror issue',
   'supervisor.executorBridgeWarn': 'The executor is a CLI-bridge model: its subagents stay inside its own CLI, so neither the team view nor the supervisor can see them. Delegate visual work to a multimodal subagent explicitly.',

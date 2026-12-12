@@ -435,6 +435,15 @@ export interface SupervisorStatusFields {
   /** 稳定动作 id：界面据此绑按钮，不解析文案。 */
   readonly suggestedActionId?: string
   readonly goalBlockKind?: 'milestone' | 'unrunnable' | 'spend-limit'
+  /**
+   * 台账记过的子代理条数。旧台账没有 `subagents` 字段 = 这个键不存在（缺省 ≠ 0）。
+   */
+  readonly subagentCount?: number
+  /**
+   * 有子代理被销毁（进程内 disposed）。宿主今天只报 `true` —— 它只知道「有」，
+   * 不知道几条；将来把条数写进同一个键时，正整数同样是事实。其余形状一律丢弃。
+   */
+  readonly subagentDisposed?: true | number
 }
 
 export type SupervisorStatusSummary = SupervisorSummary & SupervisorStatusFields
@@ -460,6 +469,9 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'turnOpen',
   // 视觉取证触发次数：仅非负整数才是事实（老宿主缺省时保留原有兼容文案）。
   'visualWitnessCount',
+  // 子代理台账（销毁溯源）：旧台账没有这些键，摘要键集不得增长。
+  'subagentCount',
+  'subagentDisposed',
 ]
 
 /**
@@ -584,6 +596,18 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     && Number.isInteger(bag.visualWitnessCount) && bag.visualWitnessCount >= 0
     ? bag.visualWitnessCount
     : undefined
+  // 子代理条数与销毁事实：只有「非负整数」与「true / 正整数」是事实。
+  // 负数的条数、字符串的 disposed 都是宿主 bug（或旧实现），不算心跳：键直接缺席，
+  // 卡片就不会拿一个假数字去说「有 N 个被销毁」。
+  const subagentCount = typeof bag.subagentCount === 'number'
+    && Number.isInteger(bag.subagentCount) && bag.subagentCount >= 0
+    ? bag.subagentCount
+    : undefined
+  const subagentDisposed: true | number | undefined = bag.subagentDisposed === true
+    ? true
+    : typeof bag.subagentDisposed === 'number' && Number.isInteger(bag.subagentDisposed) && bag.subagentDisposed > 0
+      ? bag.subagentDisposed
+      : undefined
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -600,6 +624,8 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(originBranch === undefined ? {} : { originBranch }),
     ...(turnOpen === undefined ? {} : { turnOpen }),
     ...(visualWitnessCount === undefined ? {} : { visualWitnessCount }),
+    ...(subagentCount === undefined ? {} : { subagentCount }),
+    ...(subagentDisposed === undefined ? {} : { subagentDisposed }),
   } as SupervisorStatusSummary
 }
 
