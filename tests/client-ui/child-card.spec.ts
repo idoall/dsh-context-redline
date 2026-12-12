@@ -17,6 +17,7 @@ import { childRowsOf, type ChildRow } from '../../src/client/childSessions'
 import { DICT_EN } from '../../src/client/i18n'
 import { repoFactsOf, type RepoFacts } from '../../src/client/redlineChannel'
 import { DANGER_FULL_ACCESS } from '../../src/shared/redline-permission'
+import { REDLINE_EXAM_ITEMS, examReportOfItems, type ExamItem } from '../../src/shared/redline-exam'
 import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 /** 确认框样式表原文：下面两条真机回归就是拿它判的。 */
@@ -29,6 +30,11 @@ const ruleOf = (selector: string): string => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   return new RegExp(escaped + '\\s*\\{([^}]*)\\}').exec(CONFIRM_CSS)?.[1] ?? ''
 }
+
+/** 全绿体检：8 项标题来自共享常量，界面测试不复制词表。 */
+const EXAM_GREEN = examReportOfItems(REDLINE_EXAM_ITEMS.map(item => ({
+  id: item.id, level: 'green' as const, title: item.title, detail: '通过',
+} as ExamItem)))
 
 const kit = makeKit()
 const Card = makeChildCard(kit)
@@ -1746,7 +1752,7 @@ describe('L2 唯一执行路径：带规则对话不再有督导勾选框', () =
         preflights.push({ guardTier: input.guardTier })
         return Promise.resolve({
           ok: true as const,
-          value: { ok: true as const, elapsedMs: 1, checks: [{ id: 'tasks.scope', level: 'green' as const, title: 't', detail: 'd' }] },
+          value: { ok: true as const, elapsedMs: 1, exam: EXAM_GREEN, checks: [{ id: 'tasks.scope', level: 'green' as const, title: 't', detail: 'd' }] },
         })
       },
       prepareGuard: () => Promise.resolve({ ok: true as const, value: { runId: 'run-l2-only', root: '/tmp/run-l2-only', files: ['tasks.json'] } }),
@@ -2031,6 +2037,7 @@ describe('T4 · 新建规则弹窗的脏源拦截（C1–C4）', () => {
         value: {
           ok: true as const,
           elapsedMs: 2,
+          exam: EXAM_GREEN,
           checks: [{ id: 'worktree.service', level: 'red' as const, title: '工作树', detail: '源项目有未提交改动' }],
         },
       }),

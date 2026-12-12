@@ -421,6 +421,8 @@ interface ScheduleOnceInput {
   readonly checks: readonly HandoffCheckSummary[]
   readonly elapsedMs: number
   readonly digests: readonly CarryInDigestRow[]
+  /** 这次点击产出的体检报告：冻进记录，到点原样带进 `guard.prepare`。 */
+  readonly exam?: ExamReport
 }
 
 /**
@@ -488,6 +490,7 @@ async function scheduleOnce(
       snapshotFingerprint,
       requestFingerprint,
       digests: input.digests,
+      ...(input.exam === undefined ? {} : { exam: input.exam }),
     })
   } catch (error) {
     // The store refuses a second OPEN record for the same card inside its own lock
@@ -646,6 +649,7 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           checks: preflight.checks,
           elapsedMs: preflight.elapsedMs,
           digests: preflight.digests,
+          ...(preflight.exam === undefined ? {} : { exam: preflight.exam }),
         }, record)
       }
 
@@ -662,6 +666,9 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
         details: proposal.details,
         payload: parsed.data,
         digests: preflight.digests,
+        // 点击发车与到点发车走同一个函数：卡片身份 + 本轮体检报告一起交出去，
+        // 宿主据此执行双绿门；少了报告就是「这张卡还没体检」，不会静默放行。
+        ...(preflight.exam === undefined ? {} : { exam: preflight.exam }),
       })
       if (!created.ok) {
         return record('failed', {

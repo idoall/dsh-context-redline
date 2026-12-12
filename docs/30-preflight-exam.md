@@ -41,17 +41,43 @@
 
 ## 双绿门（发车入口）
 
-`guard.prepare` 的载荷带 `exam` 时：
+`guard.prepare` 先看**这次发车来自哪里**，再看报告：
 
-1. `examReportOf` 严格读回：必须 8 项齐全、id 唯一、等级合法；读不懂 → 拒绝。
-2. `examGateOf`：指纹/版本不一致 → 拒绝，文案形如
+1. **卡片身份**：请求里带 `cardId`（Action Card 的真实字段，`guard.preflight` 早就在读它）
+   = 这是一张卡的发车。此时`exam` **必填**；缺失直接拒绝，文案是
+   `这张卡还没体检：先跑一次发车体检，8 项没有红灯才能发车`，且拒绝发生在
+   `prepareGuardRun` 之前 —— 不建运行目录、不建台账、不建工作树。
+   空串/全空白视同没带（老客户端的空值不算一张卡）；非字符串或超过 200 字是调用方的错。
+2. `examReportOf` 严格读回：必须 8 项齐全、id 唯一、等级合法；读不懂 → 拒绝
+   （少一项不等于绿）。
+3. `examGateOf`：指纹/版本不一致 → 拒绝，文案形如
    `体检规则版本不一致（体检 1:abcd1234 / 运行 1:ef567890），请重新体检`；
    8 项有红 → 拒绝，点名是哪几项。
-3. 只有两条都过，才走原有的 `prepareGuardRun`。
+4. 只有全部通过，才走原有的 `prepareGuardRun`，报告随后落进运行目录。
 
-**兼容**：不带 `exam` 的老调用方一个字节都不走这里，发车行为与今天逐字相同；也**不会**
-多写体检文件。新路径（带 `exam`）才落盘。`guard.preflight` 的回答恒定多一个 `exam`
-字段（additive），旧字段一个不动。
+**兼容**：不带卡片身份、也不带 `exam` 的老调用方一个字节都不走这里，发车行为与今天
+逐字相同；也**不会**多写体检文件。带卡片身份的新路径必须带报告；带 `exam` 的旧调用方
+仍然按上面的 2–4 条校验。`guard.preflight` 的回答恒定多一个 `exam` 字段（additive），
+旧字段一个不动。
+
+## 生产发车路径怎么带报告
+
+| 路径 | 谁跑预检 | 谁把 `exam` 交给 `guard.prepare` |
+| --- | --- | --- |
+| Action Card 点击「发车」 | 宿主 `redline-action-card` 的 `guard.preflight` | 同一个 `act` 里的 `createHandoffConversation`：带 `cardId` + 本轮 `exam` |
+| Action Card 定时到点 | 点击排期那一刻的 `guard.preflight` | `exam` 冻进排期记录的 `frozen.exam`，到点原样读出；缺报告的老记录由宿主按「这张卡还没体检」拒绝 |
+| 新建带规则对话 / 迁移 L2 对话框 | 对话框先 `guard.preflight`（准备台账时一次、发车前一次） | 准备台账的 `guard.prepare` 带本轮 `exam`；红灯或预检失败不建台账 |
+| 老调用方（脚本/旧客户端） | 不跑 | 不带 `cardId`、不带 `exam`，历史行为不变 |
+
+**客户端顺序（对话框）**：`guard.preflight` → 看 `exam.items[].level` → 有红灯就把
+「发车」按钮禁用，并在按钮上方逐条列出红灯（标题 + 一句怎么改）→ 无红灯才
+`guard.prepare` 并带上本轮报告（含指纹）。预检 RPC 失败/超时同样禁用发车（fail-closed）。
+客户端**不复制** 8 项词表、也不自己判红：它只读 `ExamReport.items[].level`，判据仍然只有
+`src/shared/redline-exam.ts` 一份。
+
+对话框没有 `cardId`（它不是 Action Card），所以宿主对它的兜底是「带了 `exam` 就校验」；
+真正的硬门在 Action Card 路径的卡片身份上。预检报告缺失时对话框同样不发车——
+拿不到 8 项结论就不能自证通过。
 
 ## 报告落盘
 

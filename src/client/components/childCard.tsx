@@ -29,6 +29,7 @@ import type { ChildCapacity } from '../../shared/redline-capacity'
 import { splitTaskRow } from '../../shared/redline-supervisor'
 import { planCountsOf, planDecisionSnapshotOf } from '../redlineChannel'
 import type { AnchorInput, AnchorPlan, AnchorStarted, CarrierAnchorMode, CarrierModelOption, ChildPlan, ChildStarted, GuardPreflightInput, GuardPrepareInput, GuardPrepared, PreflightReport, RedlineResult, RepoFacts } from '../redlineChannel'
+import type { ExamItem, ExamReport } from '../../shared/redline-exam'
 import { GUARD_TIERS, type GuardTier } from '../../shared/redline-guard-tier'
 import { DANGER_FULL_ACCESS } from '../../shared/redline-permission'
 
@@ -419,6 +420,57 @@ export const PREFLIGHT_FIXABLE: readonly string[] = Object.freeze([
   'permission.ledger',
 ])
 
+/**
+ * 体检挡板：报告缺失或 8 项里有红灯。
+ *
+ * 判据只有一处：`shared/redline-exam` 的 8 项词表与 `examGateOf`。客户端**不复制**
+ * 词表、不重判等级，只读 `items[].level`——这是「出卡与运行期同一份判据」在界面上
+ * 的表达。缺失也不是通过：拿不到 `exam` 就说明这份预检回答来自不懂体检的宿主。
+ */
+export type ExamBlock =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'red'; readonly items: readonly ExamItem[] }
+
+/** 只按 level 判红；没有报告 = missing（fail-closed，绝不当绿）。 */
+export function examBlockOf(report: PreflightReport | undefined): ExamBlock | null {
+  if (report === undefined) return null
+  if (report.exam === undefined) return { kind: 'missing' }
+  const reds = report.exam.items.filter(item => item.level === 'red')
+  return reds.length === 0 ? null : { kind: 'red', items: reds }
+}
+
+/** 红灯清单：标题 + 一句怎么改，逐条列在「发车」按钮上方。 */
+export function ExamRedPanel(props: {
+  readonly block: ExamBlock | null
+  readonly t: ViewKit['t']
+}): ReactElement | null {
+  const { block, t } = props
+  if (block === null) return null
+  if (block.kind === 'missing') {
+    return h('div', {
+      className: 'redline-exam-block redline-exam-missing',
+      role: 'alert',
+      'data-redline-exam-missing': '1',
+    }, t('guard.exam.missing'))
+  }
+  return h('section', {
+    className: 'redline-exam-block',
+    role: 'alert',
+    'aria-label': t('guard.exam.title'),
+    'data-redline-exam-reds': String(block.items.length),
+  },
+  h('div', { className: 'redline-exam-block-title' }, t('guard.exam.redsTitle', { count: block.items.length })),
+  h('ul', { className: 'redline-exam-red-list' }, block.items.map(item => h('li', {
+    key: item.id,
+    className: 'redline-exam-red-item',
+    'data-redline-exam-red': item.id,
+  },
+  h('strong', { className: 'redline-exam-red-title' }, item.title),
+  item.fix === undefined || item.fix.trim() === ''
+    ? null
+    : h('span', { className: 'redline-exam-red-fix', 'data-redline-exam-fix': item.id }, item.fix)))))
+}
+
 export interface PreflightPanelProps {
   readonly status: 'idle' | 'running' | 'done' | 'failed'
   readonly report?: PreflightReport
@@ -682,6 +734,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   const [goalDirty, setGoalDirty] = useState(false)
   const [acceptance, setAcceptance] = useState('')
   const [discipline, setDiscipline] = useState(DEFAULT_DISCIPLINE)
+  // 预估花费（体检第 7 项）：缺它 = 红灯，发车口不放行。字段只收一句量级。
+  const [costEstimate, setCostEstimate] = useState('')
   const [supervisorTasks, setSupervisorTasks] = useState('')
   const [supervisorWorktree, setSupervisorWorktree] = useState(false)
   /** Repository facts read once per dialog open; `null` until they arrive. */
@@ -874,6 +928,7 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     setGoalDirty(false)
     setAcceptance('')
     setDiscipline(DEFAULT_DISCIPLINE)
+    setCostEstimate('')
     setSupervisorTasks('')
     setSupervisorWorktree(false)
     setRepo(null)
@@ -911,6 +966,25 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     dialogGen.current += 1
     return () => { dialogGen.current += 1 }
   }, [props.open])
+
+  /**
+   * 体检输入一变，上一轮的报告立刻作废。
+   *
+   * 为什么单独一个效应而不是在每个 onChange 里清：体检读的是整张卡，漏一处就会
+   * 拿旧绿灯替新卡背书。这里只比输入，不比报告——报告自身的更新不会触发它。
+   */
+  // 只列**体检真的读**的输入（`examRequestOfSession` 的口径）：目标、验收、任务表、
+  // 探针、成本，以及会并进第 4 项的模型路由。工作树/权限/runId 只进预检 checks，
+  // 不改 8 项结论，所以不过期体检报告 —— 否则「仓库读数迟到」把安全默认掀开一次，
+  // 刚跑完的报告会被无谓地清掉。
+  const examInputsKey = JSON.stringify([
+    goal, acceptance, supervisorTasks, supervisorProbes, costEstimate,
+    route, effort, visualEnabled, evaluatorFallbackRoute, evaluatorFallbackEffort,
+  ])
+  useEffect(() => {
+    preflightAck.current = false
+    setPreflightState({ status: 'idle' })
+  }, [examInputsKey])
 
   // Ask the host whether this workspace is a git repository. The answer decides
   // the safe default: a supervised run commits, and an in-place run commits on
@@ -1092,6 +1166,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       // 体检第 1 项要判「目标外人能听懂、有完成的样子」：对话框里有原文，就传原文，
       // 不在这里替它概括。
       goal,
+      // 第 7 项只认卡上的成本量级；空串不发送（宿主按「缺失」判红，绝不在这里补假值）。
+      ...(costEstimate.trim() === '' ? {} : { costEstimate }),
       // 第 7 行 `worktree.service`（`docs/23` §4.6-1）：只读检查服务可用性与基础分支，
       // 已准备的 runId 也带上，让「`guard/<runId>` 已存在」能被指着说。
       ...(supervisorWorktree ? { worktree: true } : {}),
@@ -1121,6 +1197,15 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
   }
   const blockedByPreflight = (report: PreflightReport): boolean =>
     report.checks.some(check => check.level === 'red' || check.level === 'yellow')
+  /**
+   * 体检挡板（`docs/30`）：缺失或红灯 = 不许发车。
+   *
+   * 只看报告里的 `items[].level`，不在客户端复制词表、不重新判红。预检本身失败
+   * （RPC 错误/超时）同样算挡板——失败不等于通过，这是用户点过名的 fail-closed。
+   */
+  const examBlock = examBlockOf(preflightState.report)
+  const examLocked = examBlock !== null
+  const preflightFailed = props.preflight !== undefined && preflightState.status === 'failed'
   /** A create that is refused by the preflight must not look like a no-op. */
   const revealPreflightTop = (): void => {
     const body = confirmBodyRef.current
@@ -1133,9 +1218,10 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     void (async () => {
       const report = await runPreflight(override)
       if (dialogGen.current !== mine) return
-      if (report === null || blockedByPreflight(report)) { revealPreflightTop(); return }
+      // 体检红灯是硬门：没有「一键修补后照发」的旁路，修完再复检。
+      if (report === null || examBlockOf(report) !== null || blockedByPreflight(report)) { revealPreflightTop(); return }
       preflightAck.current = true
-      launch()
+      launch(report.exam)
     })()
   }
   /**
@@ -1177,24 +1263,34 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
     return null
   }
   const proceedAfterPreflight = (): void => {
+    // 「仍要发车」只对**预检 checks** 有效；体检红灯不在它的豁免范围里（面板也不显示它）。
+    const report = preflightState.report
+    if (report === undefined || examBlockOf(report) !== null) { revealPreflightTop(); return }
     preflightAck.current = true
-    launch()
+    launch(report.exam)
   }
   const confirm = (): void => {
     if (busy || !valid || plan === null || dirtyBlocked || preflightState.status === 'running') return
-    if (props.preflight === undefined || preflightAck.current) {
-      launch()
+    if (props.preflight === undefined) {
+      launch(undefined)
+      return
+    }
+    if (preflightAck.current) {
+      // 上一次人工放行带着的那份报告必须仍然有效：拿不到就重新体检，绝不放行。
+      const acked = preflightState.report
+      if (acked === undefined || examBlockOf(acked) !== null) { revealPreflightTop(); return }
+      launch(acked.exam)
       return
     }
     const mine = dialogGen.current
     void (async () => {
       const report = await runPreflight()
       if (dialogGen.current !== mine) return
-      if (report === null || blockedByPreflight(report)) { revealPreflightTop(); return }
-      launch()
+      if (report === null || examBlockOf(report) !== null || blockedByPreflight(report)) { revealPreflightTop(); return }
+      launch(report.exam)
     })()
   }
-  const launch = (): void => {
+  const launch = (exam: ExamReport | undefined): void => {
     // `refused` includes the dirty source: the pre-flight panel's "仍要发车"
     // must not be a second door around a fact the human has not fixed yet.
     if (busy || !valid || plan === null || dirtyBlocked) return
@@ -1271,6 +1367,9 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
             : {}),
           ...(supervisorProbeDefs.length === 0 ? {} : { probes: supervisorProbeDefs }),
           ...(preparedRunId.current === null ? {} : { runId: preparedRunId.current }),
+          // 双绿门：把**本轮预检产出**的报告（含指纹）原样交给发车口。只有全绿才
+          // 走得到这里；缺失/红灯在 confirm 之前就被挡下，不在这里补一份假报告。
+          ...(exam === undefined ? {} : { exam }),
         })
         if (!preparedAnswer.ok) {
           setBusy(false)
@@ -1384,7 +1483,8 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         // 这一屏恒为 L2：视觉见证真的存在，所以这条红/黄灯可以一键修补而不是假装。
         fixable: PREFLIGHT_FIXABLE,
         onFix: applyPreflightFix,
-        onProceed: proceedAfterPreflight,
+        // 体检红灯/缺失时连「仍要发车」都不给：8 项硬判没有人工旁路。
+        ...(examLocked ? {} : { onProceed: proceedAfterPreflight }),
         onRetry: () => { rerunPreflight({}) },
       }),
       h('div', { className: 'redline-confirm-task' },
@@ -1416,6 +1516,15 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
         h('textarea', {
           rows: 3, 'data-redline-anchor-acceptance': '1', placeholder: t('anchor.acceptancePlaceholder'),
           value: acceptance, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setAcceptance(event.target.value) },
+        })),
+      // 体检第 7 项（成本量级）：8 项是硬判，缺它就发不了车。这里只收一句量级，
+      // 不设上限、不进预算——原文交给宿主，客户端不替它归纳。
+      h('div', { className: 'redline-confirm-task', 'data-redline-anchor-cost-row': '1' },
+        h('span', { className: 'redline-confirm-task-label' }, t('anchor.costLabel')),
+        h('span', { className: 'redline-confirm-task-hint' }, t('anchor.costHint')),
+        h('textarea', {
+          rows: 2, 'data-redline-anchor-cost': '1', placeholder: t('anchor.costPlaceholder'),
+          value: costEstimate, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setCostEstimate(event.target.value) },
         })),
       h('div', { className: 'redline-confirm-task' },
         h('span', { className: 'redline-confirm-task-label' }, t('anchor.disciplineLabel')),
@@ -1721,14 +1830,17 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
             : `✓ ${prepared.runId} · ${t('anchor.stepFiles', { count: prepared.count })}`),
       stage === 'starting' ? h('div', null, t('anchor.stepEntering')) : null),
     ),
+    // 红灯逐条列在「发车」按钮上方：标题 + 一句怎么改（docs/30）。
+    h(ExamRedPanel, { block: examBlock, t }),
     h('div', { className: 'redline-modal-foot' },
       h('span', { className: 'redline-confirm-scope' }, t('anchor.scope')),
       h('button', { type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', disabled: busy, onClick: props.onClose }, t('anchor.cancel')),
       h('button', {
         type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-anchor-confirm': '1',
-        disabled: busy || refused, onClick: confirm,
+        disabled: busy || refused || examLocked || preflightFailed, onClick: confirm,
         // 禁用的原因必须能被读到（面板本身就是 role=status，这里再挂一条 title）。
         ...(dirtyBlocked ? { title: t('worktree.dirtyBlocked') } : {}),
+        ...(examLocked ? { title: t('guard.exam.lockedTitle') } : {}),
       }, t('anchor.confirm')),
     ),
   ))
@@ -1751,6 +1863,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const [childGoal, setChildGoal] = useState('')
     const [childAcceptance, setChildAcceptance] = useState('')
     const [childDiscipline, setChildDiscipline] = useState('')
+    // 体检第 7 项（成本量级）：与目标/验收一样是卡的一部分，缺它就不建台账。
+    const [childCostEstimate, setChildCostEstimate] = useState('')
     const [childTasks, setChildTasks] = useState('')
     // L2 迁移要一个已经建好的督导台账（U16 的 carrier.plan/start 已接受 guardRunId）。
     // runId 可以为空 = 还没准备；准备成功后它进确认指纹，换 runId 必须重新预览。
@@ -1772,6 +1886,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       error?: string
     }>({ status: 'idle' })
     const childPreflightAck = useRef(false)
+    /** 最近一次预检的可读失败原因：准备台账失败时原句带给界面，不折叠成泛泛一句。 */
+    const childPreflightError = useRef<string | null>(null)
     const [plan, setPlan] = useState<ChildPlan | null>(null)
     const [finalText, setFinalText] = useState('')
     const [selectedRoute, setSelectedRoute] = useState('')
@@ -1799,6 +1915,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setChildGoal('')
       setChildAcceptance('')
       setChildDiscipline('')
+      setChildCostEstimate('')
       setChildTasks('')
       setChildRunId('')
       setChildWorktree(false)
@@ -1824,6 +1941,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setChildGoal('')
       setChildAcceptance('')
       setChildDiscipline('')
+      setChildCostEstimate('')
       setChildTasks('')
       setChildRunId('')
       setChildWorktree(false)
@@ -2009,7 +2127,13 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       : snapshot.filter(entry => entry.action === 'deleted' || entry.action === 'trimmed')
     // 最终全文被人手改过之后：条目统计降级为"仅默认方案参考"（§4.1 第三层）。
     const finalEdited = plan !== null && plan.prompt !== null && finalText !== plan.prompt
-    const refused = plan !== null && (plan.refusal !== null || finalText.trim() === '' || (!legacyPlan && selectedModel === undefined) || !childGuardReady)
+    // 体检挡板（docs/30）：报告缺失/红灯/预检失败都不许发车；8 项硬判没有人工旁路。
+    const childExamBlock = examBlockOf(childPreflight.report)
+    const childExamLocked = childExamBlock !== null
+    const childPreflightFailed = props.preflight !== undefined && childPreflight.status === 'failed'
+    const refused = plan !== null && (plan.refusal !== null || finalText.trim() === ''
+      || (!legacyPlan && selectedModel === undefined) || !childGuardReady
+      || childExamLocked || childPreflightFailed)
     /** 真正发车（体检通过、或人明确放行之后才走到这里）。 */
     const launchChild = useCallback(() => {
       if (busy || plan === null || refused) return
@@ -2078,6 +2202,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       const check = props.preflight
       if (check === undefined) return null
       const mine = preflightGen.current
+      childPreflightError.current = null
       setChildPreflight({ status: 'running' })
       const evaluator = selectedModel === undefined
         ? undefined
@@ -2093,6 +2218,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         ...(evaluator === undefined ? {} : { evaluator }),
         visualEnabled: false,
         acceptance: childAcceptance,
+        // 体检第 1 项要判「目标有完成的样子」：对话框里有原文就传原文。
+        ...(childGoal.trim() === '' ? {} : { goal: childGoal }),
+        // 第 7 项只认卡上的成本量级；空串不发送（宿主按缺失判红，不在这里补假值）。
+        ...(childCostEstimate.trim() === '' ? {} : { costEstimate: childCostEstimate }),
         // 第 7 行 `worktree.service`（T4-C6）：L0 现在也能真的建检出，所以只要
         // 这一轮确实带着工作树意图（`childWorktreeIntent`）就体检它 —— 同一个
         // 事实喂给预览、体检与发车，三处不会分叉。
@@ -2102,7 +2231,9 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       })
       if (preflightGen.current !== mine) return null
       if (!answer.ok) {
-        setChildPreflight({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
+        const reason = answer.message.trim() === '' ? answer.code : answer.message
+        childPreflightError.current = reason
+        setChildPreflight({ status: 'failed', error: reason })
         return null
       }
       setChildPreflight({ status: 'done', report: answer.value })
@@ -2123,6 +2254,29 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setChildPrepare({ status: 'preparing' })
       setError(null)
       void (async () => {
+        // 顺序是「先体检、再建台账」（docs/30）：体检只读，红灯或体检失败都不留任何
+        // 运行目录。没有 preflight 能力的组合（独立渲染/demo）才走历史路径。
+        let exam: ExamReport | undefined
+        if (props.preflight !== undefined) {
+          const report = await runChildPreflight()
+          if (preflightGen.current !== mine) return
+          if (report === null) {
+            setChildPrepare({
+              status: 'failed',
+              error: childPreflightError.current ?? t('guard.child.prepareExamFailed'),
+            })
+            return
+          }
+          const block = examBlockOf(report)
+          if (block !== null) {
+            setChildPrepare({
+              status: 'failed',
+              error: block.kind === 'missing' ? t('guard.exam.missing') : t('guard.exam.redsTitle', { count: block.items.length }),
+            })
+            return
+          }
+          exam = report.exam
+        }
         const answer = await props.prepareGuard({
           task, goal: childGoal, acceptance: childAcceptance, discipline: childDiscipline,
           tasks: childTasks,
@@ -2136,6 +2290,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
             }
             : {}),
           ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
+          // 双绿门：台账与体检报告一起冻结，宿主先核对指纹与 8 项无红再建目录。
+          ...(exam === undefined ? {} : { exam }),
         })
         if (preflightGen.current !== mine) return
         if (!answer.ok) {
@@ -2152,12 +2308,15 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         setFinalText('')
       })()
     }, [
-      childAcceptance, childDiscipline, childGoal, childPrepare.status, childRunId, childTasks,
-      childTier, props.prepareGuard, task, childWorktree, childWorktreeMode, childWorktreeFrom,
+      childAcceptance, childCostEstimate, childDiscipline, childGoal, childPrepare.status, childRunId,
+      childTasks, childTier, props.prepareGuard, props.preflight, task, childWorktree, childWorktreeMode,
+      childWorktreeFrom, t,
     ])
 
-    /** 红灯/黄灯下人的明确放行（只对这一次发车生效）。 */
+    /** 红灯/黄灯下人的明确放行（只对**预检 checks** 有效；体检红灯不在豁免范围）。 */
     const proceedAfterChildPreflight = (): void => {
+      const report = childPreflight.report
+      if (report === undefined || examBlockOf(report) !== null) return
       childPreflightAck.current = true
       launchChild()
     }
@@ -2166,6 +2325,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       void (async () => {
         const report = await runChildPreflight()
         if (preflightGen.current !== mine || report === null) return
+        if (examBlockOf(report) !== null) return
         if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
         childPreflightAck.current = true
         launchChild()
@@ -2177,6 +2337,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       // 真的在磁盘上建东西的动作，跳过它等于把红/黄灯留给发车之后。
       const wantsPreflight = childAnchored || childWorktreeIntent !== undefined
       if (!wantsPreflight || props.preflight === undefined || childPreflightAck.current) {
+        // 人工放行也得有一份全绿报告：拿不到就重新体检，绝不凭 ack 直接放行。
+        if (childPreflightAck.current && examBlockOf(childPreflight.report) !== null) return
         launchChild()
         return
       }
@@ -2184,7 +2346,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       void (async () => {
         const report = await runChildPreflight()
         if (preflightGen.current !== mine || report === null) return
-        // 红/黄必须先被人看见：绿灯/灰灯才直接发车。
+        // 体检红灯是硬门；checks 红/黄仍按旧规则等人看见。
+        if (examBlockOf(report) !== null) return
         if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
         launchChild()
       })()
@@ -2477,6 +2640,21 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                       setFinalText('')
                     },
                   })),
+                // 体检第 7 项（成本量级）：缺它就不建台账；与目标/验收一起作废旧 run。
+                h('label', { key: 'cost', className: 'redline-guard-field', 'data-redline-child-cost-row': '1' },
+                  h('span', { className: 'redline-confirm-task-label' }, t('anchor.costLabel')),
+                  h('span', { className: 'redline-confirm-task-hint' }, t('anchor.costHint')),
+                  h('textarea', {
+                    rows: 2, 'data-redline-child-cost': '1', value: childCostEstimate,
+                    placeholder: t('anchor.costPlaceholder'),
+                    onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
+                      generation.current += 1
+                      setChildCostEstimate(event.target.value)
+                      invalidateChildRun()
+                      setPlan(null)
+                      setFinalText('')
+                    },
+                  })),
                 h('label', { key: 'discipline', className: 'redline-guard-field' },
                   h('span', { className: 'redline-confirm-task-label' }, t('guard.field.discipline')),
                   h('textarea', {
@@ -2639,7 +2817,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
               ...(childPreflight.report === undefined ? {} : { report: childPreflight.report }),
               ...(childPreflight.error === undefined ? {} : { error: childPreflight.error }),
               t,
-              onProceed: proceedAfterChildPreflight,
+              // 体检红灯/缺失/预检失败时不给「仍要发车」：8 项硬判没有人工旁路。
+              ...(childExamLocked || childPreflightFailed ? {} : { onProceed: proceedAfterChildPreflight }),
               onRetry: retryChildPreflight,
             }),
             h(CarrierSelectionBar, {
@@ -2668,6 +2847,8 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
               })),
             errText !== null ? h('div', { className: 'redline-editor-err', role: 'alert' }, errText) : null,
           ),
+          // 红灯逐条列在「发车」按钮上方：标题 + 一句怎么改（docs/30）。
+          h(ExamRedPanel, { block: childExamBlock, t }),
           h('div', { className: 'redline-modal-foot' },
             h('button', { type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', onClick: close }, t('child.confirm.cancel')),
             h('button', {

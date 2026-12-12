@@ -26,6 +26,7 @@ import {
   type GuardPrepareInput, type GuardPreflightInput, type PreflightReport, type SupervisorBlockCategory,
 } from '../../src/client/redlineChannel'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
+import { REDLINE_EXAM_ITEMS, examReportOfItems, type ExamItem } from '../../src/shared/redline-exam'
 import { click, makeKit, makeTranslate, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 const kit = makeKit()
@@ -56,13 +57,18 @@ const ANCHOR_PLAN = {
   config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
 }
 
+/** 一份全绿体检：8 项判据来自共享常量，客户端测试不复制词表。 */
+const GREEN_EXAM = examReportOfItems(REDLINE_EXAM_ITEMS.map(item => ({
+  id: item.id, level: 'green' as const, title: item.title, detail: '通过',
+} as ExamItem)))
+
 const GREEN: PreflightReport = {
-  ok: true, elapsedMs: 42,
+  ok: true, elapsedMs: 42, exam: GREEN_EXAM,
   checks: [{ id: 'models.evaluator', level: 'green', title: '评估模型探活', detail: 'provider-a/model-a 最小 JSON 探活成功', elapsedMs: 42 }],
 }
 
 const YELLOW: PreflightReport = {
-  ok: true, elapsedMs: 55,
+  ok: true, elapsedMs: 55, exam: GREEN_EXAM,
   checks: [{
     id: 'rules.visual', level: 'yellow', title: '视觉验收一致性',
     detail: '验收点名截图，但 visual.enabled 未开启', fix: '开启视觉见证，或从验收里删掉截图要求',
@@ -70,7 +76,7 @@ const YELLOW: PreflightReport = {
 }
 
 const RED: PreflightReport = {
-  ok: true, elapsedMs: 70,
+  ok: true, elapsedMs: 70, exam: GREEN_EXAM,
   checks: [{
     id: 'models.evaluator', level: 'red', title: '评估模型探活',
     detail: 'provider-a/model-a 最小 JSON 探活失败（70 ms）', fix: '换一个可用的评估模型后再发车',
@@ -309,9 +315,10 @@ describe('U18 · 迁移弹窗护栏档位（L0/L2；L1 已从界面移除）', (
     assert.deepEqual(args.slice(6), ['supervised', '20261129-run'])
     assert.equal(args[5], 'runtime', '规则仍按每轮运行时规则注册')
     assert.ok(String(args[4]).includes(DICT_EN['guard.rule.goal'] + '目标 A'))
-    // L2 的 preflight 用任务表的 scope 做路径检查（不是一张空任务表）。
-    assert.equal(preflights.length, 1, 'L2 发车前同样体检')
+    // 顺序改成了「先体检、再建台账」：准备台账时一次（产出 exam），发车前再一次。
+    assert.equal(preflights.length, 2, 'L2 准备台账与发车前各体检一次')
     assert.deepEqual(preflights[0]?.tasks, [{ id: 'T1', scope: ['src/client'] }])
+    assert.deepEqual(preflights[1]?.tasks, [{ id: 'T1', scope: ['src/client'] }])
     await m.unmount()
   })
 
@@ -490,7 +497,7 @@ describe('U18 · 发车前 Preflight', () => {
     const m = await openCard({
       preflight: () => Promise.resolve({
         ok: true as const,
-        value: { ok: true as const, elapsedMs: 3, checks: [{ id: 'tasks.scope', level: 'gray' as const, title: '任务 scope 路径', detail: '未配置，已跳过' }] },
+        value: { ok: true as const, elapsedMs: 3, exam: GREEN_EXAM, checks: [{ id: 'tasks.scope', level: 'gray' as const, title: '任务 scope 路径', detail: '未配置，已跳过' }] },
       }),
       startAnchor: (...args: unknown[]) => {
         starts.push(args)
@@ -575,6 +582,68 @@ describe('U18 · 发车前 Preflight', () => {
     await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-preflight-retry]'))
     assert.equal(round, 2)
     assert.equal(starts.length, 1, '重试成功后照常发车')
+    await m.unmount()
+  })
+
+  test('L5 · 体检红灯：发车按钮禁用，并在按钮上方逐条列出红灯（标题 + 怎么改）', async () => {
+    const RED_EXAM = examReportOfItems(REDLINE_EXAM_ITEMS.map(item => item.id === 'probes.ran'
+      ? {
+        id: item.id, level: 'red' as const, title: item.title,
+        detail: '探针 T1（node probe.mjs）退出码 1：boom',
+        fix: '把跑不过的探针修到退出码 0，或删掉这条检查',
+      }
+      : { id: item.id, level: 'green' as const, title: item.title, detail: '通过' } as ExamItem))
+    const starts: unknown[][] = []
+    const prepared: GuardPrepareInput[] = []
+    const m = await openCard({
+      preflight: () => Promise.resolve({
+        ok: true as const,
+        value: { ok: true as const, elapsedMs: 9, checks: [], exam: RED_EXAM },
+      }),
+      prepareGuard: (input) => { prepared.push(input); return Promise.resolve({ ok: true as const, value: { runId: 'r', root: '/r', files: [] } }) },
+      startAnchor: (...args: unknown[]) => {
+        starts.push(args)
+        return Promise.resolve({ ok: true as const, value: { sessionId: 's', title: 't', mode: 'created' as const, delivery: 'sent' as const, messageId: 'm' } })
+      },
+    })
+    const modal = await openAnchorDialog(m)
+    await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
+    await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
+    // 红灯 = 硬门：不 prepare、不 start，按钮自己变成 disabled。
+    assert.equal(prepared.length, 0, '体检红灯绝不许 prepare')
+    assert.equal(starts.length, 0, '体检红灯绝不许发车')
+    assert.equal(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]').disabled, true)
+    const red = query(modal, '[data-redline-exam-red="probes.ran"]')
+    assert.ok(red, '红灯项必须逐条列出')
+    assert.ok(text(red).includes(REDLINE_EXAM_ITEMS.find(item => item.id === 'probes.ran')?.title ?? ''), '列出标题')
+    assert.ok(text(red).includes('把跑不过的探针修到退出码 0'), '列出怎么改')
+    assert.equal(queryAll(modal, '[data-redline-preflight-override]').length, 0, '体检红灯没有「仍要发车」')
+    await m.unmount()
+  })
+
+  test('L6 · 体检全绿：先 preflight 再 prepare，且 prepare 载荷带本轮 exam', async () => {
+    const order: string[] = []
+    const prepared: GuardPrepareInput[] = []
+    const m = await openCard({
+      preflight: () => { order.push('preflight'); return Promise.resolve({ ok: true as const, value: GREEN }) },
+      prepareGuard: (input) => {
+        order.push('prepare')
+        prepared.push(input)
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-l6', root: '/r', files: ['tasks.json'] } })
+      },
+      startAnchor: () => {
+        order.push('anchor')
+        return Promise.resolve({ ok: true as const, value: { sessionId: 's', title: 't', mode: 'created' as const, delivery: 'sent' as const, messageId: 'm' } })
+      },
+    })
+    const modal = await openAnchorDialog(m)
+    await setArea(modal, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
+    await settle()
+    await clickAndSettle(query<HTMLButtonElement>(modal, '[data-redline-anchor-confirm]'))
+    assert.deepEqual(order.slice(0, 3), ['preflight', 'prepare', 'anchor'], '顺序必须是先体检、再 prepare')
+    assert.equal(prepared.length, 1)
+    assert.equal(prepared[0]?.exam?.fingerprint, GREEN_EXAM.fingerprint, 'prepare 载荷必须带本轮体检的指纹')
     await m.unmount()
   })
 

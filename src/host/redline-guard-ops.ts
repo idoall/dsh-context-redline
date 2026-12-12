@@ -411,6 +411,26 @@ async function validatePrepareRoutes(ctx: Context, input: {
   return null
 }
 
+/**
+ * 发车请求里「这张卡是谁」的字段：Action Card 的 `cardId`。
+ *
+ * 为什么是它而不是新造一个字段：`guard.preflight` 早就在读同一个键（本会话里排在
+ * 这张卡之前的那张同类卡的可比投影），Action Card 的点击路径也一直握着
+ * `proposal.cardId`。两个入口读同一个键，才谈得上「同一次发车」。
+ *
+ * `undefined` = 老调用方（历史载荷里根本没有这个键）；`null` = 形状非法，属于调用
+ * 方的错。空串/全空白按「没给」处理：老客户端把空值序列化成 `''` 时不能被误判成
+ * 一张卡，否则兼容路径会在升级瞬间全部变成「没体检」。
+ */
+function cardIdOf(raw: unknown): string | undefined | null {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  if (trimmed.length > 200) return null
+  return trimmed
+}
+
 /** Step two of the anchor dialog: prepare the run directory before a session exists. */
 export const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
@@ -419,6 +439,8 @@ export const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
   if (gate !== null) return gate
   const draft = anchorDraftOf(call)
   if (draft === null) return fail(REDLINE_ERROR.badRequest)
+  const cardId = cardIdOf(call.cardId)
+  if (cardId === null) return fail(REDLINE_ERROR.badRequest, 'cardId must be a string')
   const input = prepareInputOf(call, draft)
   if (input === null) return fail(REDLINE_ERROR.badRequest, 'prepare fields are invalid')
   // A new run belongs to the plugin, not to the user repository: the explicit
@@ -433,9 +455,19 @@ export const guardPrepare: RedlineOpHandler = async ({ ctx, call }) => {
     dshWorktreeAvailable: dshWorktreeServiceOf(ctx) !== undefined,
   }
   // ── 双绿门（体检 8 项）───────────────────────────────────────────────────
+  // 来自 Action Card 的发车（载荷带 `cardId`）**必须**自证体检过：缺 exam 就直接
+  // 拒绝，绝不落运行目录。这条兜底挡的是「客户端忘了带报告」——只要请求里还有卡片
+  // 身份，宿主就不能假装自己没看见。
+  //
   // 卡携带 exam 时：指纹必须与当前判据一致，且 8 项无红；否则一张按旧判据出、
-  // 或带着红灯的卡永远不该拿到运行目录。**兼容**：不带 exam 的老调用方一个字节都
-  // 不走这里，发车行为与改动前逐字相同（E12）。
+  // 或带着红灯的卡永远不该拿到运行目录。**兼容**：不带卡片身份、也不带 exam 的老
+  // 调用方一个字节都不走这里，发车行为与改动前逐字相同（E12 / L4）。
+  if (cardId !== undefined && (call.exam === undefined || call.exam === null)) {
+    return fail(
+      REDLINE_ERROR.badRequest,
+      '这张卡还没体检：先跑一次发车体检，8 项没有红灯才能发车',
+    )
+  }
   let exam: ExamReport | null = null
   if (call.exam !== undefined && call.exam !== null) {
     exam = examReportOf(call.exam)
