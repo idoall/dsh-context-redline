@@ -592,8 +592,11 @@ describe('goal-supervisor loop', () => {
     assert.match(report, /第 1 轮/)
     assert.match(report, /结论：pass/)
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
-      .map(line => JSON.parse(line) as { type: string; verdict?: string })
-    assert.ok(events.some(event => event.type === 'review.milestone' && event.verdict === 'pass'))
+      .map(line => JSON.parse(line) as { type: string; verdict?: string; judgedBy?: unknown })
+    const milestone = events.find(event => event.type === 'review.milestone' && event.verdict === 'pass')
+    assert.ok(milestone !== undefined)
+    // 判定者跟着事件落盘：这次是主判官（会话自己的模型 p/m）做的。
+    assert.deepEqual(milestone.judgedBy, { provider: 'p', model: 'm', path: 'primary' })
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE')
     assert.equal(state.status, 'active', 'a passing milestone does not stop the run')

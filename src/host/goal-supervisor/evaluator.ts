@@ -20,7 +20,7 @@ import type { ContentBlock, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-
 import { spawn } from 'node:child_process'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
-import type { GuardState, GuardTask, ModelRoute } from './schema'
+import type { GuardState, GuardTask, JudgeRecord, ModelRoute } from './schema'
 import {
   configureEvaluatorReasoning, EMPTY_RESPONSE_MESSAGE, judgeRouteLabel, judgeTimeoutFailure,
   MAX_TOKENS_MESSAGE,
@@ -68,6 +68,25 @@ export const ACCEPTANCE_SYSTEM = '你是独立验收审查者（里程碑/最终
 
 /** `provider/model (effort)` — the reasoning level is part of the identity. */
 export const routeLabel = judgeRouteLabel
+
+/**
+ * 把一次判定的路由折成台账记录。
+ *
+ * `path` 由调用方按**路由顺序**给出（主判官 = 卡里配的那条），而不是按模型名猜：
+ * 同一个模型既可能是主判官，也可能是回退判官。
+ */
+export function judgeRecordOf(
+  route: Pick<ModelRoute, 'provider' | 'model' | 'reasoningEffort'>,
+  path: 'primary' | 'fallback',
+): JudgeRecord {
+  const effort = route.reasoningEffort?.trim()
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(effort === undefined || effort === '' ? {} : { effort }),
+    path,
+  }
+}
 
 /**
  * Ordered judge routes: the primary (explicit or the session's own model) and,
