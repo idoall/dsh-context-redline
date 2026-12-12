@@ -330,6 +330,16 @@
 - 生产 `dsh web` 未重启，真机视觉验收**待用户执行**，本文不声称该项通过。
 
 ## [0.10.0] — 2026-11-25
+## [0.10.1] — 2026-12-12
+
+> 状态：**已在本地 `dev` 准备好，未 push、未打 tag、未发布、未安装，也未重启生产 `dsh web`**。
+> 本版唯一目的：让插件在 DSH `0.3.0-alpha.1` 上能加载运行。
+
+- **DSH 支持线上限抬到 0.3.x**：`engines.dsh` 从 `>=0.2.3-alpha.4 <0.3.0-0` 改为 `>=0.2.3-alpha.4 <0.4.0-0`。semver 的 `<0.3.0-0` 会把 `0.3.0` 的所有预发布版排除，DSH 升到 `0.3.0-alpha.1` 后宿主判定不兼容、启动日志 `skipping profile bundle "dsh-context-redline"`，整包功能不加载。现在 `0.3.0` 预发布线可用，`0.4.0` 及其预发布仍被挡住，最低支持版本不变。
+- **补一处隐性依赖**：`@deepseek-ai/dsh-session-projection` 一直由源码 import，却没写进 `peerDependencies`，本版补上。
+- **兼容性证据**：`src/` 对着 DSH `0.3.0-alpha.1` 的类型 `tsc --noEmit` 0 错；6 个 DSH 包的具名导入、宿主服务名与 `@deepseek-ai/dsh-client-ui-primitives/client` 的 5 个导入在新版里全部存在；`dsh --profile web --dump-config` 不再跳过本 bundle；`pnpm test` / `vitest run` 全绿。
+- 本分支同时带着尚未发布的运行时修复（会话内继续、按 `bootId` 判重启、任务级阻塞可在会话里解除），一并进入 `0.10.1`。
+
 
 **兼容性 / Compatibility:** DeepSeek Harness `>=0.2.3-alpha.2 <0.3.0-0`; verified with `0.2.3-alpha.2`. Node.js `^24.22.3 || >=26.13.1`.
 

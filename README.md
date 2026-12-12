@@ -20,7 +20,7 @@
 
 > A DeepSeek Harness community plugin. It does not modify DSH source or rewrite the source session log.
 >
-> **Version `0.10.0` — supports DSH `>=0.2.3-alpha.4 <0.3.0-0`.** Built and regression-tested against `0.2.3-alpha.4`; Node.js `^24.22.3 || >=26.13.1` is required. DSH `0.3.0` prereleases are excluded.
+> **Version `0.10.1` — supports DSH `>=0.2.3-alpha.4 <0.4.0-0`.** Built and regression-tested against `0.2.3-alpha.4`; the `0.3.0` prerelease line is supported since `0.10.1`. Node.js `^24.22.3 || >=26.13.1` is required.
 
 Edits stay local until confirmation. The plugin then opens a zero-history ordinary session in the current workspace and sends the exact final message you approved. When the task finishes, its bound result returns verbatim to the source session.
 
@@ -64,7 +64,7 @@ Edits stay local until confirmation. The plugin then opens a zero-history ordina
 
 ## What's new in v4.0 (unreleased)
 
-This branch carries the v4.0 autonomous long-run guard upgrade. It is **not published, not pushed and not installed anywhere**; the version line above still describes the published `0.10.0`. Automated regression, build and package gates are the only evidence recorded here. The production `dsh web` restart and the human visual/manual acceptance have **not** happened, and this document does not claim they did.
+This branch carries the v4.0 autonomous long-run guard upgrade. It is **not published, not pushed and not installed anywhere**; the version line above describes `0.10.1`, prepared on this branch and not published (the newest published version is `0.10.0`). Automated regression, build and package gates are the only evidence recorded here. The production `dsh web` restart and the human visual/manual acceptance have **not** happened, and this document does not claim they did.
 
 **L2 is the only product path.** The human states a goal, the handoff card comes out L2-shaped, the run launches, and the merge is confirmed by a human. **L0** stays for one-off work, short tasks and pure migration (redlined context → ordinary new session); **L1** survives only as a compatibility tier that keeps old rule cards loading and recovering. The table keeps all three rows, but only L2 is recommended:
 
@@ -149,7 +149,7 @@ Requires DeepSeek Harness `0.2.3-alpha.4` or a newer supported `0.2.x`, plus Nod
 Install or upgrade to this exact release:
 
 ```sh
-dsh plugin --profile web add dsh-context-redline@0.10.0
+dsh plugin --profile web add dsh-context-redline@0.10.1
 ```
 
 The published `0.10.0` makes the observe-only guard usable as a progress signal and adds the first short-anchor layer. The v4.0 work on this branch (three tiers, plugin-owned run storage, pre-flight, read-only judge tools) is unreleased; do not expect it from the install command until a release is cut. That line also carried a per-turn bypass evaluator, Side-Eval: it ran on every turn, was handed the written paths rather than a tool count, recorded its verdict and advanced the ledger on a pass. It was deleted before release, so no published version contains it, and this branch now decides task acceptance deterministically with a model judging only at milestone and final acceptance. The guard no longer short-circuits when the main session writes its own plan or review records, and the card says when an audit did not run and why instead of showing a stale failure. Under the published `0.10.0`, that was a SHORT invariant block re-injected at the head and the tail of every prompt — goal hash, the current task and its acceptance, the hard rules and the stop conditions. v4.0 replaces the pair: the frozen goal card is declared once through `systemPrompt.section` and rebuilt byte-identically after compaction, and the only per-turn text is one short navigation message (task id, next step, paths) appended on a task switch or a rejected task — there is no per-turn state block and no 2400 B budget any more, so the rules that must not drift survive the context window without duplicated copies. Guard behaviour in `0.10.0` is still observe-only.

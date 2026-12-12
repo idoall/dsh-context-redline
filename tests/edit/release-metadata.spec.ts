@@ -13,9 +13,11 @@ const pkg = JSON.parse(read('package.json')) as {
 
 describe('release metadata stays synchronized', () => {
   test('publishes a fresh patch with the current DSH and Node baseline', () => {
-    assert.equal(pkg.version, '0.10.0')
+    assert.equal(pkg.version, '0.10.1')
     assert.equal(BASELINE_DSH_VERSION, '0.2.3-alpha.4')
-    assert.equal(pkg.engines.dsh, '>=0.2.3-alpha.4 <0.3.0-0')
+    // 0.10.1 起把支持线上限抬到 0.3.x（<0.4.0-0）：0.2.3-alpha.4 仍是最低支持版本，
+    // 0.3.0 的预发布线不再被排除，0.4.0 及其预发布仍然被挡住。
+    assert.equal(pkg.engines.dsh, '>=0.2.3-alpha.4 <0.4.0-0')
     assert.equal(pkg.engines.node, '^24.22.3 || >=26.13.1')
     assert.equal(meetsBaseline('0.2.3-alpha.4'), true)
     assert.equal(meetsBaseline('0.2.3-alpha.3'), false)
@@ -40,7 +42,7 @@ describe('release metadata stays synchronized', () => {
     }
     const notes = read(`docs/releases/v${pkg.version}.md`)
     for (const locale of ['cn', 'en']) assert.ok(notes.includes(`<h3 id="${locale}-v${pkg.version}">`))
-    assert.ok(read('CHANGELOG.md').includes(`## [${pkg.version}] — 2026-11-25`))
+    assert.ok(read('CHANGELOG.md').includes(`## [${pkg.version}] — 2026-12-12`))
     // A pending release may be recorded, but only as an EXPLICIT unreleased
     // section with one frozen heading shape, and that section may never claim
     // anything was published, pushed or tagged.
