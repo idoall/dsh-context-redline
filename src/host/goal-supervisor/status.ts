@@ -11,6 +11,7 @@ import { GUARD_BRANCH_PREFIX } from './merge'
 import { checkoutUsability, hasRef, repoFacts, targetBranchCheckout } from './git'
 import { runningTasks } from './loop'
 import { gateMatrixLine, gateMatrixOf, type GateMatrix } from './gates'
+import { subagentStatsOf } from './subagent-ledger'
 
 async function readJson<T>(path: string): Promise<T | null> {
   try {
@@ -297,6 +298,15 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   readonly gateMatrix?: GateMatrix
   /** 同一矩阵的一行中文摘要，状态卡可直接展示（不是第二份数据）。 */
   readonly gateMatrixText?: string
+  /**
+   * 本 run 派出去的子代理条数（`tasks.json.subagents`）。
+  *
+   * **旧台账（没有 `subagents` 字段）不出现这个键**：向后兼容门的断言是「老台账的
+   * 摘要键集不得增长」。缺这条键读成 0 条，与“确实一条都没记”是同一件事。
+   */
+  readonly subagentCount?: number
+  /** 有子代理**被销毁**（进程内 disposed，而不是正常收口）时为 true；否则这个键不出现。 */
+  readonly subagentDisposed?: boolean
 }
 
 /** One non-empty string, or `undefined` — the shape the optional summary keys use. */
@@ -335,6 +345,8 @@ function summaryOf(
     ? events.filter(entry => entry !== null && typeof entry === 'object'
       && (entry as { type?: unknown }).type === 'visual.witness').length
     : undefined
+  // 只有台账真的带了 `subagents` 才给这两个键：旧台账的摘要键集必须一字不增。
+  const subagentStats = state.subagents === undefined ? undefined : subagentStatsOf(state)
   return {
     runId,
     phase: meta.phase,
@@ -405,6 +417,8 @@ function summaryOf(
     ...(state.executorFallback === undefined ? {} : { executorFallbackModel: routeLabel(state.executorFallback) }),
     ...(state.activeExecutor === undefined ? {} : { activeExecutorModel: routeLabel(state.activeExecutor) }),
     ...(state.visual?.enabled === true ? { visualWitness: true, visualWitnessCount } : {}),
+    ...(subagentStats === undefined ? {} : { subagentCount: subagentStats.count }),
+    ...(subagentStats?.disposed === true ? { subagentDisposed: true } : {}),
     ...(meta.mirror.issueUrl === undefined && meta.mirror.reason === undefined && meta.mirror.lastError === undefined
       ? {}
       : {

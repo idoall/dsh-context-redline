@@ -13,6 +13,7 @@
 import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { judgeRecordLabel } from './schema'
 import type { GuardEvent, GuardState, RunMeta, TaskProbeFile } from './schema'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { gateMatrixLine, gateMatrixOf } from './gates'
@@ -72,6 +73,12 @@ function routeText(route: { readonly provider: string; readonly model: string; r
   return `${route.provider}/${route.model}${route.reasoningEffort === undefined ? '' : `（推理：${route.reasoningEffort}）`}`
 }
 
+/** 单行渲染一段可能很长的文本：换行压成空格，超出就截断。 */
+function boundedLine(text: string, max: number): string {
+  const line = text.replace(/\s+/g, ' ').trim()
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`
+}
+
 export function renderTasksMarkdown(state: GuardState): string {
   const done = state.tasks.filter(task => task.status === 'DONE').length
   const gates = gateMatrixOf(state)
@@ -108,9 +115,28 @@ export function renderTasksMarkdown(state: GuardState): string {
       : []),
     '',
   ]
+  // 子代理台账：人读的页面上必须看得见“派了谁、干什么、收口了没有”。
+  // 旧台账没有这个字段，页面上不出现这一节，与改动前逐字相同。
+  const subagents = state.subagents ?? []
+  if (subagents.length > 0) {
+    lines.push('## 子代理', '')
+    for (const subagent of subagents) {
+      const session = subagent.sessionId === undefined ? '' : `；会话：\`${subagent.sessionId}\``
+      const conclusion = subagent.conclusion === undefined
+        ? (subagent.status === 'running' ? '；结论：进行中' : '；结论：未回传')
+        : `；结论：${boundedLine(subagent.conclusion, 200)}`
+      const evidence = subagent.evidencePaths === undefined || subagent.evidencePaths.length === 0
+        ? ''
+        : `；证据：${subagent.evidencePaths.map(path => `\`${path}\``).join('、')}`
+      lines.push(`- \`${subagent.name}\` · ${subagent.status} · ${subagent.purpose}${session}${conclusion}${evidence}`)
+    }
+    lines.push('')
+  }
   for (const task of state.tasks) {
     lines.push(`## ${task.id} · ${task.title}`, '')
     lines.push(`- 状态：${task.status}`)
+    const judgedBy = task.lastAcceptance?.judgedBy
+    if (judgedBy !== undefined) lines.push(`- 判定者：${judgeRecordLabel(judgedBy)}`)
     lines.push(`- 允许改动：${task.scope.length === 0 ? '（未声明）' : task.scope.map(path => `\`${path}\``).join('、')}`)
     // 类型只在非 behavior 时出现：缺省 behavior 是读法（`taskKindOf`），旧台账根本
     // 没有这个字段；每条任务都多一行「类型：behavior」只会把真正的约束淹掉。

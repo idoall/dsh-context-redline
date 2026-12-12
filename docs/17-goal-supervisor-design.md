@@ -11,7 +11,7 @@
 | 位置 | 角色 |
 | --- | --- |
 | `${runDir}/tasks.json` | **唯一机器真相源**：目标卡三字段、目标哈希、任务表、探针结果、验收结论 |
-| `${runDir}/state.jsonl` | 只追加的审计流水（任务开始/完成、探针、验收、导航、审阅、提交、回滚） |
+| `${runDir}/state.jsonl` | 只追加的审计流水（任务开始/完成、探针、验收、导航、审阅、提交、回滚、处置溯源） |
 | `${runDir}/run.json` | 挂载与镜像元数据（sessionId、phase、worktree、mirror） |
 | `${runDir}/TASKS.md` | `tasks.json` 的人读渲染，永不回读 |
 | `${runDir}/tasks/<ID>/notes.md` | 自由记录的笔记，**不参与判定** |
@@ -202,3 +202,50 @@
 | 花费读不到 | `billedTokensOfSession` | 读 `redlineTimeline.cost`；读不到 = `undefined`，不写 `spend`、不停机（未知不是 0）。 |
 | phase 语义 | `run-phase.ts` 的 `phaseOfRunState`；`loop.ts` 的 `syncRunPhase`；`attach.ts` 的 `mountPhaseOf` / `nextRunPhase` | `run.json.phase` 在 run 级或任务级阻塞时为 `blocked`，恢复后回 `running`；`paused` / `completed` / `creating` / `aborted` / `setup-failed` 不被审计改写。`state.jsonl` 只追加，旧行不改写。 |
 
+## 12. 台账记录一切：子代理 / 销毁溯源 / 判定者
+
+> 2026-12-12 14:40 的事故：宿主被看门狗重启，5 个在跑的子代理同一秒被 disposed，会话日志
+> 只有一行 `turn/end · aborted · disposed`，台账上完全看不出它们存在过。这一节的三件事
+> 都是为了让「发生过」在磁盘上留痕，而不是只活在会话日志或某个进程的内存里。
+
+### 12.1 子代理（`tasks.json.subagents`）
+
+- additive：旧台账没有这个字段，读成空数组；`TASKS.md` 不出现「## 子代理」一节，旧字节不变。
+- 一行一条：`name`（宿主报的名字）、`purpose`（派发时的 `description`）、`status`
+  （`running` / `settled` / `disposed`）、`sessionId`（有就记）、`startedAt` / `endedAt`、
+  `conclusion`（子会话收口正文）、`evidencePaths`（从正文里**抽取**的路径，不验证是否存在）、
+  `stopReason`（宿主报告的结束原因）。
+- 名字只认宿主：`subagent/catalog.name`，或派发结果里的 `started subagent <name>`；宿主没给
+  名字就不建条目，绝不按派发顺序猜一个。用途优先取 catalog 的 `label` —— 那本来就是宿主
+  带着派发 `description` 写下的；老宿主没有 label 时才退回派发调用里记下的用途。
+- 结论只取 `subagent-settled` 通知里的 closing message；取不到就说「未回传」，渲染时也
+  说「未回传」，绝不编一句结论。
+- 收口 → `settled`；进程内 `agent/disposed`（且父会话是本会话）→ `disposed`。已经收口的
+  记录不会被降级：先正常结束、之后 agent 被回收，第一件事实更准确。
+- 有界：最多 64 条，超出先丢最老的 `settled` / `disposed`。写入只经 `GuardStore.mutate`；
+  审计保存自己的快照时，`subagents` 永远从锁内最新台账取（`mergeRuntimeConfig`），否则一次
+  审计会把刚记下的子代理抹掉。
+- 摘要：台账真的带 `subagents` 时才出现 `subagentCount`；有 `disposed` 记录时再出现
+  `subagentDisposed: true`。旧台账的摘要键集不增长（N4 向后兼容门）。
+
+### 12.2 销毁溯源（`state.jsonl` 的 `agent.disposed`）
+
+- 触发：主督导会话**自己的** agent 被 disposed，且 `tasks.json.status = active`。暂停 /
+  完成 / 阻塞之后的 disposed 不写（正常收尾噪音）。
+- 事件字段：`at` / `runId` / `agentId` / `frames` / `trigger`。
+- `frames`：`new Error().stack` 只留 `at ...` 行，**最多 20 帧、每帧 ≤200 字符**；不序列化
+  整个 `Error`，事件保持小。
+- `trigger`：栈里第一个不属于「本插件调度层 / cordis 事件总线 / `dsh-agent` 处置机制 /
+  Node 内部」的帧，原样记录；找不到就是 `unknown`，不按时间或情绪猜一个人。
+- 边界：这是**尽力**判断。插件监听器若先于 `agent/disposed` 被宿主卸载，这条事件就写不出
+  来；它不改变任何处置行为，只是给下一次事故留一条能查的线。
+
+### 12.3 判定者（`lastAcceptance.judgedBy` 与 `review.milestone.judgedBy`）
+
+- 形状：`{ provider, model, effort?, path: 'primary' | 'fallback' }`；`effort` 只在显式指定时出现。
+- 里程碑 / 最终收口把**做出结论的那条路由**写进 `review.milestone.judgedBy`：主判官作答 =
+  `primary`，主判官不可用、回退模型接手 = `fallback`。裁决失败改由回退路由裁决时，判定者
+  记的是回退路由，而不是发起那次评审的主路由。
+- 任务级验收是确定性的（§3），当前没有模型参与，所以任务的 `lastAcceptance.judgedBy`
+  通常**不存在** = 未记录；`judgeRecordLabel(undefined)` 返回「未记录」。任何读取都把
+  「没有判定者记录」当成未记录，绝不当成一次通过。

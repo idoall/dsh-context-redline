@@ -20,7 +20,14 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { GuardEvent, GuardState, ModelRoute, RunMeta, ScopeChangeRequest } from './schema'
+import type {
+  GuardEvent, GuardState, ModelRoute, RunMeta, ScopeChangeRequest, SupervisorSubagent,
+} from './schema'
+import { disposeTraceOf } from './disposal'
+import {
+  recordSubagentDisposed, recordSubagentRunning, recordSubagentSettled, subagentClosingOf,
+  SUBAGENT_PURPOSE_UNREPORTED,
+} from './subagent-ledger'
 import { failureAction } from './failure-policy'
 import { judgeRouteLabel } from './judge-runtime'
 import { frozenCardText, renderNavigation } from './anchor'
@@ -127,6 +134,43 @@ function agentRegistryOf(ctx: unknown): { get?(id: string): unknown } | undefine
  * 或跑没空间的子会话永远停在「活跃」上，本会话此后再也不做审计。
  */
 const SUBAGENT_SETTLED = /^Background subagent (\S+) (?:finished|was stopped|ran out of room|declined|failed|ended)\b/
+
+/** 派发子代理的工具名；宿主在工具结果里报出名字，插件据此建台账。 */
+const SUBAGENT_DISPATCH_TOOLS: ReadonlySet<string> = new Set(['subagent', 'subagent_fork'])
+/** 派发结果里的名字：`started subagent <name>`。 */
+const STARTED_SUBAGENT = /\bstarted subagent (\S+)/
+
+/** 一次派发调用留下的两个事实：用途（description）与宿主请求的名字（可能没有）。 */
+interface PendingSubagentDispatch {
+  readonly description: string
+  readonly name?: string
+}
+
+function subagentDispatchOf(toolName: unknown, args: Record<string, unknown>): PendingSubagentDispatch | null {
+  if (typeof toolName !== 'string' || !SUBAGENT_DISPATCH_TOOLS.has(toolName)) return null
+  const description = typeof args.description === 'string' ? args.description.trim() : ''
+  const requested = typeof args.name === 'string' ? args.name.trim() : ''
+  return {
+    description: description === '' ? SUBAGENT_PURPOSE_UNREPORTED : description,
+    ...(requested === '' ? {} : { name: requested }),
+  }
+}
+
+/** 工具结果正文里宿主报出的子代理名字；没有就是 undefined。 */
+function startedSubagentNameOf(data: Record<string, unknown>): string | undefined {
+  const message = data.message !== null && typeof data.message === 'object'
+    ? data.message as Record<string, unknown>
+    : undefined
+  const content = Array.isArray(message?.content) ? message.content : []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const text = (block as { readonly text?: unknown }).text
+    if (typeof text !== 'string') continue
+    const match = STARTED_SUBAGENT.exec(text)
+    if (match?.[1] !== undefined && match[1] !== '') return match[1]
+  }
+  return undefined
+}
 
 /** 工作区相对的 posix 路径是否指向一个扩范围申请文件。 */
 const SCOPE_REQUEST_FILE = /^requests\/[^/]+\.json$/
@@ -1335,6 +1379,31 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   const pendingSendMessages = new Map<string, string>()
   /** 此刻正在写 `requests/*.json` 的工具调用 id。 */
   const pendingScopeWrites = new Set<string>()
+  /**
+   * 派发子代理的调用：callId → 派发事实。
+   *
+   * 工具参数里的 `name` 只是**请求值**（宿主可以不写、也可能改写），所以它只作兜底；
+   * 名字以工具结果里的 `started subagent <name>` 或 `subagent/catalog.name` 为准。
+   */
+  const pendingSubagentCalls = new Map<string, PendingSubagentDispatch>()
+  /** 名字 → 派发时的 description：老宿主的 catalog 没有 label 时用它补上用途。 */
+  const pendingSubagentLabels = new Map<string, string>()
+
+  /**
+   * 把一条子代理事实写进台账。
+   *
+   * 只经 `GuardStore`：读-改-写在同一个锁里完成，审计那一侧永远以锁内最新台账为基，
+   * 不会把这里刚写进去的记录覆盖掉。`apply` 返回 `null` 表示没有变化，不重写文件。
+   */
+  const writeSubagents = async (
+    apply: (list: readonly SupervisorSubagent[]) => readonly SupervisorSubagent[] | null,
+  ): Promise<void> => {
+    await store.mutate((state) => {
+      const next = apply(state.subagents ?? [])
+      if (next === null) return null
+      return { ...state, subagents: next, updatedAt: Date.now() }
+    }).catch(() => undefined)
+  }
   const activeTaskKey = (state: GuardState): string => runningTasks(state).map(task => task.id).join(',')
   /** 这次调用是否往本运行的台账里写一份扩范围申请。 */
   const isScopeRequestWrite = (toolName: string, args: Record<string, unknown>): boolean => {
@@ -1357,6 +1426,8 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     if (switched) {
       activeSubagents.clear()
       pendingSendMessages.clear()
+      pendingSubagentCalls.clear()
+      pendingSubagentLabels.clear()
     }
   }
 
@@ -1539,7 +1610,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
    * 所以失败 / 取消 / 中止释放的是和正常完成**同一条**记录；给没有该来源的宿主
    * 用的兜底文案匹配也已经覆盖所有停止原因，而不只是「finished」。
    */
-  const trackSubagentEvent = (raw: unknown): void => {
+  const trackSubagentEvent = async (raw: unknown): Promise<void> => {
     if (raw === null || typeof raw !== 'object') return
     const record = raw as Record<string, unknown>
     const type = typeof record.type === 'string' ? record.type : ''
@@ -1552,11 +1623,38 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       activeSubagents.set(name, childId)
       // 首轮结束后 `activeSubagents` 会被清空，这里另存一份 id 供续跑恢复。
       rememberChildId(name, childId)
+      // v3 catalog 的 `label` 就是派发时的 `description`（宿主自己给出的用途事实）。
+      // 老宿主的 catalog 没有 label 时，才用派发调用里记下的那条。
+      const label = typeof data.label === 'string' ? data.label.trim() : ''
+      const pendingLabel = pendingSubagentLabels.get(name)
+      pendingSubagentLabels.delete(name)
+      await writeSubagents(list => recordSubagentRunning(list, {
+        name,
+        purpose: label !== '' ? label : (pendingLabel ?? SUBAGENT_PURPOSE_UNREPORTED),
+        at: Date.now(),
+        ...(childId === undefined ? {} : { sessionId: childId }),
+      }))
       return
     }
     if (type === 'tool/call') {
       const callId = typeof data.callId === 'string' ? data.callId : ''
       const args = argsOf(data.arguments)
+      // 派发子代理：先记下用途与请求名。真正的名字以工具结果或 catalog 为准，
+      // 所以这里只建「宿主已经确认过名字」的那一条，绝不按调用顺序猜。
+      const dispatch = subagentDispatchOf(data.name, args)
+      if (dispatch !== null) {
+        if (callId !== '') pendingSubagentCalls.set(callId, dispatch)
+        const requested = dispatch.name
+        if (requested !== undefined) {
+          pendingSubagentLabels.set(requested, dispatch.description)
+          await writeSubagents(list => recordSubagentRunning(list, {
+            name: requested,
+            purpose: dispatch.description,
+            at: Date.now(),
+          }))
+        }
+        return
+      }
       if (data.name === 'send_message') {
         const target = typeof args.agent === 'string' ? args.agent.trim() : ''
         if (callId !== '' && target !== '') pendingSendMessages.set(callId, target)
@@ -1574,6 +1672,20 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     if (type === 'tool/ptc-dispatch-start') {
       const subCallId = typeof data.subCallId === 'string' ? data.subCallId : ''
       const args = argsOf(data.arguments)
+      const dispatch = subagentDispatchOf(data.name, args)
+      if (dispatch !== null) {
+        if (subCallId !== '') pendingSubagentCalls.set(subCallId, dispatch)
+        const requested = dispatch.name
+        if (requested !== undefined) {
+          pendingSubagentLabels.set(requested, dispatch.description)
+          await writeSubagents(list => recordSubagentRunning(list, {
+            name: requested,
+            purpose: dispatch.description,
+            at: Date.now(),
+          }))
+        }
+        return
+      }
       if (data.name === 'send_message') {
         const target = typeof args.agent === 'string' ? args.agent.trim() : ''
         if (subCallId !== '' && target !== '') pendingSendMessages.set(subCallId, target)
@@ -1597,6 +1709,20 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         if (recovered !== '') target = recovered
       }
       const failed = data.isError === true || data.error !== undefined
+      const dispatch = subCallId === '' ? undefined : pendingSubagentCalls.get(subCallId)
+      if (dispatch !== undefined && subCallId !== '') {
+        pendingSubagentCalls.delete(subCallId)
+        const resolved = failed ? undefined : startedSubagentNameOf(data)
+        const name = resolved ?? dispatch.name
+        if (name !== undefined) {
+          pendingSubagentLabels.delete(name)
+          await writeSubagents(list => recordSubagentRunning(list, {
+            name,
+            purpose: dispatch.description,
+            at: Date.now(),
+          }))
+        }
+      }
       if (wasScopeWrite && !failed) void scopeApproval()
       if (target === undefined) return
       if (!failed) reviveSubagent(target)
@@ -1613,6 +1739,20 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
             : ''
       if (callId === '') return
       const failed = data.isError === true || data.error !== undefined || message?.isError === true
+      const dispatch = pendingSubagentCalls.get(callId)
+      if (dispatch !== undefined) {
+        pendingSubagentCalls.delete(callId)
+        const resolved = failed ? undefined : startedSubagentNameOf(data)
+        const name = resolved ?? dispatch.name
+        if (name !== undefined) {
+          pendingSubagentLabels.delete(name)
+          await writeSubagents(list => recordSubagentRunning(list, {
+            name,
+            purpose: dispatch.description,
+            at: Date.now(),
+          }))
+        }
+      }
       if (pendingScopeWrites.delete(callId) && !failed) void scopeApproval()
       const target = pendingSendMessages.get(callId)
       if (target === undefined) return
@@ -1627,12 +1767,29 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       const senderId = typeof source?.senderSessionId === 'string' ? source.senderSessionId : ''
       if (source?.kind === 'subagent-settled' && senderId !== '') forgetSubagentByChild(senderId)
       const content = Array.isArray(data.content) ? data.content : []
+      let settledName: string | undefined
       for (const block of content) {
         if (block === null || typeof block !== 'object') continue
         const text = (block as { text?: unknown }).text
         if (typeof text !== 'string') continue
         const match = SUBAGENT_SETTLED.exec(text)
-        if (match?.[1] !== undefined) activeSubagents.delete(match[1])
+        if (match?.[1] !== undefined) {
+          activeSubagents.delete(match[1])
+          settledName ??= match[1]
+        }
+      }
+      // 收口是台账上的一等事实：状态、结论、证据路径都写在这里。结论只取子会话的
+      // 正文（`subagent-settled` 通知的 closing message），取不到就不写，绝不编一句。
+      if (source?.kind === 'subagent-settled' || settledName !== undefined) {
+        const conclusion = source?.kind === 'subagent-settled' ? subagentClosingOf(content) : undefined
+        const stopReason = typeof source?.stopReason === 'string' ? source.stopReason : undefined
+        await writeSubagents(list => recordSubagentSettled(list, {
+          at: Date.now(),
+          ...(senderId === '' ? {} : { sessionId: senderId }),
+          ...(settledName === undefined ? {} : { name: settledName }),
+          ...(conclusion === undefined ? {} : { conclusion }),
+          ...(stopReason === undefined ? {} : { stopReason }),
+        }))
       }
     }
   }
@@ -1653,6 +1810,8 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     activeSubagents.clear()
     knownChildIds.clear()
     pendingSendMessages.clear()
+    pendingSubagentCalls.clear()
+    pendingSubagentLabels.clear()
     // 这份进程内台账缓存是「本进程写过的最新状态」。会话已解绑后它就不再属于任何
     // 活的护栏：留着会让同一个目录被重新挂载时从一个已经不该相信的快照回答。
     forgetLedgerState(root)
@@ -1815,15 +1974,15 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   if (typeof deps.agentCtx.on === 'function') {
     // The host emits `session/event` with TWO positional arguments; wiring the
     // controller method directly keeps that signature without an adapter.
-    registerDisposer(deps.agentCtx.on('session/event', (_session: unknown, event: unknown) => {
+    registerDisposer(deps.agentCtx.on('session/event', async (_session: unknown, event: unknown) => {
       if (detached) return
-      trackSubagentEvent(event)
+      await trackSubagentEvent(event)
     }))
     registerDisposer(deps.agentCtx.on('agent/turn-stopping', () => turnStopping()))
     // 子会话可能不留收口通知就消失（进程被杀、工作区被归档）。处置事件会点名
     // 子会话和它的父会话，这足以确定性地释放那条记录。
     if (typeof deps.ctx.on === 'function') {
-      registerDisposer(deps.ctx.on('agent/disposed', (payload: unknown) => {
+      registerDisposer(deps.ctx.on('agent/disposed', async (payload: unknown) => {
         if (detached) return
         const child = (payload as {
           agent?: {
@@ -1835,6 +1994,32 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
         if (typeof childId !== 'string' || childId === '') return
         if (child?.session?.header?.parentSession !== deps.agent.id) return
         forgetSubagentByChild(childId)
+        // 台账上那条 running 记录也要跟着变成 disposed：进程内 disposed 不写收口正文，
+        // 但它确实是一条“这个子代理没正常收口”的事实。
+        await writeSubagents(list => recordSubagentDisposed(list, { sessionId: childId, at: Date.now() }))
+      }))
+      // 主会话自己被处置（看门狗重启、宿主回收、插件卸载）：运行仍活跃时留下销毁溯源。
+      // 子会话的 disposed 与这里不是同一件事：那条只更新子代理记录，这里回答“谁杀了运行”。
+      registerDisposer(deps.ctx.on('agent/disposed', async (payload: unknown) => {
+        try {
+          const victim = (payload as { readonly agent?: { readonly id?: unknown } } | undefined)?.agent
+          if (typeof victim?.id !== 'string' || victim.id !== deps.agent.id) return
+          // 先取栈：await 之后 V8 已不保留触发者的同步帧。
+          const trace = disposeTraceOf(new Error().stack)
+          const state = await store.readState()
+          // 非活跃运行的 disposed 是正常收尾噪音（例如 run 已 completed 后会话关闭）。
+          if (state === null || state.status !== 'active') return
+          await store.appendEvents([{
+            type: 'agent.disposed',
+            at: Date.now(),
+            runId: deps.runId,
+            agentId: deps.agent.id,
+            trigger: trace.trigger,
+            frames: trace.frames,
+          }])
+        } catch {
+          /* 溯源失败不能反过来影响宿主的处置流程 */
+        }
       }))
     }
     registerDisposer(deps.agentCtx.on('agent/pre-step', async (payload: unknown, next: unknown) => {

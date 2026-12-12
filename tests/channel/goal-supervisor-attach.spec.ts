@@ -18,6 +18,24 @@ import type { GuardState, RunMeta } from '../../src/host/goal-supervisor/schema'
 const git = promisify(execFile)
 const roots: string[] = []
 
+/**
+ * 删除一个临时根目录，容忍第二条写入路径。
+ *
+ * 子代理台账在 `session/event` 里异步落盘；测试体结束后那条写可能还在进行，立刻 `rm`
+ * 会撞上 ENOTEMPTY（目录被重新创建）。重试几次，等它写完再删。
+ */
+async function removeRoot(root: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rm(root, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (attempt >= 5) throw error
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+}
+
 afterEach(async () => {
   for (const sessionId of [
     'session-supervisor', 's', 's-bg', 's-bg-claimed', 'session-cold', 'session-reopen', 'session-mirror',
@@ -25,7 +43,7 @@ afterEach(async () => {
   ]) {
     forgetSessionAttachments(sessionId)
   }
-  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  await Promise.all(roots.splice(0).map(removeRoot))
 })
 
 async function workspace(): Promise<string> {

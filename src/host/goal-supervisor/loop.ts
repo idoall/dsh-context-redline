@@ -499,6 +499,9 @@ export function mergeRuntimeConfig(
     executorFallback: current.executorFallback,
     activeExecutor: current.activeExecutor,
     visual: current.visual,
+    // 子代理台账是另一条独立的写入路径（派发 / 收口 / 处置），审计的 `next` 快照里
+    // 根本没有它。这里必须从锁内最新台账取，否则一次审计会把刚记下的子代理抹掉。
+    subagents: current.subagents,
   }
 }
 
@@ -1180,6 +1183,7 @@ async function maybeMilestoneReview(
     blocking: review.blocking,
     // The closing gate is not the periodic review of the same number.
     ...(final ? { final: true } : {}),
+    ...(review.judgedBy === undefined ? {} : { judgedBy: review.judgedBy }),
     ...(review.reason === undefined ? {} : { reason: review.reason }),
   }])
   await syncMirror(

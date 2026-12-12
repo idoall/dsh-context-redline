@@ -19,8 +19,11 @@
 
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { GuardState, GuardTask, Verdict } from './schema'
-import { EVALUATOR_TIMEOUT_MS, judgeWithTools, readToolsForJudge, resolveEvaluatorRoutes, routeLabel, type ReadTools } from './evaluator'
+import type { GuardState, GuardTask, JudgeRecord, Verdict } from './schema'
+import {
+  EVALUATOR_TIMEOUT_MS, judgeRecordOf, judgeWithTools, readToolsForJudge, resolveEvaluatorRoutes, routeLabel,
+  type ReadTools,
+} from './evaluator'
 import { failureAction } from './failure-policy'
 import { hasRef, scopeDiffStat, untrackedPaths } from './git'
 import { judgeBudget, type PrepareJudgeCall } from './judge-runtime'
@@ -109,6 +112,8 @@ export interface MilestoneReview {
   /** Run-directory-relative path of the written report. */
   readonly path: string
   readonly model: string
+  /** 这次判定由哪个模型做（主判官 / 回退判官）；旧台账没有这一位 = 未记录。 */
+  readonly judgedBy?: JudgeRecord
   /** Concise single-line reason recorded onto ledger events when verdict !== pass. */
   readonly reason?: string
   /** Routes tried before the final one, in order. */
@@ -705,6 +710,11 @@ export async function reviewMilestone(
   for (let index = 0; index < routes.length; index += 1) {
     const route = routes[index]
     const hasAlternate = index + 1 < routes.length
+    // 判定者按路由顺序记录：`routes[0]` 是卡里配的主判官，之后都是回退判官。
+    // 裁决失败改由回退路由作答时（下面的 `nextRoute` 分支），最终结论来自回退路由，
+    // 所以那一次要把 decidedRoute 一起换掉 —— 否则事件会把回退判定写成主判官。
+    let decidedRoute = route
+    let decidedPath: 'primary' | 'fallback' = index === 0 ? 'primary' : 'fallback'
     let outcomes: CallOutcome[]
     if (strictPanel) {
       outcomes = await Promise.all([0, 1, 2].map(reviewer => runReviewer(route, reviewer)))
@@ -797,6 +807,8 @@ export async function reviewMilestone(
           fallbacks.push({ from: routeLabel(route), to: routeLabel(nextRoute), code: adj.code ?? 'UNKNOWN' })
           if (retry.ok) {
             verdict = retry.verdict.verdict
+            decidedRoute = nextRoute
+            decidedPath = 'fallback'
             adjudicator = {
               verdict: retry.verdict.verdict,
               why: retry.verdict.reasons[0] ?? '',
@@ -853,7 +865,10 @@ export async function reviewMilestone(
       round, verdict, reviewers: resolved,
       ...(adjudicator === undefined ? {} : { adjudicator }),
       severity, blocking,
-      path: relative, model: routeLabel(route),
+      // 报告上的「模型」与 judgedBy 必须是同一个答案：裁决失败改由回退路由裁决时，
+      // 做出结论的是回退模型，而不是发起那次评审的主路由。
+      path: relative, model: routeLabel(decidedRoute),
+      judgedBy: judgeRecordOf(decidedRoute, decidedPath),
       ...(reason === undefined ? {} : { reason }),
       ...(fallbacks.length === 0 ? {} : { fallbacks }),
       ...(visualWitnesses.length === 0 ? {} : { visualWitnesses }),

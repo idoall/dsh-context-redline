@@ -31,9 +31,22 @@ import type { GuardState } from '../../src/host/goal-supervisor/schema'
 const roots: string[] = []
 const SESSIONS = ['main-1', 'main-2', 'main-3', 'main-4', 'sub-1']
 
+/** 删除一个临时根目录，容忍子代理台账的异步落盘（与 attach 的清理同一条理由）。 */
+async function removeRoot(root: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rm(root, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (attempt >= 5) throw error
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+}
+
 afterEach(async () => {
   for (const sessionId of SESSIONS) forgetSessionAttachments(sessionId)
-  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  await Promise.all(roots.splice(0).map(removeRoot))
 })
 
 async function tmpRoot(prefix: string): Promise<string> {

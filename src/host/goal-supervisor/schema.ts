@@ -215,6 +215,13 @@ export interface GuardTask {
      */
     readonly humanOnly?: true
     readonly at: number
+    /**
+     * 这次验收由哪个模型判定（`docs/17` §12）。
+     *
+     * 任务级验收是确定性的，当前没有模型参与，所以这个字段通常**不存在** = 未记录；
+     * 它存在时只说明“那条台账里确实记了判定者”，不能被反读成任何一次通过。
+     */
+    readonly judgedBy?: JudgeRecord
   }
   /**
    * 效率熔断状态（旧名 `stall`，为读老台账保留）。
@@ -256,6 +263,62 @@ export interface ModelRoute {
   readonly model: string
   /** Explicit reasoning level; omitted means "adapter default" / lowest for judges. */
   readonly reasoningEffort?: string
+}
+
+/**
+ * 一次模型裁决的判定者（`docs/17` §12）。
+ *
+ * 「这次判定由谁做」必须能回答：主判官不可用时回退模型会接手，只写一个 model 字符串
+ * 会把两条完全不同的路由混成一条。`path` 记录它是不是卡里配的主判官。
+ *
+ * 缺省 = **未记录**，不是「主判官判定过」：旧台账没有这个字段，读它就是 undefined，
+ * 绝不当成一次通过。
+ */
+export interface JudgeRecord {
+  readonly provider: string
+  readonly model: string
+  /** 判定时显式指定的推理档；走模型默认档就不写。 */
+  readonly effort?: string
+  /** `primary` = 卡里配的主判官；`fallback` = 主判官不可用后接手的回退判官。 */
+  readonly path: 'primary' | 'fallback'
+}
+
+/** 一条子代理记录的生命周期位置。 */
+export type SubagentStatus = 'running' | 'settled' | 'disposed'
+
+/**
+ * 台账里的一个子代理（{@link GuardState.subagents}）。
+ *
+ * 2026-12-12 14:40 的事故里，5 个在跑的子代理同一秒被 disposed，而台账上完全看不出
+ * 它们存在过。所以派发、收口、被销毁三件事都必须落在这份清单里；名字只认宿主报的，
+ * 结论只认子会话回传的正文，缺了就说「未回传」。
+ */
+export interface SupervisorSubagent {
+  /** 宿主报告的模型可见名字（`subagent/catalog.name` 或派发结果的 `started subagent <name>`）。 */
+  readonly name: string
+  /** 派发时的 `description`；宿主没回传就写 `未回传`。 */
+  readonly purpose: string
+  readonly status: SubagentStatus
+  /** 子会话的持久会话 id；宿主给出过才有。 */
+  readonly sessionId?: string
+  readonly startedAt: number
+  /** 收口或被销毁的时间（仍在运行就没有）。 */
+  readonly endedAt?: number
+  /** 子会话收口时回传的正文摘要；没回传就不写。 */
+  readonly conclusion?: string
+  /** 从回传正文里抽出的证据路径（原样；插件不验证存在性）。 */
+  readonly evidencePaths?: readonly string[]
+  /** 宿主报告的结束原因（`source.stopReason`），只抄不解释。 */
+  readonly stopReason?: string
+}
+
+/** 判定者的可读文案；缺省（旧台账）读作「未记录」，而不是猜一个主判官。 */
+export function judgeRecordLabel(record: JudgeRecord | undefined): string {
+  if (record === undefined) return '未记录'
+  const route = record.effort === undefined
+    ? `${record.provider}/${record.model}`
+    : `${record.provider}/${record.model}（推理：${record.effort}）`
+  return `${route}（${record.path === 'primary' ? '主判官' : '回退判官'}）`
 }
 
 /** Visual evidence: an observation-only model reads the task's screenshots. */
@@ -304,6 +367,13 @@ export interface GuardState {
    */
   readonly probeSeed?: string
   readonly tasks: readonly GuardTask[]
+  /**
+   * 本 run 派出去的子代理（additive：旧台账没有这个字段，读成空数组）。
+   *
+   * 派发写 running、收口更新结论与证据、进程内 disposed 改成 disposed —— 三件事都写在
+   * 这里，因为 `tasks.json` 是唯一真相源，会话日志不是。
+   */
+  readonly subagents?: readonly SupervisorSubagent[]
   /**
    * Optional run-level product-scenario acceptance gates.
    *
@@ -658,7 +728,34 @@ export type GuardEvent =
    * (see `maybeMilestoneReview`). The two records must stay distinguishable, so a
    * reader can never mistake the closing gate for the periodic one.
    */
-  | { readonly type: 'review.milestone'; readonly at: number; readonly round: number; readonly verdict: Verdict; readonly path?: string; readonly reason?: string; readonly severity?: 'pass' | 'advisory' | 'blocking' | 'insufficient'; readonly blocking?: boolean; readonly final?: boolean }
+  | {
+    readonly type: 'review.milestone'
+    readonly at: number
+    readonly round: number
+    readonly verdict: Verdict
+    readonly path?: string
+    readonly reason?: string
+    readonly severity?: 'pass' | 'advisory' | 'blocking' | 'insufficient'
+    readonly blocking?: boolean
+    readonly final?: boolean
+    /** 这次判定由哪个模型做；旧台账没有这一位 = 未记录。 */
+    readonly judgedBy?: JudgeRecord
+  }
+  /**
+   * 主督导会话的 agent 被处置时的销毁溯源（进程被重启、宿主回收、插件卸载）。
+   *
+   * 只在运行仍为 `active` 时追加，避免正常收尾后的处置噪音。`stack` 已截断到 20 帧、
+   * 每帧 ≤200 字符；`trigger` 是栈里第一个不属于本插件调度层/事件总线/宿主处置机制的帧，
+   * 判断不出来就是 `unknown`。
+   */
+  | {
+    readonly type: 'agent.disposed'
+    readonly at: number
+    readonly runId: string
+    readonly agentId: string
+    readonly trigger: string
+    readonly frames: readonly string[]
+  }
   | { readonly type: 'run.blocked'; readonly at: number; readonly reason: string }
   /**
    * 花费超过卡里预估 2 倍：只提醒，绝不因为这个事件停机。
