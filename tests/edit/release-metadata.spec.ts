@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { describe, test } from 'vitest'
-import { BASELINE_DSH_VERSION, meetsBaseline } from '../../src/shared/version'
+import { BASELINE_DSH_VERSION, DSH_PEER_PACKAGES, SUPPORTED_DSH_RANGE, meetsBaseline } from '../../src/shared/version'
 
 const read = (path: string) => readFileSync(path, 'utf8')
 const pkg = JSON.parse(read('package.json')) as {
@@ -14,12 +14,12 @@ const pkg = JSON.parse(read('package.json')) as {
 describe('release metadata stays synchronized', () => {
   test('publishes a fresh patch with the current DSH and Node baseline', () => {
     assert.equal(pkg.version, '0.10.1')
-    assert.equal(BASELINE_DSH_VERSION, '0.2.3-alpha.4')
-    // 0.10.1 起把支持线上限抬到 0.3.x（<0.4.0-0）：0.2.3-alpha.4 仍是最低支持版本，
-    // 0.3.0 的预发布线不再被排除，0.4.0 及其预发布仍然被挡住。
-    assert.equal(pkg.engines.dsh, '>=0.2.3-alpha.4 <0.4.0-0')
+    // The range is owned by src/shared/version.ts; this test asserts the
+    // RELEASE METADATA mirrors it, never a second literal.
+    assert.ok(SUPPORTED_DSH_RANGE.startsWith(`>=${BASELINE_DSH_VERSION} `), 'baseline is the range lower bound')
+    assert.equal(pkg.engines.dsh, SUPPORTED_DSH_RANGE)
     assert.equal(pkg.engines.node, '^24.22.3 || >=26.13.1')
-    assert.equal(meetsBaseline('0.2.3-alpha.4'), true)
+    assert.equal(meetsBaseline(BASELINE_DSH_VERSION), true)
     assert.equal(meetsBaseline('0.2.3-alpha.3'), false)
     assert.equal(meetsBaseline('0.2.3-alpha.2'), false)
     assert.equal(meetsBaseline('0.2.2-rc.5'), false)
@@ -28,9 +28,7 @@ describe('release metadata stays synchronized', () => {
     for (const [name, version] of Object.entries(pkg.devDependencies)) {
       if (name.startsWith('@deepseek-ai/dsh-')) assert.equal(version, BASELINE_DSH_VERSION, name)
     }
-    for (const [name, range] of Object.entries(pkg.peerDependencies)) {
-      if (name.startsWith('@deepseek-ai/dsh-')) assert.equal(range, pkg.engines.dsh, name)
-    }
+    for (const name of DSH_PEER_PACKAGES) assert.equal(pkg.peerDependencies[name], SUPPORTED_DSH_RANGE, name)
   })
 
   test('both READMEs and release notes name the same package, runtime and version', () => {

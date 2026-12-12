@@ -17,6 +17,7 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkVersionSsot } from './version-ssot.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (p) => (existsSync(join(ROOT, p)) ? readFileSync(join(ROOT, p), 'utf8') : '')
@@ -65,6 +66,11 @@ for (const doc of ['README.md', 'README.zh.md']) {
       + `${[...new Set(relative)].slice(0, 3).join(', ')} … —— 改成绝对仓库 URL`
       + `（图片用 raw.githubusercontent.com，其余用 github.com/.../blob/main/...）`)
   }
+}
+
+/** ⑤ 支持区间只有一个真相源；package.json / README / PRODUCT 的派生副本必须一致。 */
+for (const problem of await checkVersionSsot(ROOT)) {
+  problems.push(`${problem.file}:${problem.line} — ${problem.message}`)
 }
 
 if (problems.length === 0) {

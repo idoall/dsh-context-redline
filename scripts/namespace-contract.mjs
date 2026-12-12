@@ -22,13 +22,15 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadSupport } from './version-ssot.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const support = await loadSupport(ROOT)
 const PKG_NAME = 'dsh-context-redline'
 const API_PREFIX = '/api/dsh-context-redline'
 const DATA_DIR = 'dsh-context-redline'
-const DSH_ENGINES = '>=0.2.3-alpha.4 <0.3.0-0'
-const BASELINE = '0.2.3-alpha.4'
+const DSH_ENGINES = support.range
+const BASELINE = support.baseline
 
 /** Upstream identities that must not leak into this fork. */
 const UPSTREAM_PREFIX = /\/api\/dsh-context\/(?!redline)/
@@ -497,10 +499,11 @@ check('11 版本', `engines.dsh = ${DSH_ENGINES}`, () => {
 })
 
 check('11 版本', `版本闸的基线 = ${BASELINE}`, () => {
-  const found = /BASELINE_DSH_VERSION = '([^']+)'/.exec(codeOf('src/shared/version.ts'))
-  assert(found !== null, '没找到 BASELINE_DSH_VERSION')
-  assert(found[1] === BASELINE, `BASELINE_DSH_VERSION = ${found[1]}`)
-  return found[1]
+  assert(
+    support.range.startsWith(`>=${support.baseline} `),
+    `BASELINE_DSH_VERSION = ${support.baseline} 不是 ${support.range} 的下界`,
+  )
+  return support.baseline
 })
 
 // ── Report ─────────────────────────────────────────────────────────────────

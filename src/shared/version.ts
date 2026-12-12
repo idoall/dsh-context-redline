@@ -4,14 +4,39 @@
  * host probes and gates; the client displays what the wire record carries),
  * so this module must stay dependency-free.
  *
- * The baseline mirrors OUR support matrix (`package.json` `engines.dsh`):
- * the oldest runtime matching the direct DSH peer dependencies and the version
- * this fork is exercised against. A Harness below it gets fallback units rather
- * than loading API contracts it cannot satisfy.
+ * SUPPORTED_DSH_RANGE is the SINGLE source of truth for the DSH support
+ * matrix. `package.json` (`engines.dsh` plus the direct DSH peer ranges) and
+ * the marked blocks in README.md / README.zh.md / PRODUCT.md are generated from
+ * it by `scripts/sync-version-ssot.mjs`; `scripts/check-version-ssot.mjs`
+ * turns any handwritten copy red. Do not repeat the range anywhere else.
+ *
+ * A Harness below the lower bound gets fallback units rather than loading API
+ * contracts it cannot satisfy.
  */
 
-/** The oldest supported dsh release (see the note above). */
-export const BASELINE_DSH_VERSION = '0.2.3-alpha.4'
+/** The DSH range this plugin supports. The only literal range in the repo. */
+export const SUPPORTED_DSH_RANGE = '>=0.2.3-alpha.4 <0.4.0-0'
+
+/**
+ * The DSH packages that must declare {@link SUPPORTED_DSH_RANGE} in
+ * `peerDependencies`. One list, consumed by the sync/check scripts.
+ */
+export const DSH_PEER_PACKAGES = [
+  '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-llm',
+  '@deepseek-ai/dsh-session',
+  '@deepseek-ai/dsh-session-projection',
+  '@deepseek-ai/dsh-settings',
+] as const
+
+/** The range's lower bound, parsed once — never a second literal. */
+const SUPPORTED_DSH_LOWER_BOUND = /^>=(\S+)\s+<\S+$/.exec(SUPPORTED_DSH_RANGE)?.[1]
+if (SUPPORTED_DSH_LOWER_BOUND === undefined) {
+  throw new Error(`SUPPORTED_DSH_RANGE is not a ">=lower <upper" range: ${SUPPORTED_DSH_RANGE}`)
+}
+
+/** The oldest supported dsh release (derived from the range). */
+export const BASELINE_DSH_VERSION = SUPPORTED_DSH_LOWER_BOUND
 
 /**
  * Release-channel rank at an equal X.Y.Z: a final release outranks its

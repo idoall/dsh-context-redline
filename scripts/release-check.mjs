@@ -30,6 +30,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
  */
 export const REQUIRED_GATES = [
   { gate: 'check-docs', why: '当前文档完整、本地链接有效、历史设计档案清零' },
+  { gate: 'version-ssot', why: '支持区间只在 src/shared/version.ts 定义，package.json / README / PRODUCT 的派生副本一致' },
   { gate: 'workflow-contract', why: 'CI/Release 固定 SHA、最小权限、OIDC、哈希、SBOM 与并发规则' },
   { gate: 'namespace-contract', why: '命名空间契约 11 个面（与参考插件并存的机械保障）' },
   { gate: 'tsc', why: '类型检查（exit 0 是底线，含 tests/**）' },
@@ -53,6 +54,7 @@ export const REQUIRED_GATES = [
 export function planSteps(opts = {}) {
   const steps = [
     { label: '当前文档完整性', gate: 'check-docs', command: 'node scripts/check-docs.mjs', expect: '文档一致性检查通过' },
+    { label: '版本单一真相源', gate: 'version-ssot', command: 'node scripts/check-version-ssot.mjs', expect: '版本单一真相源检查通过' },
     { label: '工作流供应链契约', gate: 'workflow-contract', command: 'node scripts/check-workflows.mjs', expect: 'workflow security contract passed' },
     { label: '命名空间契约', gate: 'namespace-contract', command: 'node scripts/namespace-contract.mjs', expect: '命名空间契约检查通过' },
     { label: '类型检查', gate: 'tsc', command: './node_modules/.bin/tsc --noEmit', expect: '__NO_OUTPUT__' },
