@@ -62,7 +62,7 @@ import {
   resumeSupervisor,
   switchSupervisorModel,
 } from './redline-guard-ops'
-import { guardPreflight } from './redline-preflight-ops'
+import { guardPreflightWithExam } from './preflight-exam'
 
 export type { RedlineOpContext, RedlineOpHandler } from './redline-domain'
 export { PREFLIGHT_SLOW_ROUTE_MS, PREFLIGHT_PING_TOTAL_MS } from './redline-preflight-ops'
@@ -104,7 +104,7 @@ const OPS = new Map<string, RedlineOpHandler>([
   ['anchor.start', anchorStart],
   ['guard.repo', readGuardRepo],
   ['guard.prepare', guardPrepare],
-  ['guard.preflight', guardPreflight],
+  ['guard.preflight', guardPreflightWithExam],
   ['guard.merge.preview', previewMergedRun],
   ['guard.merge.apply', applyMergedRun],
   ['guard.cleanup', cleanupMergedRun],

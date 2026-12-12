@@ -187,6 +187,13 @@ export const supervisedHandoffDetailsSchema = z.object({
   discipline: textSchema(8000),
   tasks: z.array(supervisedHandoffTaskSchema).min(1).max(MAX_TASKS),
   probes: z.array(supervisedHandoffProbeSchema).max(MAX_PROBES),
+  /**
+   * 预估花费（体检第 7 项）：一句量级描述，例如「约 20 万 tokens / 半天」。
+   *
+   * 可选：缺省不是 schema 错误（旧卡照常渲染），而是体检第 7 项红 —— 只提醒、不设上限，
+   * 也绝不参与预算或发车逻辑。
+   */
+  costEstimate: z.string().trim().max(200).optional(),
   recommendations: supervisedHandoffRecommendationsSchema.optional(),
 }).strict().superRefine((value, ctx) => {
   // 计划级问题只有一份判定（`shared/redline-card-plan`）：重复 ID、悬空探针/依赖、

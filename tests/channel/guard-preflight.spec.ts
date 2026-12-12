@@ -47,6 +47,8 @@ import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { findRunForSession } from '../../src/host/goal-supervisor/attach'
 import { requestOf } from '../../src/host/redline-carrier-recovery'
 import type { PreflightCheck, PreflightReport } from '../../src/host/redline-channel'
+import { runExam } from '../../src/host/preflight-exam'
+import { EXAM_REPORT_JSON, EXAM_REPORT_MD, examFingerprint, examReportOf } from '../../src/shared/redline-exam'
 
 type RouteFetch = (request: Request) => Promise<Response>
 interface CapturedRoute { readonly path: string, readonly methods: readonly string[], fetch: RouteFetch }
@@ -2199,3 +2201,109 @@ describe('F1 · refactor 任务没有探针就在 tasks.plan 判红', () => {
     }
   })
 })
+
+// ── P1 · 发车双绿门（体检 8 项）────────────────────────────────────────────
+// 用户原话：「体检不通过时不发车」。这里钉三件事：带红灯不发、判据版本不一致不发、
+// 不带 exam 的老调用方逐字不变（兼容不是放宽，是给旧卡留的原路）。
+const EXAM_CARD = {
+  task: '给发车口加双绿门',
+  goal: '给发车口加双绿门：体检报告指纹一致且 8 项无红才建运行目录',
+  acceptance: 'pnpm test 退出码 0',
+  discipline: '主会话只规划/分派/审查',
+}
+const EXAM_TASKS = 'T1 | 双绿门 | pnpm test 退出码 0 | src/**'
+
+/** 一份全绿的体检报告（与本用例里的 CARD/EXAM_TASKS 同一张卡）。 */
+async function greenExam(cwd: string) {
+  return await runExam({
+    cwd,
+    goal: EXAM_CARD.goal,
+    acceptance: EXAM_CARD.acceptance,
+    tasks: [{ id: 'T1', scope: ['src/**'], acceptance: 'pnpm test 退出码 0' }],
+    costEstimate: '约 1 万 tokens',
+  })
+}
+
+describe('P1 · 发车双绿门（体检 8 项）', () => {
+  test('guard.preflight 的响应新增 exam（additive），旧 checks 一条不少', async () => {
+    const ops = await boot()
+    const report = value(await ops.call({
+      op: 'guard.preflight', sessionId: ops.sessionId, tasks: [], probes: [],
+    })) as unknown as Record<string, unknown>
+    const exam = examReportOf(report.exam)
+    assert.ok(exam !== null, 'the response must carry a complete 8-item exam')
+    assert.equal(exam.items.length, 8)
+    assert.deepEqual(
+      (report.checks as { id: string }[]).map(check => check.id).sort(),
+      [...PREFLIGHT_IDS].sort(),
+    )
+  })
+
+  test('E12 · 不带 exam 的老调用方：发车行为不变，也不多写体检文件', async () => {
+    const ops = await boot()
+    const prepared = value(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS,
+    }))
+    const root = String(prepared.root)
+    assert.equal(existsSync(join(root, EXAM_REPORT_JSON)), false)
+    assert.equal(existsSync(join(root, EXAM_REPORT_MD)), false)
+    assert.equal(prepared.examFiles, undefined)
+  })
+
+  test('E11 · 卡带 exam 且第 3 项红 → 拒绝发车，且不落任何台账', async () => {
+    const ops = await boot()
+    const redExam = await runExam({
+      cwd: ops.cwd,
+      goal: EXAM_CARD.goal,
+      acceptance: '产出 evidence/x/r.md',
+      tasks: [{ id: 'T1', scope: ['src/**'], acceptance: '产出 evidence/x/r.md' }],
+      costEstimate: '约 1 万 tokens',
+    })
+    assert.equal(redExam.ok, false)
+    const reply = await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      ...EXAM_CARD,
+      tasks: 'T1 | 体检 | 产出 evidence/x/r.md | src/**',
+      exam: redExam,
+    })
+    assert.equal(reply.ok, false, JSON.stringify(reply))
+    const refusal = reply.error as { code?: string, message?: string }
+    assert.equal(refusal.code, REDLINE_ERROR.badRequest)
+    assert.match(refusal.message ?? '', /体检有 1 项红灯/)
+    // 双绿门在 prepareGuardRun 之前：拒绝不能留下任何运行目录。
+    assert.equal(existsSync(join(ops.home, REDLINE_DATA_DIR_NAME, 'runs')), false)
+  })
+
+  test('E10 · 指纹与当前常量不同 → 拒绝，文案含两个版本号', async () => {
+    const ops = await boot()
+    const mismatched = { ...(await greenExam(ops.cwd)), version: '0', fingerprint: 'deadbeefcafe' }
+    const reply = await ops.call({
+      op: 'guard.prepare',
+      sessionId: ops.sessionId,
+      ...EXAM_CARD,
+      tasks: EXAM_TASKS,
+      exam: mismatched,
+    })
+    assert.equal(reply.ok, false, JSON.stringify(reply))
+    const message = (reply.error as { message?: string }).message ?? ''
+    assert.match(message, /体检规则版本不一致/)
+    assert.match(message, /体检 0:deadbeef/)
+    assert.match(message, /运行 1:/)
+  })
+
+  test('带 exam 且全绿 → 放行，并把 preflight.json / preflight.md 写进运行目录', async () => {
+    const ops = await boot()
+    const exam = await greenExam(ops.cwd)
+    assert.equal(exam.fingerprint, examFingerprint())
+    const prepared = value(await ops.call({
+      op: 'guard.prepare', sessionId: ops.sessionId, ...EXAM_CARD, tasks: EXAM_TASKS, exam,
+    }))
+    const root = String(prepared.root)
+    assert.deepEqual(prepared.examFiles, [EXAM_REPORT_JSON, EXAM_REPORT_MD])
+    const json = JSON.parse(readFileSync(join(root, EXAM_REPORT_JSON), 'utf8')) as { items: unknown[] }
+    assert.equal(json.items.length, 8)
+    assert.match(readFileSync(join(root, EXAM_REPORT_MD), 'utf8'), /发车前体检/)
+  })
+})
+

@@ -1089,6 +1089,9 @@ function AnchorDialog(props: AnchorDialogProps): ReactElement | null {
       ...(fallback === undefined ? {} : { evaluatorFallback: fallback }),
       visualEnabled,
       acceptance,
+      // 体检第 1 项要判「目标外人能听懂、有完成的样子」：对话框里有原文，就传原文，
+      // 不在这里替它概括。
+      goal,
       // 第 7 行 `worktree.service`（`docs/23` §4.6-1）：只读检查服务可用性与基础分支，
       // 已准备的 runId 也带上，让「`guard/<runId>` 已存在」能被指着说。
       ...(supervisorWorktree ? { worktree: true } : {}),

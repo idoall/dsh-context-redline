@@ -28,7 +28,8 @@ import {
 } from './redline-domain'
 import { firstJsonObject } from '../shared/redline-json'
 import { REDLINE_ERROR } from '../shared/redline-errors'
-import { redlineOk, type RedlineCall } from '../shared/redline-route'
+import { redlineOk, type RedlineCall, type RedlineEnvelope } from '../shared/redline-route'
+import type { ExamReport } from '../shared/redline-exam'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf, isSafeBaseBranchRef } from './dsh-worktree'
 import { checkoutUsability, dirtyRefusalOf, hasGit, hasRef, repoFacts } from './goal-supervisor/git'
@@ -121,6 +122,11 @@ export interface PreflightReport {
    * `actionCards` 服务、会话没有活跃 agent —— 都不是错误，也绝不阻塞预检。
    */
   readonly previousPlan?: HandoffComparablePlan
+  /**
+   * 体检 8 项（additive）：`checks` 是逐条现场检查，`exam` 是按用户口径归并后的 8 项。
+   * 老调用方只读 `checks`，这个键的存在不会改变它们看到的任何一条。
+   */
+  readonly exam?: ExamReport
 }
 
 interface PreflightRoute {
@@ -129,7 +135,7 @@ interface PreflightRoute {
   readonly reasoningEffort?: string
 }
 
-interface PreflightProbe {
+export interface PreflightProbe {
   /**
    * 探针归属的任务 id：调用方显式给了就用它，否则回退成 `cmd`（只为**文案**可读）。
    *
@@ -144,7 +150,7 @@ interface PreflightProbe {
   readonly args: readonly string[]
 }
 
-interface PreflightTask {
+export interface PreflightTask {
   readonly id?: string
   readonly scope: readonly string[]
   /** Optional predecessor task ids (5th column), used to tell planned probe scripts from typos. */
@@ -173,7 +179,7 @@ interface PreflightTask {
   readonly kind?: SupervisedHandoffTaskKind
 }
 
-interface PreflightRequest {
+export interface PreflightRequest {
   readonly cwd?: string
   readonly tasks: readonly PreflightTask[]
   readonly probes: readonly PreflightProbe[]
@@ -210,6 +216,22 @@ interface PreflightRequest {
    * 预检的其余结论逐字不变。
    */
   readonly cardId?: string
+  /**
+   * 卡片目标原文（体检第 1 项）。
+   *
+   * 缺省 = 旧调用方没给：第 1 项记灰（未提供），绝不把「没问」当成「目标为空」。
+   */
+  readonly goal?: string
+  /** 卡片预估花费（体检第 7 项）：只提醒，不设上限，也绝不参与预算。 */
+  readonly costEstimate?: string
+  /**
+   * 显式「真跑探针」（体检第 6 项）。
+   *
+   * 缺省 / false = 保持预检的零副作用契约：第 6 项记灰并写明「未真跑」。
+   */
+  readonly dryRun?: boolean
+  /** 卡上自带的判据指纹（体检第 8 项）；与当前常量不同即红。 */
+  readonly expectedExamFingerprint?: string
 }
 
 const PREFLIGHT_PING_SYSTEM = '你是部署自检探针。只输出 JSON，不要解释。'
@@ -416,6 +438,22 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
   }
   const worktreeFrom = typeof call.worktreeFrom === 'string' ? call.worktreeFrom.trim() : ''
   const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
+  // 体检的新输入同样是三态：缺省 = 旧调用方没提供（对应项记灰），显式给了就按类型收，
+  // 绝不把 `goal: 42` 静默读成空串 —— 那会把一项「没问」变成「目标为空」的红灯。
+  const stringFieldOf = (raw: unknown, label: string): PreflightParse<string | undefined> => {
+    if (raw === undefined || raw === null) return { ok: true, value: undefined }
+    if (typeof raw !== 'string') return { ok: false, message: label + ' must be a string' }
+    return { ok: true, value: raw.trim() }
+  }
+  const goal = stringFieldOf(call.goal, 'goal')
+  if (!goal.ok) return goal
+  const costEstimate = stringFieldOf(call.costEstimate, 'costEstimate')
+  if (!costEstimate.ok) return costEstimate
+  const expectedExamFingerprint = stringFieldOf(call.expectedExamFingerprint, 'expectedExamFingerprint')
+  if (!expectedExamFingerprint.ok) return expectedExamFingerprint
+  if (call.dryRun !== undefined && typeof call.dryRun !== 'boolean') {
+    return { ok: false, message: 'dryRun must be a boolean' }
+  }
   // 权限勾选和其他输入一样守三态：缺省表示「调用方没有提供这一项」，任何不是
   // 那个唯一合法预设的取值都按拒绝处理，而不是静默地「假定已批准」。
   let permissionPreset: 'danger-full-access' | undefined
@@ -442,6 +480,12 @@ function preflightRequestOf(call: RedlineCall): PreflightParse<PreflightRequest>
       ...(guardTier === undefined ? {} : { guardTier }),
       ...(permissionPreset === undefined ? {} : { permissionPreset }),
       ...(cardId === undefined ? {} : { cardId }),
+      ...(goal.value === undefined || goal.value === '' ? {} : { goal: goal.value }),
+      ...(costEstimate.value === undefined ? {} : { costEstimate: costEstimate.value }),
+      ...(call.dryRun === undefined ? {} : { dryRun: call.dryRun }),
+      ...(expectedExamFingerprint.value === undefined || expectedExamFingerprint.value === ''
+        ? {}
+        : { expectedExamFingerprint: expectedExamFingerprint.value }),
     },
   }
 }
@@ -636,7 +680,7 @@ function shellOperatorOf(argument: string): string | null {
  * 而判定规则只认一种形状。把“载荷怎么长”与“规则怎么判”分开，规则才能被三处
  * （自检 CLI、卡片预检、发车预检）共用而不各写一套适配。
  */
-function cardPlanTasksOf(tasks: readonly PreflightTask[]): CardPlanTaskView[] {
+export function cardPlanTasksOf(tasks: readonly PreflightTask[]): CardPlanTaskView[] {
   return tasks.map((task, index) => ({
     id: typeof task.id === 'string' && task.id.trim() !== '' ? task.id.trim() : `#${String(index + 1)}`,
     acceptance: task.acceptance === undefined ? [] : [task.acceptance],
@@ -650,7 +694,7 @@ function cardPlanTasksOf(tasks: readonly PreflightTask[]): CardPlanTaskView[] {
   }))
 }
 
-async function preflightProbeCheck(
+export async function preflightProbeCheck(
   cwd: string,
   probes: readonly PreflightProbe[],
   tasks: readonly PreflightTask[] = [],
@@ -794,7 +838,7 @@ async function statsOrNull(path: string): Promise<Stats | null> {
  * A wildcard segment ends the walk: nothing below a pattern can be probed, and
  * the existing prefix above it is enough to answer the question.
  */
-async function scopePathStateOf(cwd: string, entry: string): Promise<ScopePathState> {
+export async function scopePathStateOf(cwd: string, entry: string): Promise<ScopePathState> {
   const wantsDir = /[\\/]$/.test(entry.trim())
   const segments = normalizeScopePath(entry)
     .split('/')
@@ -825,7 +869,7 @@ async function scopePathStateOf(cwd: string, entry: string): Promise<ScopePathSt
  * Compared segment by segment on purpose: a string prefix test would also hit
  * `.github/workflows/ci.yml`, which is a perfectly ordinary deliverable.
  */
-function isGitInternalScope(entry: string): boolean {
+export function isGitInternalScope(entry: string): boolean {
   const segments = normalizeScopePath(entry).split('/').filter(segment => segment !== '' && segment !== '.')
   return segments[0] === '.git'
 }
@@ -845,7 +889,7 @@ function carryInLandingLabelOf(verdict: CarryInLanding): string {
   }
 }
 
-async function preflightScopeCheck(
+export async function preflightScopeCheck(
   cwd: string,
   tasks: readonly PreflightTask[],
   landing?: CarryInLandingReport,
@@ -942,7 +986,7 @@ async function preflightScopeCheck(
  * 为什么只在有问题时追加这一行：没有计划问题就是**没有问题**，多一行“计划没问题”
  * 的绿字是噪音，也会破坏历史载荷的七/八行契约（`guard-preflight.spec.ts`）。
  */
-async function preflightPlanCheck(
+export async function preflightPlanCheck(
   cwd: string,
   tasks: readonly PreflightTask[],
   probes: readonly PreflightProbe[],
@@ -1060,7 +1104,7 @@ function preflightEvaluatorFallbackRule(request: PreflightRequest): PreflightChe
  * Returning `null` also keeps the historical answer exactly as it was — seven
  * rows, byte for byte — which is what the pre-flight's own contract pins.
  */
-function preflightAcceptanceRule(request: PreflightRequest): PreflightCheck | null {
+export function preflightAcceptanceRule(request: PreflightRequest): PreflightCheck | null {
   const id = 'rules.acceptance'
   const title = '验收判据'
   const globalEmpty = request.acceptance.trim() === ''
@@ -1783,10 +1827,32 @@ function previousComparablePlanOf(
  * RPC failure (ok stays true). Illegal parameters are different — those are a
  * structured redline/bad-request.
  */
-export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
+/** 一次预检解析出来的现场事实：报告只是它的投影，体检 8 项读的是同一份。 */
+export interface PreflightSession {
+  readonly request: PreflightRequest
+  readonly cwd: string
+  readonly ownerCwd: string
+  readonly sessionId: string | null
+}
+
+/**
+ * 预检的完整结局：成功时**报告与现场一起返回**。
+ *
+ * 为什么不是只返回报告：体检 8 项要在同一份现场上判（cwd、任务、探针、调用方给的
+ * 目标/成本/开关），而重新解析一次调用就会有两份「同一张卡」的解释。只解析一次，
+ * 两个读者共用，才谈得上「判据同源」。
+ */
+export type PreflightOutcome =
+  | { readonly ok: true; readonly report: PreflightReport; readonly session: PreflightSession }
+  | { readonly ok: false; readonly envelope: RedlineEnvelope<never> }
+
+/**
+ * 跑完一次只读预检。`guard.preflight` 与体检 8 项都走这里，谁也不另起一份解析。
+ */
+export async function runPreflight(ctx: Context, call: RedlineCall): Promise<PreflightOutcome> {
   const startedAt = Date.now()
   const parsed = preflightRequestOf(call)
-  if (!parsed.ok) return fail(REDLINE_ERROR.badRequest, parsed.message)
+  if (!parsed.ok) return { ok: false, envelope: fail(REDLINE_ERROR.badRequest, parsed.message) }
   const agents = ctx.get('agents') as {
     get?(id: string): { readonly session?: { readonly header?: { readonly cwd?: string } } } | undefined
   } | undefined
@@ -1796,10 +1862,16 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
   let cwd = parsed.value.cwd
   if (cwd === undefined) {
     if (sessionId === null) {
-      return fail(REDLINE_ERROR.badRequest, 'preflight needs a workspace: pass cwd or a live sessionId')
+      return {
+        ok: false,
+        envelope: fail(REDLINE_ERROR.badRequest, 'preflight needs a workspace: pass cwd or a live sessionId'),
+      }
     }
     if (agent === undefined || headerCwd === undefined) {
-      return fail(REDLINE_ERROR.notLive, 'the source session is not live; pass cwd explicitly')
+      return {
+        ok: false,
+        envelope: fail(REDLINE_ERROR.notLive, 'the source session is not live; pass cwd explicitly'),
+      }
     }
     cwd = effectiveCwdOf(ctx, agent.session, headerCwd)
   }
@@ -1871,5 +1943,16 @@ export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
     ...(carryInDigests.length === 0 ? {} : { carryInDigests }),
     ...(previousPlan === undefined ? {} : { previousPlan }),
   }
-  return redlineOk(report)
+  return { ok: true, report, session: { request, cwd, ownerCwd, sessionId } }
+}
+
+/**
+ * guard.preflight — 同一份 {@link runPreflight}，只把报告放进回答。
+ *
+ * 体检 8 项由 `guardPreflightWithExam`（`./preflight-exam`）追加在同一份报告上；这个
+ * 入口保持历史形状，供只读报告的内部调用方（与老测试）逐字使用。
+ */
+export const guardPreflight: RedlineOpHandler = async ({ ctx, call }) => {
+  const outcome = await runPreflight(ctx, call)
+  return outcome.ok ? redlineOk(outcome.report) : outcome.envelope
 }
