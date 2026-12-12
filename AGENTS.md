@@ -50,6 +50,7 @@ The source session log is append-only and is never rewritten or deleted. A delet
 
 - Use TDD for behavior changes: failing assertion → minimal implementation → green → adversarial/negative case → full gates.
 - Keep host and client error details observable; do not collapse actionable failures into generic copy.
+- Never assert on a live React element (equality against `null`, deep compare): when vitest serializes a failed assertion it can walk the fiber tree, eat several GB and kill the worker. Extract a boolean or string first and assert that — the assertion stays just as strong.
 - When implementation and documentation disagree, the repository behavior and the user's latest instruction win; update both English and Chinese README files together.
 - Stop automation while waiting for user visual/manual acceptance. Do not create continuation goals merely to poll for a user action.
 - Before quoting a past incident in this repository as evidence, re-read the matching section of [docs/26](docs/26-action-card-first.md) (e.g. §十五) and its root cause, and quote the failure mode it actually records — the 2026-12-10 discussion mis-attributed the same root cause twice from memory.
