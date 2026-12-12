@@ -240,3 +240,28 @@ export function renderNavigation(
   lines.push('有问题不要问人：按现有证据和合理假设继续；确实做不下去，就把原因写进上面的笔记文件，然后停下等督导。')
   return lines.join('\n')
 }
+
+/**
+ * 一条督导指令的编号头 + 取代说明。
+ *
+ * 为什么编号要写在消息正文里而不是只落台账：读这条消息的是模型，它看不到台账；
+ * 长跑里同一会话会收到多轮互相矛盾的导航（换任务、打回、暂停恢复），没有编号时
+ * 模型无法判断哪条还有效，人也没法对照。
+ *
+ * 编号由调用方从**已落盘的指令事件数 + 1** 取得（`attach.ts` 的编号器），
+ * 这里只负责把号渲染成人话。不在这里读盘：渲染函数保持纯函数，重启续号只有
+ * 一个来源。
+ *
+ * 旧消息绝不改写：第 N 条只说「之前第 1..N-1 条已被取代」，历史正文留在会话与
+ * `state.jsonl` 里一字不动（两处都只追加）。
+ */
+export function renderInstruction(seq: number, body: string): string {
+  const lines = [`【第 ${seq} 条指令 · 取代之前所有】`]
+  if (seq === 2) {
+    lines.push('此前第 1 条已被取代，本条是唯一有效的督导指令。')
+  } else if (seq > 2) {
+    lines.push(`此前第 1 至第 ${seq - 1} 条已被取代，本条是唯一有效的督导指令。`)
+  }
+  lines.push(body)
+  return lines.join('\n')
+}
