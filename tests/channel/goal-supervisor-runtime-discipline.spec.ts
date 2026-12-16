@@ -7,7 +7,10 @@ import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { auditTask, auditTurn, canResume, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
-import { PROGRESS_FUSE_LIMIT, nextProgressOf, type ProgressSignals } from '../../src/host/goal-supervisor/progress'
+import {
+  EXPERIMENT_PROGRESS_FUSE_LIMIT, PROGRESS_FUSE_LIMIT, nextProgressOf, progressFuseLimitOf,
+  type ProgressSignals,
+} from '../../src/host/goal-supervisor/progress'
 import { spendDecisionOf, spendPolicyOf } from '../../src/host/goal-supervisor/spend'
 import {
   attemptLimitCopyOf, blockedStopCopyOf, progressFuseCopyOf, reviewBlockedCopyOf,
@@ -80,6 +83,39 @@ async function prepared(cwd: string, goal: string, acceptance = 'src/report.md �
     acceptance: '所有任务 DONE',
     discipline: '主会话只规划/分派/审查',
     tasks: `T1 | 落盘 | ${acceptance} | src/**`,
+  })
+  return result.runId
+}
+
+/**
+ * R5 · 一条声明成 experiment、且带一条会一直失败的探针的任务。
+ *
+ * 命令信号第一轮是新的（`P1:fail`），之后完全不变；没有任何证据文件，也不写文件，
+ * 所以从第二轮起每轮都「没有新东西」——唯一的变量就是任务类型和熔断阈值。
+ */
+async function preparedExperiment(cwd: string): Promise<string> {
+  const result = await prepareGuardRun(cwd, {
+    goal: '把调优实验跑到位', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+    tasks: 'T1 | 调优 | src/report.md 存在 | src/**',
+    taskKinds: { T1: 'experiment' },
+    probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'missing.ts' }, enabled: true }],
+  })
+  return result.runId
+}
+
+/**
+ * R5 · 一条**只能靠内容指纹发现**进展的实验任务。
+ *
+ * 验收证据落在运行目录里（`runRoot/logs/result.json`）：它不在工作区 diff 里，也不在
+ * 任务写域里，所以改它的内容时 `changeHash` 一动不动 —— 唯一能看见「新一轮真实数据」
+ * 的信号就是证据内容指纹。另一条验收（`src/missing.md`）一直缺失，保证任务每次都被
+ * 判红、走效率熔断那条分支。
+ */
+async function preparedEvidence(cwd: string): Promise<string> {
+  const result = await prepareGuardRun(cwd, {
+    goal: '把实验数据写进同一份证据', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+    tasks: 'T1 | 实验 | logs/result.json 存在；src/missing.md 存在 | src/**',
+    probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'missing.ts' }, enabled: true }],
   })
   return result.runId
 }
@@ -175,6 +211,120 @@ describe('S1–S3 · progress fuse counts the first empty round and resets on an
     const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8'))
       .trim().split('\n').map(line => JSON.parse(line) as { type: string })
     assert.ok(!events.some(event => event.type === 'stall.paused'), 'no fuse event on the reset round')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R5 · 阈值按任务类型：普通任务 2 轮，实验/调优 4 轮
+//
+// 判定表：
+//   R5a 唯一判据 `progressFuseLimitOf`：experiment → 4，其余（含缺省）→ 2；
+//   R5b experiment 连续 2 轮没有新东西**不**熔断，连续 4 轮才熔断；
+//   R5c behavior（既有用例 S1/S2）仍然 2 轮熔断（反向控制，不许整体放宽）。
+// ---------------------------------------------------------------------------
+describe('R5 · the fuse limit follows the declared task kind', () => {
+  test('R5a pure: one function owns the limit (experiment 4, everything else 2)', () => {
+    assert.equal(EXPERIMENT_PROGRESS_FUSE_LIMIT, 4)
+    assert.equal(progressFuseLimitOf('experiment'), 4)
+    for (const kind of ['behavior', 'refactor', 'docs', undefined] as const) {
+      assert.equal(progressFuseLimitOf(kind), PROGRESS_FUSE_LIMIT, String(kind))
+    }
+  })
+
+  test('R5b integration: an experiment task survives two empty rounds and fuses on the fourth', async () => {
+    const cwd = await repo()
+    const runId = await preparedExperiment(cwd)
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const deps = depsOf(cwd, runId, fakeCtx(undefined))
+
+    // Round 1 is a baseline: the first probe run is a new command record.
+    await auditTurn(deps)
+    assert.equal((await stateOf(store)).tasks[0]?.stall?.streak, 0)
+
+    // Two empty rounds are NOT enough for an experiment task.
+    for (const expected of [1, 2]) {
+      await auditTurn(deps)
+      const state = await stateOf(store)
+      assert.equal(state.tasks[0]?.status, 'IN_PROGRESS', `streak ${expected} must keep the experiment open`)
+      assert.equal(state.tasks[0]?.stall?.streak, expected)
+    }
+
+    // The fourth consecutive empty round is the fuse.
+    await auditTurn(deps)
+    await auditTurn(deps)
+    const blocked = await stateOf(store)
+    assert.equal(blocked.status, 'blocked')
+    assert.equal(blocked.tasks[0]?.status, 'BLOCKED')
+    const reason = blocked.tasks[0]?.blocked?.reason ?? ''
+    assert.match(reason, /连续 4 轮没有产生新东西/)
+    assert.deepEqual(stopCopyProblemsOf(reason), [], reason)
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8'))
+      .trim().split('\n').map(line => JSON.parse(line) as { type: string; streak?: number })
+    assert.ok(events.some(event => event.type === 'stall.paused' && event.streak === 4))
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R5 · 验收证据按**内容指纹**判进展（路径相同、内容变了 = 新进展）
+//
+// 判定表：
+//   R5d 往同一个验收证据文件写进新内容 → 连击归零（实验/调优的正常动作）；
+//   R5e 原地重复写相同内容 → 仍然算没有进展，连击继续累加并熔断；
+//   R5f 只改 notes.md 不是逃生通道：连击继续累加并熔断。
+// ---------------------------------------------------------------------------
+describe('R5 · acceptance evidence counts by content, not by path', () => {
+  test('R5d + R5e integration: new bytes reset the streak, identical bytes do not', async () => {
+    const cwd = await repo()
+    const runId = await preparedEvidence(cwd)
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const deps = depsOf(cwd, runId, fakeCtx(undefined))
+    // 运行目录里的证据：不在 diff 里，只有内容指纹能发现它变了。
+    const report = join(store.root, 'logs', 'result.json')
+
+    await mkdir(join(store.root, 'logs'), { recursive: true })
+    await writeFile(report, 'round 1\n')
+    await auditTurn(deps)
+    assert.equal((await stateOf(store)).tasks[0]?.stall?.streak, 0, 'the first evidence is new information')
+
+    // Same bytes again: not progress.
+    await auditTurn(deps)
+    assert.equal((await stateOf(store)).tasks[0]?.stall?.streak, 1)
+
+    // New bytes in the SAME file: progress, the streak resets.
+    await writeFile(report, 'round 2\n')
+    await auditTurn(deps)
+    const afterNewBytes = await stateOf(store)
+    assert.equal(afterNewBytes.status, 'active')
+    assert.equal(afterNewBytes.tasks[0]?.status, 'IN_PROGRESS')
+    assert.equal(afterNewBytes.tasks[0]?.stall?.streak, 0, 'new evidence content resets the fuse')
+
+    // Identical bytes accumulate again and reach the ordinary limit.
+    await auditTurn(deps)
+    assert.equal((await stateOf(store)).tasks[0]?.stall?.streak, 1)
+    await auditTurn(deps)
+    const blocked = await stateOf(store)
+    assert.equal(blocked.status, 'blocked')
+    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /连续 2 轮没有产生新东西/)
+  })
+
+  test('R5f integration: rewriting notes.md alone never resets the fuse', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd, 'missing.ts')
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const deps = depsOf(cwd, runId, fakeCtx(undefined))
+
+    // 这条 run 没有探针：第一轮就是「没有信号」的基线，记 1 连击。
+    await auditTurn(deps)
+    assert.equal((await stateOf(store)).tasks[0]?.stall?.streak, 1)
+
+    // 换一份笔记内容再审计：笔记不是进展信号，连击继续加到 2 并熔断。
+    // 若把 notes.md 当逃生通道，这里会看到 streak 0 / IN_PROGRESS。
+    await writeFile(store.notesPath('T1'), '## 记录（自由格式）\n\n本轮假设：也许只是缓存。写成这样也算干过活吗？\n', 'utf8')
+    await auditTurn(deps)
+    const blocked = await stateOf(store)
+    assert.equal(blocked.status, 'blocked')
+    assert.equal(blocked.tasks[0]?.status, 'BLOCKED', blocked.tasks[0]?.blocked?.reason ?? '')
+    assert.match(blocked.tasks[0]?.blocked?.reason ?? '', /连续 2 轮没有产生新东西/)
   })
 })
 

@@ -269,6 +269,13 @@ export function makeSupervisorDock(
         summary.executorModel === undefined
           ? null
           : h('div', { className: 'redline-guard-eval' }, t('supervisor.executor', { model: summary.executorModel })),
+        // 切换过执行模型之后，真正在跑的不是冻结值。只显示 executorModel 会让卡片
+        // 说出一个已经不存在的路由；两值相同就不重复画，旧摘要（没有 active 值）
+        // 的渲染逐字不变。两处标签都带推理等级（`status.routeLabel`），不是第二套字段。
+        summary.activeExecutorModel === undefined || summary.activeExecutorModel === summary.executorModel
+          ? null
+          : h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-dock-active-executor': '1' },
+            t('supervisor.activeExecutor', { model: summary.activeExecutorModel })),
         summary.visualWitness === true
           ? h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-dock-visual': '1' },
             summary.visualWitnessCount === undefined

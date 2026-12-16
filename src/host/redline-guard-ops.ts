@@ -115,7 +115,7 @@ function carryInOf(raw: unknown): CarryInEntry[] | undefined | null {
 }
 
 /**
- * `taskKinds` 的线上形状：`{ TASK: 'behavior'|'refactor'|'docs' }`。
+ * `taskKinds` 的线上形状：`{ TASK: 'behavior'|'refactor'|'docs'|'experiment' }`。
  *
  * `undefined` = 这张卡一条任务都没声明类型（历史载荷逐字不变，不发这个键）；
  * `null` = 形状非法（调用方的错，直接拒绝）。值的词表只有 `shared/redline-action-card`

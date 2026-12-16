@@ -532,7 +532,7 @@ describe('goal-supervisor first message marker', () => {
 //   W1b 有探针 → 正常建台账
 //   W1c behavior 零探针 → 不受影响（正例对照）
 // ---------------------------------------------------------------------------
-describe('goal-supervisor prepare re-checks the refactor probe rule', () => {
+describe('goal-supervisor prepare re-checks the refactor / experiment probe rule', () => {
   test('W1a 零探针 refactor 走 prepare → 抛错、零写盘、文案与 CLI 逐字相同', async () => {
     const cwd = await workspace()
     const before = await readdir(cwd)
@@ -570,6 +570,45 @@ describe('goal-supervisor prepare re-checks the refactor probe rule', () => {
     })
     const state = await readJson<GuardState>(join(prepared.root, 'tasks.json'))
     assert.equal(state.tasks[0]?.kind, 'refactor')
+    assert.deepEqual(state.tasks[0]?.probes, ['P1'])
+  })
+
+
+  test('W1d 零探针 experiment 走 prepare → 抛错、零写盘、文案与计划判定逐字相同', async () => {
+    const cwd = await workspace()
+    const before = await readdir(cwd)
+    let thrown: Error | undefined
+    try {
+      await prepareGuardRun(cwd, {
+        goal: 'g', acceptance: 'a', discipline: 'd',
+        tasks: 'T1 | 调优 | 测试通过 | src/a.ts',
+        scopes: { T1: ['src/a.ts'] },
+        taskKinds: { T1: 'experiment' },
+      })
+    } catch (error) {
+      thrown = error instanceof Error ? error : new Error(String(error))
+    }
+    assert.ok(thrown !== undefined, '零探针的 experiment 不许落盘')
+    const planned = cardPlanProblemsOf([{ id: 'T1', scope: ['src/a.ts'], kind: 'experiment' }], [])
+      .find(problem => problem.code === 'task.experiment.probe')?.message
+    assert.ok(planned !== undefined)
+    assert.equal(thrown.message, planned, '错误文案必须与计划判定逐字相同')
+    assert.match(thrown.message, /任务 T1 声明了 kind=experiment/)
+    assert.match(thrown.message, /给它加一条探针/)
+    assert.deepEqual(await readdir(cwd), before, '拒绝必须发生在任何写盘之前')
+  })
+
+  test('W1e 有探针的 experiment → 正常建台账', async () => {
+    const cwd = await workspace()
+    const prepared = await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 调优 | 测试通过 | src/a.ts',
+      scopes: { T1: ['src/a.ts'] },
+      taskKinds: { T1: 'experiment' },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })
+    const state = await readJson<GuardState>(join(prepared.root, 'tasks.json'))
+    assert.equal(state.tasks[0]?.kind, 'experiment')
     assert.deepEqual(state.tasks[0]?.probes, ['P1'])
   })
 

@@ -25,7 +25,23 @@
 import type { GuardState, GuardTask } from './schema'
 import { acceptanceEvidenceRefsOf, type AcceptanceEvidenceRef } from '../../shared/redline-acceptance-paths'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
+import { iterationLedgerHintOf } from '../../shared/redline-iteration-ledger'
 import { runningTasks } from './loop'
+
+/** 一条在途任务的冻结探针：id + 命令原话（非命令型探针只有 id 指针）。 */
+export interface AnchorProbeCommand {
+  readonly taskId: string
+  readonly id: string
+  /** 冻结的探针命令（命令型探针才有；缺省 = 只给 id 指针，绝不编一条命令）。 */
+  readonly command?: string
+  /**
+   * 这条探针在冻结文件里是 `enabled: false`（审计会跳过它）。
+   *
+   * 禁用只影响「跑不跑」，不影响「有没有声明」：所以这里单给一个标记，让渲染把
+   * 它整条滤掉，而不是退化成一条 id 指针或一条永远不会被验收的命令。
+   */
+  readonly disabled?: boolean
+}
 
 /** Where the run's record files live; only the model-visible label is needed. */
 export interface AnchorRenderOptions {
@@ -33,6 +49,13 @@ export interface AnchorRenderOptions {
   readonly cwd?: string
   /** Path label of the run directory (`docs/guard/<id>`, `.guard/runs/<id>` or an absolute root). */
   readonly runDir?: string
+  /**
+   * 在途任务的冻结探针命令。
+   *
+   * 调用方从发车时冻结的 `probes/<任务>.json` 读出后传进来（`attach` 是唯一生产
+   * 调用方）；渲染本身仍是纯函数、不读盘。省略 = 只渲染任务声明过的探针 id。
+   */
+  readonly probes?: readonly AnchorProbeCommand[]
 }
 
 /** Why a navigation message was appended. */
@@ -119,8 +142,11 @@ function notesPathOf(task: GuardTask, runDir: string): string {
 function evidenceLineOf(task: GuardTask, runDir: string): string {
   const dirs = evidenceDirsOf(task)
   const notes = notesPathOf(task, runDir)
+  // 账本格式只有一份词表（`shared/redline-iteration-ledger`）：执行纪律技能里写的是
+  // 同一组字段，这里只把它原样提醒一次。
+  const ledger = `（按「${iterationLedgerHintOf()}」四行滚动记录）`
   if (dirs.length === 0) {
-    return `- ${task.id}：验收没有点名任何文件，不需要额外造证据；确实要落文件就放在允许改的路径里。笔记：${notes}`
+    return `- ${task.id}：验收没有点名任何文件，不需要额外造证据；确实要落文件就放在允许改的路径里。笔记：${notes}${ledger}`
   }
   const files = evidenceRootFilesOf(task)
   // `''` 是仓库根目录：写成路径会变成一句不像话的空串，所以换成中文说法，
@@ -128,11 +154,59 @@ function evidenceLineOf(task: GuardTask, runDir: string): string {
   const targets = dirs.map(dir => (dir === ''
     ? `仓库根目录${files.length === 0 ? '' : `（${files.join('、')}）`}`
     : dir))
-  return `- ${task.id}：把验收点名的文件写到 ${targets.join('、')}；笔记：${notes}`
+  return `- ${task.id}：把验收点名的文件写到 ${targets.join('、')}；笔记：${notes}${ledger}`
 }
 
-const RETRY_STEP = '下一步：让子会话只补上面「差这一项」，只改允许改的路径里的真实代码；不要为了变绿去删测试或改探针。改完等我再跑一遍。'
-const REASON_STEP = '下一步：让子会话按上面「没过」那条的原因改（原因里已经写了怎么改）；不要为了变绿去删测试或改探针。改完等我再跑一遍。'
+/**
+ * 在途任务各自的冻结探针：直接给命令，不给输出。
+ *
+ * 探针命令来自发车时冻结的 `probes/<任务>.json`，由调用方传进来；没传命令时只列
+ * 任务声明过的 id（指针），绝不根据任务表或验收文字编一条命令。单任务与并行都走
+ * 这一份：并行时每条任务一行，读者不用在长句里找"哪条属于谁"。
+ */
+function probeLinesOf(tasks: readonly GuardTask[], probes: readonly AnchorProbeCommand[]): string[] {
+  const disabled = new Set(
+    probes.filter(probe => probe.disabled === true).map(probe => `${probe.taskId}\u0000${probe.id}`),
+  )
+  // 只保留「还有至少一条有效探针」的任务：整条任务的探针都被禁用时，它和没声明
+  // 探针的任务一样，不该在导航里占一行。按 taskId + id 配对，避免两条任务同名
+  // 探针互相误伤。
+  const declared = tasks
+    .map(task => ({ task, ids: task.probes.filter(id => !disabled.has(`${task.id}\u0000${id}`)) }))
+    .filter(item => item.ids.length > 0)
+  if (declared.length === 0) return []
+  const byTask = new Map<string, string[]>()
+  for (const { task, ids } of declared) {
+    const commands = new Map<string, string | undefined>()
+    for (const probe of probes) {
+      if (probe.taskId === task.id) commands.set(probe.id, probe.command)
+    }
+    byTask.set(task.id, ids.map((id) => {
+      const command = commands.get(id)
+      return command === undefined || command.trim() === '' ? id : `${id} | ${command.trim()}`
+    }))
+  }
+  // 单任务 vs 并行按**在途任务数**判，不按「声明了探针的任务数」判：并行批次里只有
+  // 一条任务带探针时，读者仍要能看出这条属于哪条任务。
+  if (tasks.length === 1) {
+    const sole = tasks[0]
+    return [`本任务冻结探针：${(byTask.get(sole.id) ?? []).join('；')}`]
+  }
+  return [
+    '各任务冻结探针：',
+    ...declared.map(({ task }) => `- ${task.id}：${(byTask.get(task.id) ?? []).join('；')}`),
+  ]
+}
+
+/**
+ * 派发时必须交底的那一句：把验收与冻结探针原话交给子会话，让它当前回合内自验闭环。
+ *
+ * 单独抽出来是因为它有四个宿主句（切换 / 无失败记录的打回 / 补缺项 / 按原因改），
+ * 四处各写一遍就会在某一次改动后只剩三处更新。
+ */
+const SELF_VERIFY_STEP = '派发时把本任务验收与上面列出的冻结探针命令一并交给子会话（有哪条就给哪条，命令原话不改写），让它在当前回合内跑完探针与关键自测、同一轮里读到报错就改并重跑，直到自验全过再交差（没全绿不许提前交差）'
+const RETRY_STEP = `下一步：让子会话只补上面「差这一项」，只改允许改的路径里的真实代码；${SELF_VERIFY_STEP}；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
+const REASON_STEP = `下一步：让子会话按上面「没过」那条的原因改（原因里已经写了怎么改）；${SELF_VERIFY_STEP}；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
 /**
  * 「只能由发车人处理」的下一步：说给发车人，不是子会话。
  *
@@ -150,13 +224,13 @@ const humanOnlyStepOf = (taskId?: string): string => `${taskId === undefined ? '
 function retryStepOf(taskId: string | undefined): string {
   return taskId === undefined
     ? RETRY_STEP
-    : `下一步（${taskId}）：让子会话只补上面 ${taskId} 那条「差这一项」，只改允许改的路径里的真实代码；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
+    : `下一步（${taskId}）：让子会话只补上面 ${taskId} 那条「差这一项」，只改允许改的路径里的真实代码；${SELF_VERIFY_STEP}；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
 }
 
 function reasonStepOf(taskId: string | undefined): string {
   return taskId === undefined
     ? REASON_STEP
-    : `下一步（${taskId}）：让子会话按上面 ${taskId} 那条「没过」的原因改（原因里已经写了怎么改）；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
+    : `下一步（${taskId}）：让子会话按上面 ${taskId} 那条「没过」的原因改（原因里已经写了怎么改）；${SELF_VERIFY_STEP}；不要为了变绿去删测试或改探针。改完等我再跑一遍。`
 }
 
 /**
@@ -202,6 +276,7 @@ export function renderNavigation(
       lines.push(`- ${task.id} | ${task.title}${note === '' ? '' : ` | ${note}`} | 允许改：${task.scope.join('、') || '（未声明）'}`)
     }
   }
+  lines.push(...probeLinesOf(tasks, options?.probes ?? []))
   const rejected = tasks
     .map(task => ({ task, last: task.lastAcceptance }))
     .filter(item => item.last !== undefined && !item.last.passed)
@@ -230,7 +305,7 @@ export function renderNavigation(
       }
     }
   } else {
-    lines.push('下一步：把这一件交给子会话去做（只改上面列出的路径），回来我再看结果；你自己不要动业务代码，也不要同一回合派下一个任务。')
+    lines.push(`下一步：把这一件交给子会话去做（只改上面列出的路径）；${SELF_VERIFY_STEP}；回来我再看结果；你自己不要动业务代码，也不要同一回合派下一个任务。`)
   }
   lines.push('记录和证据位置（要用时再打开文件看，别整段贴回来）：')
   const evidenceTasks = tasks.length === 1 ? tasks : tasks.slice(0, 4)

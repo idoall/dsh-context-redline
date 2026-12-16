@@ -1101,7 +1101,7 @@ describe('guard-card-lint --json-card（先验再贴）', () => {
  * 对照用例的存在理由：把这条判定放宽到所有 kind 时，behavior 卡（没有探针是常态）
  * 会被一起判红 —— 那正是「修 A 带出 B」，所以反方向必须钉住。
  */
-describe('F1 · 自检 CLI：refactor 必须有探针（--json-card 与 --card 同一结论）', () => {
+describe('F1 · 自检 CLI：refactor / experiment 必须有探针（--json-card 与 --card 同一结论）', () => {
   const detailsOf = (tasks: unknown[], probes: unknown[]): Record<string, unknown> => ({
     firstTask: '先读计划；把第一个任务派给子会话',
     goal: '把导出功能拆干净，行为一个字都不变',
@@ -1141,6 +1141,29 @@ describe('F1 · 自检 CLI：refactor 必须有探针（--json-card 与 --card �
     await writeFile(file, cardOf(detailsOf(
       [refactorTask('refactor')],
       [{ taskId: 'T1', command: 'pnpm exec tsc --noEmit' }],
+    )), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+  })
+
+
+  test('--json-card：experiment 没有探针 → 退出 1，并说清实验/调优要可复现的探针', async () => {
+    const root = await fixture()
+    const file = join(root, 'experiment.json')
+    await writeFile(file, cardOf(detailsOf([refactorTask('experiment')], [])), 'utf8')
+    const result = await run(['--json-card', file, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const messages = report(result).problems.map(problem => problem.message).join(' | ')
+    assert.ok(messages.includes('实验/调优必须有一条可复现的探针'), messages)
+    assert.ok(messages.includes('加一条探针') && messages.includes('behavior'), messages)
+  })
+
+  test('--json-card：experiment 有探针 → 退出 0（反例：不能靠恒红「通过」）', async () => {
+    const root = await fixture()
+    const file = join(root, 'experiment-ok.json')
+    await writeFile(file, cardOf(detailsOf(
+      [refactorTask('experiment')],
+      [{ taskId: 'T1', command: 'node scripts/bench.mjs' }],
     )), 'utf8')
     const result = await run(['--json-card', file, '--json'])
     assert.equal(result.code, 0, result.stdout)

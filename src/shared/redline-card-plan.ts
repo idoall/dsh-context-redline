@@ -31,7 +31,7 @@ import {
  * ------------------------------------------------------------------------- */
 
 /**
- * 一条任务能声明的三种类型（R1）。
+ * 一条任务能声明的四种类型（R1）。
  *
  * 为什么必须是卡里的一等字段，而不是 scope 的写法约定：scope 只说「允许改哪里」，
  * 说不了「这条任务本来该产出什么」。两种假绿只有作者自己的声明才判得出来 ——
@@ -41,7 +41,7 @@ import {
  * 模块里而不是卡片 schema 里，是因为计划判定（{@link cardPlanProblemsOf}）也要读它，
  * 而本模块是 schema 的下游 —— 反过来 import 会绕成环。
  */
-export const SUPERVISED_HANDOFF_TASK_KINDS = ['behavior', 'refactor', 'docs'] as const
+export const SUPERVISED_HANDOFF_TASK_KINDS = ['behavior', 'refactor', 'docs', 'experiment'] as const
 export type SupervisedHandoffTaskKind = (typeof SUPERVISED_HANDOFF_TASK_KINDS)[number]
 /** 缺省值：旧卡、旧台账、五列文本表都不带这个字段，一律按它判。 */
 export const DEFAULT_TASK_KIND: SupervisedHandoffTaskKind = 'behavior'
@@ -58,6 +58,38 @@ export const TASK_KIND_LABELS: Readonly<Record<SupervisedHandoffTaskKind, string
   behavior: '改行为',
   refactor: '只重构、不改行为，至少一条探针证明',
   docs: '只写文档与证据，改动只能是 .md 或落在 evidence/ 里',
+  experiment: '实验/调优：允许多轮对比调参，每轮把假设与实测记入笔记与证据，至少一条探针验证',
+}
+
+/**
+ * 必须至少声明一条探针的类型（判定与文案的唯一来源）。
+ *
+ * 这两类共同点：它们的结论都是「和上一版比，变好/没变」，而不是「实现了某个行为」。
+ * 没有一条可复现的探针或指标命令，这句结论就只是一句话，验收侧没有任何东西能反驳
+ * 它 —— refactor 的假绿是「我只重写了一遍」，experiment 的假绿是「这一轮调得更好」。
+ */
+export const PROBE_REQUIRED_TASK_KINDS = ['refactor', 'experiment'] as const
+export type ProbeRequiredTaskKind = (typeof PROBE_REQUIRED_TASK_KINDS)[number]
+
+/** 每类 kind 缺探针时的问题码：稳定、可被发车口按同一份判定过滤。 */
+export const TASK_PROBE_REQUIRED_PROBLEM_CODES: Readonly<Record<ProbeRequiredTaskKind, string>> = {
+  refactor: 'task.refactor.probe',
+  experiment: 'task.experiment.probe',
+}
+
+/** 这个 kind 是不是「必须至少一条探针」的那一类。 */
+export function isProbeRequiredKind(kind: SupervisedHandoffTaskKind): kind is ProbeRequiredTaskKind {
+  return (PROBE_REQUIRED_TASK_KINDS as readonly string[]).includes(kind)
+}
+
+/**
+ * 一条计划问题是不是「声明了必须探针的 kind 却一条探针都没有」。
+ *
+ * 发车 prepare 是唯一写台账的入口，它必须把每一类这样的问题都变成拒绝；按问题码
+ * 过滤（而不是在发车口再写一遍 kind 判断）保证新增一类时只有一处需要改。
+ */
+export function isProbeRequirementProblem(problem: CardPlanProblem): boolean {
+  return Object.values(TASK_PROBE_REQUIRED_PROBLEM_CODES).includes(problem.code)
 }
 
 /**
@@ -87,7 +119,7 @@ export function taskKindNoteOf(task: { readonly kind?: unknown }): string {
   return kind === 'behavior' ? '' : `类型：${kind}（${TASK_KIND_LABELS[kind]}）`
 }
 
-/** 一个值是不是三个合法 kind 之一（传输入口的形状校验也读这一份）。 */
+/** 一个值是不是词表里的合法 kind 之一（传输入口的形状校验也读这一份）。 */
 export function isTaskKindOf(value: unknown): value is SupervisedHandoffTaskKind {
   return typeof value === 'string' && (SUPERVISED_HANDOFF_TASK_KINDS as readonly string[]).includes(value)
 }
@@ -421,6 +453,31 @@ export function carryInEntryConflictProblemsOf(
 }
 
 /**
+ * 一条任务「声明了必须探针的 kind，却没点名任何探针」的计划问题；不是这类问题返回 null。
+ *
+ * 文案按 kind 分支，但两支都说三件事：缺什么、为什么这不算一个事实、两条改法。
+ * `probedTaskIds` 是探针表里被点名任务 id 的集合 —— 这是「声明了的 kind 有没有
+ * 兑现」唯一的客观事实，不读磁盘、不看命令内容。
+ */
+function taskProbeRequirementProblemOf(
+  task: CardPlanTaskView,
+  probedTaskIds: ReadonlySet<string>,
+): CardPlanProblem | null {
+  const kind = taskKindOf(task)
+  if (!isProbeRequiredKind(kind) || probedTaskIds.has(task.id)) return null
+  const why = kind === 'refactor'
+    ? '重构必须有一条能证明行为不变的探针，否则「行为没变」只是一句话'
+    : '实验/调优必须有一条可复现的探针（或指标命令），否则「这一轮更好」只是一句话'
+  return {
+    code: TASK_PROBE_REQUIRED_PROBLEM_CODES[kind],
+    message: `任务 ${task.id} 声明了 kind=${kind}（${TASK_KIND_LABELS[kind]}），但没有一条探针：`
+      + `${why}。两条改法：`
+      + `给它加一条探针（${task.id} 的命令写进探针表，${task.id} | <命令>），`
+      + '或把 kind 改回 behavior（那这次改动就算改行为，要按改行为写验收）',
+  }
+}
+
+/**
  * 计划级问题：任务/探针/写域/依赖/引入 —— 与磁盘无关的一切。
  *
  * 三处入口（CLI、卡片预检、发车预检）都只拿这一个函数的结果说话：同一条计划
@@ -468,26 +525,21 @@ export function cardPlanProblemsOf(
     if (dependencyClosureOf(tasks, task.id).has(task.id)) {
       problems.push({ code: 'task.depends.cycle', message: `任务 ${task.id} 的依赖成环：这条链永远排不出可执行顺序` })
     }
-    // ── 重构必须有一条能证明行为不变的探针（F1） ────────────────────────────
-    // 「我只重写了一遍、行为没变」是一句话，不是一个事实。声明 refactor 的任务
-    // 如果没有探针，任务验收里就没有任何东西能反驳它 —— 这正是最省事的那种假绿。
+    // ── 必须举证的 kind 至少有一条探针（F1） ──────────────────────────────────
+    // 「我只重写了一遍、行为没变」与「这一轮调得更好」都是一句话，不是一个事实。
+    // 声明 refactor / experiment 的任务如果没有探针，任务验收里就没有任何东西能反驳
+    // 它 —— 这正是最省事的那种假绿。
     //
     // 为什么只要求「至少一条探针」，**不**做「重构前后探针输出逐字节相同」：真实
     // 探针的输出里带耗时、临时路径和颜色开关，逐字节比对要么恒红（正确的重构也
     // 过不了），要么逼人去挑一条不吐字儿的探针（把门禁换成摆设），两种结果都比
-    // 不做更糟。所以这里只要求举证的存在，把「哪条能证明行为不变」留给人挑。
+    // 不做更糟。所以这里只要求举证的存在，把「哪条能证明行为不变 / 哪条衡量调优」
+    // 留给人挑。
     //
-    // 为什么只对 refactor 生效：behavior 任务没有探针是常态（改文档、改配置、
+    // 为什么不对所有 kind 生效：behavior 任务没有探针是常态（改文档、改配置、
     // 一次性的探路），把这条判定放宽到所有 kind 会把普通任务一起判红。
-    if (taskKindOf(task) === 'refactor' && !probedTaskIds.has(task.id)) {
-      problems.push({
-        code: 'task.refactor.probe',
-        message: `任务 ${task.id} 声明了 kind=refactor（只重构、不改行为），但没有一条探针：`
-          + '重构必须有一条能证明行为不变的探针，否则「行为没变」只是一句话。两条改法：'
-          + `给它加一条探针（${task.id} 的命令写进探针表，${task.id} | <命令>），`
-          + '或把 kind 改回 behavior（那这次改动就算改行为，要按改行为写验收）',
-      })
-    }
+    const requirement = taskProbeRequirementProblemOf(task, probedTaskIds)
+    if (requirement !== null) problems.push(requirement)
     for (const entry of task.scope) {
       const normalized = normalizeScopePath(entry)
       if (!isSafeScopePath(normalized)) {

@@ -34,6 +34,12 @@
   笔记 / 扩域申请，不改业务代码、不跑命令。
 - 宿主 `<goal_round>` 续轮提示保持字节不变，只在其后追加一条**静态**托管说明
   （纠正「自行调用 `update_goal(complete)`」），因此每轮字节一致。
+- 若在途任务声明了探针，导航把**冻结探针命令**逐条列出（命令来自发车时的
+  `probes/<任务>.json`，单任务一条、并行每条任务一行；非命令型探针只给 id 指针）。
+  「下一步」要求派发时把本任务验收与这些命令原话一并交给子会话，让它在**当前回合内**
+  跑完探针与关键自测、同一轮里改到自验全过再交差；只有人类决策 / 权限 / 探针本身坏了
+  才算真阻塞。笔记提示同时写明按「本轮假设 / 实测证据 / 差距分析 / 下轮调整」四行滚动
+  记录迭代账本。`humanOnly` 打回的「下一步」逐字不变，绝不叫子会话去补。
 
 历史做法（每步通过 `systemPrompt.context` 重发一份随时变化的动态状态块）已删除：它每步
 改写前缀、破坏缓存，且推理时并无新信息。
@@ -53,21 +59,30 @@
 6. 本任务在 `evidence/` 之外至少留下一条真实改动；声明 `kind:'docs'` 的任务，每一处改动只能是 `.md` 文件或落在 `evidence/` 里（不是只挡 `src/**`、`tests/**` 两层目录）
    （一处也没改的任务不在这里判红：收尾 / 重试把文件恢复成 HEAD 内容时 diff 为空，判定权归探针与验收文件）。
 
+`kind:'experiment'`（实验/调优）不放松任何一条：它只把效率熔断阈值放宽到 4 轮，
+并要求卡片里至少声明一条探针（与 `refactor` 同一条判定、同一份纯函数），否则
+「这一轮更好」没有任何东西能证明。
+
 六条都过才 `DONE`：先写台账、再按任务 scope 提交、打 `guard/<run-id>/<task>` 检查点。
 任一不过则任务保持 `IN_PROGRESS`，并把「哪一条、缺什么」写进 `lastAcceptance` 与
 `state.jsonl`，同时追加一条导航消息。
 
-## 4. 效率熔断（连续 2 轮没有新东西）
+## 4. 效率熔断（普通任务 2 轮、实验/调优 4 轮没有新东西）
 
 一轮结束只看三类信号，任一出现即算有进展：
 
 1. 工作区/提交 diff 的内容指纹变了（`changeHash`）；
-2. 出现新的证据文件（探针证据按内容哈希，验收点名的证据按路径）；
+2. 出现新的证据内容（探针证据与验收点名的证据都按**内容指纹**）：往同一个验收证据
+   文件里写进新一轮实测数据算进展，原地重复写相同内容不算；
 3. 出现新的命令执行记录（`probeId:result` / `smoke:result`）。
 
-- 第一轮没有信号记 1 连击；连续 `PROGRESS_FUSE_LIMIT`（2）轮都没有 → 任务 `BLOCKED`，
-  运行在 `settle` 里写成 `blocked`，并追加 `stall.paused` 事件；
+- 第一轮没有信号记 1 连击；连续 `progressFuseLimitOf(task.kind)` 轮都没有 → 任务
+  `BLOCKED`，运行在 `settle` 里写成 `blocked`，并追加 `stall.paused` 事件；
+  普通任务阈值 `PROGRESS_FUSE_LIMIT = 2`，`kind:'experiment'` 阈值
+  `EXPERIMENT_PROGRESS_FUSE_LIMIT = 4`（多轮对比调参的正常形态，不被 2 轮预算拦腰截断）；
 - 任意一轮有一类新信号 → 连击归零。
+- 只改 `notes.md` **不是**逃生通道：台账目录既不在工作区 diff 里，也不在证据集合里，
+  写多少笔记都不会重置连击；续命只能靠新的证据内容、新的命令结果或真实代码改动。
 
 它不是「尝试次数上限」，也不是「多久没说话」：正常开发和调试永远不会触发。
 旧的 `STALL_LIMIT` 只作为 `PROGRESS_FUSE_LIMIT` 的别名保留；旧语义（diff 哈希 +
@@ -143,7 +158,7 @@
 
 | # | 入口 | 判据 | 写到 | 恢复者 |
 | --- | --- | --- | --- | --- |
- | 1 | 效率熔断 | 连续 `PROGRESS_FUSE_LIMIT`（2）轮没有新改动 / 新证据文件 / 新命令记录 | `blocked` | 人点「继续」或会话里说一句（先补一件真东西） |
+| 1 | 效率熔断 | 连续 `progressFuseLimitOf(kind)` 轮没有新改动 / 新证据内容 / 新命令记录（普通 2、experiment 4） | `blocked` | 人点「继续」或会话里说一句（先补一件真东西） |
 | 2 | 等扩域批准 | 越界改动不能自动并入 | `blocked` | 人批准 / 拒绝 |
 | 3 | 人工暂停 | 面板或指令 | `paused` | 人点「继续」 |
  | 4 | 重启 | 换了宿主进程（`bootId` 变） | `paused`（台账 + `run.json.phase` + `run.paused`） | 人点「继续」或会话里说一句 |
@@ -195,7 +210,7 @@
 
 | 主题 | 代码 | 契约 |
 | --- | --- | --- |
-| 2 轮熔断 | `progress.ts` 的 `nextProgressOf` / `PROGRESS_FUSE_LIMIT`；`loop.ts` 的 rejected 分支 | 一轮三类信号（改动 / 证据 / 命令）任一新增 = 有进展；第一轮没有信号记 1；连续 2 轮没有 → `blockTask` + `stall.paused`。旧 `STALL_LIMIT` 只是别名。 |
+| 效率熔断 | `progress.ts` 的 `nextProgressOf` / `progressFuseLimitOf`；`loop.ts` 的 rejected 分支 | 一轮三类信号（改动 / 证据内容 / 命令）任一新增 = 有进展；第一轮没有信号记 1；连续达到该任务 kind 的阈值（普通 2、experiment 4）→ `blockTask` + `stall.paused`。旧 `STALL_LIMIT` 只是别名。 |
 | 停机文案 | `runtime-copy.ts` | 熔断 / 尝试上限 / 普通阻塞 / 里程碑 / 花费上限都走 `StopCopy`，格式是「发生了什么 + 缺什么 + 下一步怎么办」；`state.jsonl` 的 `task.blocked.reason`、台账 `blocked.reason`、摘要 `blockedReason` 读同一句。`stopCopyProblemsOf` 是词表闸门，禁止「原地打转」「stall」「unknown」「spinning」。 |
 | 花费只提醒 | `spend.ts` + `loop.ts` 的 `spendRoundOf` | 卡里写 `预估花费 N` / `预计成本 N` / `预算 N` 时，实际账单 token 超过 2 倍 → 台账 `spend.alert` + 一次 `spend.alert` 事件；运行继续，phase 不变。没有预估就不提醒。 |
 | 硬上限默认关 | `spend.ts` 的 `spendPolicyOf` / `spendDecisionOf` | 只有 `最多花 N` / `花费上限 N` / `成本上限 N` 才产生 `limit`；没有写 → 永远不因花费停（10 倍也不停）。命中上限 → `status: blocked`、`goalBlockKind: 'spend-limit'`、`run.blocked`；`canResume` 拒绝普通「继续」。 |

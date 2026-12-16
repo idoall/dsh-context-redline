@@ -462,7 +462,7 @@ describe('F22 · 落点冲突在卡片 schema 上就失败', () => {
  * 期望值来自判定表：
  *
  *   E1 旧卡没有 kind 字段 → 解析成功，判定时按 behavior；卡片的线上形状不许多出一个键。
- *   E4 非法值 → 出卡前就失败，文案点名 behavior / refactor / docs 三个允许值。
+ *   E4 非法值 → 出卡前就失败，文案点名 behavior / refactor / docs / experiment 四个允许值。
  *   文本任务表本轮不扩列：声明了 kind 不改四列表的任何一个字节。
  */
 describe('R1 · 任务类型 kind', () => {
@@ -474,19 +474,19 @@ describe('R1 · 任务类型 kind', () => {
     assert.deepEqual(tasks.map(task => taskKindOf(task)), ['behavior', 'behavior'])
   })
 
-  test('E4 非法值被拒绝，错误文案点名三个允许值', () => {
+  test('E4 非法值被拒绝，错误文案点名四个允许值', () => {
     const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({
       tasks: [{ ...validDetails.tasks[0], kind: 'chore' }, validDetails.tasks[1]],
     }))
     assert.equal(parsed.success, false, '非法 kind 绝不能静默忽略')
     const messages: string = parsed.success ? '' : parsed.error.issues.map(issue => issue.message).join(' | ')
-    for (const kind of ['behavior', 'refactor', 'docs']) {
+    for (const kind of ['behavior', 'refactor', 'docs', 'experiment']) {
       assert.ok(messages.includes(kind), `错误文案必须点名 ${kind}：${messages}`)
     }
   })
 
-  test('E4 三个合法值都能出卡，且原样保留', () => {
-    for (const kind of ['behavior', 'refactor', 'docs'] as const) {
+  test('E4 四个合法值都能出卡，且原样保留', () => {
+    for (const kind of ['behavior', 'refactor', 'docs', 'experiment'] as const) {
       const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({
         tasks: [{ ...validDetails.tasks[0], kind }, validDetails.tasks[1]],
       }))
@@ -513,6 +513,45 @@ describe('R1 · 任务类型 kind', () => {
  * 输出里带耗时、临时路径与颜色开关，逐字节比对要么恒红，要么逼人去挑一条不吐字
  * 儿的探针（把门禁换成摆设），两种结果都比不做更糟。
  */
+/**
+ * R4 · 实验/调优必须有可复现的探针（与 refactor 同一条判定，不是第二套规则）。
+ *
+ * 判定表：
+ *   X1 `kind:'experiment'` 一条探针都没有 → 出卡前拒绝，文案说清缺什么、两条改法；
+ *   X2 有一条探针 → 通过；
+ *   X3 对照：behavior 零探针仍通过（不许把普通任务一并判红）。
+ */
+describe('R4 · 实验/调优必须有可复现的探针', () => {
+  const experimentCard = (probes: unknown[]) => withDetails({
+    tasks: [{ ...validDetails.tasks[0], kind: 'experiment' }, validDetails.tasks[1]],
+    probes,
+  })
+
+  test('X1 experiment 一条探针都没有 → 出卡前就拒绝，并说清要什么、怎么改', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(experimentCard([]))
+    assert.equal(parsed.success, false, '出卡前就该拒绝')
+    const messages = parsed.success ? '' : parsed.error.issues.map(issue => issue.message).join(' | ')
+    assert.ok(messages.includes('实验/调优必须有一条可复现的探针'), messages)
+    assert.ok(messages.includes('kind=experiment'), messages)
+    assert.ok(messages.includes('T1'), `文案要点名是哪条任务：${messages}`)
+    assert.ok(messages.includes('加一条探针'), messages)
+    assert.ok(messages.includes('behavior'), messages)
+  })
+
+  test('X2 experiment 有一条探针 → 通过', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(experimentCard([
+      { taskId: 'T1', command: 'node scripts/bench.mjs' },
+    ]))
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
+    assert.equal(parsed.success && parsed.data.tasks[0]?.kind, 'experiment')
+  })
+
+  test('X3 对照：behavior 零探针仍通过（不许把普通任务一并判红）', () => {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(withDetails({ probes: [] }))
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
+  })
+})
+
 describe('F1 · 重构必须有能证明行为不变的探针', () => {
   /** 一张把 T1 声明成 refactor 的卡；T2 仍是普通任务，探针表由本用例给。 */
   const refactorCard = (probes: unknown[]) => withDetails({

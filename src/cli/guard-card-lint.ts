@@ -575,7 +575,7 @@ function planFromActionCard(json: Record<string, unknown> | null): ParsedPlan | 
       })
       continue
     }
-    // 任务类型：写了就必须是三个合法值之一。拼错的 kind 不能静默丢成 behavior ——
+    // 任务类型：写了就必须是词表里的合法值之一。拼错的 kind 不能静默丢成 behavior ——
     // 那会让一条声称「只重构」的任务逃过「必须有探针」的判定（同一份规则，
     // 六、（R2）F1），而写卡的人以为自己声明过。
     const kind = bag.kind === undefined ? undefined : isTaskKindOf(bag.kind) ? bag.kind : null

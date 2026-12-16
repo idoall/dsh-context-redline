@@ -27,6 +27,7 @@ import {
   executionSkillRegistration,
   registerExecutionSkill,
 } from '../../src/host/execution-skill'
+import { ITERATION_LEDGER_FIELDS } from '../../src/shared/redline-iteration-ledger'
 
 const content = EXECUTION_SKILL_CONTENT
 
@@ -196,6 +197,9 @@ describe('context redline execution skill (slim hard rules)', () => {
       section.includes('Action Card 里的执行模型'),
       'the Card execution model is the default reviewer and fixer model',
     )
+    // R3：执行模型与它的推理强度是一对，委派说明不能只写模型、把等级留给默认。
+    assert.match(section, /卡上推荐的推理强度/, 'the recommended reasoning effort travels with the model')
+    assert.match(section, /不许静默降级/, 'a lower reasoning level is never a silent downgrade')
     // 开发也在闭环里：只写「审查与修复」会让开发者按默认模型跑，卡上的
     // 执行模型就只约束了半个循环。整句钉死，删掉「开发、」就变红。
     assert.ok(
@@ -463,6 +467,52 @@ describe('context redline execution skill (slim hard rules)', () => {
       assert.ok(rule.test(sample), `matcher ${String(rule)} must recognize ${sample}`)
       assert.ok(!rule.test(content), `a weakened discipline is back: ${String(rule)}`)
     }
+  })
+
+  // ── R1 · 派发即交底 + 当前回合内自验闭环 + 四行迭代账本 ────────────────────
+  // 判定表（需求 R1）：
+  //   R1a 派发开发子会话时把本任务验收与冻结探针命令原话一并交给它；
+  //   R1b 子会话必须在当前回合内跑完探针与关键自测，没全绿不许提前交差，
+  //       同一轮里读报错、定位根因、改完重跑，直到自验全过；
+  //   R1c 只有人类决策 / 权限 / 探针本身坏了才算真阻塞；
+  //   R1d 笔记按四个字段滚动记录，续跑或换新子会话前先读账本；
+  //   R1e 只改笔记不算进展，账本不是免熔断通道。
+  test('R1 派发即交底：验收 + 冻结探针原话，当前回合内自验闭环', () => {
+    const section = sectionOf(content, '## 单轮自验微循环与迭代账本')
+    assert.match(section, /验收条目/)
+    assert.match(section, /冻结探针命令原话/)
+    assert.match(section, /当前回合内/)
+    assert.match(section, /没全绿、没达标就不许提前交差/)
+    assert.match(section, /读报错、定位根因、改完重跑/)
+    assert.match(section, /直到自验全过/)
+    assert.match(section, /缺人类决策/)
+    assert.match(section, /没试完不许当阻塞回传/)
+    // 反例：不许用「跑一下测试」这种含糊转述代替具体探针。
+    assert.match(section, /不许用「跑一下测试」代替具体的探针/)
+    forbidden(
+      /(?:可以|允许)(?:先)?交差[^。\n]{0,8}(?:再|之后)?(?:补跑|补验证)/,
+      '可以先交差之后再补跑探针',
+      'a child never reports before its own verification passes',
+    )
+    forbidden(
+      /把没试完的[^。\n]{0,8}(?:当|算)(?:成|作)?阻塞/,
+      '把没试完的当成阻塞回传',
+      'an unfinished attempt is not a real blocker',
+    )
+  })
+
+  test('R1 四行迭代账本：唯一词表、续跑先读、只改笔记不算进展', () => {
+    const section = sectionOf(content, '## 单轮自验微循环与迭代账本')
+    for (const field of ITERATION_LEDGER_FIELDS) {
+      assert.ok(section.includes(field), 'the ledger must name ' + field)
+    }
+    assert.match(section, /四行滚动记录/)
+    assert.ok(
+      section.includes('${runDir}/tasks/<任务ID>/notes.md'),
+      'the ledger lives in the task notes file inside the run directory',
+    )
+    assert.match(section, /每次续跑或换新子会话前先读这份账本/)
+    assert.match(section, /只改笔记不算进展/)
   })
 
   test('the body names no concrete provider and sets no cap on read-only search', () => {

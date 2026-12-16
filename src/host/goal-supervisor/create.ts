@@ -59,6 +59,7 @@ import {
   cardPlanProblemsOf,
   carryInEntryConflictProblemsOf,
   carryInShapeProblemsOf,
+  isProbeRequirementProblem,
   type CardPlanTaskView,
 } from '../../shared/redline-card-plan'
 import { carryInLandingReportOf, carryInSourceProblemsOf, caseInsensitiveFileSystemAt } from '../card-lint'
@@ -725,17 +726,18 @@ async function prepareGuardRunLocked(cwd: string, input: PrepareRunInput): Promi
   }
 
   // ── 落盘入口的最后一关（review-1 P2-2） ────────────────────────────────
-  // `refactor 至少一条探针` 过去只在卡片 schema、自检 CLI 与发车预检三个门口判，
-  // 而这里是**唯一写台账**的地方：一次手写的 prepare 就能冻结一份零探针的 refactor
-  // 台账，之后 `TASKS.md`、下发给执行会话的任务清单与导航还会照着「至少一条探针
-  // 证明」印。判定只有一份（`cardPlanProblemsOf`），这里只把它的 refactor 问题变成
-  // 拒绝，文案原样透传 —— 与 CLI 逐字相同，不另写一句。
-  const refactorProbeProblems = cardPlanProblemsOf(
+  // `refactor / experiment 至少一条探针` 过去只在卡片 schema、自检 CLI 与发车预检
+  // 三个门口判，而这里是**唯一写台账**的地方：一次手写的 prepare 就能冻结一份零探针
+  // 的 refactor 台账，之后 `TASKS.md`、下发给执行会话的任务清单与导航还会照着「至少
+  // 一条探针证明」印。判定只有一份（`cardPlanProblemsOf`），这里只把它的「必须探针
+  // 却没探针」问题变成拒绝（问题码表也只有一份），文案原样透传 —— 与 CLI 逐字相同，
+  // 不另写一句；新增一类 kind 时这里不需要再改。
+  const probeRequirementProblems = cardPlanProblemsOf(
     tasks,
     (input.probes ?? []).map(probe => ({ taskId: probe.taskId, command: probe.id })),
-  ).filter(problem => problem.code === 'task.refactor.probe')
-  if (refactorProbeProblems.length > 0) {
-    throw new Error(refactorProbeProblems.map(problem => problem.message).join('；'))
+  ).filter(isProbeRequirementProblem)
+  if (probeRequirementProblems.length > 0) {
+    throw new Error(probeRequirementProblems.map(problem => problem.message).join('；'))
   }
   const evaluatorFallback = routeOf(input.evaluatorFallback)
   const executor = routeOf(input.executor)

@@ -210,11 +210,12 @@ T5 | pnpm --filter web run verify:web
 | --- | --- | --- |
 | 独立评估模型（含推理等级） | 跟随主会话 / 另选文本模型；等级默认值（较低） | CLI 桥接型 provider 回空才另选 |
 | 评估回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 留空则失败判 insufficient，不误判通过 |
-| 对话执行模型（含推理等级） | 保持默认；等级默认值 / high | 主干活模型，故障才回退 |
+| 对话执行模型（含推理等级） | 保持默认；等级默认值 / 复杂或实验型任务 high 或 max | 主干活模型，故障才回退 |
 | 执行回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 限流时留空会阻塞 |
 | 启用视觉取证 | 不勾选 / 勾选并指定多模态视觉模型 | 仅含截图 / 画面验收时勾 |
 | 独立 worktree | 建议勾选 / 建议不勾选 | 在共享池内建树，不动当前检出 |
 
+- 推荐 \`executorEffort\` 要与任务难度一致：普通改动跟随模型默认；跨端重构与多轮实验/调优建议 \`high\`，长链路实验或大改建议 \`max\`；目录里没有该等级就不写，绝不发明一个。
 - 任务验收只做确定性核对：① 改动不出本任务声明的 scope；② 验收项点名的证据文件存在且非空（删除类条目不查存在性）；③ 探针由插件自己跑，本轮执行或沿用的最近一次结果全为 0（工作区没变的重复审计沿用上一轮结论，不重跑）；④ 卡上声明的项目冒烟命令在本次审计里通过，退出码为 0；⑤ 冻结卡哈希未变（冻结的探针定义一并核对）；⑥ \`evidence/\` 之外至少一条真实改动，\`kind:'docs'\` 的任务只许 \`.md\` 与 \`evidence/\`；一处也没改、diff 为空时不在这里判红，判定权归探针与验收文件。里程碑与最终收口由强模型从用户视角验收。
 - 发车前只读预检（模型 / 探针 / scope）；红灯默认不发出。
 - 卡里只放摘要 + 改动路径 + 证据指针，不粘贴原始日志；原始输出留 \`evidence/\` 按指针引用。
@@ -228,7 +229,7 @@ T5 | pnpm --filter web run verify:web
 
 末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?,kind?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
 
-\`kind\` 可选：\`behavior\`（缺省）改行为、\`refactor\` 只重构不改行为且至少一条探针、\`docs\` 只出文档与证据（每一处改动只能是 \`.md\` 或落在 \`evidence/\` 里）；\`refactor\` 默认不改 \`tests/**\`（非要动就把那些文件写进该任务 \`scope\`，并在验收里写清为什么——典型是改名波及调用点）；声明类型不是放行条。
+\`kind\` 可选：\`behavior\`（缺省）改行为、\`refactor\` 只重构不改行为且至少一条探针、\`docs\` 只出文档与证据（每一处改动只能是 \`.md\` 或落在 \`evidence/\` 里）、\`experiment\` 实验/调优（允许多轮对比调参，每轮把假设与实测记入笔记与证据，且至少一条探针验证）；\`refactor\` 默认不改 \`tests/**\`（非要动就把那些文件写进该任务 \`scope\`，并在验收里写清为什么——典型是改名波及调用点）；声明类型不是放行条。
 
 **贴进回答之前必须自检这一段 JSON**：先写到临时文件，跑 \`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\`，退出码 0 才贴。宿主对解析失败的块是**静默丢弃**的（不报错、不通知你），少一个 \`}\` 就等于没出卡 —— 2026-12-09 一张卡因此被同一个会话连写两次都没人知道。
 
