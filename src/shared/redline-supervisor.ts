@@ -8,6 +8,14 @@ export interface SupervisorTaskSummary {
 }
 
 export interface SupervisorSummary {
+  /**
+   * 人类可读的停机判据：最近一次导致停下的里程碑/最终审阅。
+   *
+   * 只在运行确实停在审阅闸门（`phase === 'blocked'` 且是审阅阻塞）时出现；
+   * `detail` 是审阅人自己写下的问题原文（≤300 字），界面只负责排版。
+   * 旧宿主/旧台账没有这个键 = 不出现，卡片退回既有停机文案。
+   */
+  readonly blockingReview?: SupervisorBlockingReview
   readonly runId: string
   readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'blocked' | 'completed' | 'aborted' | 'setup-failed'
   readonly status: 'active' | 'paused' | 'completed' | 'blocked'
@@ -168,6 +176,32 @@ export interface SupervisorSummary {
     readonly blockedCode?: string
     readonly blockedMessage?: string
   }
+}
+
+export interface SupervisorReviewFinding {
+  readonly kind: 'functional' | 'process'
+  readonly detail: string
+}
+
+export interface SupervisorBlockingReview {
+  /** `milestone` = 每完成若干任务后的阶段验收；`final` = 全部完成后的最终验收。 */
+  readonly kind: 'milestone' | 'final'
+  readonly round: number
+  readonly verdict: 'fail'
+  readonly batchTaskIds: readonly string[]
+  readonly findings: readonly SupervisorReviewFinding[]
+  readonly reportPath?: string
+}
+
+/**
+ * 从一条审阅缺陷里抽出给人看的一句标题：遇到冒号/句号/分号就停在第一小句。
+ * 只做截断与去空白，不改写审阅人的词语；界面用它做加粗摘要，完整原文仍保留。
+ */
+export function reviewFindingHeadlineOf(detail: string): string {
+  const flat = detail.replace(/\s+/g, ' ').trim()
+  const first = flat.split(/[：:。；;\n]/)[0]?.trim() ?? ''
+  const head = first === '' ? flat : first
+  return head.length <= 80 ? head : head.slice(0, 79) + '…'
 }
 
 /**

@@ -1,10 +1,9 @@
 /**
  * 「已停止」「花费异常」「子代理被销毁」三块必须被看见的事实。
  *
- * 判据只有摘要字段：`phase` / `spend` / `subagent*`。文案不是这里写的 ——
- * 停机原因和「下一步」都来自宿主 `runtime-copy.ts` 的同一份 copy（`compose()`
- * 把它拼成「发生了什么…缺什么…下一步：…」），客户端只做**排版**：把最后一段
- * 拆成「怎么继续」单独一行。任何新增的停机判据都必须回宿主，不在这里复制。
+ * 判据只有摘要字段：`phase` / `spend` / `subagent*` / `blockingReview`。
+ * 停机原因与「下一步」来自宿主 `runtime-copy.ts` 的同一份 copy；审阅停机时，
+ * 卡片额外展示宿主摘要里的结构化审阅发现（审阅人原文，客户端只排版）。
  *
  * 旧摘要把这些键删掉了 = 老宿主：三块都不画，卡片保持原样（缺省 ≠ 0）。
  */
@@ -12,9 +11,17 @@
 import { createElement as h, type ReactElement } from 'react'
 import type { Translate } from '../i18n'
 import type { SupervisorStatusSummary } from '../redlineChannel'
+import {
+  reviewFindingHeadlineOf,
+  type SupervisorBlockingReview,
+  type SupervisorReviewFinding,
+} from '../../shared/redline-supervisor'
 
 /** 宿主 `runtime-copy.ts` 的 `compose()` 分段标记（唯一一份格式在这个词上）。 */
 const NEXT_MARKER = '下一步：'
+
+/** 停机原因来自哪一层：任务级优先于运行级，用于界面去重。 */
+export type SupervisorStopReasonSource = 'task' | 'run' | 'spend' | 'none'
 
 /** 停机区的三行：停在哪条任务 / 为什么停 / 怎么继续。 */
 export interface SupervisorStopNotice {
@@ -23,6 +30,22 @@ export interface SupervisorStopNotice {
   readonly reason?: string
   /** 宿主 copy 的「下一步」；没有这一段的旧文案缺省。 */
   readonly next?: string
+  readonly reasonSource: SupervisorStopReasonSource
+  /** 审阅停机时的结构化发现（从审阅报告的裁决段提取，缺省=旧宿主/无报告）。 */
+  readonly review?: SupervisorBlockingReview
+}
+
+/** 卡片上的两类人工选择：都需二次确认；由宿主原来的 guard.continue / guard.rollback 执行。 */
+export interface SupervisorStopActions {
+  readonly busy?: boolean
+  readonly disabled?: boolean
+  readonly disabledNote?: string
+  readonly overrideArmed?: boolean
+  readonly rollbackArmed?: boolean
+  readonly showRollback?: boolean
+  readonly error?: string
+  readonly onOverride: () => void
+  readonly onRollback: () => void
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -61,15 +84,22 @@ function splitStopCopy(text: string): { readonly reason: string; readonly next?:
 export function supervisorStopNoticeOf(summary: SupervisorStatusSummary): SupervisorStopNotice | undefined {
   if (supervisorPhaseOf(summary) !== 'blocked') return undefined
   const blockedTask = summary.tasks.find(task => task.status === 'BLOCKED')
-  const reason = nonEmpty(blockedTask?.blockedReason)
-    ?? nonEmpty(summary.blockedReason)
-    ?? nonEmpty(summary.spend?.stopReason)
+  const fromTask = nonEmpty(blockedTask?.blockedReason)
+  const fromRun = nonEmpty(summary.blockedReason)
+  const fromSpend = nonEmpty(summary.spend?.stopReason)
+  const reason = fromTask ?? fromRun ?? fromSpend
+  const reasonSource: SupervisorStopReasonSource = fromTask !== undefined
+    ? 'task'
+    : fromRun !== undefined ? 'run' : fromSpend !== undefined ? 'spend' : 'none'
   const task = blockedTask ?? summary.tasks.find(item => item.id === summary.currentTaskId)
   const taskLabel = task === undefined ? undefined : task.id + ' · ' + task.title
   const parts = reason === undefined ? {} : splitStopCopy(reason)
+  const review = summary.blockingReview
   return {
     ...(taskLabel === undefined ? {} : { taskLabel }),
     ...parts,
+    reasonSource,
+    ...(review === undefined ? {} : { review }),
   }
 }
 
@@ -94,13 +124,126 @@ export function supervisorDisposedNoticeOf(
   return undefined
 }
 
+function reviewFindingItemOf(item: SupervisorReviewFinding, index: number): ReactElement {
+  const headline = reviewFindingHeadlineOf(item.detail)
+  return h('li', { className: 'redline-guard-review-item', key: String(index) },
+    h('div', { className: 'redline-guard-review-headline' }, headline),
+    headline === item.detail
+      ? null
+      : h('div', { className: 'redline-guard-review-detail' }, item.detail))
+}
+
+function reviewFindingGroupOf(
+  items: readonly SupervisorReviewFinding[],
+  key: 'functional' | 'process',
+  title: string,
+): ReactElement | null {
+  if (items.length === 0) return null
+  return h('div', {
+    className: 'redline-guard-review-group',
+    'data-redline-supervisor-review': key,
+  },
+  h('div', { className: 'redline-guard-review-group-title' }, title),
+  h('ol', { className: 'redline-guard-review-list' },
+    ...items.map((item, index) => reviewFindingItemOf(item, index))))
+}
+
+function stopActionsOf(actions: SupervisorStopActions, t: Translate): ReactElement {
+  const disabled = actions.busy === true || actions.disabled === true
+  const rollbackVisible = actions.showRollback !== false
+  return h('div', { className: 'redline-guard-actions', 'data-redline-supervisor-stop-actions': '1' },
+    h('button', {
+      type: 'button',
+      className: 'redline-confirm-btn redline-confirm-btn-ok',
+      'data-redline-supervisor-resume': '1',
+      disabled,
+      onClick: actions.onOverride,
+    }, actions.overrideArmed === true
+      ? t('supervisor.stopped.review.overrideArmed')
+      : t('supervisor.stopped.review.override')),
+    !rollbackVisible
+      ? null
+      : h('button', {
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-danger',
+        'data-redline-supervisor-rollback': '1',
+        disabled,
+        onClick: actions.onRollback,
+      }, actions.rollbackArmed === true
+        ? t('supervisor.stopped.review.rollbackArmed')
+        : t('supervisor.stopped.review.rollback')),
+    disabled && actions.disabledNote !== undefined && actions.disabledNote !== ''
+      ? h('div', { className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-stop-disabled-note': '1' }, actions.disabledNote)
+      : null,
+    actions.error === undefined || actions.error === ''
+      ? null
+      : h('div', {
+        className: 'redline-guard-alert redline-guard-alert-error',
+        role: 'alert',
+        'data-redline-supervisor-stopped-error': '1',
+      }, actions.error))
+}
+
+/**
+ * 审阅停机卡片：用审阅人原文列出「为什么没通过」，并把人可以做的两类选择
+ * 直接放在卡片里。这里不重新判断是否通过——那是宿主摘要与审阅结果的职责。
+ */
+function reviewStopNoticeOf(
+  notice: SupervisorStopNotice,
+  review: SupervisorBlockingReview,
+  t: Translate,
+  actions?: SupervisorStopActions,
+): ReactElement {
+  const batch = review.batchTaskIds.join('、')
+  const where = review.kind === 'final'
+    ? t('supervisor.stopped.review.whereFinal')
+    : batch === ''
+      ? t('supervisor.stopped.review.whereGeneric')
+      : t('supervisor.stopped.review.where', { batch, round: String(review.round) })
+  const functional = review.findings.filter(item => item.kind === 'functional')
+  const process = review.findings.filter(item => item.kind === 'process')
+  return h('div', {
+    className: 'redline-guard-alert redline-guard-alert-error',
+    role: 'alert',
+    'data-redline-supervisor-stopped': '1',
+    'data-redline-supervisor-stopped-review': review.kind,
+  },
+  h('div', { className: 'redline-guard-alert-head', 'data-redline-supervisor-stopped-head': '1' },
+    t('supervisor.stopped')),
+  h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-where': '1' }, where),
+  h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-why': '1' },
+    t('supervisor.stopped.review.why')),
+  review.findings.length === 0
+    ? h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-no-findings': '1' },
+      t('supervisor.stopped.review.noFindings'))
+    : null,
+  reviewFindingGroupOf(functional, 'functional',
+    t('supervisor.stopped.review.functional', { count: String(functional.length) })),
+  reviewFindingGroupOf(process, 'process',
+    t('supervisor.stopped.review.process')),
+  review.reportPath === undefined
+    ? null
+    : h('div', {
+      className: 'redline-guard-alert-body redline-guard-review-report',
+      'data-redline-supervisor-review-report': '1',
+    }, t('supervisor.stopped.review.report', { path: review.reportPath })),
+  h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-next': '1' },
+    t('supervisor.stopped.review.next')),
+  actions === undefined ? null : stopActionsOf(actions, t))
+}
+
 /** 「已停止」区域：停在哪条任务 / 为什么停 / 怎么继续。 */
 export function SupervisorStopNoticeView(
-  props: { readonly summary: SupervisorStatusSummary; readonly t: Translate },
+  props: {
+    readonly summary: SupervisorStatusSummary
+    readonly t: Translate
+    readonly actions?: SupervisorStopActions
+  },
 ): ReactElement | null {
-  const { summary, t } = props
+  const { summary, t, actions } = props
   const notice = supervisorStopNoticeOf(summary)
   if (notice === undefined) return null
+  if (notice.review !== undefined) return reviewStopNoticeOf(notice, notice.review, t, actions)
   const task = notice.taskLabel ?? t('supervisor.stopped.task.unknown')
   const reason = notice.reason ?? t('supervisor.stopped.noReason')
   return h('div', {
@@ -117,7 +260,8 @@ export function SupervisorStopNoticeView(
   notice.next === undefined
     ? null
     : h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-next': '1' },
-      t('supervisor.stopped.next', { next: notice.next })))
+      t('supervisor.stopped.next', { next: notice.next })),
+  actions === undefined ? null : stopActionsOf(actions, t))
 }
 
 /** 花费异常提醒：一条警告，不是停机。 */

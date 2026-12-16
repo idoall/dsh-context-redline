@@ -46,7 +46,7 @@ import {
   type ScopeOutcome,
 } from './scope'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
-import { reviewMilestone } from './milestone'
+import { reviewFindingsOf, reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
 import { goalBudgetLow, goalRounds, nextGoalRounds } from './budget'
 import { nextProgressOf, progressFuseLimitOf, type ProgressSignals } from './progress'
@@ -1211,7 +1211,10 @@ async function maybeMilestoneReview(
   // is kept for a human but the tasks and the completion merge stay unlocked
   // (docs/17 §23.3 M1).
   if (!review.blocking) return state
-  const copy = reviewBlockedCopyOf({ final, round, completed, path: review.path })
+  const copy = reviewBlockedCopyOf({
+    final, round, completed, path: review.path,
+    findings: reviewFindingsOf(review),
+  })
   const reason = copy.reason
   const blocked: GuardState = {
     ...state,

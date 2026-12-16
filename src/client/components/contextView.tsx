@@ -1435,7 +1435,10 @@ export function makeContextView(
       // A host-side stop (round limit / paused / disarmed) is the OTHER way a run
       // goes quiet while the ledger still says `active`; without this row the
       // card rendered a dead run as "running" forever.
+      // 停机区已经把停止原因说清楚时，宿主目标的同一条阻塞原因不再作为第二个红框重复一遍；
+      // 台账进行中但宿主目标停下的「不同步」状态仍然照旧显示（下面那一支）。
       const hostGoalRow = hostGoal === undefined || !hostStopped
+        || (stopNotice !== undefined && hostGoal.phase === 'blocked')
         ? null
         : h('div', {
           className: hostGoal.phase === 'blocked'
@@ -1488,7 +1491,9 @@ export function makeContextView(
           onAct: actOnSupervisorBlock,
         }),
         currentTask === undefined ? null : h('div', { className: 'redline-guard-task' },
-          t('supervisor.task', { id: currentTask.id, title: currentTask.title })),
+          t(stopNotice !== undefined && currentTask.status === 'TODO' ? 'supervisor.nextTask' : 'supervisor.task', {
+            id: currentTask.id, title: currentTask.title,
+          })),
         // A block is the one thing a human must act on: give it a callout, not a
         // red sentence lost among the metadata rows.
         blocked === undefined || stopNotice !== undefined ? null : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'alert' },

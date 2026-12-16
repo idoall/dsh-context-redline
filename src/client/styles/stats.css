@@ -60,6 +60,16 @@
 .redline-guard-alert-warn { border-left-color: var(--dsw-alias-state-warn-primary); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent); }
 .redline-guard-alert-head { font-weight: 600; color: var(--dsw-alias-label-primary); }
 .redline-guard-alert-body { color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+/* 审阅停机：为什么没通过的问题清单。审阅人原文是主要信息，标题与详情分层，
+   不把文件名/套话堆成一整段红字。 */
+.redline-guard-review-group { display: flex; flex-direction: column; gap: 2px; margin-top: 3px; }
+.redline-guard-review-group-title { font-weight: 600; color: var(--dsw-alias-label-primary); }
+.redline-guard-review-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.redline-guard-review-item { color: var(--dsw-alias-label-secondary); }
+.redline-guard-review-headline { color: var(--dsw-alias-label-primary); font-weight: 600; overflow-wrap: anywhere; }
+.redline-guard-review-detail { margin-top: 1px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; word-break: break-word; }
+.redline-guard-review-report { color: var(--dsw-alias-label-tertiary); word-break: break-all; }
+.redline-guard-alert .redline-guard-actions { margin-top: 6px; }
 .redline-guard-note { font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .redline-guard-eval { margin-top: 2px; font-size: 10px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
 /* Recovery actions share one row so a blocked run does not stack full-width buttons. */

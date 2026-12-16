@@ -20,6 +20,8 @@ import {
   cleanupRun as defaultCleanupRun,
   previewMerge as defaultPreviewMerge,
   readSupervisor as defaultReadSupervisor,
+  resumeSupervisor as defaultResumeSupervisor,
+  rollbackSupervisor as defaultRollbackSupervisor,
   type MergeAppliedSnapshot,
   type MergePreviewSnapshot,
   type RedlineResult,
@@ -79,6 +81,16 @@ export interface SupervisorDockDeps {
     sessionId: string,
     input: { readonly runId: string; readonly force?: boolean },
   ) => Promise<RedlineResult<{ readonly alreadyClean: boolean }>>
+  /** 审阅停机卡片上的两类人工选择；缺省走真实的 guard.continue / guard.rollback。 */
+  readonly resumeSupervisor?: (
+    sessionId: string,
+    runId: string,
+    options?: { readonly overrideMilestone?: boolean },
+  ) => Promise<RedlineResult<SupervisorStatusSummary | null>>
+  readonly rollbackSupervisor?: (
+    sessionId: string,
+    runId: string,
+  ) => Promise<RedlineResult<SupervisorStatusSummary | null>>
   readonly pollMs?: number
 }
 
@@ -91,6 +103,8 @@ export function makeSupervisorDock(
   const fetchPreviewMerge = deps.previewMerge ?? defaultPreviewMerge
   const runApplyMerge = deps.applyMerge ?? defaultApplyMerge
   const runCleanup: WorktreeMergeAreaProps['cleanup'] = deps.cleanup ?? defaultCleanupRun
+  const runResumeSupervisor = deps.resumeSupervisor ?? defaultResumeSupervisor
+  const runRollbackSupervisor = deps.rollbackSupervisor ?? defaultRollbackSupervisor
   const pollMs = deps.pollMs ?? DOCK_POLL_MS
 
   return function SupervisorDock(props: SessionStandardProps): ReactElement | null {
@@ -99,6 +113,10 @@ export function makeSupervisorDock(
     const [expanded, setExpanded] = useState(false)
     const pollGenRef = useRef(0)
     const prevAutoExpandRef = useRef<boolean | null>(null)
+    const [busy, setBusy] = useState(false)
+    const [overrideArmed, setOverrideArmed] = useState(false)
+    const [rollbackArmed, setRollbackArmed] = useState(false)
+    const [actionError, setActionError] = useState<string | null>(null)
 
     const applySnapshot = useCallback((value: SupervisorStatusSummary | null): void => {
       setSummary(value)
@@ -128,11 +146,76 @@ export function makeSupervisorDock(
       }, () => { /* transport errors are swallowed; next poll retries */ })
     }, [sessionId, applySnapshot])
 
+    const errorTextOf = useCallback((action: 'resume' | 'rollback', message: string): string => {
+      const reason = message.trim()
+      if (reason === '') return t(`supervisor.${action}Failed`)
+      return t('supervisor.actionFailedDetail', {
+        action: t(`supervisor.${action}Failed`),
+        reason,
+      })
+    }, [t])
+
+    /** 人工放行：首次点击只进入确认态，第二次才发 overrideMilestone: true。 */
+    const overrideMilestone = useCallback((runId: string): void => {
+      if (sessionId === '' || busy) return
+      if (!overrideArmed) {
+        setRollbackArmed(false)
+        setActionError(null)
+        setOverrideArmed(true)
+        return
+      }
+      setOverrideArmed(false)
+      setBusy(true)
+      setActionError(null)
+      void runResumeSupervisor(sessionId, runId, { overrideMilestone: true }).then((answer) => {
+        setBusy(false)
+        if (!answer.ok) {
+          setActionError(errorTextOf('resume', answer.message))
+          return
+        }
+        if (answer.value !== null) applySnapshot(answer.value)
+        else refreshNow()
+      }, () => {
+        setBusy(false)
+        setActionError(t('supervisor.resumeFailed'))
+      })
+    }, [sessionId, busy, overrideArmed, runResumeSupervisor, applySnapshot, refreshNow, errorTextOf, t])
+
+    /** 回退并重开最近完成的任务（同一 guard.rollback）：同样需要两次点击确认。 */
+    const rollbackTask = useCallback((runId: string): void => {
+      if (sessionId === '' || busy) return
+      if (!rollbackArmed) {
+        setOverrideArmed(false)
+        setActionError(null)
+        setRollbackArmed(true)
+        return
+      }
+      setRollbackArmed(false)
+      setBusy(true)
+      setActionError(null)
+      void runRollbackSupervisor(sessionId, runId).then((answer) => {
+        setBusy(false)
+        if (!answer.ok) {
+          setActionError(errorTextOf('rollback', answer.message))
+          return
+        }
+        if (answer.value !== null) applySnapshot(answer.value)
+        else refreshNow()
+      }, () => {
+        setBusy(false)
+        setActionError(t('supervisor.rollbackFailed'))
+      })
+    }, [sessionId, busy, rollbackArmed, runRollbackSupervisor, applySnapshot, refreshNow, errorTextOf, t])
+
     useEffect(() => {
       pollGenRef.current += 1
       prevAutoExpandRef.current = null
       setSummary(null)
       setExpanded(false)
+      setBusy(false)
+      setOverrideArmed(false)
+      setRollbackArmed(false)
+      setActionError(null)
       if (sessionId === '') return undefined
       let cancelled = false
       let inFlight = false
@@ -185,6 +268,30 @@ export function makeSupervisorDock(
     // 运行级原因与任务级原因不同（里程碑 + 任务阻塞）时两行都留。
     const stopNotice = supervisorStopNoticeOf(summary)
     const stopped = stopNotice !== undefined
+    // 里程碑/最终审阅阻塞才需要「回退重开 / 人工放行」这两类选择；普通熔断或
+    // 任务级阻塞照旧只读，不能把普通停机误画成可一键放行。
+    const reviewBlocked = stopped && (
+      summary.blockingReview !== undefined
+      || summary.goalBlockKind === 'milestone'
+      || summary.blockedReason?.includes('里程碑审阅未通过') === true
+      || summary.blockedReason?.includes('最终验收未通过') === true
+    )
+    const actionsDisabled = busy || summary.agentLive === false || summary.turnOpen === true
+    const stopActions = reviewBlocked
+      ? {
+        busy,
+        overrideArmed,
+        rollbackArmed,
+        showRollback: summary.worktreeMissing !== true,
+        error: actionError ?? undefined,
+        disabled: actionsDisabled,
+        ...(summary.agentLive === false
+          ? { disabledNote: t('supervisor.agentDown') }
+          : summary.turnOpen === true ? { disabledNote: t('supervisor.turnOpenNote') } : {}),
+        onOverride: () => { overrideMilestone(summary.runId) },
+        onRollback: () => { rollbackTask(summary.runId) },
+      }
+      : undefined
     const chip = stopped
       ? 'redline-guard-chip redline-guard-chip-blocked'
       : `redline-guard-chip redline-guard-chip-${summary.status}`
@@ -218,7 +325,7 @@ export function makeSupervisorDock(
         h('div', { className: 'redline-guard-run', title: summary.runId }, t('supervisor.run', { runId: summary.runId })),
         // 三块「看得见」的事实放在正文最前面：停在哪、为什么停、怎么继续；
         // 花费提醒与子代理销毁各自独立，都不是停机（不画成「已停止」）。
-        h(SupervisorStopNoticeView, { summary, t }),
+        h(SupervisorStopNoticeView, { summary, t, ...(stopActions === undefined ? {} : { actions: stopActions }) }),
         h(SupervisorSpendAlertView, { summary, t }),
         h(SupervisorDisposedNoticeView, { summary, t }),
         h(WorktreeMissingNotice, { summary, t }),
@@ -230,16 +337,19 @@ export function makeSupervisorDock(
           : t('supervisor.tier', { tier: t('guard.tier.' + summary.guardTier + '.label') })),
         currentTask === undefined
           ? null
-          : h('div', { className: 'redline-guard-task' }, t('supervisor.task', { id: currentTask.id, title: currentTask.title })),
+          : h('div', { className: 'redline-guard-task' },
+            t(stopped && currentTask.status === 'TODO' ? 'supervisor.nextTask' : 'supervisor.task', {
+              id: currentTask.id, title: currentTask.title,
+            })),
         blockedTask === undefined || stopped
           ? null
           : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'alert' },
             t('supervisor.blocked', { reason: blockedTask.blockedReason ?? '' })),
         summary.blockedReason === undefined
           || blockedTask?.blockedReason === summary.blockedReason
-          || (stopped && stopNotice.reason === summary.blockedReason)
+          || (stopped && stopNotice.reasonSource === 'run')
           ? null
-          : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'status' },
+          : h('div', { className: 'redline-guard-alert redline-guard-alert-error', role: 'status', 'data-redline-supervisor-run-blocked': '1' },
             h('div', { className: 'redline-guard-alert-body' }, t('supervisor.runBlocked', { reason: summary.blockedReason }))),
         summary.setupError === undefined
           ? null

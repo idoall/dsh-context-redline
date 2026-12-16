@@ -13,6 +13,7 @@ import { runningTasks } from './loop'
 import { gateMatrixLine, gateMatrixOf, type GateMatrix } from './gates'
 import { subagentStatsOf } from './subagent-ledger'
 import { recordedAttributionOf, type StopAttributionKind } from './attribution'
+import { blockingReviewSummaryOf } from './review-summary'
 
 async function readJson<T>(path: string): Promise<T | null> {
   try {
@@ -689,9 +690,19 @@ export async function findSupervisorRun(
     }
   } catch { /* no requests directory */ }
   const base = summaryOf(run.runId, state, run.meta, pendingRequests, events)
+  // 停在里程碑/最终验收闸门时，把那次审阅的具体缺陷与批次一并交给卡片：
+  // 人要看的是「哪几件事没做好」，不是一句「见 review/round-1.md」。
+  // 只在确实 blocked + 审阅闸门时读报告；运行恢复 active 后这个键就消失。
+  const blockingReview = state.status === 'blocked'
+    && (state.goalBlockKind === 'milestone'
+      || state.goalBlocked?.includes('里程碑审阅未通过') === true
+      || state.goalBlocked?.includes('最终验收未通过') === true)
+    ? await blockingReviewSummaryOf(run.root, events)
+    : undefined
+  const withReview = blockingReview === undefined ? base : { ...base, blockingReview }
   const owner = textOf(run.meta.sourceWorkspace) ?? textOf(ownerCwd) ?? textOf(run.meta.workspace) ?? cwd
   const worktreeMissing = await worktreeMissingOf(state, owner)
-  const marked = worktreeMissing ? { ...base, worktreeMissing: true } : base
+  const marked = worktreeMissing ? { ...withReview, worktreeMissing: true } : withReview
   const targets = worktreeMissing
     ? undefined
     : await mergeTargetsOfRun(state, owner)

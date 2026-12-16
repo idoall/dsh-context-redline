@@ -11,13 +11,13 @@
 import { act, createElement as h } from 'react'
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import { makeSupervisorDock, shouldAutoExpandSupervisorDock } from '../../src/client/components/supervisorDock'
+import { makeSupervisorDock, shouldAutoExpandSupervisorDock, type SupervisorDockDeps } from '../../src/client/components/supervisorDock'
 import { supervisorSummaryOf, type SupervisorStatusSummary } from '../../src/client/redlineChannel'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
 import {
-  progressFuseCopyOf, spendAlertCopyOf, spendLimitCopyOf,
+  progressFuseCopyOf, reviewBlockedCopyOf, spendAlertCopyOf, spendLimitCopyOf,
 } from '../../src/host/goal-supervisor/runtime-copy'
-import { makeKit, mount, query } from '../client/helpers/kit'
+import { click, makeKit, mount, query } from '../client/helpers/kit'
 
 const kitEn = makeKit('en')
 const kitZh = makeKit('zh')
@@ -51,10 +51,11 @@ async function flushMicrotasks(): Promise<void> {
   })
 }
 
-async function mountDock(summary: SupervisorStatusSummary, kit = kitEn) {
+async function mountDock(summary: SupervisorStatusSummary, kit = kitEn, deps: Partial<SupervisorDockDeps> = {}) {
   const Dock = makeSupervisorDock(kit, {
     readSupervisor: async () => ({ ok: true, value: summary }),
     pollMs: 0,
+    ...deps,
   })
   const m = await mount(h(Dock, { sessionId: 'sess-stop' }))
   await flushMicrotasks()
@@ -265,3 +266,174 @@ describe('dock auto-expand policy for the three new facts', () => {
     assert.equal(shouldAutoExpandSupervisorDock(summaryOf({ phase: 'running', subagentDisposed: 2 })), true)
   })
 })
+
+describe('审阅未通过：说清为什么，并直接给出人工选择', () => {
+  const oldReason = '里程碑审阅未通过（第 1 轮）：见 review/round-1.md。缺什么：审阅报告点名的功能缺陷还没修完。下一步：按审阅报告回退并重开相关任务修复，修复后重新验收；不能直接继续'
+  function milestoneSummary(over: Partial<SupervisorStatusSummary> = {}): SupervisorStatusSummary {
+    return summaryOf({
+      phase: 'blocked',
+      status: 'blocked',
+      done: 3,
+      total: 5,
+      currentTaskId: 'T4',
+      goalBlockKind: 'milestone',
+      blockedReason: oldReason,
+      tasks: [
+        { id: 'T1', title: '一', status: 'DONE' },
+        { id: 'T2', title: '二', status: 'DONE' },
+        { id: 'T3', title: '三', status: 'DONE' },
+        { id: 'T4', title: '四', status: 'TODO' },
+        { id: 'T5', title: '五', status: 'TODO' },
+      ],
+      blockingReview: {
+        kind: 'milestone',
+        round: 1,
+        verdict: 'fail',
+        batchTaskIds: ['T1', 'T2', 'T3'],
+        reportPath: 'review/round-1.md',
+        findings: [
+          { kind: 'functional', detail: '生成命书后没有进入「我的命书」页：保存成功后停在当前页，没有跳转。' },
+          { kind: 'functional', detail: '缺少目标卡点名的证据 overview-390.png：磁盘上不存在。' },
+          { kind: 'process', detail: '命书页同屏出现两次「我的命书」：应尽快清掉。' },
+        ],
+      },
+      agentLive: true,
+      turnOpen: false,
+      ...over,
+    })
+  }
+  const activeSummary = summaryOf({
+    phase: 'running', status: 'active', done: 3, total: 5, currentTaskId: 'T4',
+    tasks: milestoneSummary().tasks, agentLive: true, turnOpen: false,
+  })
+
+  test('卡片写出具体没通过的问题，不再只给机器看的文件地址和套话', async () => {
+    const m = await mountDock(milestoneSummary(), kitZh)
+    const stopped = noticeText(m, '[data-redline-supervisor-stopped="1"]')
+    assert.ok(stopped !== null, 'stopped area must render')
+    assert.ok(stopped.includes('生成命书后没有进入「我的命书」页'), 'shows the first concrete functional gap')
+    assert.ok(stopped.includes('缺少目标卡点名的证据 overview-390.png'), 'shows the second concrete functional gap')
+    assert.ok(stopped.includes('命书页同屏出现两次「我的命书」'), 'shows non-blocking process notes separately')
+    assert.ok(stopped.includes('必须修好的问题'), 'labels the blocking findings; the process note is not mixed in as a blocker')
+    assert.ok(stopped.includes('T1、T2、T3'), 'names the reviewed batch instead of claiming T4 was reached')
+    assert.equal(stopped.includes('停在：T4'), false, 'a milestone gate stops after T3, not inside T4')
+    assert.ok(stopped.includes('回退并重开任务'), 'offers the rollback/reopen choice in plain words')
+    assert.ok(stopped.includes('人工放行并继续'), 'offers the explicit human override choice')
+    const body = noticeText(m, '[data-redline-supervisor-dock-body="1"]')
+    assert.ok(body !== null)
+    assert.equal(body.includes('运行已暂停：发生了什么：里程碑审阅未通过'), false, 'the old copy is not repeated as a second red box')
+    assert.ok(m.container.querySelector('[data-redline-supervisor-resume]') !== null, 'override button is directly on the dock card')
+    assert.ok(m.container.querySelector('[data-redline-supervisor-rollback]') !== null, 'rollback button is directly on the dock card')
+    await m.unmount()
+  })
+
+  test('旧宿主的里程碑摘要没有 blockingReview 时仍可读并给出按钮（兼容）', async () => {
+    const legacy = milestoneSummary({ blockingReview: undefined })
+    const m = await mountDock(legacy, kitZh)
+    const stopped = noticeText(m, '[data-redline-supervisor-stopped="1"]')
+    assert.ok(stopped !== null)
+    assert.ok(stopped.includes('里程碑审阅未通过'), 'keeps using the host copy when no structured findings exist')
+    assert.ok(m.container.querySelector('[data-redline-supervisor-resume]') !== null)
+    assert.ok(m.container.querySelector('[data-redline-supervisor-rollback]') !== null)
+    await m.unmount()
+  })
+
+  test('人工放行：第一次点击只进入确认态，第二次才带 overrideMilestone 继续', async () => {
+    const calls: Record<string, unknown>[] = []
+    const m = await mountDock(milestoneSummary(), kitZh, {
+      resumeSupervisor: async (sessionId, runId, options) => {
+        calls.push({ op: 'guard.continue', sessionId, runId, options })
+        return { ok: true, value: activeSummary }
+      },
+    })
+    const btn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-resume]')
+    await click(btn)
+    assert.equal(calls.length, 0, 'first click only arms the confirmation')
+    assert.match(btn.textContent ?? '', /再点一次确认放行/)
+    await click(btn)
+    assert.equal(calls.length, 1, 'second click sends exactly one guard.continue')
+    assert.equal(calls[0]?.op, 'guard.continue')
+    assert.equal(calls[0]?.sessionId, 'sess-stop')
+    assert.equal(calls[0]?.runId, '20261212-stop-run')
+    assert.deepEqual(calls[0]?.options, { overrideMilestone: true })
+    await flushMicrotasks()
+    assert.equal(hasNotice(m, '[data-redline-supervisor-stopped="1"]'), false, 'the answer replaces the stopped card')
+    await m.unmount()
+  })
+
+  test('回退重开：两次点击确认后调用 guard.rollback；失败时在卡片上说明', async () => {
+    const calls: Record<string, unknown>[] = []
+    const m = await mountDock(milestoneSummary(), kitZh, {
+      rollbackSupervisor: async (sessionId, runId) => {
+        calls.push({ op: 'guard.rollback', sessionId, runId })
+        return { ok: true, value: activeSummary }
+      },
+    })
+    const btn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback]')
+    await click(btn)
+    assert.equal(calls.length, 0, 'first click only arms rollback')
+    assert.match(btn.textContent ?? '', /再点一次确认回退/)
+    await click(btn)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.op, 'guard.rollback')
+    assert.equal(calls[0]?.sessionId, 'sess-stop')
+    assert.equal(calls[0]?.runId, '20261212-stop-run')
+    await flushMicrotasks()
+    assert.equal(hasNotice(m, '[data-redline-supervisor-stopped="1"]'), false)
+    await m.unmount()
+
+    const failed = await mountDock(milestoneSummary(), kitZh, {
+      rollbackSupervisor: async () => ({ ok: false, code: 'bad-request', message: 'nothing to roll back' }),
+    })
+    const failBtn = query<HTMLButtonElement>(failed.container, '[data-redline-supervisor-rollback]')
+    await click(failBtn)
+    await click(failBtn)
+    await flushMicrotasks()
+    const error = noticeText(failed, '[data-redline-supervisor-stopped-error="1"]')
+    assert.ok(error !== null, 'a failed rollback is surfaced, not swallowed')
+    assert.ok(error.includes('回退失败'))
+    assert.ok(error.includes('nothing to roll back'), 'the host reason is preserved')
+    assert.ok(hasNotice(failed, '[data-redline-supervisor-stopped="1"]'), 'the card stays stopped after a refusal')
+    await failed.unmount()
+  })
+
+  test('不是审阅停机时不画这两个选择（不误把熔断当成可放行的审阅）', async () => {
+    const m = await mountDock(summaryOf({
+      phase: 'blocked', status: 'blocked', goalBlockKind: undefined,
+      blockedReason: progressFuseCopyOf({
+        rounds: 2, newChange: false, newEvidence: false, newCommand: false, reason: '探针未全部通过', missing: ['P1'],
+      }).reason,
+    }), kitZh)
+    assert.ok(hasNotice(m, '[data-redline-supervisor-stopped="1"]'))
+    assert.equal(hasNotice(m, '[data-redline-supervisor-resume]'), false)
+    assert.equal(hasNotice(m, '[data-redline-supervisor-rollback]'), false)
+    await m.unmount()
+  })
+
+  test('线协议：合法的 blockingReview 被接受，非法的被丢弃，旧摘要不出现该键', () => {
+    const base = {
+      runId: 'r1', phase: 'blocked', status: 'blocked', goal: 'g', parallel: 1, enforcement: 'enforce',
+      done: 3, total: 5, tasks: [], pendingRequests: 0, updatedAt: 1,
+    }
+    const good = supervisorSummaryOf({
+      ...base,
+      blockingReview: {
+        kind: 'milestone', round: 1, verdict: 'fail', batchTaskIds: ['T1', 'T2', 'T3'], reportPath: 'review/round-1.md',
+        findings: [
+          { kind: 'functional', detail: '生成命书后没有进入「我的命书」页', extra: 'ignored' },
+          { kind: 'mystery', detail: 'not a kind' },
+          'junk',
+        ],
+      },
+    })
+    assert.ok(good !== null)
+    assert.equal(good.blockingReview?.kind, 'milestone')
+    assert.equal(good.blockingReview?.findings.length, 1)
+    assert.deepEqual(good.blockingReview?.findings[0], { kind: 'functional', detail: '生成命书后没有进入「我的命书」页' })
+    const bad = supervisorSummaryOf({ ...base, blockingReview: { kind: 'whatever', round: 1 } })
+    assert.equal(bad !== null && 'blockingReview' in bad, false)
+    const legacy = supervisorSummaryOf(base)
+    assert.equal(legacy !== null && 'blockingReview' in legacy, false)
+  })
+})
+
