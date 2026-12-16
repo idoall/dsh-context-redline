@@ -10,6 +10,7 @@
  */
 
 import { stopAttributionOf, type StopAttribution } from './attribution'
+import { reviewFindingHeadlineOf, type SupervisorReviewFinding } from '../../shared/redline-supervisor'
 
 /** 一条停机文案的两个落点：原因与下一步。 */
 export interface StopCopy {
@@ -126,17 +127,29 @@ export function reviewBlockedCopyOf(input: {
   readonly path: string
   /** 已经自动返工过几轮仍未通过；缺省 = 旧的人工直停文案。 */
   readonly autoReworkAttempts?: number
+  /** 审阅人写下的缺陷（来自本次评审结果）；缺省时退回不含细节的通用说明。 */
+  readonly findings?: readonly SupervisorReviewFinding[]
 }): StopCopy {
+  const exhausted = input.autoReworkAttempts !== undefined && input.autoReworkAttempts > 0
   const base = input.final
-    ? `最终验收未通过（已完成 ${String(input.completed)} 个任务）：见 ${input.path}`
-    : `里程碑审阅未通过（第 ${String(input.round)} 轮）：见 ${input.path}`
-  const what = input.autoReworkAttempts === undefined || input.autoReworkAttempts <= 0
-    ? base
-    : `${base}（已自动返工 ${String(input.autoReworkAttempts)} 轮仍未通过）`
-  const missing = '审阅报告点名的功能缺陷还没修完'
-  const next = input.autoReworkAttempts === undefined || input.autoReworkAttempts <= 0
-    ? '按审阅报告回退并重开相关任务修复，修复后重新验收；不能直接继续'
-    : '自动返工次数已用完：按审阅报告人工处理或人工放行后继续；不能直接继续'
+    ? `最终验收未通过（已完成 ${String(input.completed)} 个任务）：系统在全部任务完成后对照目标卡做了最后检查，发现还有必须修好的问题`
+    : `里程碑审阅未通过（第 ${String(input.round)} 轮）：系统每完成一批任务都会对照目标卡自动检查一次，这次检查发现还有必须修好的问题`
+  const what = exhausted
+    ? `${base}（已自动返工 ${String(input.autoReworkAttempts)} 轮仍未通过）`
+    : base
+  // 只有 functional 缺陷是停下来的原因；process 提醒不是阻断项，不塞进停机文案。
+  // 每条只取审阅人原文的第一小句（标题），完整原文在审阅报告和卡片的结构化发现里。
+  const functional = (input.findings ?? [])
+    .filter(finding => finding.kind === 'functional')
+    .map(finding => reviewFindingHeadlineOf(finding.detail))
+    .filter((text, index, all) => text !== '' && all.indexOf(text) === index)
+    .slice(0, 3)
+  const missing = functional.length > 0
+    ? `审阅人指出 ${String(functional.length)} 个必须修好的问题：${functional.map((text, index) => `${String(index + 1)}. ${text}`).join('；')}`
+    : '审阅人没有给出可读的具体条目，完整记录在审阅报告里'
+  const next = exhausted
+    ? '自动返工次数已用完：请人工处理上面的问题，或点「人工放行并继续」；完整审阅报告：' + input.path
+    : '在卡片上点「回退并重开任务」，按上面的问题修好后再重新验收；如果你判断这些问题可以留到后面的任务或属于误报，也可以点「人工放行并继续」。完整审阅报告：' + input.path
   return compose(what, missing, next, stopAttributionOf({
     category: 'review-blocked',
     reason: what,

@@ -227,12 +227,13 @@
 
 | 事实 | 摘要字段（唯一判据） | 卡片上的样子 |
 | --- | --- | --- |
-| 已停止 | `phase === 'blocked'` | 「已停止」区域：停在 `T2 · 标题`、为什么停（`task.blockedReason` → `blockedReason` → `spend.stopReason` 的第一句可用者）、怎么继续。原因与下一步**逐字**来自宿主 `runtime-copy.ts` 的 `StopCopy`（客户端只在「下一步：」处换行）；摘要没有原因时说「宿主没有记录停机原因」，不编。里程碑阻塞且摘要带 `reviewReportPath` 时额外显示可点击的「查看审阅报告」按钮，用宿主文件打开器打开绝对路径。 |
+| 已停止 | `phase === 'blocked'` | 「已停止」区域：停在 `T2 · 标题`、为什么停（`task.blockedReason` → `blockedReason` → `spend.stopReason` 的第一句可用者）、怎么继续。一般停机的原因与下一步**逐字**来自宿主 `runtime-copy.ts` 的 `StopCopy`（客户端只在「下一步：」处换行）；摘要没有原因时说「宿主没有记录停机原因」，不编。里程碑阻塞且摘要带 `reviewReportPath` 时额外显示可点击的「查看审阅报告」按钮：优先在右侧栏预览报告，不可用时回退宿主文件打开器。 |
 | 花费异常 | `spend.alert` | 一条警告：预估 vs 实际 + 「运行不会因为这条提醒停下」。客户端不拿 `estimate/actual` 自己算倍数。 |
 | 子代理被销毁 | `subagentDisposed`（`true`，或未来直接给条数） | 一条警告：「有 N 个子代理被销毁，它们的会话已结束；台账里有调用栈」。宿主今天只知道「有」，此时不编造 N。 |
 
 - 渲染点：会话输入框上方的 dock（`supervisorDock.tsx`）与面板状态卡（`contextView.tsx`）**同一份组件**（`supervisorStop.tsx`），不各写一套。
 - 这三种事实出现时 dock 自动展开一次；用户手动收起后不再抢焦点。
+- **审阅停机的人话原因与人工选择**：里程碑 / 最终验收未通过时，宿主摘要额外带一个可选 `blockingReview`（轮次、本批任务、审阅人写下的 functional / process 发现、报告路径），从那次运行的审阅报告裁决段读取；`reviewBlockedCopyOf` 同时把 functional 缺陷的标题写进停机文案，不再只说「见 review/round-1.md」。会话输入框上方的停机卡片直接用这些发现说明「为什么没有通过」（不再显示「停在尚未开始的 T4」），并把两项人工选择放在卡片里：**回退并重开任务**（`guard.rollback`，重开最近完成的任务并修复）与**人工放行并继续**（`guard.continue` 带 `overrideMilestone: true`，跳过本次验收继续后面的任务）。两项都需要两次点击确认，执行中禁用，失败时保留宿主原因；未加载会话或本轮回合未结束时禁用并说明。非审阅停机（熔断、任务阻塞等）不显示这两个选择。旧宿主没有 `blockingReview` 时退回宿主 `StopCopy` 文案，但审阅阻塞仍给出这两个按钮；旧台账的摘要键集只在确实停在审阅闸门时增加。
 - 旧摘要没有这些键 = 这三块都不画，卡片保持原历史渲染（`phase` 缺失时绝不按 `status` 猜「已停止」）。
 - 回归：`tests/client-ui/supervisor-stop.spec.tsx` 的 P1–P6；宿主侧判据在 `tests/channel/goal-supervisor-runtime-discipline.spec.ts` 的 S1–S9。
 

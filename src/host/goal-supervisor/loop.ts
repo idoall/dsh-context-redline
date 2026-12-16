@@ -46,7 +46,7 @@ import {
   type ScopeOutcome,
 } from './scope'
 import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
-import { reviewMilestone } from './milestone'
+import { reviewFindingsOf, reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
 import { goalBudgetLow, goalRounds, nextGoalRounds } from './budget'
 import { nextProgressOf, progressFuseLimitOf, type ProgressSignals } from './progress'
@@ -1288,7 +1288,8 @@ async function maybeMilestoneReview(
         return saved
       }
       const copy = reviewBlockedCopyOf({
-        final, round, completed, path: review.path, autoReworkAttempts: MILESTONE_REWORK_LIMIT,
+        final, round, completed, path: review.path, findings: reviewFindingsOf(review),
+        autoReworkAttempts: MILESTONE_REWORK_LIMIT,
       })
       const reason = `${copy.reason}\n${detail}`
       const blocked: GuardState = {
@@ -1378,7 +1379,9 @@ async function maybeMilestoneReview(
     return saved
   }
   const copy = reviewBlockedCopyOf({
-    final, round, completed, path: review.path, autoReworkAttempts: MILESTONE_REWORK_LIMIT,
+    final, round, completed, path: review.path,
+    findings: reviewFindingsOf(review),
+    autoReworkAttempts: MILESTONE_REWORK_LIMIT,
   })
   const reason = copy.reason
   const blocked: GuardState = {

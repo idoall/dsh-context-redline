@@ -25,7 +25,7 @@ import type { ChildCapacity } from '../shared/redline-capacity'
 import type { OriginRecord } from '../shared/redline-origins'
 import type { DraftTable } from '../shared/redline-drafts'
 import type { TurnState } from '../shared/redline-turn'
-import type { SupervisorSummary } from '../shared/redline-supervisor'
+import type { SupervisorBlockingReview, SupervisorReviewFinding, SupervisorSummary } from '../shared/redline-supervisor'
 import type { HandoffComparablePlan, HandoffComparableTask } from '../shared/redline-action-card'
 import { isGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { examReportOf, type ExamReport } from '../shared/redline-exam'
@@ -475,6 +475,8 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'subagentCount',
   'subagentDisposed',
   'reviewReportPath',
+  // 审阅停机的结构化发现：只在确实停在里程碑/最终审阅闸门时出现。
+  'blockingReview',
 ]
 
 /**
@@ -540,6 +542,42 @@ function boundedString(value: unknown): string | undefined {
   const flat = value.replace(/\s+/g, ' ').trim()
   if (flat === '') return undefined
   return flat.length <= SUMMARY_TEXT_LIMIT ? flat : flat.slice(0, SUMMARY_TEXT_LIMIT) + '…'
+}
+
+/** 把审阅停机的结构化发现重新证明一遍；任何关键字段不成立就整块丢掉。 */
+function blockingReviewOf(raw: unknown): SupervisorBlockingReview | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  const kind = bag.kind === 'final' ? 'final' : bag.kind === 'milestone' ? 'milestone' : undefined
+  const round = typeof bag.round === 'number' && Number.isInteger(bag.round) && bag.round > 0 ? bag.round : undefined
+  if (kind === undefined || round === undefined || bag.verdict !== 'fail') return undefined
+  const batchTaskIds: string[] = []
+  if (Array.isArray(bag.batchTaskIds)) {
+    for (const item of bag.batchTaskIds) {
+      if (typeof item !== 'string') continue
+      const id = item.trim()
+      if (id === '' || id.length > 40 || batchTaskIds.includes(id)) continue
+      batchTaskIds.push(id)
+      if (batchTaskIds.length >= 64) break
+    }
+  }
+  const findings: SupervisorReviewFinding[] = []
+  if (Array.isArray(bag.findings)) {
+    for (const item of bag.findings) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+      const row = item as Record<string, unknown>
+      const findingKind = row.kind === 'functional' || row.kind === 'process' ? row.kind : undefined
+      const detail = typeof row.detail === 'string' ? row.detail.trim() : ''
+      if (findingKind === undefined || detail === '') continue
+      findings.push({ kind: findingKind, detail: detail.length <= 400 ? detail : detail.slice(0, 400) + '…' })
+      if (findings.length >= 12) break
+    }
+  }
+  const reportPath = nonEmptyString(bag.reportPath)
+  return {
+    kind, round, verdict: 'fail', batchTaskIds, findings,
+    ...(reportPath === undefined ? {} : { reportPath }),
+  }
 }
 
 /**
@@ -614,6 +652,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
   const reviewReportPath = typeof bag.reviewReportPath === 'string' && bag.reviewReportPath.trim() !== ''
     ? bag.reviewReportPath
     : undefined
+  const blockingReview = blockingReviewOf(bag.blockingReview)
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -633,6 +672,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(subagentCount === undefined ? {} : { subagentCount }),
     ...(subagentDisposed === undefined ? {} : { subagentDisposed }),
     ...(reviewReportPath === undefined ? {} : { reviewReportPath }),
+    ...(blockingReview === undefined ? {} : { blockingReview }),
   } as SupervisorStatusSummary
 }
 

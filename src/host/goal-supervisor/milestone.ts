@@ -441,6 +441,14 @@ function blockingOf(
   return defects.some(defect => defect.kind !== 'process' || REDLINE_DEFECT.test(defect.detail))
 }
 
+/** 这次审阅收集到的全部缺陷（非通过审阅者的缺陷 + 裁决者的缺陷），原样、已去空。 */
+export function reviewFindingsOf(review: Pick<MilestoneReview, 'reviewers' | 'adjudicator'>): readonly MilestoneDefect[] {
+  return [
+    ...review.reviewers.filter(item => item.verdict !== 'pass').flatMap(item => item.defects ?? []),
+    ...(review.adjudicator?.defects ?? []),
+  ]
+}
+
 /** One request message for one prompt segment (never a flattened string). */
 function messageOf(text: string): never {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }) as never
