@@ -24,7 +24,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { DANGER_FULL_ACCESS } from '../shared/redline-permission'
 import type { RedlineCall } from '../shared/redline-route'
 import type { CardSchedulePhase } from '../shared/redline-card-schedule'
-import { examReportOf, type ExamReport } from '../shared/redline-exam'
+import { examGateOf, examReportOf, type ExamReport } from '../shared/redline-exam'
 import {
   SUPERVISED_HANDOFF_ACTION,
   handoffProbeDefsOf,
@@ -369,6 +369,47 @@ export async function createHandoffConversation(
 
 // ── the record side: write / find / cancel ──────────────────────────────────
 
+/**
+ * 一张带红灯的卡被拿来排期时抛出的拒绝（R4）。
+ *
+ * 为什么用异常而不是返回一个空洞记录：`writeCardSchedule` 的回答只有一个形状
+ * （落盘的那条记录）。一次拒绝没有记录可交，硬造一条就等于让磁盘上多出一条
+ * 「等着到点失败」的排期 —— 那正是 2026-12-16 的事故现场。调用方据此回一句可读
+ * 原因，卡面显示在既有错误位置。
+ */
+export class CardScheduleExamRefusedError extends Error {
+  readonly code = 'exam.refused'
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'CardScheduleExamRefusedError'
+  }
+}
+
+/**
+ * 这张卡的体检允许它被排期吗？`null` = 允许，否则返回逐条列出红灯的可读原因。
+ *
+ * 判据只有一处：`examGateOf`（与 `guard.prepare` 的双绿门同一个函数）。缺报告
+ * 也拒绝 —— 「没体检」不是通过，到点会变成一次谁也解释不清的失败。
+ * 文案与 `guard.prepare` 的拒绝口径一致（同一句话 + 逐条 id/标题/怎么改）。
+ */
+export function scheduleExamRefusalOf(exam: ExamReport | null | undefined): string | null {
+  if (exam === null || exam === undefined) {
+    // 旧客户端缓存与老宿主的两种现场都会落到这里，所以文案必须能照着做：
+    // 先刷新卡片（重开页面）排除「这次回答不带体检」的旧缓存，仍然出现就是宿主太老。
+    return '这张卡没有可用的体检报告：先刷新卡片（重开页面）再试一次；'
+      + '刷新后仍然出现，说明这份预检回答本身不带体检（老宿主），需要升级宿主后再定时创建'
+  }
+  const gate = examGateOf(exam)
+  if (gate === null) return null
+  const reds = exam.items
+    .filter(item => item.level === 'red')
+    .map(item => item.id + '「' + item.title + '」'
+      + (item.fix === undefined || item.fix.trim() === '' ? '' : '：' + item.fix.trim()))
+  return '这张卡不能定时创建：' + gate.message
+    + (reds.length === 0 ? '' : '。红灯：' + reds.join('；'))
+}
+
 /** The card registry, as far as the clock consumes it. */
 interface CardDecisionRecorder {
   record(
@@ -400,7 +441,10 @@ export interface CardScheduleWrite {
   readonly snapshotFingerprint: string
   readonly requestFingerprint: string
   readonly digests: readonly CarryInDigestRow[]
-  /** 发车口要的双绿证明；缺省 = 没体检过（到点由宿主拒绝）。 */
+  /**
+   * 发车口要的双绿证明。**缺省 / 有红 = 不许排期**（{@link scheduleExamRefusalOf}）：
+   * 红灯卡在创建处就被拒绝，而不是冻进记录等到点再炸（2026-12-16 的事故）。
+   */
   readonly exam?: ExamReport
 }
 
@@ -414,12 +458,20 @@ export function openCardScheduleOf(
     && (record.state === 'pending' || record.state === 'firing'))
 }
 
-/** Write one pending record; the caller nudges the scheduler afterwards. */
+/**
+ * Write one pending record; the caller nudges the scheduler afterwards.
+ *
+ * 创建前的体检闸机就在这里（而不是只在卡片的 `act` 里）：这是**唯一**写排期记录
+ * 的入口，任何将来的调用方都绕不过去。读取历史记录（`list` / `openCardScheduleOfDb`）
+ * 完全不看体检 —— 已经排上、已经失败的卡必须照样能读、能取消。
+ */
 export async function writeCardSchedule(
   ctx: Context,
   input: CardScheduleWrite,
   now: number = Date.now(),
 ): Promise<CardScheduleRecord> {
+  const refusal = scheduleExamRefusalOf(input.exam)
+  if (refusal !== null) throw new CardScheduleExamRefusedError(refusal)
   const store = createCardScheduleStore(ctx)
   return await store.create({
     scheduledAt: input.scheduledAt,

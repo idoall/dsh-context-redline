@@ -14,6 +14,12 @@
  *
  * 退出码是契约：0 = 通过，1 = 有问题（每条带稳定 `code`），2 = 调用本身不对。
  * 零写入、零命令执行（探针只做名字/路径解析，不跑）。
+ *
+ * `--json-card` 在语法与 schema 之后还会跑一遍**发车前体检 8 项**，判据与
+ * `guard.preflight` 同源（`host/preflight-exam` 的 `runExam` + `shared/redline-exam`
+ * 的类型）。缺成本量级、验收没有可复核锚点这类红灯，因此在**贴卡之前**就会被点名并
+ * 退出 1，而不是等到发车口（`guard.prepare`）才拒绝。黄灯逐条打印为 `⚠` 提醒但
+ * 退出 0：与发车门（`examGateOf` 只拦红）对齐 —— 黄 = 无法确认，只提醒、不阻断。
  */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -27,7 +33,13 @@ import {
 } from '../shared/redline-card-plan'
 import { normalizeScopePath } from '../shared/redline-scope'
 import { CARD_FIELD_BUDGET } from '../shared/redline-card-budget'
-import { supervisedHandoffCardSchema } from '../shared/redline-action-card'
+import {
+  handoffPreflightProbesOf,
+  handoffPreflightTasksOf,
+  supervisedHandoffCardSchema,
+} from '../shared/redline-action-card'
+import { EXAM_LEVEL_LABEL, type ExamItem, type ExamReport } from '../shared/redline-exam'
+import { runExam } from '../host/preflight-exam'
 import { carryInLandingReportOf, carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeLintOf } from '../host/card-lint'
 import { isSafeBaseBranchRef } from '../host/dsh-worktree'
 import { shellishProbeArg } from '../host/goal-supervisor/probes'
@@ -246,28 +258,99 @@ function jsonSyntaxProblem(text: string, error: unknown): CliProblem {
 
 interface JsonCardOutcome {
   readonly problems: readonly CliProblem[]
+  /** 黄灯逐条提醒（退出码仍是 0：与发车门只拦红一致）。 */
+  readonly warnings: readonly string[]
   readonly notes: readonly string[]
   readonly tasks: number
   readonly probes: number
+  /** 本次体检的完整报告（additive：机器读者从它取 8 项各自的 level）。 */
+  readonly exam?: ExamReport
+}
+
+/** 体检的一条结论 → CLI 的一行问题：`[id] 红 · 标题 · 说明 · 怎么改`。 */
+function examProblemOf(item: ExamItem): CliProblem {
+  const fix = item.fix === undefined || item.fix.trim() === '' ? '' : ` · 怎么改：${item.fix.trim()}`
+  return { code: item.id, message: `${EXAM_LEVEL_LABEL[item.level]} · ${item.title} · ${item.detail}${fix}` }
+}
+
+/** 一条黄灯 → 一行 `⚠` 提醒：说清「无法确认」与「不阻断贴卡/发车」。 */
+function examWarningOf(item: ExamItem): string {
+  const fix = item.fix === undefined || item.fix.trim() === '' ? '' : ` · 怎么改：${item.fix.trim()}`
+  return `${EXAM_LEVEL_LABEL[item.level]} · ${item.title} · ${item.detail}${fix}（黄 = 无法确认；只提醒，不阻断贴卡与发车）`
 }
 
 /**
- * `--json-card`：语法 + `supervisedHandoffCardSchema` 一次验完。
+ * 出卡自检 → 发车前体检 8 项（判据与 `guard.preflight` 同源）。
+ *
+ * 为什么必须在这里跑：体检的红灯过去只在 `guard.prepare` 才出现，而那一刻运行目录
+ * 还没建、卡已经贴出去了 —— 2026-12-16 的定时卡就是这样到点才发现「什么都没发生」。
+ * 这里不复制任何判定：输入按 `guard.preflight` 的同一份载荷行（`handoffPreflightTasksOf` /
+ * `handoffPreflightProbesOf`），判定由 `runExam` 做。
+ *
+ * 只有红算「不通过」并退出 1；黄逐条打成 `⚠` 提醒、退出码仍是 0 —— 与发车门
+ * （`examGateOf` 只拦红）同一口径，否则一张「依赖存在但此刻无法确认」的卡会被 CLI
+ * 永久挡在门外，而宿主其实允许发车。灰是「未启用/未配置」（第 6 项默认不真跑），
+ * 照既有约定既不打印也不阻塞。
+ */
+async function examOfJsonCard(details: {
+  readonly goal: string
+  readonly acceptance: string
+  readonly tasks: Parameters<typeof handoffPreflightTasksOf>[0]
+  readonly probes: Parameters<typeof handoffPreflightProbesOf>[0]
+  readonly costEstimate?: string
+}, root: string): Promise<{
+  readonly exam?: ExamReport
+  readonly problems: readonly CliProblem[]
+  readonly warnings: readonly string[]
+}> {
+  let exam: ExamReport
+  try {
+    exam = await runExam({
+      cwd: root,
+      goal: details.goal,
+      acceptance: details.acceptance,
+      tasks: handoffPreflightTasksOf(details.tasks),
+      probes: handoffPreflightProbesOf(details.probes),
+      ...(details.costEstimate === undefined ? {} : { costEstimate: details.costEstimate }),
+    })
+  } catch (error) {
+    // 体检没跑完 ≠ 没有红灯：环境原因（读不到工作区、解析不了探针）必须显式报出来。
+    return {
+      problems: [{
+        code: 'exam.unknown',
+        message: `体检没能完成（${error instanceof Error ? error.message : String(error)}）：未知不等于通过，修好环境后重新自检`,
+      }],
+      // 体检根本没跑完 = 没有结论，不是「只有黄灯」：这里必须 fail-closed。
+      warnings: [],
+    }
+  }
+  return {
+    exam,
+    problems: exam.items.filter(item => item.level === 'red').map(examProblemOf),
+    warnings: exam.items.filter(item => item.level === 'yellow').map(examWarningOf),
+  }
+}
+
+/**
+ * `--json-card`：语法 + `supervisedHandoffCardSchema` + 体检 8 项一次验完。
  *
  * 为什么是完整 schema 而不是 `JSON.parse` 就够了：宿主那边有两道门 —— `cardFieldsSchema`
  * （块形状）与插件 kind 的 `details` schema（计划本身）。任何一道不过，卡片都会被
  * 静默降级成文本，所以这里两道一起验，验过就等于「贴出去会渲染」。
+ *
+ * 第三道就是发车口的双绿门：schema 过了不等于这张卡能发车（缺成本量级、验收判不了、
+ * 写域不可写都只在这里才看得见）。
  */
-function validateJsonCard(path: string): JsonCardOutcome {
+async function validateJsonCard(path: string, root: string): Promise<JsonCardOutcome> {
   const text = actionCardJsonTextOf(readText(path))
   if (text === '') {
-    return { problems: [{ code: 'card.json.empty', message: `${path} 里没有可解析的 JSON` }], notes: [], tasks: 0, probes: 0 }
+    return { problems: [{ code: 'card.json.empty', message: `${path} 里没有可解析的 JSON` }], warnings: [], notes: [], tasks: 0, probes: 0 }
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch (error) {
-    return { problems: [jsonSyntaxProblem(text, error)], notes: [], tasks: 0, probes: 0 }
+    return { problems: [jsonSyntaxProblem(text, error)], warnings: [], notes: [], tasks: 0, probes: 0 }
   }
   const result = supervisedHandoffCardSchema.safeParse(parsed)
   if (!result.success) {
@@ -276,14 +359,35 @@ function validateJsonCard(path: string): JsonCardOutcome {
       code: 'card.json.schema',
       message: `${issue.path.length === 0 ? '（根）' : issue.path.join('.')}：${issue.message}`,
     }))
-    return { problems, notes: [], tasks: 0, probes: 0 }
+    return { problems, warnings: [], notes: [], tasks: 0, probes: 0 }
   }
   const details = result.data.details
+  const exam = await examOfJsonCard(details, root)
+  if (exam.problems.length > 0) {
+    return {
+      problems: exam.problems,
+      warnings: exam.warnings,
+      notes: [],
+      tasks: details.tasks.length,
+      probes: details.probes.length,
+      ...(exam.exam === undefined ? {} : { exam: exam.exam }),
+    }
+  }
+  const gray = exam.exam === undefined ? 0 : exam.exam.items.filter(item => item.level === 'gray').length
   return {
     problems: [],
-    notes: ['语法与 schema 都通过：宿主会把它渲染成 Action Card。'],
+    warnings: exam.warnings,
+    notes: [
+      '语法与 schema 都通过：宿主会把它渲染成 Action Card。',
+      (exam.warnings.length === 0 ? '体检 8 项通过' : '体检 8 项没有红灯')
+        + (exam.warnings.length === 0
+          ? ''
+          : `（${String(exam.warnings.length)} 项黄灯只提醒，不阻断贴卡与发车）`)
+        + (gray === 0 ? '' : `（${String(gray)} 项灰灯=未启用/未配置，不是通过，也不阻塞）`),
+    ],
     tasks: details.tasks.length,
     probes: details.probes.length,
+    ...(exam.exam === undefined ? {} : { exam: exam.exam }),
   }
 }
 
@@ -760,18 +864,21 @@ async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2))
   // `--json-card` 是一条独立的路径：只验一张已经写好的卡，不做正文/预算/探针那一套。
   if (options.jsonCard !== null) {
-    const outcome = validateJsonCard(options.jsonCard)
+    const outcome = await validateJsonCard(options.jsonCard, options.root)
     const ok = outcome.problems.length === 0
     if (options.json) {
       process.stdout.write(`${JSON.stringify({
         ok,
         checks: { tasks: outcome.tasks, probes: outcome.probes, fields: 0, scenarios: 0 },
         problems: outcome.problems,
+        ...(outcome.warnings.length === 0 ? {} : { warnings: outcome.warnings }),
         notes: outcome.notes,
+        ...(outcome.exam === undefined ? {} : { exam: outcome.exam }),
       })}\n`)
     } else if (ok) {
       console.log(`✅ Action Card JSON 通过（${outcome.tasks} 个任务、${outcome.probes} 条探针）`)
       for (const note of outcome.notes) console.log(`  · ${note}`)
+      for (const warning of outcome.warnings) console.log(`  ⚠ ${warning}`)
     } else {
       console.log(`❌ Action Card JSON 有 ${outcome.problems.length} 个问题：`)
       for (const problem of outcome.problems) {

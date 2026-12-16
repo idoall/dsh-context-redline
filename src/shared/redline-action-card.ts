@@ -191,8 +191,8 @@ export const supervisedHandoffDetailsSchema = z.object({
   /**
    * 预估花费（体检第 7 项）：一句量级描述，例如「约 20 万 tokens / 半天」。
    *
-   * 可选：缺省不是 schema 错误（旧卡照常渲染），而是体检第 7 项红 —— 只提醒、不设上限，
-   * 也绝不参与预算或发车逻辑。
+   * 缺省不是 schema 错误（旧卡照常渲染），而是体检第 7 项红 —— **必须填**；它不设上限、
+   * 不影响发车预算，但有红不发车（`docs/30` 第 7 项）。
    */
   costEstimate: z.string().trim().max(200).optional(),
   recommendations: supervisedHandoffRecommendationsSchema.optional(),
@@ -266,6 +266,13 @@ export const supervisedHandoffPayloadSchema = z.object({
   worktreeFrom: z.string().trim().max(200).optional(),
   tasks: z.array(supervisedHandoffTaskSchema).min(1).max(MAX_TASKS).optional(),
   probes: z.array(supervisedHandoffProbeSchema).max(MAX_PROBES).optional(),
+  /**
+   * 人工在卡上补/改的成本量级（体检第 7 项）。
+   *
+   * 非空时**优先于** `details.costEstimate`；空串按缺省处理（载荷里干脆不出现这个
+   * 键），否则老卡的冻结指纹会因为一个空键而改变。它不是必填：没填就回落到卡里的值。
+   */
+  costEstimate: z.string().trim().max(200).optional(),
 }).strict()
 
 export type SupervisedHandoffTask = z.infer<typeof supervisedHandoffTaskSchema>
@@ -280,6 +287,8 @@ export type SupervisedHandoffCard = z.infer<typeof supervisedHandoffCardSchema>
 export interface SupervisedHandoffPlan {
   readonly tasks: readonly SupervisedHandoffTask[]
   readonly probes: readonly SupervisedHandoffProbe[]
+  /** 实际生效的成本量级：人工值优先，否则卡里的值；两者都没有 = 缺省（不出这个键）。 */
+  readonly costEstimate?: string
   /** 严格模式判定：宿主照此下发 `enforcement`，卡片照此只读显示结论。 */
   readonly strictMode: StrictModeDecision
   readonly useWorktree: boolean
@@ -434,6 +443,10 @@ export function supervisedHandoffPlanOf(
 ): { readonly ok: true; readonly plan: SupervisedHandoffPlan } | { readonly ok: false; readonly reason: string } {
   const tasks = payload.tasks === undefined ? details.tasks : carryInRestoredOf(payload.tasks, details.tasks)
   const probes = payload.probes ?? details.probes
+  // 人工值优先（空串 = 没填，不写空键）；否则卡里的值。后续预检与发车都读这一个。
+  const humanCost = payload.costEstimate?.trim() ?? ''
+  const cardCost = details.costEstimate?.trim() ?? ''
+  const costEstimate = humanCost !== '' ? humanCost : cardCost
   const problems = [
     ...handoffPlanProblemsOf(tasks, probes).map(problem => problem.message),
     ...handoffTableProblemsOf(tasks),
@@ -444,6 +457,7 @@ export function supervisedHandoffPlanOf(
     plan: {
       tasks,
       probes,
+      ...(costEstimate === '' ? {} : { costEstimate }),
       // 严格模式**不再**读 `payload.strict`（旧客户端的勾选）也不读卡片的
       // `recommendations.wantStrict`：两者都是「人猜的风险」，而风险写在形状里。
       // 判定只有一份（`shared/redline-strict-mode`），卡片与宿主各自取一次。

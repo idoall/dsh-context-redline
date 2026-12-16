@@ -222,7 +222,7 @@ export interface PreflightRequest {
    * 缺省 = 旧调用方没给：第 1 项记灰（未提供），绝不把「没问」当成「目标为空」。
    */
   readonly goal?: string
-  /** 卡片预估花费（体检第 7 项）：只提醒，不设上限，也绝不参与预算。 */
+  /** 卡片预估花费（体检第 7 项）：缺失即红；不设上限，也绝不参与预算。 */
   readonly costEstimate?: string
   /**
    * 显式「真跑探针」（体检第 6 项）。

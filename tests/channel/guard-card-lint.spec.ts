@@ -69,6 +69,14 @@ function run(args: string[], options: { readonly cwd?: string; readonly input?: 
   })
 }
 
+interface ExamItemWire {
+  readonly id: string
+  readonly level: string
+  readonly title: string
+  readonly detail: string
+  readonly fix?: string
+}
+
 interface Report {
   readonly ok: boolean
   readonly budget: number
@@ -76,6 +84,10 @@ interface Report {
   readonly checks: Readonly<Record<string, number>>
   /** 通过但需要说明的一句（发车后引入 / 由任务新建 / 依赖装好后解析）。 */
   readonly notes?: readonly string[]
+  /** 黄灯逐条提醒（退出码仍是 0：与发车门只拦红一致）。 */
+  readonly warnings?: readonly string[]
+  /** 体检 8 项的完整报告（`--json-card` additive）。 */
+  readonly exam?: { readonly ok: boolean; readonly items: readonly ExamItemWire[] }
 }
 
 function report(result: RunResult): Report {
@@ -993,17 +1005,30 @@ describe('guard-card-lint · 引入声明首尾空白与其余入口同口径（
  * 变成一条可执行的命令：语法（带行列）与完整 schema（含计划级判定）一起验。
  */
 describe('guard-card-lint --json-card（先验再贴）', () => {
+  /**
+   * 一张**能过体检**的卡：验收带机器锚点、探针此刻就能解析、卡上有成本量级。
+   *
+   * 这三样不是测试旁路：`--json-card` 在 schema 之后会跑发车前体检 8 项（与
+   * `guard.preflight` 同源），缺任何一样都会退出 1。语法/schema 那几条用例共用
+   * 这份卡，所以它必须是一张真能贴出去的卡。
+   */
   const validCard = (): string => JSON.stringify({
     action: 'dsh-context-redline:supervised-handoff',
     title: '导出切片',
     brief: '一条可观察的端到端切片',
     details: {
       firstTask: '先读计划；把第一个任务派给子会话',
-      goal: '把导出功能做成可验证的一条切片',
-      acceptance: 'node scripts/ok.mjs 退出 0',
+      goal: '把导出功能做成可验证的一条切片：`node --version` 退出码 0',
+      acceptance: '`node --version` 退出码 0',
       discipline: '证据真实；不扩范围',
-      tasks: [{ id: 'T1', title: '导出切片', acceptance: ['CSV 文件存在'], scope: ['src/export'] }],
-      probes: [{ taskId: 'T1', command: 'node scripts/ok.mjs' }],
+      costEstimate: '约 2 万 tokens / 半天',
+      tasks: [{
+        id: 'T1',
+        title: '导出切片',
+        acceptance: ['evidence/export.csv 存在'],
+        scope: ['src/export', 'evidence/'],
+      }],
+      probes: [{ taskId: 'T1', command: 'node --version' }],
     },
   })
 
@@ -1102,11 +1127,14 @@ describe('guard-card-lint --json-card（先验再贴）', () => {
  * 会被一起判红 —— 那正是「修 A 带出 B」，所以反方向必须钉住。
  */
 describe('F1 · 自检 CLI：refactor / experiment 必须有探针（--json-card 与 --card 同一结论）', () => {
+  // 体检 8 项是硬判（`--json-card` 在 schema 之后就会跑）：验收要带机器锚点、
+  // 卡上要有成本量级、探针此刻要能解析。它们都是**卡片内容**，不是测试旁路。
   const detailsOf = (tasks: unknown[], probes: unknown[]): Record<string, unknown> => ({
     firstTask: '先读计划；把第一个任务派给子会话',
-    goal: '把导出功能拆干净，行为一个字都不变',
-    acceptance: 'node scripts/ok.mjs 退出 0',
+    goal: '把导出功能拆干净，行为一个字都不变：`pnpm exec tsc --noEmit` 退出码 0',
+    acceptance: '`node --version` 退出码 0',
     discipline: '证据真实；不扩范围',
+    costEstimate: '约 1 万 tokens',
     tasks,
     probes,
   })
@@ -1119,7 +1147,7 @@ describe('F1 · 自检 CLI：refactor / experiment 必须有探针（--json-card
   const refactorTask = (kind: string): Record<string, unknown> => ({
     id: 'T1',
     title: '拆分导出函数',
-    acceptance: ['node scripts/ok.mjs 退出 0'],
+    acceptance: ['node --version 退出码 0'],
     scope: ['src/export/'],
     kind,
   })
@@ -1140,7 +1168,7 @@ describe('F1 · 自检 CLI：refactor / experiment 必须有探针（--json-card
     const file = join(root, 'refactor-ok.json')
     await writeFile(file, cardOf(detailsOf(
       [refactorTask('refactor')],
-      [{ taskId: 'T1', command: 'pnpm exec tsc --noEmit' }],
+      [{ taskId: 'T1', command: 'node --version' }],
     )), 'utf8')
     const result = await run(['--json-card', file, '--json'])
     assert.equal(result.code, 0, result.stdout)
@@ -1163,7 +1191,7 @@ describe('F1 · 自检 CLI：refactor / experiment 必须有探针（--json-card
     const file = join(root, 'experiment-ok.json')
     await writeFile(file, cardOf(detailsOf(
       [refactorTask('experiment')],
-      [{ taskId: 'T1', command: 'node scripts/bench.mjs' }],
+      [{ taskId: 'T1', command: 'node --version' }],
     )), 'utf8')
     const result = await run(['--json-card', file, '--json'])
     assert.equal(result.code, 0, result.stdout)
@@ -1224,5 +1252,152 @@ describe('F1 · 自检 CLI：refactor / experiment 必须有探针（--json-card
     for (const kind of ['behavior', 'refactor', 'docs']) {
       assert.ok(messages.includes(kind), `错误文案必须点名 ${kind}：${messages}`)
     }
+  })
+})
+
+/**
+ * R2 —— `--json-card` 在语法与 schema 之后，再跑一遍**发车前体检 8 项**。
+ *
+ * 为什么这条必须在贴卡前跑：体检的红灯过去只在 `guard.prepare` 才出现，而那一刻
+ * 运行目录都还没建、卡已经贴出去了。2026-12-16 的定时卡就是这样到点才发现「什么都
+ * 没发生」（两项红灯：`acceptance.machine`、`cost.estimate`）。这里判据与
+ * `guard.preflight` **同源**（`runExam` + `shared/redline-exam`），CLI 不复制任何规则。
+ */
+describe('guard-card-lint --json-card · 贴卡前体检 8 项（R2）', () => {
+  /** 一张在 fixture 工作区里能过体检的卡；`over` 逐项改，用来造红灯。 */
+  async function written(root: string, over: Record<string, unknown> = {}): Promise<string> {
+    const details = {
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '把导出功能做成可验证的一条切片：`node scripts/ok.mjs` 退出码 0',
+      acceptance: '`node scripts/ok.mjs` 退出码 0',
+      discipline: '证据真实；不扩范围',
+      costEstimate: '约 2 万 tokens / 半天',
+      tasks: [{
+        id: 'T1',
+        title: '导出切片',
+        acceptance: ['evidence/export.csv 存在'],
+        scope: ['src/export', 'evidence/'],
+      }],
+      probes: [{ taskId: 'T1', command: 'node scripts/ok.mjs' }],
+      ...over,
+    }
+    const file = join(root, 'exam-card.json')
+    await writeFile(file, JSON.stringify({
+      action: 'dsh-context-redline:supervised-handoff',
+      title: '导出切片',
+      brief: '一条可观察的端到端切片',
+      details,
+    }), 'utf8')
+    return file
+  }
+
+  function examItem(parsed: Report, id: string): ExamItemWire | undefined {
+    return parsed.exam?.items.find(item => item.id === id)
+  }
+
+  test('带 costEstimate 且验收带锚点 → 退出 0，并说「体检 8 项通过」', async () => {
+    const root = await fixture()
+    const file = await written(root)
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+    const parsed = report(result)
+    assert.deepEqual(parsed.problems, [])
+    assert.ok((parsed.notes ?? []).some(note => note.includes('体检 8 项通过')), JSON.stringify(parsed.notes))
+    assert.equal(parsed.exam?.items.length, 8, '报告必须是完整的 8 项')
+    assert.equal(examItem(parsed, 'cost.estimate')?.level, 'green')
+    assert.equal(examItem(parsed, 'acceptance.machine')?.level, 'green')
+  })
+
+  test('缺 costEstimate → 退出 1，点名 cost.estimate 并给一句怎么改', async () => {
+    const root = await fixture()
+    const file = await written(root, { costEstimate: undefined })
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const parsed = report(result)
+    const red = parsed.problems.find(problem => problem.code === 'cost.estimate')
+    assert.ok(red !== undefined, JSON.stringify(parsed.problems))
+    assert.ok(red.message.includes('红'), red.message)
+    assert.ok(red.message.includes('怎么改'), red.message)
+    assert.equal(examItem(parsed, 'cost.estimate')?.level, 'red')
+    assert.equal(examItem(parsed, 'acceptance.machine')?.level, 'green', '其它项不该被连带判红')
+  })
+
+  test('验收没有可复核锚点 → 退出 1，点名 acceptance.machine', async () => {
+    const root = await fixture()
+    const file = await written(root, {
+      acceptance: '把界面改好',
+      tasks: [{ id: 'T1', title: '导出切片', acceptance: ['把界面改好'], scope: ['src/export', 'evidence/'] }],
+    })
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const parsed = report(result)
+    const red = parsed.problems.find(problem => problem.code === 'acceptance.machine')
+    assert.ok(red !== undefined, JSON.stringify(parsed.problems))
+    assert.equal(examItem(parsed, 'acceptance.machine')?.level, 'red')
+    assert.equal(examItem(parsed, 'cost.estimate')?.level, 'green', '成本写了就不该判红')
+  })
+
+  /**
+   * 2026-12-16 实测：`5 秒` / `2 条` / `1%` 在 `lib/cli/guard-card-lint.js` 上判红，
+   * 只有 `375px` 这类 ASCII 单位能过——`MACHINE_ANCHOR` 的 `\b` 把中文单位写成了死代码。
+   * 这两条走真实进程，锁住「文档承诺 = 构建产物行为」。
+   */
+  test('数字 + 单位（秒 / 条 / % / 个 / 中文数字分钟）都算锚点 → 退出 0，acceptance.machine 绿', async () => {
+    const root = await fixture()
+    const acceptance = '5 秒内出现弹窗；2 条结论；1% 失败率；3 个问题；十分钟'
+    const file = await written(root, {
+      acceptance,
+      tasks: [{ id: 'T1', title: '导出切片', acceptance: [acceptance], scope: ['src/export', 'evidence/'] }],
+    })
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout + result.stderr)
+    const parsed = report(result)
+    assert.equal(examItem(parsed, 'acceptance.machine')?.level, 'green', JSON.stringify(parsed.exam))
+  })
+
+  test('版本号 / ASCII 句点缩写 / 纯数字不是锚点 → 仍退出 1，acceptance.machine 红', async () => {
+    const root = await fixture()
+    const acceptance = 'v1.2.3 版本发布；e.g. 示例；12345'
+    const file = await written(root, {
+      acceptance,
+      tasks: [{ id: 'T1', title: '导出切片', acceptance: [acceptance], scope: ['src/export', 'evidence/'] }],
+    })
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1, result.stdout + result.stderr)
+    const parsed = report(result)
+    const red = parsed.problems.find(problem => problem.code === 'acceptance.machine')
+    assert.ok(red !== undefined, JSON.stringify(parsed.problems))
+    for (const clause of ['v1.2.3 版本发布', 'e.g. 示例', '12345']) {
+      assert.ok(red.message.includes(clause), `红灯必须点名「${clause}」：${red.message}`)
+    }
+    assert.equal(examItem(parsed, 'acceptance.machine')?.level, 'red')
+  })
+
+  test('黄灯（运行目录没有 package.json）→ 退出 0，逐条 ⚠ 提醒（与发车门只拦红一致）', async () => {
+    const root = await fixture()
+    await rm(join(root, 'package.json'))
+    const file = await written(root, { probes: [{ taskId: 'T1', command: 'pnpm run test' }] })
+    // JSON 路径：黄不是问题（problems 为空），但逐条进 warnings；退出码 0。
+    const jsonRun = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(jsonRun.code, 0, jsonRun.stdout)
+    const parsed = report(jsonRun)
+    assert.deepEqual(parsed.problems, [], '黄灯不许写成 problem（否则又会退出 1）')
+    assert.equal(examItem(parsed, 'deps.available')?.level, 'yellow')
+    assert.ok((parsed.warnings ?? []).some(warning => warning.includes('黄')), JSON.stringify(parsed.warnings))
+    // 人读路径：逐条 ⚠ 行，并说清「只提醒、不阻断」。
+    const textRun = await run(['--json-card', file, '--root', root])
+    assert.equal(textRun.code, 0, textRun.stdout)
+    assert.match(textRun.stdout, /⚠/)
+    assert.match(textRun.stdout, /不阻断贴卡与发车/)
+  })
+
+  test('反例：--card 旧路径行为逐字不变（同一张缺成本量级的 Markdown 卡仍退出 0）', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    await writeFile(file, card(), 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout)
+    assert.deepEqual(report(result).problems, [])
+    assert.equal(report(result).exam, undefined, '--card 不跑体检，回答形状不变')
   })
 })

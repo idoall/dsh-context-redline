@@ -60,6 +60,7 @@ import {
 import { anchorPlan } from './redline-anchor-ops'
 import { CardScheduleStoreError } from './redline-card-schedule-store'
 import {
+  CardScheduleExamRefusedError,
   cancelCardSchedule,
   createHandoffConversation,
   nudgeCardSchedules,
@@ -277,8 +278,9 @@ async function preflightOf(
     acceptance: details.acceptance,
     // 体检 8 项的两项新输入：目标原文与预估花费。卡片永远有目标；成本是可选字段，
     // 缺省时第 7 项在自己的判据里记红（不是在这里补一个假值）。
+    // 成本读的是**合并后**的计划：人工在卡上补/改的值优先于卡里模型写的值。
     goal: details.goal,
-    ...(details.costEstimate === undefined ? {} : { costEstimate: details.costEstimate }),
+    ...(plan.plan.costEstimate === undefined ? {} : { costEstimate: plan.plan.costEstimate }),
     // A card always launches an L2 supervised run, so the tier row is exact.
     guardTier: 'supervised',
     // 权限那一行（`permission.ledger`）依赖人的勾选：运行的台账在工作区**之外**
@@ -493,6 +495,9 @@ async function scheduleOnce(
       ...(input.exam === undefined ? {} : { exam: input.exam }),
     })
   } catch (error) {
+    // R4：体检有红（或缺报告）的卡不许排期。拒绝发生在任何记录落盘之前，文案逐条
+    // 列出红灯 id / 标题 / 怎么改，卡片在既有的错误位置显示它。
+    if (error instanceof CardScheduleExamRefusedError) return refused(error.message)
     // The store refuses a second OPEN record for the same card inside its own lock
     // (R5). Two concurrent clicks both pass the pre-check above, so the loser must
     // read as "refused", never as a generic failure.
@@ -679,6 +684,9 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
           useWorktree: created.useWorktree,
           ...(created.worktreeBranch === undefined ? {} : { worktreeBranch: created.worktreeBranch }),
           checks: preflight.checks,
+          // 失败记录同样带上本轮体检（additive）：卡片据此继续列出红灯并禁用
+          // 「发车/定时」，而不是因为「记录里有 checks、没有 exam」把按钮重新放开。
+          ...(preflight.exam === undefined ? {} : { exam: preflight.exam }),
         })
       }
       return record('launched', {
