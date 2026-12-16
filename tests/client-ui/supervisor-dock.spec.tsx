@@ -330,6 +330,60 @@ describe('SupervisorDock geometry (composer width, not full bleed)', () => {
     assert.match(CSS, /@media\s*\(max-height:\s*720px\)/, 'short viewports need their own, smaller cap')
   })
 
+
+  // R3 · 切换过执行模型之后，摘要里两个字段都可能存在：真正在跑的是
+  // activeExecutorModel。只画 executorModel 会让卡片报一个已经不在工作的路由；
+  // 两个值相同时不重复画（老宿主没有 active 值时渲染逐字不变）。
+  test('R3 shows the active executor (with its effort) only when it differs from the frozen route', async () => {
+    const Dock = makeSupervisorDock(kit, {
+      readSupervisor: async () => ({
+        ok: true,
+        value: summaryOf({
+          status: 'active',
+          executorModel: 'dimagent-oauth/deepseek-v4.1-flash (high)',
+          activeExecutorModel: 'dimagent-oauth/deepseek-v4.1-pro (max)',
+        }),
+      }),
+      previewMerge: async () => { throw new Error('unused') },
+      applyMerge: async () => { throw new Error('unused') },
+      pollMs: 0,
+    })
+    const m = await mount(h(Dock, { sessionId: 'sess-active-exec' }))
+    await flushMicrotasks()
+    const toggle = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-dock-toggle="1"]')
+    await act(async () => { toggle.click() })
+    await flushMicrotasks()
+    const active = m.container.querySelector('[data-redline-supervisor-dock-active-executor="1"]')
+    assert.ok(active !== null, 'the running route must be visible')
+    assert.match(active.textContent ?? '', /deepseek-v4\.1-pro \(max\)/)
+    await m.unmount()
+
+    const same = makeSupervisorDock(kit, {
+      readSupervisor: async () => ({
+        ok: true,
+        value: summaryOf({
+          status: 'active',
+          executorModel: 'dimagent-oauth/deepseek-v4.1-flash (high)',
+          activeExecutorModel: 'dimagent-oauth/deepseek-v4.1-flash (high)',
+        }),
+      }),
+      previewMerge: async () => { throw new Error('unused') },
+      applyMerge: async () => { throw new Error('unused') },
+      pollMs: 0,
+    })
+    const sameMount = await mount(h(same, { sessionId: 'sess-same-exec' }))
+    await flushMicrotasks()
+    const sameToggle = query<HTMLButtonElement>(sameMount.container, '[data-redline-supervisor-dock-toggle="1"]')
+    await act(async () => { sameToggle.click() })
+    await flushMicrotasks()
+    assert.equal(
+      sameMount.container.querySelector('[data-redline-supervisor-dock-active-executor="1"]'),
+      null,
+      'an unchanged route is not printed twice',
+    )
+    await sameMount.unmount()
+  })
+
   test('shows visual witness trigger count transparently when enabled', async () => {
     const Dock = makeSupervisorDock(kit, {
       readSupervisor: async (id) => ({

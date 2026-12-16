@@ -466,7 +466,7 @@ describe('context handoff skill (slim card)', () => {
     // 决策行，也不能留下「建议勾选」这类让人自己判断的写法。
     assert.ok(!rows.some((line) => line.includes('严格模式')), '严格模式不是可选项，不该有决策行')
     assert.ok(content.includes('严格模式由系统按卡片形状判定'), '技能必须写明严格模式由系统判定')
-    for (const coverage of ['含推理等级', '不设置回退 / 不勾选也是结论，同样要写理由', '跨 provider']) {
+    for (const coverage of ['含推理等级', '复杂或实验型任务 high 或 max', '不设置回退 / 不勾选也是结论，同样要写理由', '跨 provider']) {
       assert.ok(content.includes(coverage), `missing decision coverage ${coverage}`)
     }
     // The retired shape: seven multi-line bullet explanations.
@@ -894,10 +894,12 @@ describe('context handoff skill (slim card)', () => {
       'behavior',
       'docs',
       'refactor',
+      'experiment',
       '只出文档',
       '只能是 `.md`',
       '不改 `tests/**`',
       '至少一条探针',
+      '每轮把假设与实测记入笔记与证据',
       '写进该任务 `scope`',
     ]) {
       assert.ok(sentence.includes(clause), `the kind sentence must state ${clause}`)

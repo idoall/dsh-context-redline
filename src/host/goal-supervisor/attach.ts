@@ -30,7 +30,7 @@ import {
 } from './subagent-ledger'
 import { failureAction } from './failure-policy'
 import { judgeRouteLabel } from './judge-runtime'
-import { frozenCardText, renderInstruction, renderNavigation } from './anchor'
+import { frozenCardText, renderInstruction, renderNavigation, type AnchorProbeCommand } from './anchor'
 import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL } from './budget'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
@@ -1504,6 +1504,40 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
   }
 
   /**
+   * 在途任务声明过的冻结探针：id 一定给；命令型探针把命令原话一并给导航。
+   *
+   * 读数走 `GuardStore.readProbeFileState`（形状校验只有那一份）：文件读不到或形状
+   * 不对时只留下 id 指针，导航因此永远不会编一条命令，也不会替人类猜判据。非命令型
+   * 探针没有"命令"，只给 id —— 导航只承诺指针与命令，不重写探针语义。
+   */
+  const probeCommandsOf = async (state: GuardState): Promise<readonly AnchorProbeCommand[]> => {
+    const out: AnchorProbeCommand[] = []
+    for (const task of runningTasks(state)) {
+      if (task.probes.length === 0) continue
+      const file = await store.readProbeFileState(task.id).catch(() => null)
+      const probes = file?.kind === 'ok' ? file.file.probes : []
+      for (const id of task.probes) {
+        const probe = probes.find(item => item.id === id)
+        // 冻结文件里标了 `enabled: false` 的探针，审计本来就会跳过（loop 的探针
+        // 判定只跑 enabled 的）。导航不能把它交给子会话：那会要求子会话跑完一条
+        // 督导根本不会验收的探针。文件读不到（probe === undefined）不是禁用，仍然
+        // 留下 id 指针 —— 原来的 fail-closed 行为不变。
+        if (probe !== undefined && !probe.enabled) {
+          out.push({ taskId: task.id, id, disabled: true })
+          continue
+        }
+        const command = probe?.spec.kind === 'command' ? [probe.spec.cmd, ...probe.spec.args].join(' ') : undefined
+        out.push({
+          taskId: task.id,
+          id,
+          ...(command === undefined || command.trim() === '' ? {} : { command }),
+        })
+      }
+    }
+    return out
+  }
+
+  /**
    * Append ONE navigation message to the end of the session.
    *
    * Two triggers only — a task switch and an acceptance rejection — because the
@@ -1511,9 +1545,21 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
    * working. `inject` (not `steer`) never interrupts a running tool step and
    * never wakes a session on its own.
    */
-  const navigate = (reason: 'switch' | 'rejected'): void => {
+  const navigate = async (reason: 'switch' | 'rejected'): Promise<void> => {
     if (typeof deps.agent.inject !== 'function') return
-    injectInstruction(renderNavigation(live, reason, anchorOptions), reason, runningTasks(live).at(0)?.id)
+    // 先锁定这次要渲染的状态：读盘期间下一条审计可能已经改写了 `live`，探针与
+    // 导航文案必须出自同一份快照，否则会读到「探针属于 T1、文案属于 T2」。
+    const snapshot = live
+    if (isDetached()) return
+    const probes = await probeCommandsOf(snapshot)
+    // 读盘期间会话可能已被卸载。向一个已经不存在的会话 inject，不但消息没人收到，
+    // 还会在账本里留下一条 navigation.appended —— 先检查再发。
+    if (isDetached()) return
+    injectInstruction(
+      renderNavigation(snapshot, reason, { ...anchorOptions, ...(probes.length === 0 ? {} : { probes }) }),
+      reason,
+      runningTasks(snapshot).at(0)?.id,
+    )
   }
 
   const auditLock = new SerialLock()
@@ -1558,8 +1604,8 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       // wait for the supervisor to close out" is exactly the misleading message
       // that woke a session whose work was already over (or stopped).
       if (next !== null && next.status === 'active') {
-        if (switched && runningTasks(next).length > 0) navigate('switch')
-        else if (rejected) navigate('rejected')
+        if (switched && runningTasks(next).length > 0) await navigate('switch')
+        else if (rejected) await navigate('rejected')
       }
     })
   }
@@ -1853,6 +1899,14 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
     }
   }
   let detached = false
+  /**
+   * 读一次卸载标记。
+   *
+   * 直接读 `detached` 时，类型检查会把「`await` 之前已经确认是 false」的控制流窄化
+   * 带到 `await` 之后，把第二次检查判成永远为假。走一次函数调用才是真实的「现在
+   * 再看一眼」：`await` 期间回调里的 `detach()` 可能已经把它翻成 true。
+   */
+  const isDetached = (): boolean => detached
   const l2Disposers: (() => void)[] = []
   const registerDisposer = (raw: unknown): void => {
     if (typeof raw === 'function') {

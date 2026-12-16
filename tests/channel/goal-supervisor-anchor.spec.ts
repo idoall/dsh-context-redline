@@ -390,6 +390,130 @@ describe('goal-supervisor navigation message', () => {
     assert.match(text, /- T2：验收没有点名任何文件/)
   })
 
+  // ── R2 · 导航带出冻结探针与自验 / 账本指引 ────────────────────────────────
+  // 判定表：
+  //   N1 单任务声明了探针 → 导航列出命令；没传命令时只给 id 指针，绝不编命令；
+  //   N2 并行在途 → 每条任务一行，没声明探针的任务不出现；
+  //   N3 笔记提示带四行迭代账本格式（唯一词表）；
+  //   N4 非 humanOnly 的下一步要求派发时交底、子会话当前回合内自验闭环；
+  //   N5 humanOnly 的下一步逐字不变，且绝不叫子会话去自验。
+  test('N1 单任务：列出冻结探针命令；调用方没给命令时只留 id 指针', () => {
+    const withCommand = renderNavigation(state(), 'switch', {
+      probes: [{ taskId: 'T1', id: 'P1', command: 'pnpm exec tsc --noEmit' }],
+    })
+    assert.match(withCommand, /本任务冻结探针：P1 \| pnpm exec tsc --noEmit/)
+    const pointerOnly = renderNavigation(state(), 'switch')
+    assert.match(pointerOnly, /本任务冻结探针：P1/)
+    assert.doesNotMatch(pointerOnly, /P1 \|/)
+    // 调用方多给的、任务没声明的 id 不许凭空出现在导航里。
+    const unknown = renderNavigation(state(), 'switch', {
+      probes: [{ taskId: 'T1', id: 'P9', command: 'rm -rf /' }],
+    })
+    assert.match(unknown, /本任务冻结探针：P1/)
+    assert.ok(!unknown.includes('rm -rf /'), unknown)
+  })
+
+  test('N2 并行：每条任务一行，只列声明过探针的任务', () => {
+    const parallel = state({
+      tasks: [
+        taskOf({ id: 'T1', probes: ['P1'], requiredProbes: ['P1'] }),
+        taskOf({ id: 'T2', title: '收尾', probes: [], requiredProbes: [] }),
+      ],
+      activeTaskIds: ['T1', 'T2'],
+      parallel: 2,
+    })
+    const text = renderNavigation(parallel, 'switch', {
+      probes: [{ taskId: 'T1', id: 'P1', command: 'node scripts/check.mjs' }],
+    })
+    assert.match(text, /各任务冻结探针：/)
+    assert.match(text, /- T1：P1 \| node scripts\/check\.mjs/)
+    assert.ok(!text.includes('- T2：P'), text)
+  })
+
+  // N6：`enabled: false` 的探针审计自己都跳过（loop 只跑 enabled 的探针），导航也
+  // 不能把它交给子会话 —— 否则子会话被要求跑一条督导根本不会验收的探针。
+  test('N6 被禁用的冻结探针不出现在导航里', () => {
+    // 单任务、全部禁用：不输出探针小节，且绝不带出命令原话。
+    const allDisabled = renderNavigation(state(), 'switch', {
+      probes: [{ taskId: 'T1', id: 'P1', disabled: true, command: 'pnpm exec tsc --noEmit' }],
+    })
+    assert.ok(!allDisabled.includes('本任务冻结探针'), allDisabled)
+    assert.ok(!allDisabled.includes('pnpm exec tsc --noEmit'), allDisabled)
+
+    // 同一任务一条 enabled、一条 disabled：只出现 enabled 那条。
+    const mixed = state({ tasks: [taskOf({ probes: ['P1', 'P2'], requiredProbes: ['P1'] })] })
+    const text = renderNavigation(mixed, 'switch', {
+      probes: [
+        { taskId: 'T1', id: 'P1', command: 'pnpm exec tsc --noEmit' },
+        { taskId: 'T1', id: 'P2', disabled: true, command: 'node scripts/disabled.mjs' },
+      ],
+    })
+    assert.match(text, /本任务冻结探针：P1 \| pnpm exec tsc --noEmit/)
+    assert.ok(!text.includes('P2'), text)
+    assert.ok(!text.includes('scripts/disabled.mjs'), text)
+  })
+
+  test('N7 并行：整条任务的探针全被禁用时不出该任务行；全部禁用时不出探针小节', () => {
+    const parallel = state({
+      tasks: [
+        taskOf({ id: 'T1', probes: ['P1'], requiredProbes: ['P1'] }),
+        taskOf({ id: 'T2', title: '收尾', probes: ['P2'], requiredProbes: ['P2'] }),
+      ],
+      activeTaskIds: ['T1', 'T2'],
+      parallel: 2,
+    })
+    const text = renderNavigation(parallel, 'switch', {
+      probes: [
+        { taskId: 'T1', id: 'P1', disabled: true, command: 'node scripts/disabled.mjs' },
+        { taskId: 'T2', id: 'P2', command: 'node scripts/check.mjs' },
+      ],
+    })
+    assert.match(text, /各任务冻结探针：/)
+    assert.match(text, /- T2：P2 \| node scripts\/check\.mjs/)
+    assert.ok(!text.includes('- T1：P'), text)
+    assert.ok(!text.includes('scripts/disabled.mjs'), text)
+
+    const none = renderNavigation(parallel, 'switch', {
+      probes: [
+        { taskId: 'T1', id: 'P1', disabled: true },
+        { taskId: 'T2', id: 'P2', disabled: true },
+      ],
+    })
+    assert.ok(!none.includes('各任务冻结探针'), none)
+  })
+
+  test('N3 笔记提示带四行迭代账本格式（词表只有一份）', () => {
+    const text = renderNavigation(state(), 'switch')
+    assert.match(text, /「本轮假设 \/ 实测证据 \/ 差距分析 \/ 下轮调整」四行滚动记录/)
+    assert.match(text, /笔记：docs\/guard\/20261124-demo\/tasks\/T1\/notes\.md/)
+  })
+
+  test('N4 非 humanOnly 的下一步：交底验收与探针、当前回合内自验闭环', () => {
+    const switchText = renderNavigation(state(), 'switch')
+    assert.match(switchText, /把本任务验收与上面列出的冻结探针命令一并交给子会话/)
+    assert.match(switchText, /当前回合内/)
+    assert.match(switchText, /没全绿不许提前交差/)
+    const missing = state({
+      tasks: [taskOf({ lastAcceptance: { passed: false, reason: '探针未全部通过', missing: ['P1'], at: 1 } })],
+    })
+    const retry = renderNavigation(missing, 'rejected')
+    assert.match(retry, /下一步：让子会话只补上面「差这一项」/)
+    assert.match(retry, /把本任务验收与上面列出的冻结探针命令一并交给子会话/)
+    assert.match(retry, /当前回合内/)
+  })
+
+  test('N5 humanOnly 的下一步逐字不变，也不叫子会话去自验', () => {
+    const rejected = state({
+      tasks: [taskOf({
+        lastAcceptance: { passed: false, reason: '冻结目标卡哈希已变', missing: [], humanOnly: true, at: 1 },
+      })],
+    })
+    const text = renderNavigation(rejected, 'rejected')
+    assert.match(text, /^下一步：这条打回不是子会话能补的，等发车人处理（按上面「没过」那条说的做），处理完再继续。$/m)
+    assert.doesNotMatch(text, /当前回合内/)
+    assert.doesNotMatch(text, /一并交给子会话/)
+  })
+
   test('carries no byte-budget concept at all', () => {
     for (const reason of ['switch', 'rejected'] as const) {
       const text = renderNavigation(state(), reason)

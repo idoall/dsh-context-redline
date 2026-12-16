@@ -2127,7 +2127,7 @@ describe('F32 · 卷的大小写事实要真的传进预检的落点判定', () 
 // 发车预检与自检 CLI 必须给出同一个结论（同一份纯函数），且**只**对这一种声明
 // 生效 —— behavior 任务没有探针是常态（改文档、改配置），不许被一并判红。
 
-describe('F1 · refactor 任务没有探针就在 tasks.plan 判红', () => {
+describe('F1 · refactor / experiment 任务没有探针就在 tasks.plan 判红', () => {
   const refactorTasks = [{ id: 'T1', title: '拆分导出函数', scope: ['src/**'], kind: 'refactor' }]
 
   test('refactor 一条探针都没有 → tasks.plan 红灯，说清要什么并给两条改法', async () => {
@@ -2158,6 +2158,42 @@ describe('F1 · refactor 任务没有探针就在 tasks.plan 判红', () => {
       op: 'guard.preflight',
       sessionId: ops.sessionId,
       tasks: refactorTasks,
+      probes: [{ id: 'T1', cmd: 'node', args: ['-e', '0'] }],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    assert.equal(
+      report.checks.some(check => check.id === 'tasks.plan'),
+      false,
+      JSON.stringify(report.checks),
+    )
+  })
+
+
+  test('experiment 一条探针都没有 → tasks.plan 红灯，说清实验要可复现的探针', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '调参实验', scope: ['src/**'], kind: 'experiment' }],
+      probes: [],
+      acceptance: '所有任务 DONE',
+    })) as unknown as PreflightReport
+    const plan = report.checks.find(check => check.id === 'tasks.plan')
+    assert.ok(plan !== undefined, JSON.stringify(report.checks.map(check => check.id)))
+    assert.equal(plan.level, 'red', JSON.stringify(plan))
+    assert.ok(plan.detail.includes('实验/调优必须有一条可复现的探针'), plan.detail)
+    assert.ok(plan.detail.includes('T1'), plan.detail)
+    assert.ok(plan.detail.includes('加一条探针'), plan.detail)
+  })
+
+  test('反例：experiment 有一条探针 → 不出现 tasks.plan 行', async () => {
+    const ops = await boot()
+    mkdirSync(join(ops.cwd, 'src'), { recursive: true })
+    const report = value(await ops.call({
+      op: 'guard.preflight',
+      sessionId: ops.sessionId,
+      tasks: [{ id: 'T1', title: '调参实验', scope: ['src/**'], kind: 'experiment' }],
       probes: [{ id: 'T1', cmd: 'node', args: ['-e', '0'] }],
       acceptance: '所有任务 DONE',
     })) as unknown as PreflightReport

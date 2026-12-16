@@ -233,9 +233,9 @@ export interface GuardTask {
   /**
    * 效率熔断状态（旧名 `stall`，为读老台账保留）。
    *
-   * 判定只看 {@link ProgressSignals}：连续 {@link PROGRESS_FUSE_LIMIT} 轮没有
-   * 新改动 / 新证据文件 / 新命令执行才停。`diffHash` / `probeHash` 仍然写，
-   * 但只作为旧读者与排障用的旁证，不再参与判定。
+   * 判定只看 {@link ProgressSignals}：连续 `progressFuseLimitOf(kind)` 轮没有
+   * 新改动 / 新证据内容 / 新命令执行才停（普通任务 2 轮，实验/调优 4 轮）。
+   * `diffHash` / `probeHash` 仍然写，但只作为旧读者与排障用的旁证，不再参与判定。
    *
    * 旧台账没有 `signals`：下一轮按基线迁移（连击从 1 重新起算），不会
    * 拿旧计数直接误停一次。

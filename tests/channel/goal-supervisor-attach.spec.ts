@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, test } from 'vitest'
+import { afterEach, describe, test, vi } from 'vitest'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   armSupervisorGoal, attachSupervisor, attachedSupervisorFor, forgetSupervisor, forgetSessionAttachments,
@@ -39,7 +39,8 @@ async function removeRoot(root: string): Promise<void> {
 afterEach(async () => {
   for (const sessionId of [
     'session-supervisor', 's', 's-bg', 's-bg-claimed', 'session-cold', 'session-reopen', 'session-mirror',
-    's-nav', 's-nav-blocked', 's-nav-same-ms', 's-nav-attempts',
+    's-nav', 's-nav-blocked', 's-nav-same-ms', 's-nav-attempts', 's-nav-probe',
+    's-nav-detach', 's-nav-disabled', 's-nav-probe-missing',
   ]) {
     forgetSessionAttachments(sessionId)
   }
@@ -1449,6 +1450,150 @@ describe('goal-supervisor turn-stopping skips premature audit while background s
     assert.equal(injected.length, 1, 'a finished run appends nothing more')
   })
 
+  // R2：导航必须带出在途任务的冻结探针命令。命令来自发车时冻结的
+  // `probes/<任务>.json`，由 attach 读出后交给 renderNavigation；导航本身不读盘。
+  test('R2 任务切换的导航带出冻结探针命令原话（命令型探针）', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 第一步 | 文件存在 | a.ts\nT2 | 第二步 | 文件存在 | b.ts',
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'command', cmd: process.execPath, args: ['-e', '0'] }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    const injected: { content?: { type: string; text?: string }[] }[] = []
+    await attachSupervisor({
+      ctx: { get: () => undefined } as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: { id: 's-nav-probe', inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) } } as never,
+      runId,
+      cwd,
+    })
+    const attached = attachedSupervisorFor('s-nav-probe', runId)
+    assert.ok(attached !== undefined)
+    await attached.handler()
+    assert.equal(injected.length, 1, 'one switch, one message')
+    const text = (injected[0]?.content ?? []).map(block => block.text ?? '').join('')
+    assert.match(text, /本任务冻结探针：P2 \| /)
+    assert.ok(text.includes(process.execPath + ' -e 0'), text)
+  })
+
+  // P2-1：导航在 await probeCommandsOf(...) 期间，会话可能已经被 detach()。
+  // 读盘一结束就 inject，等于向一个已经不存在的会话发消息，还在账本里写一条没人
+  // 收到的 navigation.appended。
+  test('P2-1 导航读探针期间 detach()：不再向已卸载会话 inject', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 第一步 | 文件存在 | a.ts\nT2 | 第二步 | 文件存在 | b.ts',
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    const injected: unknown[] = []
+    await attachSupervisor({
+      ctx: { get: () => undefined } as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: { id: 's-nav-detach', inject: (message: unknown) => { injected.push(message) } } as never,
+      runId,
+      cwd,
+    })
+    const attached = attachedSupervisorFor('s-nav-detach', runId)
+    assert.ok(attached !== undefined)
+
+    // 审计先并行读两条任务的探针文件（第 1、2 次），随后 navigate 再读在途那条
+    // （第 3 次）。在第三次读取期间 detach：正好落在 `await probeCommandsOf(...)`
+    // 的等待窗口里，而不是导航开始之前。
+    const real = GuardStore.prototype.readProbeFileState
+    let reads = 0
+    const spy = vi.spyOn(GuardStore.prototype, 'readProbeFileState').mockImplementation(async function (
+      this: GuardStore,
+      taskId: string,
+    ) {
+      reads += 1
+      if (reads === 3) attached.detach()
+      return await real.call(this, taskId)
+    })
+    try {
+      await attached.handler()
+    } finally {
+      spy.mockRestore()
+    }
+    assert.equal(reads, 3, '测试前提：第 3 次探针读取发生在导航里')
+    assert.equal(injected.length, 0, 'detach() 之后不得再 inject')
+    const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.equal(events.filter(event => event.type === 'navigation.appended').length, 0, '没发出去的消息不得落账')
+  })
+
+  // P2-2：`enabled: false` 的探针审计自己都跳过（loop 的探针判定），导航却仍把命令
+  // 原话塞给子会话，并要求它「跑完不过不许交差」。禁用即不存在于导航。
+  test('P2-2 导航不带出已禁用（enabled: false）的冻结探针', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 第一步 | 文件存在 | a.ts\nT2 | 第二步 | 文件存在 | b.ts',
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'command', cmd: process.execPath, args: ['-e', '0'] }, enabled: true },
+        { id: 'P3', taskId: 'T2', weight: 'light', spec: { kind: 'command', cmd: process.execPath, args: ['-e', '1'] }, enabled: false },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    const injected: { content?: { type: string; text?: string }[] }[] = []
+    await attachSupervisor({
+      ctx: { get: () => undefined } as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: { id: 's-nav-disabled', inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) } } as never,
+      runId,
+      cwd,
+    })
+    const attached = attachedSupervisorFor('s-nav-disabled', runId)
+    assert.ok(attached !== undefined)
+    await attached.handler()
+    assert.equal(injected.length, 1, 'one switch, one message')
+    const text = (injected[0]?.content ?? []).map(block => block.text ?? '').join('')
+    // 同一任务里 enabled 的那条照常出命令原话；禁用那条连 id 都不出现。
+    assert.match(text, /本任务冻结探针：P2 \| /)
+    assert.ok(text.includes(process.execPath + ' -e 0'), text)
+    assert.ok(!text.includes('P3'), text)
+    assert.ok(!text.includes(process.execPath + ' -e 1'), text)
+  })
+
+  // P2-2 的 fail-closed 反例：探针文件缺失不等于「被禁用」——仍要留下 id 指针，
+  // 让子会话知道有一条读不到的冻结探针，而不是静默地当作没有。
+  test('P2-2 探针文件缺失时仍保留 id 指针（不标 disabled）', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 一步 | a.ts 存在 | a.ts',
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'command', cmd: process.execPath, args: ['-e', '0'] }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await rm(join(cwd, 'docs', 'guard', runId, 'probes', 'T1.json'))
+    const injected: { content?: { type: string; text?: string }[] }[] = []
+    await attachSupervisor({
+      ctx: { get: () => undefined } as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: { id: 's-nav-probe-missing', inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) } } as never,
+      runId,
+      cwd,
+    })
+    const attached = attachedSupervisorFor('s-nav-probe-missing', runId)
+    assert.ok(attached !== undefined)
+    await attached.handler()
+    assert.equal(injected.length, 1, 'the missing probe definition rejects the task and navigates once')
+    const text = (injected[0]?.content ?? []).map(block => block.text ?? '').join('')
+    assert.match(text, /本任务冻结探针：P1/)
+    assert.ok(!text.includes('P1 |'), 'a missing definition must never invent a command')
+  })
   test('a run that stalls into blocked appends no "wait for the supervisor" navigation', async () => {
     const cwd = await workspace()
     const runId = (await prepareGuardRun(cwd, {

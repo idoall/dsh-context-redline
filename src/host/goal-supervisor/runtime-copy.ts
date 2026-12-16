@@ -67,7 +67,13 @@ export interface ProgressFuseFacts {
   readonly missing: readonly string[]
 }
 
-/** 效率熔断的停机文案（连续两轮没有新东西）。 */
+/**
+ * 效率熔断的停机文案。
+ *
+ * 文案只报告**实际触发时的连击数**（`input.rounds`）；阈值由
+ * `progressFuseLimitOf(kind)` 决定——普通任务 2 轮、`experiment` 任务 4 轮——
+ * 这里不再写死任何一轮数，否则文案会和判定各说一套。
+ */
 export function progressFuseCopyOf(input: ProgressFuseFacts): StopCopy {
   const checks = '检查结果：① 工作区/提交 diff：' + (input.newChange ? '有新改动' : '没有新改动')
     + '；② 证据文件：' + (input.newEvidence ? '有新增' : '没有新增')

@@ -17,9 +17,10 @@
  *   - the ledger is written BEFORE the commit and rolled back to IN_PROGRESS
  *     when the commit or the checkpoint tag fails, so a `DONE` row always has a
  *     matching commit and tag behind it;
- *   - the progress fuse only fires after two consecutive audits that produced
- *     nothing new: no change to the worktree/commit diff, no new evidence file
- *     and no new command record. Any one of the three resets it.
+ *   - the progress fuse only fires after `progressFuseLimitOf(kind)` consecutive
+ *     audits that produced nothing new: no change to the worktree/commit diff, no
+ *     new evidence-file content and no new command record. Any one of the three
+ *     resets it; `notes.md` is not one of them and never resets the fuse.
  */
 
 import { createHash } from 'node:crypto'
@@ -48,7 +49,7 @@ import { commentRunIssue, createRunIssue, type MirrorConfig } from './mirror'
 import { reviewMilestone } from './milestone'
 import type { GuardStore } from './store'
 import { goalBudgetLow, goalRounds, nextGoalRounds } from './budget'
-import { nextProgressOf, PROGRESS_FUSE_LIMIT, type ProgressSignals } from './progress'
+import { nextProgressOf, progressFuseLimitOf, type ProgressSignals } from './progress'
 import { phaseOfRunState } from './run-phase'
 import { spendDecisionOf, spendPolicyOf } from './spend'
 import { attributionLineOf, recordedAttributionOf, stopAttributionOf } from './attribution'
@@ -62,7 +63,9 @@ export const ATTEMPT_LIMIT = 50
  * 旧名字（等于 {@link PROGRESS_FUSE_LIMIT}），只保留给既有导入。
  *
  * 旧语义（diff 哈希 + 探针结果连续 3 轮完全不变）已经在 `progress.ts` 里迁移成
- * 三类信号（改动 / 证据 / 命令）连续 2 轮都没有；仓库里没有第二套判定。
+ * 三类信号（改动 / 证据 / 命令）；阈值不在这里写死，由
+ * `progressFuseLimitOf(kind)` 决定（普通任务连续 2 轮都没有、`experiment` 任务
+ * 连续 4 轮都没有才熔断），仓库里没有第二套判定。
  */
 export { PROGRESS_FUSE_LIMIT, STALL_LIMIT } from './progress'
 const MIRROR_RETRY_MS = 60_000
@@ -1611,29 +1614,54 @@ async function nonEmptyFile(path: string): Promise<boolean> {
   }
 }
 
+/** 一条真实存在的验收证据：给人读的路径 + 文件内容指纹。 */
+interface PresentAcceptanceEvidence {
+  readonly path: string
+  /** SHA-256 内容指纹；读取失败时是稳定占位 `unreadable`（绝不用时钟或随机数）。 */
+  readonly fingerprint: string
+}
+
 /**
- * 验收点名的证据里，磁盘上真实存在且非空的那几条（相对路径）。
+ * 一个证据文件的内容指纹。
  *
- * 用于效率熔断的“新证据文件”信号：探针证据看内容哈希，验收证据看这条路径。
- * 只读，不改任何判定。
+ * 为什么必须是内容而不是路径：实验/调优任务会**往同一个验收证据文件里**写入新一轮
+ * 的实测数据。只记路径时，这个动作永远不算进展，正常的实验链会被熔断误杀；而
+ * 「原地重复写相同内容」必须仍然算没有进展，所以这里读内容算 SHA-256。读不到
+ * （与前面的非空检查之间被删/被占用）时回退到一个稳定占位：那既不是新内容，也
+ * 不会每轮变成「新指纹」而悄悄续命。
+ */
+async function contentFingerprintOf(path: string): Promise<string> {
+  try {
+    return digest(await readFile(path))
+  } catch {
+    return 'unreadable'
+  }
+}
+
+/**
+ * 验收点名的证据里，磁盘上真实存在且非空的那几条（相对路径 + 内容指纹）。
+ *
+ * 用于效率熔断的“新证据”信号：探针证据与验收证据都用内容身份。只读，不改任何判定。
  */
 async function presentAcceptanceEvidenceOf(
   task: GuardTask,
   runRoot: string,
   cwd: string,
-): Promise<string[]> {
-  const found = new Set<string>()
+): Promise<PresentAcceptanceEvidence[]> {
+  const found = new Map<string, string>()
   for (const item of task.acceptance) {
     for (const ref of acceptanceEvidenceRefsOf(item, task.scope)) {
       for (const candidate of evidenceCandidatesOf(ref, runRoot, cwd)) {
         if (await nonEmptyFile(candidate)) {
-          found.add(ref.scopedPath ?? ref.token)
+          found.set(ref.scopedPath ?? ref.token, await contentFingerprintOf(candidate))
           break
         }
       }
     }
   }
-  return [...found].sort()
+  return [...found]
+    .map(([path, fingerprint]) => ({ path, fingerprint }))
+    .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
 }
 
 /**
@@ -2549,13 +2577,15 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // ── rejected: record what is missing, and only pause on a REAL loop ─────
   const probeHash = digest(JSON.stringify(probeVector(liveTask, results)))
   // ── efficiency fuse: only a round with NOTHING new counts ───────────────
-  // 三类信号的身份必须稳定：改动看内容指纹，证据看内容哈希/路径，命令看
-  // “命令 id + 结果”。同一个失败探针重复跑出同样的输出，不是新进展。
+  // 三类信号的身份必须稳定：改动看内容指纹，证据看内容指纹，命令看
+  // “命令 id + 结果”。同一个失败探针重复跑出同样的输出，不是新进展；往同一个验收
+  // 证据文件里写进新一轮真实数据是**新进展**（路径相同、内容指纹变了），而原地重复
+  // 写相同内容仍然不算。
   const changeHash = diffHash === EMPTY_SCOPE_FINGERPRINT ? undefined : diffHash
   const presentEvidence = await presentAcceptanceEvidenceOf(liveTask, deps.store.root, deps.cwd)
   const evidence = [...new Set([
     ...liveTask.evidence.map(ref => `probe:${ref.probeId ?? ref.id}:${ref.sha256 ?? ref.summary ?? ''}`),
-    ...presentEvidence.map(path => `file:${path}`),
+    ...presentEvidence.map(ref => `file:${ref.path}:${ref.fingerprint}`),
   ])].sort()
   const commands = [...new Set([
     ...Object.entries(outcomes)
@@ -2604,7 +2634,9 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     }),
     updatedAt: Date.now(),
   }
-  if (progress.streak >= PROGRESS_FUSE_LIMIT) {
+  // 阈值按任务类型取（唯一判定在 `progress.ts`）：普通任务 2 轮，实验/调优 4 轮。
+  // 文案里的轮数就是真实触发时的连击数，不再写死任何一个数字。
+  if (progress.streak >= progressFuseLimitOf(liveTask.kind)) {
     events.push({ type: 'stall.paused', at: Date.now(), diffHash, probeHash, streak: progress.streak })
     return await blockTask(
       deps,

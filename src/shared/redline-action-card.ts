@@ -138,14 +138,15 @@ export const supervisedHandoffTaskSchema = z.object({
   dependsOn: z.array(z.string().trim().regex(TASK_ID, 'a dependency must be a task id')).max(20).optional(),
   /**
    * 这条任务该产出什么：`behavior` 改行为、`refactor` 只重构不改行为、
-   * `docs` 只写文档与证据。
+   * `docs` 只写文档与证据、`experiment` 实验/调优（多轮对比调参，每轮把假设与
+   * 实测记入笔记与证据，至少一条探针验证）。
    *
    * **可选、且不设默认值**（不是 `.default('behavior')`）：缺省=behavior 是读台账时
    * 的判定（{@link taskKindOf}），不是写进 JSON 的一个键。这样一张没写 kind 的旧卡
    * 发出去的 `guard.prepare` 入参与改动前逐字相同，冻结哈希也不会因为多了个键而变。
    */
   kind: z.enum(SUPERVISED_HANDOFF_TASK_KINDS, {
-    error: `kind 只能是 ${SUPERVISED_HANDOFF_TASK_KINDS.join('、')}：behavior 改行为，refactor 只重构不改行为，docs 只写文档与证据`,
+    error: `kind 只能是 ${SUPERVISED_HANDOFF_TASK_KINDS.join('、')}：behavior 改行为，refactor 只重构不改行为，docs 只写文档与证据，experiment 实验/调优`,
   }).optional(),
   /** 引入既有产物：落点自动进入本任务写域，发车后真实复制到运行目录。 */
   carryIn: z.array(supervisedHandoffCarryInSchema).max(50).optional(),
