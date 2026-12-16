@@ -110,6 +110,11 @@ describe('efficiency and stability regressions', () => {
     const initial = baseState({ updatedAt: 10 })
     const auditNext = baseState({
       updatedAt: 20,
+      // The in-flight audit snapshot still carries the old rework state.
+      reviewRework: {
+        round: 1, final: false, attempt: 1, reportPath: 'review/round-1.md',
+        defects: ['old defect'], taskIds: ['T1'], at: 12,
+      },
       tasks: initial.tasks.map(t => t.id === 'T1' ? { ...t, status: 'DONE' as const } : t),
     })
     // Concurrent human rollback reopened T1 while audit was in flight, and widened T2 scope.
@@ -125,6 +130,7 @@ describe('efficiency and stability regressions', () => {
     assert.equal(merged.tasks.find(t => t.id === 'T1')?.reopenedAt, 15)
     assert.deepEqual(merged.tasks.find(t => t.id === 'T2')?.scope, ['b.ts', 'c.ts'])
     assert.equal(merged.tasks.find(t => t.id === 'T2')?.scopeApprovedCount, 1)
+    assert.equal(merged.reviewRework, undefined, 'a stale rework snapshot must not revive after a human rollback')
   })
 
   test('reviewMilestone passes material.facts to adjudicator and reuses passing reviewer seats on fallback', async () => {

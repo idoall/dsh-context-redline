@@ -60,6 +60,7 @@
 .redline-guard-alert-warn { border-left-color: var(--dsw-alias-state-warn-primary); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent); }
 .redline-guard-alert-head { font-weight: 600; color: var(--dsw-alias-label-primary); }
 .redline-guard-alert-body { color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-supervisor-report-link { align-self: flex-start; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; text-decoration: underline; cursor: pointer; }
 .redline-guard-note { font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .redline-guard-eval { margin-top: 2px; font-size: 10px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
 /* Recovery actions share one row so a blocked run does not stack full-width buttons. */

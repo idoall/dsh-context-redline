@@ -444,6 +444,8 @@ export interface SupervisorStatusFields {
    * 不知道几条；将来把条数写进同一个键时，正整数同样是事实。其余形状一律丢弃。
    */
   readonly subagentDisposed?: true | number
+  /** 最近一次阻断性审阅报告的绝对路径；缺省 = 老宿主不提供可点击打开能力。 */
+  readonly reviewReportPath?: string
 }
 
 export type SupervisorStatusSummary = SupervisorSummary & SupervisorStatusFields
@@ -472,6 +474,7 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   // 子代理台账（销毁溯源）：旧台账没有这些键，摘要键集不得增长。
   'subagentCount',
   'subagentDisposed',
+  'reviewReportPath',
 ]
 
 /**
@@ -608,6 +611,9 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     : typeof bag.subagentDisposed === 'number' && Number.isInteger(bag.subagentDisposed) && bag.subagentDisposed > 0
       ? bag.subagentDisposed
       : undefined
+  const reviewReportPath = typeof bag.reviewReportPath === 'string' && bag.reviewReportPath.trim() !== ''
+    ? bag.reviewReportPath
+    : undefined
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -626,6 +632,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(visualWitnessCount === undefined ? {} : { visualWitnessCount }),
     ...(subagentCount === undefined ? {} : { subagentCount }),
     ...(subagentDisposed === undefined ? {} : { subagentDisposed }),
+    ...(reviewReportPath === undefined ? {} : { reviewReportPath }),
   } as SupervisorStatusSummary
 }
 

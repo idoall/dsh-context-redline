@@ -124,12 +124,19 @@ export function reviewBlockedCopyOf(input: {
   readonly round: number
   readonly completed: number
   readonly path: string
+  /** 已经自动返工过几轮仍未通过；缺省 = 旧的人工直停文案。 */
+  readonly autoReworkAttempts?: number
 }): StopCopy {
-  const what = input.final
+  const base = input.final
     ? `最终验收未通过（已完成 ${String(input.completed)} 个任务）：见 ${input.path}`
     : `里程碑审阅未通过（第 ${String(input.round)} 轮）：见 ${input.path}`
+  const what = input.autoReworkAttempts === undefined || input.autoReworkAttempts <= 0
+    ? base
+    : `${base}（已自动返工 ${String(input.autoReworkAttempts)} 轮仍未通过）`
   const missing = '审阅报告点名的功能缺陷还没修完'
-  const next = '按审阅报告回退并重开相关任务修复，修复后重新验收；不能直接继续'
+  const next = input.autoReworkAttempts === undefined || input.autoReworkAttempts <= 0
+    ? '按审阅报告回退并重开相关任务修复，修复后重新验收；不能直接继续'
+    : '自动返工次数已用完：按审阅报告人工处理或人工放行后继续；不能直接继续'
   return compose(what, missing, next, stopAttributionOf({
     category: 'review-blocked',
     reason: what,

@@ -150,6 +150,8 @@ const REVIEWER_SYSTEM = '你是里程碑独立验收审查者。你看不到会�
   + '每格通过后的 git commit 与检查点 tag（guard/<runId>/<taskId>）由插件督导自动完成，不要把插件自动提交误判为模型违规“手动 commit”。'
   + '如果本批所有必选探针都 pass，只有格式/文档口径等非功能瑕疵，把它们标成 kind="process" 并不要据此判 fail；'
   + '只有真实功能缺陷、用户用不了、探针未闭环或安全红线才标 kind="functional"。'
+  + '周期性里程碑只验收本批已完成任务及其验收；MATERIAL 里的 pending_tasks 是尚未开始的后续任务，属于计划内工作，不要因为它们还没做完而判 fail 或列为 functional 缺陷。只有本批交付自身存在真实功能缺陷、用户用不了、探针未闭环或安全红线才判 fail。'
+  + '只有收口验收（没有 pending_tasks）时才按整张目标卡的验收清单终验。'
   + '只输出 JSON：{verdict: pass|fail|insufficient, reasons:[], defects:[{kind: "functional"|"process", detail: "≤300 字"}]}'
 
 const ADJUDICATOR_SYSTEM = '你是里程碑裁决者。三个独立审阅者给出了结论，可能互相矛盾。'
@@ -157,6 +159,7 @@ const ADJUDICATOR_SYSTEM = '你是里程碑裁决者。三个独立审阅者给�
   + '你同样有只读工具且不设步数上限，可以自己核对被引用的事实。'
   + '每格通过后的 git commit 与检查点 tag 由插件督导自动完成，不属模型违规手动提交。'
   + '缺陷同样分级：探针全绿时的格式/文档口径问题标 kind="process"，真实功能缺陷、用户用不了、探针未闭环或安全红线标 kind="functional"。'
+  + '周期性里程碑只裁定本批已完成任务；pending_tasks 里的后续任务尚未开始，不能当成当前批次的缺陷或判 fail 的理由。只有收口验收（没有 pending_tasks）时才按整张目标卡验收。'
   + '只输出 JSON：{verdict: pass|fail|insufficient, why, defects:[{kind: "functional"|"process", detail: "≤300 字"}]}'
 
 /**
@@ -185,6 +188,12 @@ export interface MaterialOptions {
   readonly cwd?: string
   /** Visual observations for this batch, rendered onto their own task's block. */
   readonly visualWitnesses?: readonly MilestoneVisualWitness[]
+  /**
+   * Measure each task's change up to the live worktree instead of its old
+   * checkpoint tag. Required while re-reviewing automatic rework, where the
+   * repair itself is still uncommitted.
+   */
+  readonly includeWorktree?: boolean
 }
 
 /** One task's visual observation as a single deterministic material fact line. */
@@ -239,12 +248,12 @@ function byteLengthOf(text: string): number {
  * that produced a 4000-line change and a task that touched one file read the
  * same. `''` means "not collected", never "nothing changed".
  */
-async function diffStatOf(task: GuardTask, cwd: string | undefined): Promise<string> {
+async function diffStatOf(task: GuardTask, cwd: string | undefined, includeWorktree = false): Promise<string> {
   if (cwd === undefined || task.scope.length === 0) return ''
   try {
     // Pin a completed task's diff to its own checkpoint tag so later tasks
     // editing the same file do not bleed into earlier tasks' diff_stat.
-    const headRef = task.checkpointRef !== undefined && await hasRef(cwd, task.checkpointRef)
+    const headRef = !includeWorktree && task.checkpointRef !== undefined && await hasRef(cwd, task.checkpointRef)
       ? task.checkpointRef
       : undefined
     const untracked = headRef === undefined ? await untrackedPaths(cwd, task.scope) : []
@@ -312,7 +321,7 @@ export async function materialOf(
     }
   }))
   const factsBlocks = await Promise.all(tasks.map(async (task, index) => {
-    const statText = await diffStatOf(task, options.cwd)
+    const statText = await diffStatOf(task, options.cwd, options.includeWorktree === true)
     const stats = statText === ''
       ? ['- diff_stat：（未采集）']
       : ['- diff_stat：', ...statText.split('\n').map(line => `  ${line}`)]
@@ -670,6 +679,7 @@ export async function reviewMilestone(
     }).catch(() => undefined)
   const material = await materialOf(store, tasks, {
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(state.reviewRework === undefined ? {} : { includeWorktree: true }),
     ...(visualWitnesses.length === 0 ? {} : { visualWitnesses }),
   })
   // The frozen card is the static prefix: byte-identical across rounds, so a
@@ -678,9 +688,23 @@ export async function reviewMilestone(
   const visualSegment = visualWitnesses.length === 0
     ? []
     : [messageOf(JSON.stringify({ visual_witnesses: visualPayloadOf(visualWitnesses) }))]
+  const batchIds = new Set(tasks.map(task => task.id))
+  const pendingTasks = state.tasks
+    .filter(task => !batchIds.has(task.id) && task.status !== 'DONE')
+    .map(task => ({
+      id: task.id,
+      title: task.title,
+      status: task.status,
+      acceptance: task.acceptance,
+      scope: task.scope,
+    }))
+  const pendingSegment = pendingTasks.length === 0
+    ? []
+    : [messageOf(JSON.stringify({ pending_tasks: pendingTasks }))]
   const reviewerMessages = [
     head,
     messageOf(JSON.stringify({ round, batch: material.facts })),
+    ...pendingSegment,
     messageOf(JSON.stringify({ notes: material.notes })),
     ...visualSegment,
   ]
@@ -779,6 +803,7 @@ export async function reviewMilestone(
       const adjudicatorMessages = [
         head,
         messageOf(JSON.stringify({ round, batch: material.facts })),
+        ...pendingSegment,
         messageOf(JSON.stringify({ reviewers: resolved })),
         messageOf(JSON.stringify({ notes: material.notes })),
         ...visualSegment,

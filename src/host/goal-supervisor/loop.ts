@@ -36,7 +36,7 @@ import { isDocsTaskChangeAllowed, TASK_KIND_LABELS } from '../../shared/redline-
 import { normalizeScopePath } from '../../shared/redline-scope'
 import { checkpointRefOf, guardHashOf, probeSeedOf, taskKindSeedOf } from './create'
 import {
-  changedPaths, changedPathsSince, commitPaths, committedPathsSince, hasGit, hasRef, headBlob, headCommit,
+  amendPaths, changedPaths, changedPathsSince, commitPaths, committedPathsSince, hasGit, hasRef, headBlob, headCommit,
   ignoredScopeSnapshot, matchesTaskBaseline, pathInScope, resetPaths, revertCommit,
   scopesOverlap, tagCheckpoint,
 } from './git'
@@ -59,6 +59,14 @@ import {
 
 /** A task that cannot make progress after this many attempts needs a human. */
 export const ATTEMPT_LIMIT = 50
+/**
+ * 里程碑审阅打回后，同一次审阅最多自动返工几轮。
+ *
+ * 审阅缺陷属于实现问题时，把报告交回主会话自动修，不把运行停给人工；用完这个
+ * 次数仍未通过才落回 `blocked`，并保留人工放行/回退出口，避免一个修不动的缺陷
+ * 无限烧预算。
+ */
+export const MILESTONE_REWORK_LIMIT = 5
 /**
  * 旧名字（等于 {@link PROGRESS_FUSE_LIMIT}），只保留给既有导入。
  *
@@ -174,6 +182,14 @@ const EMPTY_SCOPE_FINGERPRINT = digest('')
  * writes.
  */
 export function runningTasks(state: GuardState): GuardTask[] {
+  // 返工期间的任务来自已经通过的批次；它们仍是 DONE（不重新跑确定性验收），
+  // 但写域护栏必须把它们的 scope 当成当前可写范围，否则主会话与子会话都会被
+  // 当成「没有在途任务」而无权修改报告点名的文件。
+  if (state.reviewRework !== undefined) {
+    const ids = new Set(state.reviewRework.taskIds)
+    const repairing = state.tasks.filter(task => ids.has(task.id))
+    if (repairing.length > 0) return repairing
+  }
   const live = state.activeTaskIds
     .map(id => state.tasks.find(task => task.id === id))
     .filter((task): task is GuardTask => task !== undefined)
@@ -452,6 +468,7 @@ export function mergeRuntimeConfig(
   let goalBlocked = next.goalBlocked
   let goalBlockKind = next.goalBlockKind
   let attribution = next.attribution
+  let reviewRework = next.reviewRework
   if (base !== undefined && auditedTaskId !== undefined && current.updatedAt !== base.updatedAt) {
     const baseById = new Map(base.tasks.map(task => [task.id, task]))
     const currentById = new Map(current.tasks.map(task => [task.id, task]))
@@ -489,6 +506,7 @@ export function mergeRuntimeConfig(
       goalBlocked = current.goalBlocked
       goalBlockKind = current.goalBlockKind
       attribution = current.attribution
+      reviewRework = current.reviewRework
     }
   }
   return {
@@ -500,6 +518,7 @@ export function mergeRuntimeConfig(
     ...(goalBlocked === undefined ? { goalBlocked: undefined } : { goalBlocked }),
     ...(goalBlockKind === undefined ? { goalBlockKind: undefined } : { goalBlockKind }),
     ...(attribution === undefined ? { attribution: undefined } : { attribution }),
+    reviewRework,
     evaluator: current.evaluator,
     evaluatorFallback: current.evaluatorFallback,
     executor: current.executor,
@@ -867,15 +886,16 @@ async function milestoneReviewRecorded(deps: LoopDeps, round: number): Promise<b
 async function finalizeCompletion(
   deps: LoopDeps,
   current: GuardState,
-  options: { readonly periodicReviewed?: boolean } = {},
+  options: { readonly periodicReviewed?: boolean; readonly finalReviewed?: boolean } = {},
 ): Promise<GuardState | null> {
   const every = Math.max(1, current.milestoneEvery)
   const completedNow = current.tasks.filter(item => item.status === 'DONE').length
-  if (completedNow > 0 && completedNow % every !== 0) {
+  if (completedNow > 0 && completedNow % every !== 0 && options.finalReviewed !== true) {
     // A run ending on a PARTIAL batch has never had its last batch reviewed.
     const closing = await maybeMilestoneReview(deps, current, { final: true })
     if (closing === null) return null
     if (closing.status === 'blocked') return closing
+    if (closing.reviewRework !== undefined) return closing
   } else if (completedNow > 0 && options.periodicReviewed !== true) {
     // The run ends exactly ON a milestone. `finishTask` already ran that review;
     // every other caller (a resumed run whose ledger is suddenly all DONE) has
@@ -885,6 +905,7 @@ async function finalizeCompletion(
       const reviewed = await maybeMilestoneReview(deps, current)
       if (reviewed === null) return null
       if (reviewed.status === 'blocked') return reviewed
+      if (reviewed.reviewRework !== undefined) return reviewed
     }
   }
   // The review can take minutes. A human rollback (or an external completion)
@@ -895,6 +916,7 @@ async function finalizeCompletion(
   const saved = await deps.store.mutate((latest) => {
     if (latest.status !== 'active') return latest
     if (latest.tasks.length === 0) return latest
+    if (latest.reviewRework !== undefined) return latest
     if (!latest.tasks.every(task => task.status === 'DONE')) return latest
     return {
       ...latest,
@@ -903,6 +925,7 @@ async function finalizeCompletion(
       goalBlocked: undefined,
       goalBlockKind: undefined,
       attribution: undefined,
+      reviewRework: undefined,
       updatedAt: Date.now(),
     }
   })
@@ -1064,6 +1087,7 @@ async function finishTask(
     const reviewedNoGit = await maybeMilestoneReview(deps, doneState)
     if (reviewedNoGit === null) return null
     if (reviewedNoGit.status === 'blocked') return reviewedNoGit
+    if (reviewedNoGit.reviewRework !== undefined) return reviewedNoGit
     if (allDone) return await closeOut(reviewedNoGit)
     return reviewedNoGit
   }
@@ -1117,6 +1141,7 @@ async function finishTask(
   const reviewed = await maybeMilestoneReview(deps, settledSaved)
   if (reviewed === null) return null
   if (reviewed.status === 'blocked') return reviewed
+  if (reviewed.reviewRework !== undefined) return reviewed
   if (allDone) return await closeOut(reviewed)
   return reviewed
 }
@@ -1210,8 +1235,151 @@ async function maybeMilestoneReview(
   // batch passed and the reviewers only cited process/format issues, the report
   // is kept for a human but the tasks and the completion merge stay unlocked
   // (docs/17 §23.3 M1).
-  if (!review.blocking) return state
-  const copy = reviewBlockedCopyOf({ final, round, completed, path: review.path })
+  if (!review.blocking) {
+    if (state.reviewRework === undefined) return state
+    // 返工后的重审通过了（或只剩非阻断流程瑕疵）：先把返工修复提交，再清除返工态，
+    // 后续任务与收口都从干净的工作区开始，合并也不会丢掉这些修复。
+    const rework = state.reviewRework
+    const guardDir = guardDirOf(deps)
+    const repairing = runningTasks(state)
+    const at = Date.now()
+    const commitMessage = `guard(${deps.runId}): review ${final ? 'final' : `round-${round}`} rework`
+    const commitTaskId = rework.taskIds.at(-1) ?? ''
+    const git = await hasGit(deps.cwd)
+    if (!git) return await persist(deps, { ...state, reviewRework: undefined, updatedAt: at })
+    const rawDirty = await changedPaths(deps.cwd, guardDir)
+    const dirty: string[] = []
+    for (const path of rawDirty) {
+      let unchanged = false
+      for (const task of repairing) {
+        if (await matchesTaskBaseline(deps.cwd, state.baselineDirty, task.baselineDirty, path)) {
+          unchanged = true
+          break
+        }
+      }
+      if (!unchanged) dirty.push(path)
+    }
+    const outside = dirty.filter(path => !repairing.some(task => pathInScope(path, task.scope)))
+    const restoreRework = async (detail: string): Promise<GuardState | null> => {
+      const defects = [...new Set([...rework.defects, detail])].slice(0, 8)
+      return await persist(deps, {
+        ...state,
+        reviewRework: { ...rework, defects, at: Date.now() },
+        updatedAt: Date.now(),
+      }, [{ type: 'commit.failed', at: Date.now(), taskId: commitTaskId, message: detail }])
+    }
+    if (outside.length > 0) {
+      const scopes = [...new Set(repairing.flatMap(task => task.scope))]
+      const detail = `返工改动超出允许写域：${outside.slice(0, 5).join('、')}`
+        + `${outside.length > 5 ? ` 等 ${outside.length} 个文件` : ''}（只允许改：${scopes.join('、') || '（无）'}）`
+      const nextAttempt = rework.attempt + 1
+      if (nextAttempt <= MILESTONE_REWORK_LIMIT) {
+        const defects = [...new Set([...rework.defects, detail])].slice(0, 8)
+        const saved = await persist(deps, {
+          ...state,
+          status: 'active',
+          reviewRework: { ...rework, attempt: nextAttempt, defects, at },
+          updatedAt: at,
+        }, [{
+          type: 'review.rework', at, round, ...(final ? { final: true } : {}),
+          attempt: nextAttempt, path: review.path, taskIds: rework.taskIds,
+        }])
+        if (saved === null) return null
+        return saved
+      }
+      const copy = reviewBlockedCopyOf({
+        final, round, completed, path: review.path, autoReworkAttempts: MILESTONE_REWORK_LIMIT,
+      })
+      const reason = `${copy.reason}\n${detail}`
+      const blocked: GuardState = {
+        ...state,
+        status: 'blocked',
+        goalBlocked: reason,
+        goalBlockKind: 'milestone',
+        attribution: copy.attribution.kind,
+        reviewRework: undefined,
+        updatedAt: at,
+      }
+      const blockedSaved = await persist(deps, blocked, [{
+        type: 'run.blocked', at, reason, attribution: copy.attribution.kind,
+      }])
+      if (blockedSaved === null) return null
+      blockGoal(deps, reason)
+      return blockedSaved
+    }
+    const clearedState: GuardState = { ...state, reviewRework: undefined, updatedAt: at }
+    const paths = guardDir === '' ? dirty : [...new Set([...dirty, guardDir])]
+    const saved = await persist(deps, clearedState)
+    if (saved === null) return null
+    let sha = ''
+    if (paths.length > 0) {
+      try {
+        const committed = await commitPaths(deps.cwd, paths, commitMessage)
+        sha = committed.sha ?? ''
+      } catch (error) {
+        const detail = `返工改动提交失败：${error instanceof Error ? error.message : 'commit failed'}`
+        return await restoreRework(detail)
+      }
+    }
+    await deps.store.appendEvents([{
+      type: 'commit.done', at, taskId: commitTaskId, sha, checkpointRef: '',
+    }])
+    if (guardDir !== '') {
+      try {
+        await amendPaths(deps.cwd, [guardDir])
+      } catch { /* the rework commit already landed; the ledger diff stays visible */ }
+    }
+    return saved
+  }
+  // 实现类返工先自动回到主会话，不立刻停给人工。只信任这条审阅链自己的计数：
+  // 同一轮（周期/收口分开）连续自动返工超过上限才落回 blocked。
+  const priorRework = state.reviewRework !== undefined
+    && state.reviewRework.round === round
+    && state.reviewRework.final === final
+    ? state.reviewRework.attempt
+    : 0
+  const reworkAttempt = priorRework + 1
+  if (reworkAttempt <= MILESTONE_REWORK_LIMIT) {
+    const listed = [
+      ...(review.adjudicator?.defects ?? []),
+      ...review.reviewers.filter(item => item.verdict !== 'pass').flatMap(item => item.defects ?? []),
+    ]
+    const defects = [...new Set(listed.map(defect => defect.detail.trim()).filter(detail => detail !== ''))].slice(0, 8)
+    // 返工写域只属于本次送审的这一批任务，不能放开更早轮次已锁定的任务。
+    const taskIds = batch.map(task => task.id)
+    const at = Date.now()
+    const reworking: GuardState = {
+      ...state,
+      status: 'active',
+      goalBlocked: undefined,
+      goalBlockKind: undefined,
+      attribution: undefined,
+      reviewRework: {
+        round,
+        final,
+        attempt: reworkAttempt,
+        reportPath: review.path,
+        defects,
+        taskIds,
+        at,
+      },
+      updatedAt: at,
+    }
+    const saved = await persist(deps, reworking, [{
+      type: 'review.rework',
+      at,
+      round,
+      ...(final ? { final: true } : {}),
+      attempt: reworkAttempt,
+      path: review.path,
+      taskIds,
+    }])
+    if (saved === null) return null
+    return saved
+  }
+  const copy = reviewBlockedCopyOf({
+    final, round, completed, path: review.path, autoReworkAttempts: MILESTONE_REWORK_LIMIT,
+  })
   const reason = copy.reason
   const blocked: GuardState = {
     ...state,
@@ -1219,6 +1387,7 @@ async function maybeMilestoneReview(
     goalBlocked: reason,
     goalBlockKind: 'milestone',
     attribution: copy.attribution.kind,
+    reviewRework: undefined,
     updatedAt: Date.now(),
   }
   // Persist FIRST: stopping the host goal is a consequence of a recorded block.
@@ -1297,6 +1466,40 @@ function stuckReason(state: GuardState): string {
  */
 async function settle(deps: LoopDeps, state: GuardState): Promise<GuardState | null> {
   if (state.status !== 'active') return state
+  // 自动返工期间不跑下一格、也不重算旧任务的确定性验收；每次回合结束只让同一轮
+  // 审阅重新看一遍修复结果。重审通过后再回到正常的任务调度/收口。
+  if (state.reviewRework !== undefined) {
+    const wasFinal = state.reviewRework.final
+    const reviewed = await maybeMilestoneReview(deps, state, wasFinal ? { final: true } : {})
+    if (reviewed === null) return null
+    if (reviewed.status !== 'active' || reviewed.reviewRework !== undefined) return reviewed
+    // 收口验收刚在同一轮通过：不能再走一遍 final review（否则会白调一次
+    // 审阅者，还可能因为一次瞬时失败把已经通过的收口退回去）。
+    if (wasFinal) {
+      const finalized = await finalizeCompletion(deps, reviewed, { finalReviewed: true })
+      if (finalized === null) return null
+      // finalizeCompletion writes the completed ledger after the rework commit;
+      // fold that ledger write into the same commit so HEAD keeps the rework and
+      // the worktree is clean for merge/next step.
+      const guardDir = guardDirOf(deps)
+      if (finalized.status === 'completed' && guardDir !== '' && await hasGit(deps.cwd)) {
+        try {
+          await amendPaths(deps.cwd, [guardDir])
+        } catch { /* the rework commit already landed; the ledger diff stays visible */ }
+      }
+      return finalized
+    }
+    const settled = await settle(deps, reviewed)
+    if (settled !== null && settled.status === 'completed') {
+      const guardDir = guardDirOf(deps)
+      if (guardDir !== '' && await hasGit(deps.cwd)) {
+        try {
+          await amendPaths(deps.cwd, [guardDir])
+        } catch { /* the rework commit already landed; the ledger diff stays visible */ }
+      }
+    }
+    return settled
+  }
   if (state.tasks.length > 0 && state.tasks.every(task => task.status === 'DONE')) {
     // A ledger that is already all-DONE but still `active` is a run whose last
     // `finishTask` was interrupted; the same closing gate must run before this
@@ -1353,6 +1556,7 @@ async function settle(deps: LoopDeps, state: GuardState): Promise<GuardState | n
 export async function auditTurn(deps: LoopDeps): Promise<GuardState | null> {
   const initial = await deps.store.readState()
   if (initial === null || initial.status !== 'active') return initial
+  if (initial.reviewRework !== undefined) return await finishTurn(deps, initial)
   const limit = initial.parallel > 1 && (await hasGit(deps.cwd)) ? initial.parallel : 1
   const batch = selectBatch(initial, limit)
   let state: GuardState = initial
@@ -1368,6 +1572,10 @@ export async function auditTurn(deps: LoopDeps): Promise<GuardState | null> {
     if (audited === null) return null
     state = audited
   }
+  // 最后一格完成时已经跑过审阅；审阅打回进入自动返工或真正阻塞都在这次
+  // auditTask 的返回里，同一个 handler 里再 settle 一次会立刻重审、白烧一次
+  // 自动返工计数。
+  if (state.status !== 'active' || state.reviewRework !== undefined) return state
   return await finishTurn(deps, state)
 }
 
@@ -1497,6 +1705,7 @@ export async function resumeBlockedRun(
         goalBlocked: undefined,
         goalBlockKind: undefined,
         attribution: undefined,
+        reviewRework: undefined,
         // Keep any sibling that is still running (parallel batches share the ledger).
         activeTaskIds: [...new Set([
           ...state.activeTaskIds,

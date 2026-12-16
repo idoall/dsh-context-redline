@@ -510,10 +510,20 @@ describe('v2 · closing acceptance gates the final delivery', () => {
     await writeFile(join(cwd, 'src', 'a.ts'), 'export const a = 1\n')
     await writeFile(join(cwd, 'src', 'report.md'), '落盘证据\n')
 
-    const after = await auditTask(depsOf(ctxWith({ llm: llmSaying('fail') }), cwd, runId, store), 'T1')
+    const deps = depsOf(ctxWith({ llm: llmSaying('fail') }), cwd, runId, store)
+    const after = await auditTask(deps, 'T1')
     assert.equal(after?.tasks.find(item => item.id === 'T1')?.status, 'DONE', 'the task itself did pass its checks')
-    assert.equal(after?.status, 'blocked', 'a failing final acceptance must stop the run')
-    assert.match(String(after?.goalBlocked), /最终验收未通过/)
+    assert.equal(after?.status, 'active', 'a failing final acceptance first goes back to the model for repair')
+    assert.equal(after?.reviewRework?.final, true, 'the repair keeps the final-acceptance identity')
+    assert.equal(after?.reviewRework?.attempt, 1)
+    assert.equal(after?.goalBlocked, undefined, 'a repairable defect must not stop the host goal')
+    let outcome: GuardState | null = after
+    for (let i = 0; i < 6 && outcome?.reviewRework !== undefined; i += 1) {
+      outcome = await auditTurn(deps)
+    }
+    assert.equal(outcome?.status, 'blocked', 'when automatic repair is exhausted the final gate still blocks')
+    assert.match(String(outcome?.goalBlocked), /最终验收未通过/)
+    assert.match(String(outcome?.goalBlocked), /已自动返工 5 轮/)
     const reviews = await readdir(join(store.root, 'review'))
     assert.deepEqual(reviews.filter(name => name.startsWith('round-final-')), ['round-final-1.md'])
     assert.ok(!reviews.includes('round-1.md'), 'a partial batch is not a milestone round')
@@ -598,7 +608,8 @@ describe('v2 · closing acceptance gates the final delivery', () => {
     }, missing)
 
     const after = await auditTask(depsOf(ctxWith({ llm: llmSaying('fail') }), cwd, runId, store), 'T1')
-    assert.equal(after?.status, 'blocked')
+    assert.equal(after?.status, 'active', 'the failure enters automatic repair instead of completing')
+    assert.equal(after?.reviewRework?.final, true)
     assert.ok(!written.includes('completed'), `no write may claim completion while the gate failed: ${written.join(' → ')}`)
   })
 

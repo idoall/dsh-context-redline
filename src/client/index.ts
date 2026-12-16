@@ -29,7 +29,7 @@ import { makeContextModal } from './components/contextModal'
 import { makeSupervisorDock } from './components/supervisorDock'
 import { makeSettingsCard, makePluginConfigCard } from './components/settingsCard'
 import { modalStoreOf } from './modalStore'
-import type { ClientCtx } from './services'
+import { openFileVia, type ClientCtx } from './services'
 import { createContextSettings, type ConfigFormsFace, type SettingsField, type SettingsScopeBinderFace } from './settings'
 import { makeContextView } from './components/contextView'
 import { makeContextJumpButton } from './components/contextJump'
@@ -137,7 +137,10 @@ function apply(ctx: ClientCtx): void {
   // Supervisor run dock: renders above the composer input box (`conversation.input.dock`)
   // for supervised sessions — collapsed bar while running, auto-expanded on completion
   // (merge confirmation) or block. Ordinary conversations render null.
-  const SupervisorDock = makeSupervisorDock(kit)
+  const openPath = openFileVia(ctx)
+  const SupervisorDock = makeSupervisorDock(kit, {
+    ...(openPath === undefined ? {} : { openPath }),
+  })
   ctx.slots.inject('conversation.input.dock', () => {
     return ctx.slots.register(
       { name: 'conversation.input.dock', id: 'redline-supervisor', order: 20, locale: NS },

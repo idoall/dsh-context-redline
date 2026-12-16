@@ -96,13 +96,30 @@ export function supervisorDisposedNoticeOf(
 
 /** 「已停止」区域：停在哪条任务 / 为什么停 / 怎么继续。 */
 export function SupervisorStopNoticeView(
-  props: { readonly summary: SupervisorStatusSummary; readonly t: Translate },
+  props: {
+    readonly summary: SupervisorStatusSummary
+    readonly t: Translate
+    /** 打开宿主侧审阅报告文件的动作；没有这个能力时只保留宿主文案里的路径。 */
+    readonly openPath?: (path: string, sessionId?: string) => void
+    /** 当前会话 id：右侧栏 Markdown 预览按会话作用域解析文件资源地址。 */
+    readonly sessionId?: string
+  },
 ): ReactElement | null {
-  const { summary, t } = props
+  const { summary, t, openPath, sessionId } = props
   const notice = supervisorStopNoticeOf(summary)
   if (notice === undefined) return null
   const task = notice.taskLabel ?? t('supervisor.stopped.task.unknown')
   const reason = notice.reason ?? t('supervisor.stopped.noReason')
+  const reviewPath = summary.reviewReportPath
+  const reportLink = reviewPath !== undefined && reviewPath.trim() !== '' && openPath !== undefined
+    ? h('button', {
+      type: 'button',
+      className: 'redline-supervisor-report-link',
+      title: reviewPath,
+      'data-redline-supervisor-review-report': '1',
+      onClick: () => { openPath(reviewPath, sessionId) },
+    }, t('supervisor.stopped.openReviewReport'))
+    : null
   return h('div', {
     className: 'redline-guard-alert redline-guard-alert-error',
     role: 'alert',
@@ -114,6 +131,7 @@ export function SupervisorStopNoticeView(
     t('supervisor.stopped.task', { task })),
   h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-why': '1' },
     t('supervisor.stopped.why', { reason })),
+  reportLink,
   notice.next === undefined
     ? null
     : h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-next': '1' },

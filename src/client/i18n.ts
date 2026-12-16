@@ -318,6 +318,7 @@ export const DICT_ZH: Record<string, string> = {
   'supervisor.stopped.task.unknown': '停在整轮运行（没有点名某条任务）',
   'supervisor.stopped.why': '为什么停：{reason}',
   'supervisor.stopped.next': '怎么继续：{next}',
+  'supervisor.stopped.openReviewReport': '查看审阅报告',
   'supervisor.stopped.noReason': '宿主没有记录停机原因（旧台账）',
   // 子代理被销毁（P3）：条数未知时也要说，但不编造数字。
   'supervisor.subagentDisposed': '有子代理被销毁，它们的会话已结束；台账里有调用栈。',
@@ -1081,6 +1082,7 @@ export const DICT_EN: Record<string, string> = {
   'supervisor.stopped.task.unknown': 'The whole run stopped (no single task is named)',
   'supervisor.stopped.why': 'Why: {reason}',
   'supervisor.stopped.next': 'How to continue: {next}',
+  'supervisor.stopped.openReviewReport': 'Open review report',
   'supervisor.stopped.noReason': 'The host recorded no stop reason (legacy ledger)',
   // Disposed subagents (P3): say it even when the count is unknown; never invent a number.
   'supervisor.subagentDisposed': 'Subagents were disposed; their sessions have ended; the ledger holds the call stack.',

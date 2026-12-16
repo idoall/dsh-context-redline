@@ -97,7 +97,7 @@ export interface SidebarTabsFace {
  * refuses the address.
  */
 export interface SidebarResourceFace {
-  openResource(address: string): void
+  openResource(address: string): void | boolean
 }
 
 /**
@@ -870,10 +870,18 @@ export interface ConnectionFace {
   }
 }
 
-/** The session-namespace workspace-opener remotes, ridden through the generic '/api' channel. */
+/**
+ * The workspace-opener remotes, ridden through the generic '/api' channel.
+ *
+ * Current DSH moved the desktop opener to the `desktopFiles/*` namespace; older
+ * releases still serve the session-namespace spellings. Both take the same
+ * `{ args: { request } }` payload and answer the same `{ ok, value }` envelope,
+ * so each caller tries the current endpoint first and falls back only when that
+ * endpoint is absent or fails (a valid `ok: true` answer ends the search).
+ */
 const OPEN_CHANNEL = '/api'
-const CAN_OPEN_ENDPOINT = 'session/canOpenWorkspacePath'
-const OPEN_ENDPOINT = 'session/openWorkspacePath'
+const CAN_OPEN_ENDPOINTS = ['desktopFiles/canOpen', 'session/canOpenWorkspacePath'] as const
+const OPEN_ENDPOINTS = ['desktopFiles/open', 'session/openWorkspacePath'] as const
 
 /**
  * The connection's bound generic-RPC caller, or undefined when the service
@@ -926,9 +934,16 @@ export async function canOpenPathsOf(ctx: ClientCtx): Promise<boolean> {
   try {
     const connection = ctx.get('connection') as ConnectionFace | undefined
     if (connection?.isLoopback !== true) return false
-    const result = await call(OPEN_CHANNEL, CAN_OPEN_ENDPOINT, { args: {} })
-    const r = asRecord(result)
-    return r !== null && r.ok === true && r.value === true
+    for (const endpoint of CAN_OPEN_ENDPOINTS) {
+      try {
+        const result = await call(OPEN_CHANNEL, endpoint, { args: {} })
+        const r = asRecord(result)
+        // Only a valid `ok: true` envelope is an answer from this generation;
+        // a missing endpoint / failed envelope falls through to the older one.
+        if (r !== null && r.ok === true) return r.value === true
+      } catch { /* this endpoint failed — try the older spelling */ }
+    }
+    return false
   } catch {
     return false
   }
@@ -944,12 +959,59 @@ export function openPathVia(ctx: ClientCtx): ((path: string) => void) | undefine
   const call = rpcCallOf(ctx)
   if (call === undefined) return undefined
   return (path: string): void => {
-    try {
-      // `args` is a plain object keyed by the remote's declared parameter
-      // names (the gateway's wire contract — an array is rejected host-side).
-      void call(OPEN_CHANNEL, OPEN_ENDPOINT, { args: { request: { path } } })
-        .catch(() => { /* the open is best-effort; a failure stays silent */ })
-    } catch { /* same contract, for a synchronously throwing transport */ }
+    // `args` is a plain object keyed by the remote's declared parameter names
+    // (the gateway's wire contract — an array is rejected host-side).
+    const payload = { args: { request: { path } } }
+    const attempt = async (index: number): Promise<void> => {
+      if (index >= OPEN_ENDPOINTS.length) return
+      const endpoint = OPEN_ENDPOINTS[index]
+      try {
+        const result = await call(OPEN_CHANNEL, endpoint, payload)
+        const r = asRecord(result)
+        if (r !== null && r.ok === true) return
+      } catch { /* this endpoint failed — try the older spelling */ }
+      await attempt(index + 1)
+    }
+    void attempt(0).catch(() => { /* the open is best-effort; a failure stays silent */ })
+  }
+}
+
+/**
+ * The session-scoped file resource address the right Sidebar preview reads.
+ *
+ * Mirrors `@deepseek-ai/dsh-util-workspace-path`'s `sessionFileAddress`: the
+ * path is normalized to `/`, leading `./` prefixes are dropped, and each path
+ * segment is encoded while keeping `:` literal (Windows drive letters). A POSIX
+ * absolute path keeps its leading empty segment, so `/Users/a.ts` produces the
+ * double slash after the session id that `parseFileAddress` decodes back to an
+ * absolute path.
+ */
+export function sessionFileAddressOf(sessionId: string, path: string): string {
+  const encodeSegment = (segment: string): string => encodeURIComponent(segment).replace(/%3A/gi, ':')
+  const normalized = path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  const encodedPath = normalized.split('/').map(encodeSegment).join('/')
+  return `dsh-resource://file/session/${encodeSegment(sessionId)}/${encodedPath}`
+}
+
+/**
+ * Open a host-side file the best way this deployment can: prefer the right
+ * Sidebar's Markdown preview when a session id and resource opener are
+ * available (it works in remote browsers and keeps the file in context), and
+ * fall back to the desktop opener when the preview refuses or is absent.
+ * Returns undefined only when neither path can work.
+ */
+export function openFileVia(ctx: ClientCtx): ((path: string, sessionId?: string) => void) | undefined {
+  if (rpcCallOf(ctx) === undefined && openResourceVia(ctx) === undefined) return undefined
+  return (path: string, sessionId?: string): void => {
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      const openResource = openResourceVia(ctx)
+      if (openResource !== undefined) {
+        try {
+          if (openResource(sessionFileAddressOf(sessionId, path))) return
+        } catch { /* fall through to the desktop opener */ }
+      }
+    }
+    openPathVia(ctx)?.(path)
   }
 }
 
@@ -981,8 +1043,7 @@ export function openResourceVia(ctx: ClientCtx): ((address: string) => boolean) 
     const face = faceOf()
     if (face === undefined) return false
     try {
-      face.openResource(address)
-      return true
+      return face.openResource(address) !== false
     } catch {
       // No preview type claims it, or no session surface is mounted: the caller
       // falls back instead of showing an inert affordance.

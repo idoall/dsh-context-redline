@@ -339,6 +339,11 @@ export interface SupervisorStatusSummary extends SupervisorSummary {
   readonly subagentCount?: number
   /** 有子代理**被销毁**（进程内 disposed，而不是正常收口）时为 true；否则这个键不出现。 */
   readonly subagentDisposed?: boolean
+  /**
+   * 最近一次阻断性里程碑 / 收口审阅报告的绝对路径（宿主侧 `store.root/review/...`）。
+   * 旧台账、没有阻断审阅或解析不到路径时缺省；卡片只在有它时挂可点击链接。
+   */
+  readonly reviewReportPath?: string
 }
 
 /** One non-empty string, or `undefined` — the shape the optional summary keys use. */
@@ -352,6 +357,7 @@ function summaryOf(
   meta: RunMeta,
   pendingRequests: number,
   events: readonly unknown[],
+  runRoot?: string,
 ): SupervisorStatusSummary {
   const done = state.tasks.filter(task => task.status === 'DONE').length
   // Same rule as the tool guard and the anchors: only a task that can actually
@@ -379,6 +385,34 @@ function summaryOf(
     : undefined
   // 只有台账真的带了 `subagents` 才给这两个键：旧台账的摘要键集必须一字不增。
   const subagentStats = state.subagents === undefined ? undefined : subagentStatsOf(state)
+  // 最近一次阻断性审阅报告的路径来自追加事件流（与状态卡同一条读取），不是
+  // 从人类文案里猜文件名。报告在外面还是仓库内都由 runRoot 决定绝对路径。
+  let reviewRelative: string | undefined
+  for (const entry of events) {
+    if (entry === null || typeof entry !== 'object') continue
+    const row = entry as { readonly type?: unknown; readonly blocking?: unknown; readonly path?: unknown }
+    if (row.type === 'task.reopened') {
+      // A reopened task invalidates an older blocking review's report pointer.
+      reviewRelative = undefined
+      continue
+    }
+    if (row.type !== 'review.milestone') continue
+    if (row.blocking === false) {
+      // A passing/non-blocking review supersedes the older blocking pointer.
+      reviewRelative = undefined
+      continue
+    }
+    if (row.blocking === true && typeof row.path === 'string' && row.path.trim() !== '') {
+      reviewRelative = row.path.trim()
+    }
+  }
+  const milestoneBlocked = state.status === 'blocked'
+    && (state.goalBlockKind === 'milestone'
+      || state.goalBlocked?.includes('里程碑审阅未通过') === true
+      || state.goalBlocked?.includes('最终验收未通过') === true)
+  const reviewReportPath = !milestoneBlocked || reviewRelative === undefined || runRoot === undefined || runRoot === ''
+    ? undefined
+    : join(runRoot, reviewRelative)
   return {
     runId,
     phase: meta.phase,
@@ -452,6 +486,7 @@ function summaryOf(
     ...(state.visual?.enabled === true ? { visualWitness: true, visualWitnessCount } : {}),
     ...(subagentStats === undefined ? {} : { subagentCount: subagentStats.count }),
     ...(subagentStats?.disposed === true ? { subagentDisposed: true } : {}),
+    ...(reviewReportPath === undefined ? {} : { reviewReportPath }),
     ...(meta.mirror.issueUrl === undefined && meta.mirror.reason === undefined && meta.mirror.lastError === undefined
       ? {}
       : {
@@ -688,7 +723,7 @@ export async function findSupervisorRun(
       if (request?.status === 'pending') pendingRequests += 1
     }
   } catch { /* no requests directory */ }
-  const base = summaryOf(run.runId, state, run.meta, pendingRequests, events)
+  const base = summaryOf(run.runId, state, run.meta, pendingRequests, events, run.root)
   const owner = textOf(run.meta.sourceWorkspace) ?? textOf(ownerCwd) ?? textOf(run.meta.workspace) ?? cwd
   const worktreeMissing = await worktreeMissingOf(state, owner)
   const marked = worktreeMissing ? { ...base, worktreeMissing: true } : base

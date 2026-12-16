@@ -485,6 +485,26 @@ export interface GuardState {
    */
   readonly goalBlockKind?: 'milestone' | 'unrunnable' | 'spend-limit'
   /**
+   * 一次进行中的里程碑/收口返工。
+   *
+   * 审阅判了 blocking 的 fail、归因为实现问题时，插件不把运行停给人工，而是
+   * 先把报告点名的缺陷交回主会话修复并重新审阅；这个字段就是那段返工的真相。
+   * `taskIds` 是这次允许返工修改的已完成任务（这些任务的写域合起来就是返工范围）；
+   * `attempt` 是同一轮的第几次自动返工，超过上限才会落回 `blocked`。
+   */
+  readonly reviewRework?: {
+    readonly round: number
+    /** 收口验收（非整除 milestones）与周期里程碑的轮次号会撞号，必须分开记。 */
+    readonly final: boolean
+    readonly attempt: number
+    /** 运行目录相对的审阅报告路径，例如 `review/round-1.md`。 */
+    readonly reportPath: string
+    /** 审阅点名、需要修复的功能缺陷（截断到界面上可读的长度）。 */
+    readonly defects: readonly string[]
+    readonly taskIds: readonly string[]
+    readonly at: number
+  }
+  /**
    * 运行级停机的归因档位；与 `goalBlocked` 同时写、同时清。
    *
    * 可选：旧台账没有这一位 = 未记录，读成 `unknown`，绝不按 `goalBlocked` 的文案猜一类。
@@ -765,6 +785,16 @@ export type GuardEvent =
     readonly final?: boolean
     /** 这次判定由哪个模型做；旧台账没有这一位 = 未记录。 */
     readonly judgedBy?: JudgeRecord
+  }
+  /** 里程碑审阅打回后自动返工：同一轮的第 N 次，交给主会话修复后续审。 */
+  | {
+    readonly type: 'review.rework'
+    readonly at: number
+    readonly round: number
+    readonly final?: boolean
+    readonly attempt: number
+    readonly path: string
+    readonly taskIds: readonly string[]
   }
   /**
    * 主督导会话的 agent 被处置时的销毁溯源（进程被重启、宿主回收、插件卸载）。

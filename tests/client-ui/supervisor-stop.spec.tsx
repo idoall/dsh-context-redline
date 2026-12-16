@@ -15,9 +15,10 @@ import { makeSupervisorDock, shouldAutoExpandSupervisorDock } from '../../src/cl
 import { supervisorSummaryOf, type SupervisorStatusSummary } from '../../src/client/redlineChannel'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
 import {
-  progressFuseCopyOf, spendAlertCopyOf, spendLimitCopyOf,
+  progressFuseCopyOf, reviewBlockedCopyOf, spendAlertCopyOf, spendLimitCopyOf,
 } from '../../src/host/goal-supervisor/runtime-copy'
 import { makeKit, mount, query } from '../client/helpers/kit'
+import { openFileVia, sessionFileAddressOf, type ClientCtx } from '../../src/client/services'
 
 const kitEn = makeKit('en')
 const kitZh = makeKit('zh')
@@ -51,10 +52,15 @@ async function flushMicrotasks(): Promise<void> {
   })
 }
 
-async function mountDock(summary: SupervisorStatusSummary, kit = kitEn) {
+async function mountDock(
+  summary: SupervisorStatusSummary,
+  kit = kitEn,
+  deps: { readonly openPath?: (path: string, sessionId?: string) => void } = {},
+) {
   const Dock = makeSupervisorDock(kit, {
     readSupervisor: async () => ({ ok: true, value: summary }),
     pollMs: 0,
+    ...(deps.openPath === undefined ? {} : { openPath: deps.openPath }),
   })
   const m = await mount(h(Dock, { sessionId: 'sess-stop' }))
   await flushMicrotasks()
@@ -126,6 +132,143 @@ describe('P1 · 熔断停机（phase=blocked）', () => {
     assert.ok(stopped !== null)
     assert.ok(stopped.includes(DICT_EN['supervisor.stopped.noReason']), 'a missing reason is said out loud, not invented')
     await m.unmount()
+  })
+
+  test('P1c: a blocked milestone review exposes a clickable link to its report', async () => {
+    const copy = reviewBlockedCopyOf({
+      final: false, round: 1, completed: 3, path: 'review/round-1.md', autoReworkAttempts: 5,
+    })
+    const reportPath = '/tmp/guard-run/review/round-1.md'
+    const opened: string[] = []
+    const m = await mountDock(summaryOf({
+      phase: 'blocked',
+      status: 'blocked',
+      blockedReason: copy.reason,
+      goalBlockKind: 'milestone',
+      reviewReportPath: reportPath,
+    }), kitZh, { openPath: (path) => { opened.push(path) } })
+    const button = m.container.querySelector<HTMLButtonElement>('[data-redline-supervisor-review-report="1"]')
+    assert.ok(button !== null, 'the stop card must render a report link when the host provides its path')
+    assert.equal(button.textContent, DICT_ZH['supervisor.stopped.openReviewReport'])
+    assert.equal(button.title, reportPath, 'the full absolute path is available as a tooltip')
+    await act(async () => { button.click() })
+    assert.deepEqual(opened, [reportPath], 'clicking opens the exact report file the host named')
+    await m.unmount()
+  })
+
+  test('P1d: an old summary without reviewReportPath renders no dead link', async () => {
+    const copy = reviewBlockedCopyOf({ final: false, round: 1, completed: 3, path: 'review/round-1.md' })
+    const m = await mountDock(summaryOf({
+      phase: 'blocked', status: 'blocked', blockedReason: copy.reason, goalBlockKind: 'milestone',
+    }), kitZh, { openPath: () => {} })
+    assert.equal(hasNotice(m, '[data-redline-supervisor-review-report="1"]'), false)
+    assert.ok((noticeText(m, '[data-redline-supervisor-stopped="1"]') ?? '').includes('review/round-1.md'),
+      'the legacy reason text still carries the relative path')
+    await m.unmount()
+  })
+
+
+  test('P1f: the report link prefers the right-sidebar session preview', async () => {
+    const copy = reviewBlockedCopyOf({ final: false, round: 1, completed: 3, path: 'review/round-1.md', autoReworkAttempts: 5 })
+    const reportPath = '/tmp/guard-run/review/round-1.md'
+    const opened: string[] = []
+    const rpcCalls: string[] = []
+    const services: Record<string, unknown> = {
+      sidebarRight: { openResource: (address: string) => { opened.push(address) } },
+      connection: { rpc: { call: (_channel: string, endpoint: string) => { rpcCalls.push(endpoint); return Promise.resolve({ ok: true }) } } },
+    }
+    const ctx = { get: (name: string) => services[name] } as unknown as ClientCtx
+    const opener = openFileVia(ctx)
+    assert.ok(opener !== undefined)
+    const m = await mountDock(summaryOf({
+      phase: 'blocked', status: 'blocked', blockedReason: copy.reason, goalBlockKind: 'milestone', reviewReportPath: reportPath,
+    }), kitZh, { openPath: (path, sessionId) => { opener(path, sessionId) } })
+    const button = m.container.querySelector<HTMLButtonElement>('[data-redline-supervisor-review-report="1"]')
+    assert.ok(button !== null)
+    await act(async () => { button.click() })
+    assert.deepEqual(opened, [sessionFileAddressOf('sess-stop', reportPath)])
+    assert.deepEqual(opened, ['dsh-resource://file/session/sess-stop//tmp/guard-run/review/round-1.md'])
+    assert.deepEqual(rpcCalls, [], 'sidebar preview wins over the desktop opener')
+    await m.unmount()
+  })
+
+  test('P1g: a refusing or missing sidebar falls back to desktopFiles/open', async () => {
+    const copy = reviewBlockedCopyOf({ final: false, round: 1, completed: 3, path: 'review/round-1.md', autoReworkAttempts: 5 })
+    const reportPath = '/tmp/guard-run/review/round-1.md'
+    for (const sidebar of [undefined, { openResource: () => { throw new Error('refused') } }]) {
+      const rpcCalls: { endpoint: string; payload: unknown }[] = []
+      const services: Record<string, unknown> = {
+        connection: {
+          rpc: {
+            call: (_channel: string, endpoint: string, payload: unknown) => {
+              rpcCalls.push({ endpoint, payload })
+              return Promise.resolve({ ok: true, value: { opened: true } })
+            },
+          },
+        },
+      }
+      if (sidebar !== undefined) services.sidebarRight = sidebar
+      const ctx = { get: (name: string) => services[name] } as unknown as ClientCtx
+      const opener = openFileVia(ctx)
+      assert.ok(opener !== undefined)
+      const m = await mountDock(summaryOf({
+        phase: 'blocked', status: 'blocked', blockedReason: copy.reason, goalBlockKind: 'milestone', reviewReportPath: reportPath,
+      }), kitZh, { openPath: (path, sessionId) => { opener(path, sessionId) } })
+      const button = m.container.querySelector<HTMLButtonElement>('[data-redline-supervisor-review-report="1"]')
+      assert.ok(button !== null)
+      await act(async () => {
+        button.click()
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+      assert.deepEqual(rpcCalls, [{
+        endpoint: 'desktopFiles/open',
+        payload: { args: { request: { path: reportPath } } },
+      }])
+      await m.unmount()
+    }
+  })
+
+  test('P1h: desktopFiles/open failure falls back to the legacy session opener', async () => {
+    const copy = reviewBlockedCopyOf({ final: false, round: 1, completed: 3, path: 'review/round-1.md', autoReworkAttempts: 5 })
+    const reportPath = '/tmp/guard-run/review/round-1.md'
+    for (const failure of ['non-ok', 'throw'] as const) {
+      const rpcCalls: string[] = []
+      const services: Record<string, unknown> = {
+        connection: {
+          rpc: {
+            call: (_channel: string, endpoint: string) => {
+              rpcCalls.push(endpoint)
+              if (endpoint === 'desktopFiles/open') {
+                return failure === 'throw' ? Promise.reject(new Error('missing')) : Promise.resolve({ ok: false })
+              }
+              return Promise.resolve({ ok: true, value: { opened: true } })
+            },
+          },
+        },
+      }
+      const ctx = { get: (name: string) => services[name] } as unknown as ClientCtx
+      const opener = openFileVia(ctx)
+      assert.ok(opener !== undefined)
+      const m = await mountDock(summaryOf({
+        phase: 'blocked', status: 'blocked', blockedReason: copy.reason, goalBlockKind: 'milestone', reviewReportPath: reportPath,
+      }), kitZh, { openPath: (path, sessionId) => { opener(path, sessionId) } })
+      const button = m.container.querySelector<HTMLButtonElement>('[data-redline-supervisor-review-report="1"]')
+      assert.ok(button !== null)
+      await act(async () => {
+        button.click()
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+      assert.deepEqual(rpcCalls, ['desktopFiles/open', 'session/openWorkspacePath'], failure)
+      await m.unmount()
+    }
+  })
+  test('P1e: the summary parser keeps only a real string for reviewReportPath', () => {
+    const base = summaryOf()
+    assert.equal(supervisorSummaryOf({ ...base, reviewReportPath: '/runs/a/review/round-1.md' })?.reviewReportPath,
+      '/runs/a/review/round-1.md')
+    assert.equal(supervisorSummaryOf({ ...base, reviewReportPath: 123 })?.reviewReportPath, undefined)
+    assert.equal(supervisorSummaryOf({ ...base, reviewReportPath: '   ' })?.reviewReportPath, undefined)
+    assert.equal(supervisorSummaryOf(base)?.reviewReportPath, undefined, 'legacy host omits the key')
   })
 })
 

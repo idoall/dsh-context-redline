@@ -65,6 +65,8 @@ export function shouldAutoExpandSupervisorDock(summary: SupervisorStatusSummary)
 }
 
 export interface SupervisorDockDeps {
+  /** 打开审阅报告等宿主侧文件；缺省 = 不渲染可点击入口（旧宿主/测试）。 */
+  readonly openPath?: (path: string, sessionId?: string) => void
   readonly readSupervisor?: (sessionId: string) => Promise<RedlineResult<SupervisorStatusSummary | null>>
   readonly previewMerge?: (
     sessionId: string,
@@ -92,6 +94,7 @@ export function makeSupervisorDock(
   const runApplyMerge = deps.applyMerge ?? defaultApplyMerge
   const runCleanup: WorktreeMergeAreaProps['cleanup'] = deps.cleanup ?? defaultCleanupRun
   const pollMs = deps.pollMs ?? DOCK_POLL_MS
+  const openPath = deps.openPath
 
   return function SupervisorDock(props: SessionStandardProps): ReactElement | null {
     const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
@@ -218,7 +221,7 @@ export function makeSupervisorDock(
         h('div', { className: 'redline-guard-run', title: summary.runId }, t('supervisor.run', { runId: summary.runId })),
         // 三块「看得见」的事实放在正文最前面：停在哪、为什么停、怎么继续；
         // 花费提醒与子代理销毁各自独立，都不是停机（不画成「已停止」）。
-        h(SupervisorStopNoticeView, { summary, t }),
+        h(SupervisorStopNoticeView, { summary, t, sessionId, ...(openPath === undefined ? {} : { openPath }) }),
         h(SupervisorSpendAlertView, { summary, t }),
         h(SupervisorDisposedNoticeView, { summary, t }),
         h(WorktreeMissingNotice, { summary, t }),

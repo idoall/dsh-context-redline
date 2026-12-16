@@ -26,7 +26,7 @@ import type { GuardState, GuardTask } from './schema'
 import { acceptanceEvidenceRefsOf, type AcceptanceEvidenceRef } from '../../shared/redline-acceptance-paths'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
 import { iterationLedgerHintOf } from '../../shared/redline-iteration-ledger'
-import { runningTasks } from './loop'
+import { MILESTONE_REWORK_LIMIT, runningTasks } from './loop'
 
 /** 一条在途任务的冻结探针：id + 命令原话（非命令型探针只有 id 指针）。 */
 export interface AnchorProbeCommand {
@@ -313,6 +313,35 @@ export function renderNavigation(
     lines.push(evidenceLineOf(task, runDir))
   }
   lines.push('有问题不要问人：按现有证据和合理假设继续；确实做不下去，就把原因写进上面的笔记文件，然后停下等督导。')
+  return lines.join('\n')
+}
+
+/**
+ * 里程碑 / 收口审阅打回后的自动返工导航。
+ *
+ * 它取代「停下等人工」的旧路径：报告路径、点名缺陷、允许改动的已完成任务写域和
+ * 自动重审约定都在这一条消息里。不把报告正文复制进来，模型自己读磁盘上的原文。
+ */
+export function renderReviewRework(state: GuardState, options?: AnchorRenderOptions): string {
+  const rework = state.reviewRework
+  if (rework === undefined) return ''
+  const runDir = options?.runDir === undefined || options.runDir.trim() === ''
+    ? `docs/guard/${state.runId}`
+    : options.runDir.trim()
+  const repairing = runningTasks(state)
+  const scopes = [...new Set(repairing.flatMap(task => task.scope))]
+  const lines = [
+    rework.final ? '【督导导航 · 收口审阅自动返工】' : '【督导导航 · 里程碑审阅自动返工】',
+    `第 ${rework.round} 轮审阅未通过，自动返工第 ${rework.attempt}/${MILESTONE_REWORK_LIMIT} 次。审阅报告：${runDir}/${rework.reportPath}`,
+    '审阅点名的缺陷：',
+    ...(rework.defects.length > 0
+      ? rework.defects.map(detail => `- ${detail}`)
+      : ['- （报告里没有结构化缺陷明细，直接打开上面的报告看）']),
+    `允许改动（已完成任务的写域）：${scopes.join('、') || '（无）'}`,
+    '下一步：先读审阅报告核对点名的问题；派发新的修复子会话（fresh subagent，不用 fork），把缺陷与对应文件/证据路径交给它，只改上面允许路径里的真实代码与证据，不许删测试或改探针凑绿；子会话在当前回合内自验并跑完相关探针。修完结束回合，督导会自动重新审阅；不要问人，也不要停。',
+    '记录和证据位置（要用时再打开文件看，别整段贴回来）：',
+    ...repairing.slice(0, 4).map(task => evidenceLineOf(task, runDir)),
+  ]
   return lines.join('\n')
 }
 

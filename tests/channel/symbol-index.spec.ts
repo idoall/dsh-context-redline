@@ -219,7 +219,7 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
 
   test('src/client/components/contextView.tsx reports viewScroll at 57 as Map-backed shared state', () => {
     const report = reportOf([CONTEXT_VIEW])
-    assert.equal(report.lineCount, 2104)
+    assert.equal(report.lineCount, 2105)
 
     const row = symbolNamed(report, 'viewScroll')
     assert.equal(row.kind, 'const')
@@ -276,15 +276,15 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(body.depth, 1)
     assert.equal(body.nested, true)
     assert.equal(body.container, 'makeContextView')
-    assert.equal(body.startLine, 857)
-    assert.equal(body.endLine, 2097)
+    assert.equal(body.startLine, 858)
+    assert.equal(body.endLine, 2098)
 
     const depthTwoAnchors: Array<[string, number, number]> = [
-      ['setDnaMode', 947, 950],
-      ['toggleKind', 960, 966],
-      ['load', 1105, 1152],
-      ['applySupervisorAnswer', 1241, 1251],
-      ['refreshSupervisorNow', 1257, 1264],
+      ['setDnaMode', 948, 951],
+      ['toggleKind', 961, 967],
+      ['load', 1106, 1153],
+      ['applySupervisorAnswer', 1242, 1252],
+      ['refreshSupervisorNow', 1258, 1265],
     ]
     for (const [name, startLine, endLine] of depthTwoAnchors) {
       const row = symbolNamed(report, name)

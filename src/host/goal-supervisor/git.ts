@@ -1557,6 +1557,26 @@ export async function commitPaths(cwd: string, paths: readonly string[], message
   return { created: true, sha: await headCommit(cwd) }
 }
 
+/**
+ * Fold changes in the given paths into the current HEAD commit.
+ *
+ * Used for the ledger writes that necessarily land AFTER a rework commit (the
+ * completion state, or the `commit.done` event carrying that commit's sha):
+ * amending keeps one rework commit as HEAD and leaves the worktree clean.
+ * `--only` keeps unrelated staged index entries out of the amended commit.
+ */
+export async function amendPaths(cwd: string, paths: readonly string[]): Promise<void> {
+  if (paths.length === 0) return
+  const add = await run(cwd, ['add', '-A', '--', ...paths])
+  if (add.code !== 0) throw new Error(`git add failed: ${add.stderr.trim()}`)
+  const amend = await run(cwd, ['commit', '--amend', '--no-edit', '--only', '--', ...paths])
+  if (amend.code !== 0) {
+    const dirty = await run(cwd, ['status', '--porcelain', '--', ...paths])
+    if (dirty.code === 0 && dirty.stdout.trim() === '') return
+    throw new Error(`git commit --amend failed: ${amend.stderr.trim() || amend.stdout.trim()}`)
+  }
+}
+
 /** Annotated checkpoint tag; fails loudly if the ref already exists. */
 export async function tagCheckpoint(cwd: string, name: string, message: string): Promise<void> {
   const result = await run(cwd, ['tag', '-a', name, '-m', message])

@@ -14,9 +14,11 @@ import {
   headersOf,
   imageLoaderOf,
   numOf,
+  openFileVia,
   openPathVia,
   openResourceVia,
   openSessionVia,
+  sessionFileAddressOf,
   timelineOf,
   timingOf,
   tokenUsageOf,
@@ -809,7 +811,72 @@ describe('canOpenPathsOf / openPathVia', () => {
     }))
     open!('/repo/a.ts')
     await new Promise(resolve => setTimeout(resolve, 0))
-    assert.deepEqual(calls, [{ channel: '/api', endpoint: 'session/openWorkspacePath', payload: { args: { request: { path: '/repo/a.ts' } } } }])
+    assert.deepEqual(calls, [{ channel: '/api', endpoint: 'desktopFiles/open', payload: { args: { request: { path: '/repo/a.ts' } } } }])
+  })
+
+  test('the capability check prefers desktopFiles/canOpen and falls back to the legacy endpoint', async () => {
+    const primaryCalls: string[] = []
+    const primary = {
+      isLoopback: true,
+      rpc: { call: (_channel: string, endpoint: string) => {
+        primaryCalls.push(endpoint)
+        return Promise.resolve({ ok: true, value: true })
+      } },
+    }
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: primary })), true)
+    assert.deepEqual(primaryCalls, ['desktopFiles/canOpen'])
+
+    for (const failure of ['non-ok', 'throw'] as const) {
+      const fallbackCalls: string[] = []
+      const connection = {
+        isLoopback: true,
+        rpc: { call: (_channel: string, endpoint: string) => {
+          fallbackCalls.push(endpoint)
+          if (endpoint === 'desktopFiles/canOpen') {
+            return failure === 'throw' ? Promise.reject(new Error('missing')) : Promise.resolve({ ok: false })
+          }
+          return Promise.resolve({ ok: true, value: true })
+        } },
+      }
+      assert.equal(await canOpenPathsOf(ctxWith({ connection })), true, `fallback after ${failure}`)
+      assert.deepEqual(fallbackCalls, ['desktopFiles/canOpen', 'session/canOpenWorkspacePath'])
+    }
+
+    // A valid `ok: true, value: false` is an answer, not a missing endpoint.
+    const stableCalls: string[] = []
+    const stable = {
+      isLoopback: true,
+      rpc: { call: (_channel: string, endpoint: string) => {
+        stableCalls.push(endpoint)
+        return Promise.resolve({ ok: true, value: false })
+      } },
+    }
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: stable })), false)
+    assert.deepEqual(stableCalls, ['desktopFiles/canOpen'])
+  })
+
+  test('desktopFiles/open falls back to session/openWorkspacePath on non-ok or throw', async () => {
+    for (const failure of ['non-ok', 'throw'] as const) {
+      const calls: { endpoint: string; payload: unknown }[] = []
+      const open = openPathVia(ctxWith({
+        connection: {
+          rpc: {
+            call: (_channel: string, endpoint: string, payload: unknown) => {
+              calls.push({ endpoint, payload })
+              if (endpoint === 'desktopFiles/open') {
+                return failure === 'throw' ? Promise.reject(new Error('missing')) : Promise.resolve({ ok: false })
+              }
+              return Promise.resolve({ ok: true, value: { opened: true } })
+            },
+          },
+        },
+      }))
+      open!('/repo/a.ts')
+      await new Promise(resolve => setTimeout(resolve, 0))
+      assert.deepEqual(calls.map(call => call.endpoint), ['desktopFiles/open', 'session/openWorkspacePath'], failure)
+      assert.deepEqual(calls[0]?.payload, { args: { request: { path: '/repo/a.ts' } } })
+      assert.deepEqual(calls[1]?.payload, { args: { request: { path: '/repo/a.ts' } } })
+    }
   })
 })
 
@@ -845,6 +912,54 @@ describe('openResourceVia', () => {
     // The plugin unloaded (HMR): the written face is gone.
     services.sidebarRight = undefined
     assert.equal(open('dsh-resource://file/session/s1/a.ts'), false)
+  })
+})
+
+describe('sessionFileAddressOf / openFileVia', () => {
+  const ctxWith = (services: Record<string, unknown>): ClientCtx => ({ get: (name: string) => services[name] }) as unknown as ClientCtx
+  const flush = async (): Promise<void> => { await new Promise(resolve => setTimeout(resolve, 0)) }
+
+  test('sessionFileAddressOf encodes the session id and path segments like the workspace-path helper', () => {
+    assert.equal(sessionFileAddressOf('s1', 'a.ts'), 'dsh-resource://file/session/s1/a.ts')
+    assert.equal(sessionFileAddressOf('s:1', '/Users/me/My File.md'), 'dsh-resource://file/session/s:1//Users/me/My%20File.md')
+    assert.equal(sessionFileAddressOf('s1', './src\\a b.ts'), 'dsh-resource://file/session/s1/src/a%20b.ts')
+  })
+
+  test('openFileVia prefers the right-sidebar preview when a session id is present', () => {
+    const opened: string[] = []
+    const rpcCalls: string[] = []
+    const ctx = ctxWith({
+      sidebarRight: { openResource: (address: string) => { opened.push(address) } },
+      connection: { rpc: { call: (_channel: string, endpoint: string) => { rpcCalls.push(endpoint); return Promise.resolve({ ok: true }) } } },
+    })
+    const open = openFileVia(ctx)
+    assert.ok(open !== undefined)
+    open('/repo/review/round-1.md', 'sess-1')
+    assert.deepEqual(opened, [sessionFileAddressOf('sess-1', '/repo/review/round-1.md')])
+    assert.deepEqual(opened, ['dsh-resource://file/session/sess-1//repo/review/round-1.md'])
+    assert.deepEqual(rpcCalls, [], 'successful preview never touches the desktop opener')
+  })
+
+  test('openFileVia falls back to desktopFiles/open when the sidebar refuses or returns false', async () => {
+    for (const sidebar of [
+      { openResource: () => { throw new Error('no type claims it') } },
+      { openResource: () => false },
+    ]) {
+      const calls: string[] = []
+      const ctx = ctxWith({
+        sidebarRight: sidebar,
+        connection: { rpc: { call: (_channel: string, endpoint: string) => { calls.push(endpoint); return Promise.resolve({ ok: true, value: { opened: true } }) } } },
+      })
+      const open = openFileVia(ctx)
+      assert.ok(open !== undefined)
+      open('/repo/review/round-1.md', 'sess-1')
+      await flush()
+      assert.deepEqual(calls, ['desktopFiles/open'])
+    }
+  })
+
+  test('openFileVia says nothing when neither a sidebar nor a desktop opener is available', () => {
+    assert.equal(openFileVia(ctxWith({})), undefined)
   })
 })
 

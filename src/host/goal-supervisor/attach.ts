@@ -30,7 +30,7 @@ import {
 } from './subagent-ledger'
 import { failureAction } from './failure-policy'
 import { judgeRouteLabel } from './judge-runtime'
-import { frozenCardText, renderInstruction, renderNavigation, type AnchorProbeCommand } from './anchor'
+import { frozenCardText, renderInstruction, renderNavigation, renderReviewRework, type AnchorProbeCommand } from './anchor'
 import { initialGoalRounds, nextGoalRounds, goalExhausted, GOAL_ROUNDS_INITIAL } from './budget'
 import { RUNTIME_ANCHOR_NAME, RUNTIME_ANCHOR_ORDER } from '../../shared/redline-carrier'
 import { taskKindNoteOf } from '../../shared/redline-card-plan'
@@ -1597,6 +1597,16 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       })
       const switched = next !== null && activeTaskKey(next) !== activeTaskKey(before)
       const rejected = next !== null && !switched && rejectedSince(before, next)
+      const reworkChanged = next !== null && next.status === 'active' && next.reviewRework !== undefined
+        && (before.reviewRework === undefined
+          || before.reviewRework.round !== next.reviewRework.round
+          || before.reviewRework.final !== next.reviewRework.final
+          || before.reviewRework.attempt !== next.reviewRework.attempt)
+      // 返工刚通过、运行仍在继续：即使 activeTaskIds 尚未推进，也要把主会话
+      // 导航到下一个可执行任务（runningTasks 会挑出可启动的 TODO；为空时
+      // 不调用 renderNavigation，避免输出「当前没有在途任务」的误导文案）。
+      const reworkPassed = before.reviewRework !== undefined && next !== null
+        && next.status === 'active' && next.reviewRework === undefined
       applyLiveState(next)
       // The only two moments a navigation message is appended: a task switch and
       // an acceptance rejection. Everything else stays quiet on purpose.
@@ -1604,7 +1614,11 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       // wait for the supervisor to close out" is exactly the misleading message
       // that woke a session whose work was already over (or stopped).
       if (next !== null && next.status === 'active') {
-        if (switched && runningTasks(next).length > 0) await navigate('switch')
+        if (reworkChanged) injectInstruction(renderReviewRework(next, anchorOptions), 'notice')
+        else if (reworkPassed) {
+          if (runningTasks(next).length > 0) await navigate('switch')
+        }
+        else if (switched && runningTasks(next).length > 0) await navigate('switch')
         else if (rejected) await navigate('rejected')
       }
     })

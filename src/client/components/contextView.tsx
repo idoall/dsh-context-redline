@@ -11,7 +11,7 @@ import type { ContextEventRecord, RequestRecord, SurfaceNode } from '../../share
 import type { DiagnosticSourceKey } from '../../shared/redline-diagnostics'
 import { briefNodes, briefOf } from '../brief'
 import type { ContextViewProps } from '../services'
-import { conversationNodesOf, headersOf, imageLoaderOf, openSessionVia, projectionOf, unsupportedOf } from '../services'
+import { conversationNodesOf, headersOf, imageLoaderOf, openFileVia, openSessionVia, projectionOf, unsupportedOf } from '../services'
 import type { ClientCtx, ConversationNodeLike } from '../services'
 import { makeContentFetcher, makeHeaderFetcher, useHistoryFace } from '../historyPage'
 import { useTimelineSource } from '../timelineSource'
@@ -851,6 +851,7 @@ export function makeContextView(
   // 「上下文体检」卡（docs/19 §7）：只读报告 + 逐项本地决定，夹在浏览器与承载会话卡之间。
   const DiagnosticsCard = makeDiagnosticsCard(kit)
   const ErrorBoundary = makeErrorBoundary(t)
+  const openPath = openFileVia(ctx)
 
   // The body renders under the error boundary: a corrupt projection value (past the timelineOf shape guard) degrades to a styled error
   // card, not a white screen; the boundary itself has NO hooks, so the body's hook order and loading/data flow stay unchanged.
@@ -1462,7 +1463,7 @@ export function makeContextView(
           h('span', { className: 'redline-guard-progress' }, `${supervisor.done}/${supervisor.total}`)),
         h('div', { className: 'redline-guard-run', title: supervisor.runId }, t('supervisor.run', { runId: supervisor.runId })),
         // 停机 / 花费异常 / 子代理被销毁：三块可见事实，文案全部来自宿主同一份 copy。
-        h(SupervisorStopNoticeView, { summary: supervisor, t }),
+        h(SupervisorStopNoticeView, { summary: supervisor, t, sessionId, ...(openPath === undefined ? {} : { openPath }) }),
         h(SupervisorSpendAlertView, { summary: supervisor, t }),
         h(SupervisorDisposedNoticeView, { summary: supervisor, t }),
         // 工作树被外部移除 / 归档回收：醒目只读提示，且合并区与回滚按钮都消失

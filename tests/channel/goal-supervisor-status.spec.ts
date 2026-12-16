@@ -79,6 +79,35 @@ describe('goal-supervisor status', () => {
     assert.equal(summary?.evaluatorFallbackModel, 'dimagent-oauth/kimi-k3 (low)')
   })
 
+  test('P2-2: a non-blocking review or a reopened task clears the stale blocking report pointer', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'guard-status-stale-review-'))
+    roots.push(cwd)
+    const dir = join(cwd, 'docs', 'guard', 'stale')
+    await mkdir(dir, { recursive: true })
+    const blocked: GuardState = {
+      ...state('stale', 5),
+      status: 'blocked',
+      goalBlockKind: 'milestone',
+      goalBlocked: '里程碑审阅未通过：请先回退并重开相关任务修复缺陷',
+    }
+    await writeFile(join(dir, 'tasks.json'), JSON.stringify(blocked), 'utf8')
+    await writeFile(join(dir, 'run.json'), JSON.stringify(meta('session-stale')), 'utf8')
+    const writeEvents = async (rows: readonly unknown[]): Promise<void> => {
+      await writeFile(join(dir, 'state.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n', 'utf8')
+    }
+    const blocking = { type: 'review.milestone', at: 1, round: 1, verdict: 'fail', blocking: true, path: 'review/round-1.md' }
+    await writeEvents([blocking])
+    assert.equal((await findSupervisorRun(cwd, 'session-stale'))?.reviewReportPath,
+      join(dir, 'review', 'round-1.md'), 'a blocking review is still linked')
+
+    await writeEvents([blocking, { type: 'review.milestone', at: 2, round: 1, verdict: 'pass', blocking: false, path: 'review/round-2.md' }])
+    assert.equal((await findSupervisorRun(cwd, 'session-stale'))?.reviewReportPath, undefined,
+      'a non-blocking review clears the older blocking pointer')
+
+    await writeEvents([blocking, { type: 'task.reopened', at: 3, taskId: 'T2', reason: 'reopen' }])
+    assert.equal((await findSupervisorRun(cwd, 'session-stale'))?.reviewReportPath, undefined,
+      'a reopened task clears the older blocking pointer')
+  })
   test('returns null without a matching run', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'guard-status-'))
     roots.push(cwd)

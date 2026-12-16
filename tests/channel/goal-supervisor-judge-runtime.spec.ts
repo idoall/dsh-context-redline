@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'vitest'
@@ -35,6 +37,7 @@ function state(overrides: Partial<GuardState> = {}): GuardState {
 }
 
 const agent = { model: { current: () => ({ provider: 'p', model: 'm' }) } }
+const exec = promisify(execFile)
 
 function page(overrides: Record<string, unknown> = {}) {
   return JSON.stringify({
@@ -501,6 +504,128 @@ describe('judge runtime · milestone prompt segmentation', () => {
     }
   })
 
+  test('periodic milestone material lists later tasks as pending and keeps them out of batch defects', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-pending-'))
+    try {
+      const store = new GuardStore(root)
+      const captured: { system: string; messages: string[] }[] = []
+      const ctx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async () => ({
+              config: { provider: 'p', model: 'm' },
+              stream: (options: { system?: string; messages?: readonly { content?: readonly { text?: string }[] }[] }) => (async function* () {
+                if ((options.system ?? '').includes('位审阅者')) {
+                  captured.push({
+                    system: options.system ?? '',
+                    messages: (options.messages ?? []).map(message => message.content?.[0]?.text ?? ''),
+                  })
+                }
+                const body = JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] })
+                yield { type: 'text-delta', index: 0, text: body }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+              })(),
+            }),
+          }
+        },
+      }
+      const later = task({ id: 'T2', title: '后续任务', status: 'TODO', scope: ['b.ts'], acceptance: ['后续验收'] })
+      const ledger = state({
+        evaluator: { provider: 'p', model: 'm' },
+        tasks: [task({ status: 'DONE' }), later],
+        activeTaskIds: [],
+      })
+      await reviewMilestone(ctx as never, agent, ledger, [ledger.tasks[0]!], 1, store, { timeoutMs: 200 })
+      assert.equal(captured.length, 1)
+      const first = captured[0]!
+      assert.match(first.system, /pending_tasks 是尚未开始的后续任务/, 'the reviewer is told later tasks are not batch defects')
+      assert.match(first.system, /不要因为它们还没做完而判 fail/)
+      const pendingSegment = first.messages.find(text => text.includes('pending_tasks'))
+      assert.ok(pendingSegment !== undefined, 'pending tasks are passed as a separate material segment')
+      assert.match(pendingSegment, /"id":"T2"/)
+      assert.match(pendingSegment, /后续验收/)
+      assert.ok(!pendingSegment.includes('"T1"'), 'only later tasks are listed as pending, never the reviewed batch')
+
+      const doneLedger = state({
+        evaluator: { provider: 'p', model: 'm' },
+        tasks: [task({ status: 'DONE' }), { ...later, status: 'DONE' }],
+        activeTaskIds: [],
+      })
+      await reviewMilestone(ctx as never, agent, doneLedger, doneLedger.tasks, 2, store, { timeoutMs: 200, final: true })
+      assert.equal(captured.length, 2)
+      assert.ok(!captured[1]!.messages.some(text => text.includes('pending_tasks')),
+        'a closing acceptance with every task done has no pending_tasks segment')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+
+  test('rework review material measures diff_stat against the live worktree, not the old checkpoint tag', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'judge-runtime-rework-repo-'))
+    const root = await mkdtemp(join(tmpdir(), 'judge-runtime-rework-store-'))
+    try {
+      await exec('git', ['init', '-q'], { cwd })
+      await exec('git', ['config', 'user.email', 'guard@test'], { cwd })
+      await exec('git', ['config', 'user.name', 'guard'], { cwd })
+      await writeFile(join(cwd, 'a.ts'), 'line1\n')
+      await exec('git', ['add', '.'], { cwd })
+      await exec('git', ['commit', '-qm', 'base'], { cwd })
+      const baseCommit = (await exec('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+      await writeFile(join(cwd, 'a.ts'), 'line1\nline2\n')
+      await exec('git', ['add', 'a.ts'], { cwd })
+      await exec('git', ['commit', '-qm', 'T1 DONE'], { cwd })
+      await exec('git', ['tag', '-a', 'guard/run-1/T1', '-m', 'T1'], { cwd })
+      // The rework repair is still uncommitted in the worktree.
+      await writeFile(join(cwd, 'a.ts'), 'line1\nline2\nline3-rework\n')
+      await writeFile(join(cwd, 'evidence.txt'), 'untracked rework proof\n')
+      const store = new GuardStore(root)
+      const reviewed = task({ status: 'DONE', scope: ['a.ts', 'evidence.txt'], baseCommit, checkpointRef: 'guard/run-1/T1' })
+      const pinned = await materialOf(store, [reviewed], { cwd })
+      const live = await materialOf(store, [reviewed], { cwd, includeWorktree: true })
+      assert.match(pinned.facts, /1 insertion\(\+\)/, 'the old checkpoint tag hides the rework edit')
+      assert.ok(!pinned.facts.includes('evidence.txt'), 'the checkpoint view does not list untracked rework files')
+      assert.match(live.facts, /2 insertions\(\+\)/, 'includeWorktree includes the uncommitted rework edit')
+      assert.match(live.facts, /evidence.txt \(\d+ B, untracked\)/, 'includeWorktree includes untracked rework files')
+
+      const captured: string[] = []
+      const ctx = {
+        get(name: string) {
+          if (name !== 'llm') return undefined
+          return {
+            prepareCall: async () => ({
+              config: { provider: 'p', model: 'm' },
+              stream: (options: { system?: string; messages?: readonly { content?: readonly { text?: string }[] }[] }) => (async function* () {
+                if ((options.system ?? '').includes('位审阅者')) {
+                  captured.push((options.messages ?? []).map(message => message.content?.[0]?.text ?? '').join('\n'))
+                }
+                const body = JSON.stringify({ verdict: 'pass', reasons: ['ok'], defects: [] })
+                yield { type: 'text-delta', index: 0, text: body }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+              })(),
+            }),
+          }
+        },
+      }
+      const reworking = state({
+        evaluator: { provider: 'p', model: 'm' },
+        tasks: [reviewed],
+        activeTaskIds: [],
+        reviewRework: {
+          round: 1, final: false, attempt: 1, reportPath: 'review/round-1.md',
+          defects: ['a.ts 行为回归'], taskIds: ['T1'], at: 1,
+        },
+      })
+      await reviewMilestone(ctx as never, agent, reworking, [reviewed], 1, store, { cwd, timeoutMs: 200 })
+      assert.equal(captured.length, 1)
+      assert.match(captured[0] ?? '', /2 insertions\(\+\)/, 'a rework re-review sees the live worktree diff')
+      assert.match(captured[0] ?? '', /line3-rework|evidence\.txt/, 'the reviewer material reflects the rework files')
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+      await rm(root, { recursive: true, force: true })
+    }
+  })
   test('materialOf reports the FULL notes.md byte size, per-task review files, and the empty-stdout annotation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'judge-runtime-milestone-meta-'))
     try {

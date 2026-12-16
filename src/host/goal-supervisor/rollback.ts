@@ -479,6 +479,7 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
     // would make the reopened run refuse every later resume.
     goalBlockKind: undefined,
     attribution: undefined,
+    reviewRework: undefined,
     status: 'active',
     updatedAt: at,
   }
