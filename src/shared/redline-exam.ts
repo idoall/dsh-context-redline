@@ -37,6 +37,19 @@ export type ExamItemId = (typeof REDLINE_EXAM_ITEMS)[number]['id']
 export type ExamLevel = 'green' | 'yellow' | 'red' | 'gray'
 
 /**
+ * 四个灯的中文名：报告落盘（`preflight.md`）与自检 CLI 打印读的是**这一份**。
+ *
+ * 为什么放在 shared：两处都要「红/黄/绿/灰」这一套字，各写一份迟早出现一份说「红」、
+ * 另一份说「红灯」；判据本身已经在 shared，显示名跟着它走。
+ */
+export const EXAM_LEVEL_LABEL: Readonly<Record<ExamLevel, string>> = Object.freeze({
+  green: '绿',
+  yellow: '黄',
+  red: '红',
+  gray: '灰',
+})
+
+/**
  * 一条结论的机器可读证据。
  *
  * 为什么是固定字段而不是任意 JSON：机器读证据是为了**再判断一次**（哪条命令、哪个
@@ -141,13 +154,27 @@ const VAGUE_ACCEPTANCE_TERMS: readonly string[] = [
  *
  * 为什么带单位的数字也算：`375/430 无横向溢出` 是能复核的（两个断点、一个结论），
  * 而 `界面不溢出` 不能。
+ *
+ * 数字 + 单位必须按「ASCII 单位 / 中文单位 / 百分号」拆成三支，不能合成一支再统一加 `\\b`：`\\b` 是 ASCII 词边界，
+ * `秒/分钟/个/条/次/字` 与 `%` 都不是 `[A-Za-z0-9_]`，其后再无词字符时 `\\b` 不成立，
+ * 旧写法把这几支写成了死代码（`5 秒` / `2 条` / `1%` 全判红）。ASCII 单位仍保留
+ * `\\b`（否则 `5pxx` 会把 `px` 截出来），中文单位与 `%` 不带。中文数字（`十分钟`）
+ * 与阿拉伯数字是同一条可复核的量，单独一支。
  */
 const MACHINE_ANCHOR = new RegExp([
   '`[^`]+`',
   '\\b[\\w.-]+\\/[\\w./@-]+',
   '\\b(?:pnpm|npm|npx|node|tsc|vitest|jest|pytest|cargo|make|bash|sh|git)\\b',
   '退出码|退出状态|exit code',
-  '\\b\\d+(?:\\.\\d+)?\\s*(?:ms|s|秒|分钟|个|条|次|%|px|MB|KB|tokens?|字)\\b',
+  // ASCII 单位：保留词边界；`ms` 排在 `s` 前（双字单位先试）。
+  '\\b\\d+(?:\\.\\d+)?\\s*(?:ms|s|px|MB|KB|tokens?)\\b',
+  // 中文单位：末尾没有词字符，不能加 `\\b`（加了就是死代码）。
+  '\\d+(?:\\.\\d+)?\\s*(?:秒|分钟|个|条|次|字)',
+  // 百分号同理：`1%` 里的 `%` 后面没有 ASCII 词边界。
+  '\\d+(?:\\.\\d+)?\\s*%',
+  // 中文数字 + 时间单位：`十分钟` 与 `10 分钟` 是同一条量。只收时间单位——
+  // `一个` / `两个` 里的「个」是量词，若把它算成锚点，「做一个页面」也会变绿。
+  '[一二两三四五六七八九十百千万]+\\s*(?:秒|分钟)',
   '\\b[\\w-]+\\.(?:ts|tsx|js|mjs|cjs|json|md|css|html|yml|yaml|sh|py|log|txt)\\b',
 ].join('|'))
 
@@ -279,7 +306,11 @@ export function humanActionHitsOf(text: string): HumanActionHit[] {
  * 第 7 项 · 成本量级
  * ------------------------------------------------------------------------- */
 
-/** 预估花费缺失时的说法。只有「缺失」是红：用户明确要求只提醒、不设上限。 */
+/**
+ * 预估花费缺失时的说法。只有「缺失」是红：人判断值不值的前提。
+ *
+ * 红 ≠ 设上限：值本身不参与预算、不封顶，只是缺了就不发车（`docs/30` 第 7 项）。
+ */
 export function costEstimateProblemsOf(costEstimate: string | undefined): string[] {
   return costEstimate !== undefined && costEstimate.trim() !== ''
     ? []

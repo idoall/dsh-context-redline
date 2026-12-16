@@ -42,6 +42,41 @@ describe('E2 · 验收必须能被机器判定', () => {
     assert.equal(problems.length, 1)
     assert.equal(problems[0]?.kind, 'unanchored')
   })
+
+  /**
+   * 锚点表：需求判定表的第 2 项原话是「带单位的数字」，例子是 `375px` / `5 秒` /
+   * `2 条` / `1%`。中文单位与 `%` 不是 ASCII 词字符，旧正则末尾的 `\\b` 让这几支
+   * 永远不成立（2026-12-16 用构建后的 CLI 实测：`5 秒` / `2 条` / `1%` 判红）。
+   * 这里一条用例锁住「写成数字 + 单位就算锚点」，另一条锁住它没有被放宽成摆设。
+   */
+  test('数字 + 单位都算锚点：秒 / 条 / % / 个 / 分钟（含中文数字）', () => {
+    const anchored = [
+      '5 秒内出现弹窗',
+      '2 条结论',
+      '1% 失败率',
+      '3 个问题',
+      '5 分钟',
+      '十分钟',
+      '375px 宽',
+      '退出码 0',
+      'docs/a.md',
+    ]
+    assert.deepEqual(acceptanceProblemsOf(anchored), [])
+  })
+
+  test('反例：版本号、纯数字、ASCII 句点缩写、主观词、量词「一个」仍然判红', () => {
+    const problems = acceptanceProblemsOf(['v1.2.3 版本发布', 'e.g. 示例', '12345', '体验流畅', '做一个好看的页面'])
+    assert.deepEqual(
+      problems.map(problem => [problem.kind, problem.clause]),
+      [
+        ['unanchored', 'v1.2.3 版本发布'],
+        ['unanchored', 'e.g. 示例'],
+        ['unanchored', '12345'],
+        ['vague', '体验流畅'],
+        ['unanchored', '做一个好看的页面'],
+      ],
+    )
+  })
 })
 
 describe('E5/E6 · 只能人或 CI 做的事 + 否定句豁免', () => {

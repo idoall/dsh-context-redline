@@ -123,6 +123,15 @@ Step 0 不能替代 Step 2：四问答「要不要跑这一趟」，Step 2 问�
 
 每类都要落到**可观察结果**：用户看得到什么 / 命令退出码 / 文件是否存在。写「体验良好」不算；判不了就改成能判的。清单冻结后不增不减；确实要改，先说明原因并重新确认。
 
+### 机器可判（硬规则：缺锚点就是体检红灯）
+
+每条验收按 \`；\` 分条，**每个从句至少一个可复核锚点**：反引号里的代码/路径/文件名、仓库路径、已知命令（pnpm / node / tsc / vitest…）、\`退出码\`、带单位的数字（\`375px\` / \`5 秒\` / \`2 条\` / \`1%\`）。
+
+- ✗ \`服务端有且仅有一行档案\` → ✓ \`psql -c "select count(*) from birth_profiles"\` 输出 = 1，退出码 0
+- ✗ \`要有重试\` → ✓ \`apps/web/src/bazi/birth-profile-client.ts\` 连续 2 次失败后第 3 次成功
+
+体检第 2 项就判这一条（见 \`docs/30-preflight-exam.md\`）：从句里只剩主观词（\`体验流畅\` / \`稳定可靠\`）或一个锚点都没有，贴卡自检直接判红。\`；\` 是分条符：一条验收写一件事，别用 \`，\` 把两件事挤进一句。
+
 ## 垂直切片铁律
 
 每个任务是**一条可观察的端到端行为切片**：入口 → 行为 → 可见结果；禁止按层横切。
@@ -217,7 +226,8 @@ T5 | pnpm --filter web run verify:web
 
 - 推荐 \`executorEffort\` 要与任务难度一致：普通改动跟随模型默认；跨端重构与多轮实验/调优建议 \`high\`，长链路实验或大改建议 \`max\`；目录里没有该等级就不写，绝不发明一个。
 - 任务验收只做确定性核对：① 改动不出本任务声明的 scope；② 验收项点名的证据文件存在且非空（删除类条目不查存在性）；③ 探针由插件自己跑，本轮执行或沿用的最近一次结果全为 0（工作区没变的重复审计沿用上一轮结论，不重跑）；④ 卡上声明的项目冒烟命令在本次审计里通过，退出码为 0；⑤ 冻结卡哈希未变（冻结的探针定义一并核对）；⑥ \`evidence/\` 之外至少一条真实改动，\`kind:'docs'\` 的任务只许 \`.md\` 与 \`evidence/\`；一处也没改、diff 为空时不在这里判红，判定权归探针与验收文件。里程碑与最终收口由强模型从用户视角验收。
-- 发车前只读预检（模型 / 探针 / scope）；红灯默认不发出。
+- **必须写 \`costEstimate\`**：\`details.costEstimate\` 写一句量级（例如「约 25 万 tokens / 半天」），最长 200 字。缺它体检第 7 项直接红；它**不设上限、不影响发车预算**，只是让人在发车前判断值不值。
+- 发车前只读预检升级成 **体检 8 项**（清单与判法见 \`docs/30-preflight-exam.md\`）：目标可读 / 验收可机器判 / 写域可写 / 依赖现在就有 / 无人工或 CI 动作 / 自动检查真跑 / 有成本量级 / 判据同源；**有红不发车**，黄与灰不阻塞发车。模型贴卡前必须跑自检 CLI（\`--json-card\`）：它先验 schema，再跑与发车口**同源**的这 8 项 —— 红灯在贴出之前直接点名并退出 1（不许贴），黄灯逐条 ⚠ 提醒但退出 0（黄 = 无法确认，只提醒、不阻断贴卡与发车，与发车门只拦红一致）。
 - 卡里只放摘要 + 改动路径 + 证据指针，不粘贴原始日志；原始输出留 \`evidence/\` 按指针引用。
 - 验收要离开对话也能判：写成文件在不在 / 命令退出码 / 报告含哪个字段，不写“体验良好”。
 - scope 与探针以**发车后的运行目录**为根判定（目标基线 ∪ carryIn 引入 ∪ 前置/本任务新建）；
@@ -227,7 +237,7 @@ T5 | pnpm --filter web run verify:web
 
 ## 附 Action Card
 
-末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,tasks[{id,title,acceptance[],scope[],dependsOn?,kind?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
+末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,costEstimate,tasks[{id,title,acceptance[],scope[],dependsOn?,kind?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
 
 \`kind\` 可选：\`behavior\`（缺省）改行为、\`refactor\` 只重构不改行为且至少一条探针、\`docs\` 只出文档与证据（每一处改动只能是 \`.md\` 或落在 \`evidence/\` 里）、\`experiment\` 实验/调优（允许多轮对比调参，每轮把假设与实测记入笔记与证据，且至少一条探针验证）；\`refactor\` 默认不改 \`tests/**\`（非要动就把那些文件写进该任务 \`scope\`，并在验收里写清为什么——典型是改名波及调用点）；声明类型不是放行条。
 
@@ -235,8 +245,9 @@ T5 | pnpm --filter web run verify:web
 
 ## 出卡前自检
 
-- Action Card JSON 自检：\`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\` 退出码必须为 0。
+- Action Card JSON 自检：\`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\` 退出码必须为 0（配 \`--root <目标仓库>\`：体检第 3/4 项要在那个目录上判）。
   报 \`card.json.syntax\` 会给出行号、列号与附近内容，照着补；报 \`card.json.schema\` 是字段形状不对（键名、类型、计划冲突）。
+  schema 过了还会跑体检 8 项：红/黄逐条点名（\`cost.estimate\` / \`acceptance.machine\` 这类 id）并各给一句怎么改：红灯退出码 1；黄灯逐条 ⚠ 提醒、退出码仍是 0（黄 = 无法确认，只提醒、不阻断贴卡与发车，与发车门只拦红一致）。
   宿主对非法 JSON **静默丢弃整块**，所以这一步不是可选的：不验就等于赌自己没写错括号。
 - 机器自检：\`node ${CARD_LINT_PLACEHOLDER} --card <卡文件> --root <目标仓库>\` 退出码必须为 0；
   红灯按 \`--json\` 逐条改。（这个路径随插件安装位置解析；若提示文件不存在，说明插件尚未构建，先在插件目录运行 \`pnpm run build\`。

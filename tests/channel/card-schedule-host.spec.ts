@@ -29,7 +29,19 @@ import {
   type CardScheduleRecord,
   type CardScheduleStore,
 } from '../../src/host/redline-card-schedule-store'
-import { cardSchedulerOf, createCardScheduler, scheduleNoticeOf } from '../../src/host/redline-card-schedule'
+import {
+  cardSchedulerOf,
+  createCardScheduler,
+  fireCardSchedule,
+  scheduleExamRefusalOf,
+  scheduleNoticeOf,
+} from '../../src/host/redline-card-schedule'
+import {
+  REDLINE_EXAM_ITEMS,
+  REDLINE_EXAM_VERSION,
+  examFingerprint,
+  type ExamReport,
+} from '../../src/shared/redline-exam'
 import { pluginDataRunsRoot } from '../../src/host/goal-supervisor/run-location'
 import { stableFingerprint } from '../../src/redline/manifest'
 import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
@@ -829,5 +841,101 @@ describe('docs/29 复核 — A/B/C/D/E 与冻结指纹', () => {
     assert.equal(failed?.phase, 'launch-failed')
     assert.match(String(failed?.data?.error), /the frozen card changed/)
     assert.equal(ops.creates.length, 0, '指纹对不上就不许建会话')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 体检红灯卡不许排期（R4）
+//
+// 2026-12-16 的事故：一张定时卡在 `guard.prepare` 被两项红灯拒绝
+// （`acceptance.machine`、`cost.estimate`），运行目录都没建 —— 红灯既没出在出卡时，
+// 也没出在定时创建时，用户到点才发现「什么都没发生」。现在创建处先过同一道双绿门
+// （`scheduleExamRefusalOf` 调 `examGateOf`），红灯卡直接拒绝且**不落盘**。
+// ---------------------------------------------------------------------------
+
+/** 一份真实的体检报告：只有第 7 项（成本量级）红。指纹用运行期那个常量。 */
+function examOfWithCostRed(): ExamReport {
+  return {
+    version: REDLINE_EXAM_VERSION,
+    fingerprint: examFingerprint(),
+    ok: false,
+    items: REDLINE_EXAM_ITEMS.map(item => (item.id === 'cost.estimate'
+      ? {
+        id: item.id,
+        level: 'red' as const,
+        title: item.title,
+        detail: '卡里没有预估花费（例如「约 20 万 tokens / 半天」）',
+        fix: '在卡里补一个预估花费（例如「约 20 万 tokens / 半天」）',
+      }
+      : { id: item.id, level: 'green' as const, title: item.title, detail: 'ok' })),
+  }
+}
+
+describe('R4 — 体检红灯的卡不许排期（创建处拒绝，读取照旧）', () => {
+  test('P3-2 缺体检报告的拒绝文案能照着做：先刷新卡片，仍出现就升级宿主', () => {
+    const refusal = scheduleExamRefusalOf(undefined)
+    assert.ok(refusal !== null)
+    assert.match(refusal, /刷新卡片/)
+    assert.match(refusal, /升级宿主/)
+    // 旧文案「这张卡还没体检：先跑一次发车体检」在旧客户端场景下没有可执行动作，不能再回来。
+    assert.equal(refusal.includes('跑一次发车体检'), false)
+  })
+
+  test('缺 costEstimate（体检第 7 项红）→ 拒绝创建、不写记录、文案点名红灯', async () => {
+    const ops = await boot()
+    const result = await act(ops, 'launch', oncePayload(), {
+      // 少写一个数：卡照常通过 schema，但体检第 7 项红。
+      details: detailsOf({ costEstimate: undefined }),
+    })
+    assert.equal(result.status, 'refused', JSON.stringify(result))
+    assert.match(String(result.reason), /cost\.estimate/, String(result.reason))
+    assert.match(String(result.reason), /成本量级写进卡/, String(result.reason))
+    assert.match(String(result.reason), /怎么改|补一个预估花费/, String(result.reason))
+    // 不落盘：磁盘上一条排期记录都没有，到点不会再有第二次失败。
+    assert.deepEqual(records(ops), [])
+    assert.equal(
+      ops.decisions.some(decision => decision.phase === 'scheduled'),
+      false,
+      '拒绝不写一个假的排期决策',
+    )
+  })
+
+  test('全绿 → 照常落盘（反例：不能靠恒拒「通过」）', async () => {
+    const ops = await boot()
+    const result = await act(ops, 'launch', oncePayload())
+    assert.equal(result.decision?.phase, 'scheduled', JSON.stringify(result))
+    assert.equal(records(ops).length, 1)
+  })
+
+  test('历史记录里的红灯卡仍能读、能到点：读取/遍历不判红，到点由 guard.prepare 拒绝', async () => {
+    const ops = await boot()
+    // 模拟这次改动之前写下的记录：直接进 store，绕过创建闸机。
+    const store = createCardScheduleStore(ops.ctx)
+    const created = await store.create({
+      scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+      label: LABEL,
+      sourceSessionId: ops.sessionId,
+      workspaceId: 'ws-1',
+      cwd: ops.cwd,
+      cardId: 'card-1',
+      attempt: 1,
+      frozen: {
+        details: detailsOf({ costEstimate: undefined }),
+        payload: PAYLOAD as never,
+        snapshotFingerprint: 'a'.repeat(64),
+        requestFingerprint: 'b'.repeat(64),
+        carryInDigests: [],
+        exam: examOfWithCostRed(),
+      },
+    })
+    // 读取照旧：历史卡必须还能读、还能取消（只在创建处拒绝）。
+    assert.equal((await store.list()).length, 1)
+    assert.equal((await store.read(created.scheduleId))?.state, 'pending')
+    // 到点照样发车，由宿主双绿门拒绝并落 failed（不是静默消失）。
+    await fireCardSchedule(ops.ctx, created)
+    const after = await store.read(created.scheduleId)
+    assert.equal(after?.state, 'failed')
+    assert.match(String(after?.error), /红灯/, String(after?.error))
+    assert.equal(ops.creates.length, 0, '红灯卡到点也不建会话')
   })
 })

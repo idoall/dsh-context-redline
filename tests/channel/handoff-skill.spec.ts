@@ -412,7 +412,9 @@ describe('context handoff skill (slim card)', () => {
     // The probes are announced before launch: a red preflight blocks the run,
     // so the user learns why nothing started instead of waiting on a dead card.
     assert.ok(content.includes('只读预检'), 'the preflight is named next to the probes')
-    assert.ok(content.includes('红灯默认不发出'), 'a red preflight does not launch by default')
+    // 体检前移（R1）：预检的口径是 8 项体检，不是一句「红灯默认不发出」。
+    assert.ok(content.includes('体检 8 项'), 'the preflight is the 8-item exam, named as such')
+    assert.ok(content.includes('有红不发车'), 'a red exam item never launches')
     // The card carries pointers, never a pasted log: the raw output stays on
     // disk under `evidence/` so the next session can re-read it unchanged.
     assert.ok(content.includes('不粘贴原始日志'), 'the card never pastes a raw log')
@@ -511,6 +513,41 @@ describe('context handoff skill (slim card)', () => {
       content.trimEnd().split('\n## ').pop()?.startsWith('出卡前自检') === true,
       'the self-check is the last thing before the card is pasted',
     )
+  })
+
+
+  test('R1 体检前移：验收必须机器可判、卡必须写 costEstimate、贴卡前跑 8 项自检', () => {
+    // ① 验收的硬规则：每个从句至少有可复核锚点，并给出正反例。
+    const anchorSection = sectionOf(content, '## 用户/产品视角验收清单')
+    assert.match(anchorSection, /机器可判/, 'the acceptance section must name the machine-judgeable rule')
+    for (const clause of [
+      '每个从句至少一个可复核锚点',
+      '反引号',
+      '仓库路径',
+      '已知命令',
+      '退出码',
+      '带单位的数字',
+    ]) {
+      assert.ok(anchorSection.includes(clause), `the anchor rule must name ${clause}`)
+    }
+    // 正反例：一个判不了，一个判得了。
+    assert.ok(anchorSection.includes('✗ ' + String.fromCharCode(96) + '服务端有且仅有一行档案'), 'a bad acceptance example is given')
+    assert.ok(anchorSection.includes('✓ ' + String.fromCharCode(96) + 'psql -c "select count(*) from birth_profiles"'), 'the fixed acceptance example names a real command')
+    assert.ok(anchorSection.includes('✗ ' + String.fromCharCode(96) + '要有重试'), 'the second bad example is given')
+    assert.ok(anchorSection.includes('birth-profile-client.ts'), 'the second fixed example names a real file')
+    // ② 成本量级是必须写的，并且说清「不设上限、不影响发车预算」。
+    assert.ok(content.includes('**必须写 ' + String.fromCharCode(96) + 'costEstimate' + String.fromCharCode(96) + '**'), 'costEstimate is a hard rule')
+    assert.ok(content.includes('最长 200 字'), 'the field cap is stated')
+    assert.ok(content.includes('体检第 7 项'), 'the rule names the exam item it feeds')
+    assert.ok(content.includes('不设上限、不影响发车预算'), 'the rule is not a budget cap')
+    // ③ 8 项体检口径 + 贴卡前自检 CLI。
+    assert.match(content, /体检 8 项/, 'the exam is named with its size')
+    assert.match(content, /有红不发车/, 'a red item blocks the launch')
+    assert.match(content, /贴卡前必须跑自检 CLI/, 'the model runs the lint before pasting')
+    assert.ok(content.includes('退出码 0'), 'a non-zero lint result blocks the card')
+    // 反向：不许回到「只提醒补一个数」，也不许把 costEstimate 写成可选。
+    assert.ok(!content.includes('只提醒补一个数'), 'the cost item is no longer a reminder')
+    assert.ok(!/costEstimate[^。\n]{0,24}(?:可选|可以(?:不)?写)/.test(content), 'costEstimate is not optional')
   })
 
   test('the retired artificial caps and the hand-written declaration stay deleted', () => {

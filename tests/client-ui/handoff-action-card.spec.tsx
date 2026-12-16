@@ -6,12 +6,13 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, test } from 'vitest'
+import { afterEach, beforeEach, describe, test, vi } from 'vitest'
 import { act, createElement as h } from 'react'
 import { HANDOFF_PREFS_KEY } from '../../src/client/actionCardPrefs'
-import { makeHandoffActionCard, type HandoffCardFrameProps } from '../../src/client/components/handoffActionCard'
+import { COST_ESTIMATE_DEBOUNCE_MS, makeHandoffActionCard, type HandoffCardFrameProps } from '../../src/client/components/handoffActionCard'
 import type { ClientCtx } from '../../src/client/services'
 import { SUPERVISED_HANDOFF_ACTION } from '../../src/shared/redline-action-card'
+import { REDLINE_EXAM_ITEMS, REDLINE_EXAM_VERSION } from '../../src/shared/redline-exam'
 import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../src/shared/redline-permission'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import { click, flush, makeTranslate, mount, query, queryAll, text, until } from '../client/helpers/kit'
@@ -978,5 +979,346 @@ describe('supervised handoff card — the previous card in this session (docs/26
       'the click must be handled')
     const acts = queryAll<HTMLButtonElement>(view.container, '.redline-handoff-primary')
     assert.ok(acts.length > 0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 体检 8 项上卡片（R3）
+//
+// 判据只有一处：宿主 `guard.preflight` 回答里的 `exam`（`docs/30`）。卡片**只读**
+// `items[].level`，把红/黄并进既有的检查清单；红灯禁用「发车」与「定时」——
+// 2026-12-16 的定时卡就是没在出卡时看见红灯，到点才在 `guard.prepare` 发现
+// 「什么都没发生」。
+// ---------------------------------------------------------------------------
+
+/** 一份完整的 8 项报告：`over` 逐项改等级，其余取绿。 */
+function examOf(over: Partial<Record<string, 'green' | 'yellow' | 'red' | 'gray'>> = {}) {
+  const levels = Object.values(over)
+  return {
+    version: REDLINE_EXAM_VERSION,
+    fingerprint: 'f'.repeat(64),
+    ok: !levels.includes('red'),
+    items: REDLINE_EXAM_ITEMS.map(item => ({
+      id: item.id,
+      level: over[item.id] ?? 'green',
+      title: item.title,
+      detail: item.title + ' 的体检说明',
+      ...(over[item.id] === 'red' ? { fix: '按体检建议改好这一项' } : {}),
+    })),
+  }
+}
+
+/** 桩：`guard.preflight` 回答同时带 `checks` 与 `exam`，并把请求体记下来。 */
+function stubPreflightAnswer(
+  exam: unknown,
+  options: {
+    readonly checks?: readonly unknown[]
+    readonly bodies?: Record<string, unknown>[]
+  } = {},
+): void {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(String(input), REDLINE_CHANNEL_ROUTE)
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    options.bodies?.push(body)
+    if (body.op === 'guard.supervisor') return Response.json({ ok: true, value: null })
+    if (body.op === 'guard.preflight') {
+      return Response.json({
+        ok: true,
+        value: { ok: true, checks: options.checks ?? [], elapsedMs: 5, exam },
+      })
+    }
+    assert.equal(body.op, 'carrier.models')
+    return Response.json({ ok: true, value: CATALOG })
+  }) as typeof fetch
+}
+
+function primaryOf(container: HTMLElement): HTMLButtonElement {
+  return query<HTMLButtonElement>(container, '.redline-handoff-primary')
+}
+
+describe('supervised handoff card — 体检 8 项上卡（docs/30 · R3）', () => {
+  test('体检红灯逐条显示（id/说明/怎么改），并禁用「发车」与「定时」', async () => {
+    stubPreflightAnswer(examOf({ 'cost.estimate': 'red' }), {
+      checks: [{ id: 'worktree.service', level: 'green', title: '工作树服务', detail: '可用' }],
+    })
+    const view = await render(frameProps())
+    await until(() => text(view.container).includes('成本量级写进卡'), 'the exam red light never appeared')
+    // 红灯那一条在既有清单里，带 red 等级、标题、说明与「怎么改」。
+    const reds = queryAll<HTMLElement>(view.container, '.redline-handoff-check[data-redline-handoff-level="red"]')
+    assert.equal(reds.length, 1, 'only the exam red is red')
+    assert.match(text(reds[0]!), /成本量级写进卡/)
+    assert.match(text(reds[0]!), /按体检建议改好这一项/)
+    // 说法是「体检红灯改卡」，不是「改探针」。
+    assert.match(text(view.container), /发车前体检有红灯/)
+    // 这一个按钮同时是「发车」与「定时执行」的入口：红灯两种都不许点。
+    assert.equal(primaryOf(view.container).disabled, true)
+  })
+
+  test('体检只有黄灯：照样列出来，但不拦发车（黄 = 提醒，不是红）', async () => {
+    stubPreflightAnswer(examOf({ 'deps.available': 'yellow' }))
+    const view = await render(frameProps())
+    await until(() => text(view.container).includes('依赖（命令/接口/凭据）现在就有'), 'the exam yellow never appeared')
+    const yellows = queryAll<HTMLElement>(view.container, '.redline-handoff-check[data-redline-handoff-level="yellow"]')
+    assert.equal(yellows.length, 1)
+    assert.match(text(view.container), /自动静态预检有提醒项/)
+    assert.equal(primaryOf(view.container).disabled, false, 'a yellow light never blocks the launch')
+  })
+
+  test('体检全绿：清单保持紧凑、可以发车', async () => {
+    stubPreflightAnswer(examOf(), {
+      checks: [{ id: 'worktree.service', level: 'green', title: '工作树服务', detail: '可用' }],
+    })
+    const view = await render(frameProps())
+    await until(() => text(view.container).includes('静态预检已通过'), 'the green note never appeared')
+    assert.equal(queryAll(view.container, '.redline-handoff-check').length, 0, 'green exam items are never listed')
+    assert.equal(text(view.container).includes('发车前体检有红灯'), false)
+    assert.equal(primaryOf(view.container).disabled, false)
+  })
+
+  test('卡上的 costEstimate 真的传进了预检调用（不传就等于把这张卡判红）', async () => {
+    const bodies: Record<string, unknown>[] = []
+    stubPreflightAnswer(examOf(), { bodies })
+    const proposal = frameProps().proposal as unknown as { details: Record<string, unknown> }
+    const view = await render(frameProps({
+      proposal: {
+        ...(frameProps().proposal as unknown as Record<string, unknown>),
+        details: { ...proposal.details, costEstimate: '约 8 万 tokens / 半天' },
+      } as never,
+    }))
+    await until(() => bodies.some(body => body.op === 'guard.preflight'), 'the auto pre-flight never ran')
+    const call = bodies.find(body => body.op === 'guard.preflight')
+    assert.equal(call?.costEstimate, '约 8 万 tokens / 半天')
+    assert.equal(primaryOf(view.container).disabled, false)
+  })
+
+  test('反例：卡上没有 costEstimate 时，请求里不出现这个键（不替人编一个值）', async () => {
+    const bodies: Record<string, unknown>[] = []
+    stubPreflightAnswer(examOf({ 'cost.estimate': 'red' }), { bodies })
+    await render(frameProps())
+    await until(() => bodies.some(body => body.op === 'guard.preflight'), 'the auto pre-flight never ran')
+    const call = bodies.find(body => body.op === 'guard.preflight')
+    assert.equal(Object.hasOwn(call ?? {}, 'costEstimate'), false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// P2-1 · 决策记录里的体检不能被丢掉
+//
+// 现场：这张卡点过「仅预检」或失败重试过之后，记录里的 `checks` 非空，自动预检被
+// 跳过；过去只解析 `checks`、不解析 `exam`，于是记录里的红灯既看不见也拦不住 ——
+// 「发车 / 定时」按钮会重新可用。这里把记录里的体检也变成同一份清单与同一个禁用态。
+// ---------------------------------------------------------------------------
+
+describe('supervised handoff card — 决策记录里的体检（P2-1）', () => {
+  test('记录里有红体检 + 非空 checks：红灯可见且「发车/定时」禁用', async () => {
+    const view = await render(frameProps({
+      decision: {
+        cardId: 'card-1',
+        phase: 'failed',
+        data: {
+          checks: [{ id: 'probes.commands', level: 'green', title: '探针命令', detail: 'ok' }],
+          exam: examOf({ 'cost.estimate': 'red' }),
+        },
+      },
+    }))
+    await until(() => text(view.container).includes('成本量级写进卡'), '记录里的体检红灯没有出现在卡上')
+    const reds = queryAll<HTMLElement>(view.container, '.redline-handoff-check[data-redline-handoff-level="red"]')
+    assert.equal(reds.length, 1, '记录里的红灯只画一次')
+    assert.match(text(reds[0]!), /按体检建议改好这一项/)
+    assert.equal(primaryOf(view.container).disabled, true, '记录里的体检红灯必须继续禁用主按钮')
+    assert.match(text(view.container), /发车前体检有红灯/)
+  })
+
+  test('记录里的体检全绿：非空 checks 照常显示，按钮可用', async () => {
+    const view = await render(frameProps({
+      decision: {
+        cardId: 'card-1',
+        phase: 'preflight-ok',
+        data: {
+          checks: [{ id: 'probes.commands', level: 'green', title: '探针命令', detail: 'ok' }],
+          exam: examOf(),
+        },
+      },
+    }))
+    await flush()
+    assert.equal(queryAll(view.container, '.redline-handoff-check[data-redline-handoff-level="red"]').length, 0)
+    assert.equal(primaryOf(view.container).disabled, false)
+  })
+
+  test('历史卡（记录里没有 exam）：行为与改动前一致', async () => {
+    // 老记录只有预检行：它照常显示，但不新增「体检红灯」那句、也不禁用重试 ——
+    // 与改动前逐字相同的行为，正是「形状缺 exam 时历史记录不变」要守住的。
+    const view = await render(frameProps({
+      decision: {
+        cardId: 'card-1',
+        phase: 'preflight-failed',
+        data: { checks: [{ id: 'probes.commands', level: 'red', title: '探针命令', detail: '找不到命令：missing-xyz' }] },
+      },
+    }))
+    await flush()
+    assert.equal(queryAll(view.container, '.redline-handoff-check[data-redline-handoff-level="red"]').length, 1)
+    assert.equal(text(view.container).includes('发车前体检有红灯'), false)
+    assert.equal(primaryOf(view.container).disabled, false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// P2-2 · 成本量级的人工入口
+//
+// 模型漏写/写错 `costEstimate` 时，人必须能在卡上补/改，而不是回会话让模型重出卡。
+// 人工值（非空）优先；清空 = 不写空键，回落到卡里的值。
+// ---------------------------------------------------------------------------
+
+function setInputValue(input: HTMLInputElement, value: string): Promise<void> {
+  return act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    setter?.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+describe('supervised handoff card — 成本量级的人工入口（P2-2）', () => {
+  test('在卡上填成本 → 自动预检请求与发车载荷都带这个值', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const calls: ActCall[] = []
+    stubPreflightAnswer(examOf(), { bodies })
+    const view = await render(frameProps({}, calls))
+    await until(() => bodies.some(body => body.op === 'guard.preflight'), '自动预检没有跑')
+    const input = query<HTMLInputElement>(view.container, '[data-redline-handoff-cost]')
+    assert.equal(input.value, '', '卡里没有值时，输入框也不许替人编一个')
+    await setInputValue(input, '约 12 万 tokens / 半天')
+    await until(
+      () => bodies.some(body => body.op === 'guard.preflight' && body.costEstimate === '约 12 万 tokens / 半天'),
+      '人工填写的成本没有进预检请求',
+    )
+    await click(primaryOf(view.container))
+    await until(() => calls.length > 0, 'the launch click never reached act')
+    assert.equal(calls[0]?.payload?.costEstimate, '约 12 万 tokens / 半天', '发车载荷必须带同一个人工值')
+  })
+
+  test('清空输入 → 请求里不出现这个键（不写空键）', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const calls: ActCall[] = []
+    stubPreflightAnswer(examOf(), { bodies })
+    const view = await render(frameProps({}, calls))
+    await until(() => bodies.some(body => body.op === 'guard.preflight'), '自动预检没有跑')
+    const input = query<HTMLInputElement>(view.container, '[data-redline-handoff-cost]')
+    await setInputValue(input, '约 12 万 tokens / 半天')
+    await until(
+      () => bodies.some(body => body.op === 'guard.preflight' && body.costEstimate === '约 12 万 tokens / 半天'),
+      '人工值没有进预检请求',
+    )
+    await setInputValue(input, '')
+    await until(() => {
+      const callsWithPreflight = bodies.filter(body => body.op === 'guard.preflight')
+      const last = callsWithPreflight.at(-1)
+      return last !== undefined && !Object.hasOwn(last, 'costEstimate')
+    }, '清空之后预检请求里仍然带着 costEstimate')
+    await click(primaryOf(view.container))
+    await until(() => calls.length > 0, 'the launch click never reached act')
+    assert.equal(Object.hasOwn(calls[0]?.payload ?? {}, 'costEstimate'), false, '清空后不许把空串写进载荷')
+  })
+
+  test('默认值来自卡里的值；清空后回落到卡里的值', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const calls: ActCall[] = []
+    stubPreflightAnswer(examOf(), { bodies })
+    const base = frameProps().proposal as unknown as { details: Record<string, unknown> }
+    const cardCost = '约 8 万 tokens / 半天'
+    const view = await render(frameProps({
+      act: async (verb: string, payload?: Record<string, unknown>) => {
+        calls.push({ verb, payload })
+        return { status: 'settled' }
+      },
+      proposal: {
+        ...(frameProps().proposal as unknown as Record<string, unknown>),
+        details: { ...base.details, costEstimate: cardCost },
+      } as never,
+    }))
+    await until(() => bodies.some(body => body.op === 'guard.preflight'), '自动预检没有跑')
+    const input = query<HTMLInputElement>(view.container, '[data-redline-handoff-cost]')
+    assert.equal(input.value, cardCost, '模型写的值作默认值')
+    assert.equal(bodies.find(body => body.op === 'guard.preflight')?.costEstimate, cardCost)
+    await setInputValue(input, '')
+    // 清空人工值 = 撤掉覆盖：载荷里不出现这个键，宿主按卡里的值合并（回落到默认）。
+    await click(primaryOf(view.container))
+    await until(() => calls.length > 0, 'the launch click never reached act')
+    assert.equal(Object.hasOwn(calls[0]?.payload ?? {}, 'costEstimate'), false, '清空后回落到卡里的值，不写空键')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// P3 · 成本输入的防抖（约 400ms）
+//
+// 症状：成本是一个逐字变化的 text input，而每次自动预检都要读盘、解析探针、跑依赖
+// 检查 —— 「约 25 万 tokens / 半天」这样一句话会连发约 20 次 `guard.preflight`，
+// 卡界面也白烧宿主 IO。这里钉三件事：窗口内不跑；停顿后恰好跑一次且带完整文本；
+// 窗口内点「发车」用的仍是当前输入值（不是 timer 捕获的旧值）。
+// ---------------------------------------------------------------------------
+
+/** 在 act 内推进假时钟：timer 里的 setState 与随后的 effect 一起落地后才返回。 */
+async function tick(ms: number): Promise<void> {
+  await act(async () => {
+    vi.advanceTimersByTime(ms)
+  })
+  await flush()
+}
+
+function preflightBodiesOf(bodies: readonly Record<string, unknown>[]): Record<string, unknown>[] {
+  return bodies.filter(body => body.op === 'guard.preflight')
+}
+
+describe('supervised handoff card — 成本输入防抖（P3）', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  test('连敲 5 个字符：窗口内一次都不预检；停顿后恰好一次，且带最后那串完整文本', async () => {
+    const bodies: Record<string, unknown>[] = []
+    stubPreflightAnswer(examOf(), { bodies })
+    const view = await render(frameProps())
+    await flush()
+    const baseline = preflightBodiesOf(bodies).length
+    assert.equal(baseline, 1, '挂载时的那次自动预检照旧立即跑（防抖只作用于成本输入）')
+
+    const input = query<HTMLInputElement>(view.container, '[data-redline-handoff-cost]')
+    const typed = ['约', '约 ', '约 2', '约 25', '约 25 万 tokens / 半天']
+    for (const value of typed) await setInputValue(input, value)
+    assert.equal(input.value, typed.at(-1), '输入框受控：值立刻更新，不掉字')
+
+    await tick(COST_ESTIMATE_DEBOUNCE_MS - 1)
+    assert.equal(preflightBodiesOf(bodies).length, baseline, '防抖窗口内敲字不许触发预检')
+
+    await tick(1)
+    const calls = preflightBodiesOf(bodies)
+    assert.equal(calls.length, baseline + 1, '停顿后恰好补跑一次，不是每个字符一次')
+    assert.equal(calls.at(-1)?.costEstimate, '约 25 万 tokens / 半天', '预检请求里是最后那串完整文本')
+  })
+
+  test('防抖窗口内点「发车」：载荷里的 costEstimate 是最新输入值', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const calls: ActCall[] = []
+    stubPreflightAnswer(examOf(), { bodies })
+    const view = await render(frameProps({}, calls))
+    await flush()
+    const input = query<HTMLInputElement>(view.container, '[data-redline-handoff-cost]')
+    await setInputValue(input, '约 25 万')
+    await setInputValue(input, '约 25 万 tokens / 半天')
+    // 仍在窗口内：自动预检还没跟上这次输入，但人已经点了发车。
+    await tick(COST_ESTIMATE_DEBOUNCE_MS - 1)
+    assert.equal(preflightBodiesOf(bodies).length, 1, '窗口内自动预检还没重跑')
+    await click(primaryOf(view.container))
+    assert.equal(calls.length, 1, '发车必须立刻发出')
+    assert.equal(calls[0]?.payload?.costEstimate, '约 25 万 tokens / 半天', '载荷读当前状态，不是 timer 捕获值')
+  })
+
+  test('反例：没有成本输入时，挂载只跑一次预检且请求里没有这个键', async () => {
+    const bodies: Record<string, unknown>[] = []
+    stubPreflightAnswer(examOf({ 'cost.estimate': 'red' }), { bodies })
+    await render(frameProps())
+    await flush()
+    await tick(1_000)
+    const calls = preflightBodiesOf(bodies)
+    assert.equal(calls.length, 1, '没有输入就没有可防抖的变化：只跑挂载那一次')
+    assert.equal(Object.hasOwn(calls[0] ?? {}, 'costEstimate'), false)
   })
 })

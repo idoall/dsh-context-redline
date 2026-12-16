@@ -46,6 +46,7 @@ import {
 } from '../../shared/redline-action-card'
 import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../shared/redline-permission'
 import { CARD_SCHEDULE_CANCEL_VERB, cardScheduleProblemOf } from '../../shared/redline-card-schedule'
+import { examReportOf, type ExamReport } from '../../shared/redline-exam'
 import { strictModeDecisionOf } from '../../shared/redline-strict-mode'
 import {
   browserStorageOf, preselectExecutorOf, readModelPrefs, resolveEffortForModel, resolvePrefsAgainstCatalog,
@@ -88,9 +89,45 @@ interface LaunchedData {
   readonly error?: string
   readonly stage?: string
   readonly checks: readonly HandoffCheckSummary[]
+  /**
+   * 决策记录里的体检报告（宿主 `record(...)` 写回的 `exam`）。
+   *
+   * 为什么要读它：`checks` 非空时自动预检会被跳过（避免两套结论同屏），过去只读
+   * `checks` 的卡片因此**丢了**那份红灯结论 —— 一张失败重试过的卡会把「发车/定时」
+   * 重新放开。`undefined` = 历史记录没带体检，行为与改动前一致。
+   */
+  readonly exam?: ExamReport
+  /** 由记录里的体检派生的红/黄项（与 `checks` 同形，供同一份清单渲染）。 */
+  readonly examIssues: readonly HandoffCheckSummary[]
+  /** 记录里的体检有没有红灯（`exam` 缺失时恒 false）。 */
+  readonly recordExamRed: boolean
+}
+
+/** 体检报告 → 卡片清单里的一行（只挑红/黄：灰=未启用，绿不展示）。 */
+export function examIssuesOf(report: ExamReport | undefined): HandoffCheckSummary[] {
+  if (report === undefined) return []
+  return report.items
+    .filter(item => item.level === 'red' || item.level === 'yellow')
+    .map(item => ({
+      id: item.id,
+      level: item.level,
+      title: item.title,
+      detail: item.detail,
+      ...(item.fix === undefined ? {} : { fix: item.fix }),
+    }))
 }
 
 const LEVELS = new Set(['green', 'yellow', 'red', 'gray'])
+
+/**
+ * 成本输入进自动预检前的停顿窗口（毫秒）。
+ *
+ * 为什么只对成本输入单独定一个窗口：它是一个**逐字**变化的 text input，而每次自动
+ * 预检都要读盘、解析探针、跑依赖检查。不防抖时「约 25 万 tokens / 半天」这样一句话
+ * 会连发约 20 次 `guard.preflight`（卡界面、白烧宿主 IO）。探针编辑、worktree、权限
+ * 勾选都是一次操作，沿用即时重算，不套这个窗口（`docs/30` 客户端顺序）。
+ */
+export const COST_ESTIMATE_DEBOUNCE_MS = 400
 
 /** Strictly read the checks list out of a decision's data; `[]` when unreadable. */
 export function checksOfData(data: Readonly<Record<string, unknown>> | undefined): HandoffCheckSummary[] {
@@ -118,6 +155,9 @@ export function launchedOfData(data: Readonly<Record<string, unknown>> | undefin
     const value = data?.[key]
     return typeof value === 'string' && value !== '' ? value : undefined
   }
+  // 体检报告读不懂就整块丢掉：多一句信息不该让整张卡变成 fallback。历史记录没有这个键
+  // 时结果是 undefined —— 与改动前逐字相同的路径。
+  const exam = examReportOf(data?.exam) ?? undefined
   return {
     ...(text('sessionId') === undefined ? {} : { sessionId: text('sessionId') }),
     ...(text('runId') === undefined ? {} : { runId: text('runId') }),
@@ -127,6 +167,9 @@ export function launchedOfData(data: Readonly<Record<string, unknown>> | undefin
     ...(text('error') === undefined ? {} : { error: text('error') }),
     ...(text('stage') === undefined ? {} : { stage: text('stage') }),
     checks: checksOfData(data),
+    ...(exam === undefined ? {} : { exam }),
+    examIssues: examIssuesOf(exam),
+    recordExamRed: exam !== undefined && exam.items.some(item => item.level === 'red'),
   }
 }
 
@@ -274,6 +317,22 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   /** 卡片挂载时自动静默跑的一次纯静态预检（零模型 ping、零写入），提前暴露探针/scope/工作区问题。 */
   const [autoChecks, setAutoChecks] = useState<readonly HandoffCheckSummary[]>([])
   /**
+   * 这次自动预检的体检 8 项里有没有红灯（只读 `exam.items[].level`，不重判）。
+   *
+   * 为什么与 `autoChecks` 分开存：合并后的清单里红灯可能来自预检行、也可能来自
+   * 体检项，而卡面上要说的那句话不一样 —— 体检红灯要改的是**卡**（补成本量级、把
+   * 验收写成可机器判），不是探针或工作区。`docs/30`：客户端只读等级，不复制词表。
+   */
+  const [autoExamRed, setAutoExamRed] = useState(false)
+  /**
+   * 卡片上的人工成本量级（体检第 7 项）。
+   *
+   * 默认值 = 模型写进卡里的 `details.costEstimate`（模型漏写就是空串，**绝不**替人
+   * 编一个值）。人改动后它随载荷送出，宿主按「人工值（非空）优先，否则卡里的值」
+   * 合并 —— 所以卡上改完，体检与发车用的是同一个值。
+   */
+  const [costEstimate, setCostEstimate] = useState(details.costEstimate ?? '')
+  /**
    * 本会话上一张同类卡的可比投影（`docs/26` §二十一）。
    *
    * `undefined` = 没有可比对象（全新会话、会话里没有那张卡、宿主没有 `actionCards` 服务）：
@@ -284,7 +343,30 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   useEffect(() => {
     setEditedProbes(details.probes.map(probe => ({ ...probe })))
     setChecksStale(false)
-  }, [details.probes, proposal.cardId])
+    setCostEstimate(details.costEstimate ?? '')
+  }, [details.costEstimate, details.probes, proposal.cardId])
+
+  /** 体检第 7 项真正吃到的值：人工填了就用人工的，否则回落到卡里的值。 */
+  const effectiveCostEstimate = useMemo(
+    () => (costEstimate.trim() !== '' ? costEstimate.trim() : details.costEstimate?.trim() ?? ''),
+    [costEstimate, details.costEstimate],
+  )
+
+  /**
+   * 自动预检实际看到的那份成本值：只在输入停顿 {@link COST_ESTIMATE_DEBOUNCE_MS} 后才跟上。
+   *
+   * 输入框自己吃的是 `costEstimate`（受控，立即回显，不掉字）；这里只是把「逐字」
+   * 压成「停顿后一次」。初始值取挂载时的值，所以没输入成本时第一次预检照旧立即跑。
+   */
+  const [settledCostEstimate, setSettledCostEstimate] = useState(effectiveCostEstimate)
+  useEffect(() => {
+    // 值没变（挂载首帧、或人把输入删回原值）：不排队，也就不白跑一次预检。
+    if (settledCostEstimate === effectiveCostEstimate) return
+    // trailing timer：依赖变化/卸载时清掉旧 timer，最后一次输入由新 timer 接手 ——
+    // 连续敲字只会有一次「停顿后的值」落地，且这最后一次绝不会丢。
+    const timer = setTimeout(() => { setSettledCostEstimate(effectiveCostEstimate) }, COST_ESTIMATE_DEBOUNCE_MS)
+    return () => { clearTimeout(timer) }
+  }, [effectiveCostEstimate, settledCostEstimate])
 
   const probesEdited = useMemo(() => (
     editedProbes.length !== details.probes.length
@@ -383,19 +465,40 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         // 告诉宿主"我在哪一张卡上"：它据此找到本会话里排在我之前的那一张同类卡
         // （`docs/26` §二十一）。这个字段只影响那条只读对比，不参与任何判定。
         cardId: proposal.cardId,
+        // 体检第 7 项（成本量级）的输入就是卡上的这个字段：不传它，一张写好了
+        // `costEstimate` 的卡会在这里被自己的预检判红（"卡里没有预估花费"）。
+        // 人工值优先：在卡上改完成本，输入停顿后这次预检按新值重算（防抖只作用于
+        // 成本输入；探针/worktree/权限勾选仍在依赖变化时立即重算）。
+        ...(settledCostEstimate === '' ? {} : { costEstimate: settledCostEstimate }),
         // 这个勾选是真正的预检输入：不勾时台账就在工作区之外，那一行必须在
         // 启动**之前**把这件事说清楚。
         ...(dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
       })
       if (autoPreflightGeneration.current !== mine || !answer.ok) return
-      setAutoChecks(answer.value.checks)
+      // 体检 8 项（`docs/30`）：只把红/黄并进同一份清单 —— 它们与预检行同形
+      // （id/level/title/detail/fix），所以卡片不必长第二套渲染；红灯随后由
+      // `autoHasRed` 生效，禁用「发车」与「定时」。灰 = 未启用/未配置，不展示。
+      const exam = answer.value.exam
+      const examIssues = exam === undefined
+        ? []
+        : exam.items
+          .filter(item => item.level === 'red' || item.level === 'yellow')
+          .map(item => ({
+            id: item.id,
+            level: item.level,
+            title: item.title,
+            detail: item.detail,
+            ...(item.fix === undefined ? {} : { fix: item.fix }),
+          }))
+      setAutoExamRed(exam !== undefined && exam.items.some(item => item.level === 'red'))
+      setAutoChecks([...answer.value.checks, ...examIssues])
       // 每次预检都按当前卡重算，不跨卡缓存（K8）：`undefined` 也要写回去，否则一张
       // 曾经有过对比的卡会一直挂着上一张的结论。
       setPreviousPlan(answer.value.previousPlan)
     })()
   }, [
-    dangerFullAccess, data.checks.length, details.acceptance, details.probes, details.tasks,
-    isTerminalOrBusy, proposal.cardId, recommendations?.wantWorktree, sessionId,
+    dangerFullAccess, data.checks.length, details.acceptance, settledCostEstimate, details.probes,
+    details.tasks, isTerminalOrBusy, proposal.cardId, recommendations?.wantWorktree, sessionId,
   ])
 
   const effortOptions = useCallback((index: number): readonly { id: string; name: string }[] => {
@@ -420,9 +523,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
       ...(visualEnabled && visual !== undefined ? { visual } : {}),
       ...(probesEdited ? { probes: editedProbes.map(probe => ({ taskId: probe.taskId, command: probe.command })) } : {}),
+      // 空串 = 人把人工值清掉了，**不写空键**：宿主据此回落到卡里的值（老卡指纹不变）。
+      ...(costEstimate.trim() === '' ? {} : { costEstimate: costEstimate.trim() }),
     }
   }, [
-    editedProbes, evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackEffort,
+    costEstimate, editedProbes, evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackEffort,
     dangerFullAccess, execFallbackIndex, execIndex, models, probesEdited, visualEffort, visualEnabled,
     visualIndex, worktree,
   ])
@@ -628,13 +733,24 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
   const checkList = data.checks
   const redBlocked = checkList.some(check => check.level === 'red')
+  /**
+   * 决策记录里的体检项（红/黄）追加进清单：`checks` 非空时自动预检被跳过，那份
+   * 记录是**唯一**的红灯来源。按 id 去重 —— 同一项绝不画两遍。
+   */
+  const recordExamIssues = useMemo(() => {
+    if (checkList.length === 0) return [] as readonly HandoffCheckSummary[]
+    const seen = new Set(checkList.map(check => check.id))
+    return data.examIssues.filter(check => !seen.has(check.id))
+  }, [checkList, data.examIssues])
   const autoIssues = useMemo(
     () => (checkList.length === 0 ? autoChecks.filter(check => check.level === 'red' || check.level === 'yellow') : []),
     [autoChecks, checkList.length],
   )
   const autoHasRed = autoIssues.some(check => check.level === 'red')
-  const autoPassed = checkList.length === 0 && autoChecks.length > 0 && autoIssues.length === 0
-  const shownChecks = checkList.length > 0 ? checkList : autoIssues
+  /** 两处来源合并的「体检红灯」：自动预检那份 + 决策记录里那份。 */
+  const examRed = autoExamRed || data.recordExamRed
+  const autoPassed = checkList.length === 0 && autoChecks.length > 0 && autoIssues.length === 0 && !data.recordExamRed
+  const shownChecks = checkList.length > 0 ? [...checkList, ...recordExamIssues] : autoIssues
   const decisionError = (phase === 'failed' || (phase === 'preflight-failed' && checkList.length === 0))
     ? (data.error ?? null)
     : null
@@ -735,9 +851,12 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
     phase === 'preflight-failed' && redBlocked && !closed
       ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.blockedHint'))
-      : (autoIssues.length > 0 && !closed
+      : ((autoIssues.length > 0 || data.recordExamRed) && !closed
         ? h('p', { className: 'redline-handoff-note', role: 'note' },
-          t(autoHasRed ? 'handoff.autoPreflightBlocked' : 'handoff.autoPreflightWarn'))
+          // 三种说法对应三种改法：体检红灯改卡、预检红灯改探针/工作区、黄灯只提醒。
+          t(examRed
+            ? 'handoff.examRedBlocked'
+            : autoHasRed ? 'handoff.autoPreflightBlocked' : 'handoff.autoPreflightWarn'))
         : null),
   ]
 
@@ -865,7 +984,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       type: 'button',
       className: 'redline-handoff-primary',
       // 定时输入不合法时禁用；「已错过 / 启动失败」的「立即执行」不看定时输入。
-      disabled: controlsLocked || (!resumable && scheduleBlocked),
+      // 体检/预检有红灯同样禁用：这一个按钮同时是「发车」与「定时执行」的入口，
+      // 红灯卡两件事都不该发生（宿主还会在 guard.prepare / 定时创建处再拒一次）。
+      disabled: controlsLocked || autoHasRed || data.recordExamRed || (!resumable && scheduleBlocked),
       onClick: resumable ? launchNow : launch,
     }, busy === 'launch' || launching
       ? t(resumable ? 'handoff.schedule.launchingNow' : 'handoff.launching')
@@ -1027,6 +1148,32 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
         checked: visualEnabled,
         disabled: controlsLocked,
         onChange: (next) => { setVisualEnabled(next); markDirty() },
+      })),
+
+    // 成本量级的人工入口（体检第 7 项）：模型写的值作默认，人可以在卡上补/改；
+    // 输入框本身**立即**回显（受控 `costEstimate`），体检在停顿 400ms 后重算一次
+    // （effect 依赖 `settledCostEstimate`）；发车载荷直接读 `costEstimate` 当前值，
+    // 所以点下去的那一刻永远是最新输入，不是 timer 捕获的旧值。
+    // 输入沿用既有排期输入样式（不新增无样式类）。
+    closed ? null : h('div', { className: 'redline-handoff-schedule-row' },
+      h('label', {
+        className: 'redline-handoff-schedule-label',
+        htmlFor: `${domPrefix}-redline-handoff-cost`,
+      }, t('handoff.costEstimate')),
+      h('input', {
+        id: `${domPrefix}-redline-handoff-cost`,
+        type: 'text',
+        className: 'redline-handoff-schedule-input',
+        value: costEstimate,
+        maxLength: 200,
+        disabled: controlsLocked,
+        placeholder: t('handoff.costEstimatePlaceholder'),
+        'aria-label': t('handoff.costEstimate'),
+        'data-redline-handoff-cost': '1',
+        onChange: (event: { target: { value: string } }) => {
+          setCostEstimate(event.target.value)
+          markDirty()
+        },
       })),
 
     expanded ? h('div', { className: 'redline-handoff-detail' },

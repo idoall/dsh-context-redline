@@ -14,6 +14,7 @@ import type { RedlineOpHandler } from './redline-domain'
 import { runCommand } from './goal-supervisor/probes'
 import { acceptanceScopeProblemsOf, cardPlanProblemsOf, type CardPlanTaskView } from '../shared/redline-card-plan'
 import {
+  EXAM_LEVEL_LABEL,
   EXAM_PROBE_TIMEOUT_MS,
   EXAM_PROBE_TOTAL_MS,
   EXAM_REPORT_FILES,
@@ -399,7 +400,7 @@ function costItemOf(request: ExamRequest): ExamItem {
       level: 'red',
       title,
       detail: problems.join('；'),
-      fix: '在卡里补一个预估花费（例如「约 20 万 tokens / 半天」）；这只是提醒，不设上限、不影响发车预算',
+      fix: '在卡里补一个预估花费（例如「约 20 万 tokens / 半天」）：必须填，但不设上限、也不影响发车预算',
     }
   }
   return {
@@ -504,13 +505,6 @@ export function examRequestOfSession(session: PreflightSession): ExamRequest {
  * 报告落盘
  * ------------------------------------------------------------------------- */
 
-const LEVEL_LABEL: Readonly<Record<ExamLevel, string>> = {
-  green: '绿',
-  yellow: '黄',
-  red: '红',
-  gray: '灰',
-}
-
 function evidenceTextOf(evidence: ExamEvidence | undefined): string {
   if (evidence === undefined) return ''
   const parts: string[] = []
@@ -540,7 +534,7 @@ export function renderExamMarkdown(report: ExamReport): string {
   report.items.forEach((item, index) => {
     const cells = [
       String(index + 1),
-      LEVEL_LABEL[item.level],
+      EXAM_LEVEL_LABEL[item.level],
       item.title,
       item.detail,
       evidenceTextOf(item.evidence),

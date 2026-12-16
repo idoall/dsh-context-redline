@@ -495,6 +495,54 @@ describe('supervised handoff card — launch', () => {
     assert.equal(typeof data.runId, 'string')
   })
 
+  /**
+   * P2-1 —— 失败记录也带本轮体检。
+   *
+   * 期望值：一次发车失败之后，卡片仍然能列出那份体检（含红灯）并据此禁用「发车 /
+   * 定时」。过去 `failed` 只记 `checks`、不记 `exam`，而记录里 `checks` 非空会让
+   * 自动预检被跳过 —— 卡片的红灯判定于是失去来源，按钮重新可用。
+   */
+  test('P2-1 发车失败的决策记录带完整体检，卡片据此继续禁用主按钮', async () => {
+    const ops = await boot()
+    ops.setCreateFails(true)
+    const result = await act(ops, 'launch', PAYLOAD)
+    assert.equal(result.decision?.phase, 'failed')
+    const exam = (result.decision?.data ?? {}).exam as { items?: { id: string; level: string }[] } | undefined
+    assert.ok(exam !== undefined, '失败记录必须带体检报告（additive）')
+    assert.equal(exam.items?.length, 8, '报告必须是完整的 8 项')
+    assert.equal(exam.items?.some(item => item.level === 'red'), false, '这张卡的体检本来就是全绿')
+  })
+
+  /**
+   * P2-2 —— 人工填的成本量级必须同时进体检与发车口。
+   *
+   * 期望值：卡里**没写** `costEstimate`，人只把值填在卡片控件里（载荷字段）；
+   * 预检因此全绿（第 7 项用人工值），发车照常成功，而且 `guard.prepare` 落盘的
+   * `preflight.json` 里成本项写的也是**同一个**人工值 —— 证明 prepare 入参（exam）
+   * 与界面上那一次预检不是两份结论。
+   */
+  test('P2-2 载荷里的 costEstimate 同时用于体检与 guard.prepare', async () => {
+    const ops = await boot()
+    const details = detailsOf({ costEstimate: undefined })
+    const humanCost = '约 9 万 tokens / 半天'
+    const pre = await act(ops, 'preflight', { ...PAYLOAD, costEstimate: humanCost }, { details, cardId: 'card-cost-pre' })
+    assert.equal(pre.decision?.phase, 'preflight-ok', JSON.stringify(pre.decision?.data))
+    const preExam = (pre.decision?.data ?? {}).exam as { items?: { id: string; level: string; detail: string }[] } | undefined
+    const preCost = preExam?.items?.find(item => item.id === 'cost.estimate')
+    assert.equal(preCost?.level, 'green', JSON.stringify(preExam))
+    assert.ok(preCost?.detail.includes(humanCost), preCost?.detail)
+
+    const launched = await act(ops, 'launch', { ...PAYLOAD, costEstimate: humanCost }, { details, cardId: 'card-cost-launch' })
+    assert.equal(launched.decision?.phase, 'launched', JSON.stringify(launched.decision?.data))
+    const runId = String(launched.decision?.data?.runId)
+    const written = JSON.parse(readFileSync(join(runDir(ops, runId), 'preflight.json'), 'utf8')) as {
+      items: { id: string; level: string; detail: string }[]
+    }
+    const writtenCost = written.items.find(item => item.id === 'cost.estimate')
+    assert.equal(writtenCost?.level, 'green')
+    assert.ok(writtenCost?.detail.includes(humanCost), 'guard.prepare 落盘的体检必须就是人工值那一份')
+  })
+
   test('an invalid click is refused, never guessed', async () => {
     const ops = await boot()
     const refused = await act(ops, 'launch', { strict: false })

@@ -1294,7 +1294,7 @@ export interface GuardPreflightInput {
   readonly acceptance: string
   /** 卡片目标原文：体检第 1 项要判「外人能听懂、有完成的样子」。 */
   readonly goal?: string
-  /** 预估花费：体检第 7 项只提醒不设上限。 */
+  /** 预估花费：体检第 7 项缺失即红；不设上限，也不影响发车预算。 */
   readonly costEstimate?: string
   /** 显式真跑探针（体检第 6 项）；缺省保持零副作用。 */
   readonly dryRun?: boolean
