@@ -913,6 +913,7 @@ async function finalizeCompletion(
   // locked read-modify-write. A separate read followed by a persist left a
   // window in which a rollback reverted a task while this path still wrote
   // `completed` over it.
+  const completedAt = Date.now()
   const saved = await deps.store.mutate((latest) => {
     if (latest.status !== 'active') return latest
     if (latest.tasks.length === 0) return latest
@@ -926,7 +927,8 @@ async function finalizeCompletion(
       goalBlockKind: undefined,
       attribution: undefined,
       reviewRework: undefined,
-      updatedAt: Date.now(),
+      updatedAt: completedAt,
+      completedAt,
     }
   })
   if (saved === null) return null

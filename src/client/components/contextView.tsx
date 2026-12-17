@@ -36,6 +36,7 @@ import { REDLINE_ERROR } from '../../shared/redline-errors'
 import { useChildSessions } from '../childSessions'
 import { makeChildCard } from './childCard'
 import { SupervisorDisposedNoticeView, SupervisorSpendAlertView, SupervisorStopNoticeView, supervisorStopNoticeOf } from './supervisorStop'
+import { SupervisorCompletionSummaryView } from './supervisorCompletion'
 import { useEscapeClose } from './escapeClose'
 import { makeEventList } from './events'
 import { makeUpgradeGate } from './upgradeGate'
@@ -1465,6 +1466,7 @@ export function makeContextView(
           h('span', { className: chip }, t(`supervisor.status.${effectiveStatus}`)),
           h('span', { className: 'redline-guard-progress' }, `${supervisor.done}/${supervisor.total}`)),
         h('div', { className: 'redline-guard-run', title: supervisor.runId }, t('supervisor.run', { runId: supervisor.runId })),
+        h(SupervisorCompletionSummaryView, { summary: supervisor, t }),
         // 停机 / 花费异常 / 子代理被销毁：三块可见事实，文案全部来自宿主同一份 copy。
         h(SupervisorStopNoticeView, { summary: supervisor, t, sessionId, ...(openPath === undefined ? {} : { openPath }) }),
         h(SupervisorSpendAlertView, { summary: supervisor, t }),

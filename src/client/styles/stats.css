@@ -194,3 +194,53 @@
     max-height: min(26dvh, 200px);
   }
 }
+
+/* ── 任务完成汇总卡（已完成督导运行）：总耗时 + Token 构成 + 主/子任务明细 ── */
+.redline-completion { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 9px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-size: 12px; }
+.redline-completion-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.redline-completion-title { font-size: 13px; font-weight: 600; }
+.redline-completion-note { margin-left: auto; font-size: 10px; color: var(--dsw-alias-label-secondary); }
+.redline-completion-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 6px; }
+.redline-completion-metric { min-width: 0; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-1); }
+.redline-completion-metric-label { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.redline-completion-metric-value { margin-top: 2px; font-size: 19px; font-weight: 700; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.redline-completion-metric-hint { margin-top: 3px; font-size: 10px; line-height: 1.5; color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+.redline-completion-section { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.redline-completion-subhead { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.redline-completion-stack { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: color-mix(in srgb, var(--dsw-alias-label-secondary) 16%, transparent); }
+.redline-completion-seg { flex: none; min-width: 0; height: 100%; }
+.redline-completion-seg-input { background: var(--dsw-alias-brand-primary); }
+.redline-completion-seg-output { background: var(--dsw-alias-state-success-primary); }
+.redline-completion-seg-cacheRead { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 48%, transparent); }
+.redline-completion-seg-cacheWrite { background: var(--dsw-alias-state-warn-primary); }
+.redline-completion-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr)); gap: 6px; }
+.redline-completion-legend-item { min-width: 0; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-1); }
+.redline-completion-legend-key { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--dsw-alias-label-secondary); }
+.redline-completion-swatch { flex: none; width: 8px; height: 8px; border-radius: 2px; }
+.redline-completion-swatch-input { background: var(--dsw-alias-brand-primary); }
+.redline-completion-swatch-output { background: var(--dsw-alias-state-success-primary); }
+.redline-completion-swatch-cacheRead { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 48%, transparent); }
+.redline-completion-swatch-cacheWrite { background: var(--dsw-alias-state-warn-primary); }
+.redline-completion-legend-value { margin-top: 2px; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.redline-completion-legend-pct { font-size: 10px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+.redline-completion-hidden { display: none; }
+.redline-completion-tablewrap { max-width: 100%; overflow-x: auto; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; -webkit-overflow-scrolling: touch; }
+.redline-completion-table { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 11px; }
+.redline-completion-table th { padding: 6px 8px; text-align: left; white-space: nowrap; font-weight: 600; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.redline-completion-table td { padding: 6px 8px; vertical-align: top; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.redline-completion-table tr:last-child td { border-bottom: 0; }
+.redline-completion-num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.redline-completion-table th.redline-completion-num { text-align: right; }
+.redline-completion-cell-source { min-width: 150px; max-width: 260px; }
+.redline-completion-role { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; font-weight: 500; min-width: 0; }
+.redline-completion-badge { flex: none; font-size: 9.5px; font-weight: 600; line-height: 15px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); }
+.redline-completion-role-main .redline-completion-badge { color: var(--dsw-alias-brand-primary); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 40%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); }
+.redline-completion-name { min-width: 0; overflow-wrap: anywhere; }
+.redline-completion-purpose { display: block; margin-top: 2px; font-size: 10px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-completion-cell-model { color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; min-width: 90px; }
+.redline-completion-cell-total { font-weight: 600; }
+.redline-completion-row-grand-total td { background: var(--dsw-alias-bg-layer-1); font-weight: 700; }
+@media (max-width: 480px) {
+  .redline-completion-metric-value { font-size: 16px; }
+  .redline-completion-note { margin-left: 0; }
+}

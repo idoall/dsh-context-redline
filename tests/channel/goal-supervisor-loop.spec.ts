@@ -247,6 +247,8 @@ describe('goal-supervisor loop', () => {
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
     assert.equal(state.tasks[0]?.status, 'DONE')
     assert.equal(state.status, 'completed')
+    assert.equal(typeof state.completedAt, 'number', 'completion time is written to the ledger')
+    assert.ok((state.completedAt ?? 0) >= state.createdAt, 'completedAt is a real timestamp, not before creation')
     assert.equal(state.tasks[0]?.checkpointRef, `guard/${runId}/T1`)
     assert.equal(completed, 1)
 

@@ -9,6 +9,13 @@ export interface SupervisorTaskSummary {
 
 export interface SupervisorSummary {
   /**
+   * 任务完成汇总（总耗时 + 主任务/全部子任务 Token 明细）。
+   *
+   * 只在运行 `status === 'completed'` 且宿主能读取会话投影时出现；
+   * 旧宿主、旧摘要与非完成状态没有这个键，卡片保持原样。
+   */
+  readonly completionSummary?: SupervisorCompletionSummary
+  /**
    * 人类可读的停机判据：最近一次导致停下的里程碑/最终审阅。
    *
    * 只在运行确实停在审阅闸门（`phase === 'blocked'` 且是审阅阻塞）时出现；
@@ -176,6 +183,44 @@ export interface SupervisorSummary {
     readonly blockedCode?: string
     readonly blockedMessage?: string
   }
+}
+
+/** 任务完成汇总里的一行：主任务或一个子任务会话。 */
+export interface SupervisorCompletionSession {
+  readonly role: 'main' | 'subagent'
+  readonly sessionId?: string
+  readonly name?: string
+  readonly purpose?: string
+  readonly model?: string
+  readonly elapsedMs?: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly totalTokens?: number
+  /** 该会话的用量是否真的读到了；false = 缺失（不可当 0 计入合计）。 */
+  readonly tokensAvailable: boolean
+}
+
+/**
+ * 一次已完成运行的真实用量汇总。
+ *
+ * 总耗时是墙钟时间（创建 → 全部任务完成），主任务与并行子任务不累加；
+ * Token 为主任务 + 全部子任务（含递归子会话）四桶之和，不计算价格。
+ */
+export interface SupervisorCompletionSummary {
+  readonly elapsedMs: number
+  readonly createdAt: number
+  readonly completedAt: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly totalTokens?: number
+  /** 所有会话的用量都读到了才为 true。 */
+  readonly complete: boolean
+  readonly missingSessions?: readonly string[]
+  readonly sessions: readonly SupervisorCompletionSession[]
 }
 
 export interface SupervisorReviewFinding {

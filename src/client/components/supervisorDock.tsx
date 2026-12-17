@@ -37,6 +37,7 @@ import {
   supervisorSpendAlertOf,
   supervisorStopNoticeOf,
 } from './supervisorStop'
+import { SupervisorCompletionSummaryView } from './supervisorCompletion'
 
 const DOCK_POLL_MS = 3_000
 
@@ -326,6 +327,7 @@ export function makeSupervisorDock(
       ? null
       : h('div', { className: 'redline-supervisor-dock-body', 'data-redline-supervisor-dock-body': '1' },
         h('div', { className: 'redline-guard-run', title: summary.runId }, t('supervisor.run', { runId: summary.runId })),
+        h(SupervisorCompletionSummaryView, { summary, t }),
         // 三块「看得见」的事实放在正文最前面：停在哪、为什么停、怎么继续；
         // 花费提醒与子代理销毁各自独立，都不是停机（不画成「已停止」）。
         h(SupervisorStopNoticeView, {

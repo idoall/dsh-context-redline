@@ -527,6 +527,13 @@ export interface GuardState {
   readonly status: 'active' | 'paused' | 'completed' | 'blocked'
   readonly createdAt: number
   readonly updatedAt: number
+  /**
+   * 运行进入 `completed` 的时刻（墙钟毫秒）。
+   *
+   * 只由 `finalizeCompletion` 在成功写入 `completed` 时记录；旧台账没有这个字段，
+   * 完成汇总用 `updatedAt` 兜底。
+   */
+  readonly completedAt?: number
 }
 
 /**

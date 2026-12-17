@@ -14,6 +14,7 @@ import { gateMatrixLine, gateMatrixOf, type GateMatrix } from './gates'
 import { subagentStatsOf } from './subagent-ledger'
 import { recordedAttributionOf, type StopAttributionKind } from './attribution'
 import { blockingReviewSummaryOf } from './review-summary'
+import { completionSummaryOf } from './completion-summary'
 
 async function readJson<T>(path: string): Promise<T | null> {
   try {
@@ -536,6 +537,7 @@ function summaryOf(
 export async function findSupervisorRunWithoutAgent(
   sessionId: string,
   home: string | null | undefined,
+  ctx?: unknown,
 ): Promise<SupervisorStatusSummary | null> {
   const scanned = await scanRuns({ cwd: '', home, modes: ['plugin-data'] })
   const candidates = scanned.filter(run => run.meta.sessionId === sessionId)
@@ -551,7 +553,7 @@ export async function findSupervisorRunWithoutAgent(
   // 也不拿"某个工作区"去替它认领。
   const owner = textOf(best.run.meta.sourceWorkspace) ?? textOf(best.run.meta.workspace)
   if (owner === undefined) return null
-  return await findSupervisorRun(owner, sessionId, home, owner)
+  return await findSupervisorRun(owner, sessionId, home, owner, ctx)
 }
 
 /**
@@ -699,6 +701,7 @@ export async function findSupervisorRun(
   sessionId: string,
   home?: string | null,
   ownerCwd?: string,
+  ctx?: unknown,
 ): Promise<SupervisorStatusSummary | null> {
   const runs = await scanRuns({ cwd, home, workspace: cwd })
   // Pick the newest run for this session FIRST before reading `state.jsonl`
@@ -741,5 +744,14 @@ export async function findSupervisorRun(
   const targets = worktreeMissing
     ? undefined
     : await mergeTargetsOfRun(state, owner)
-  return targets === undefined ? marked : { ...marked, mergeTargets: targets }
+  const withTargets = targets === undefined ? marked : { ...marked, mergeTargets: targets }
+  // 完成汇总只在运行确实 completed 且调用方给得出宿主 ctx 时出现：旧调用/旧摘要
+  // 的键集一字不增；任何会话读取失败都在聚合内部降级为“缺失”，不让整张卡消失。
+  if (withTargets.status !== 'completed' || ctx === undefined) return withTargets
+  const completionSummary = await completionSummaryOf({
+    state,
+    rootSessionId: textOf(run.meta.sessionId) ?? sessionId,
+    ctx,
+  }).catch(() => undefined)
+  return completionSummary === undefined ? withTargets : { ...withTargets, completionSummary }
 }

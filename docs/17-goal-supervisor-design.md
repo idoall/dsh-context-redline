@@ -237,6 +237,15 @@
 - 旧摘要没有这些键 = 这三块都不画，卡片保持原历史渲染（`phase` 缺失时绝不按 `status` 猜「已停止」）。
 - 回归：`tests/client-ui/supervisor-stop.spec.tsx` 的 P1–P6；宿主侧判据在 `tests/channel/goal-supervisor-runtime-discipline.spec.ts` 的 S1–S9。
 
+### 完成汇总卡（`completionSummary`）
+
+- 只在 `status === 'completed'` 且宿主具备会话读取能力时计算；旧宿主/旧摘要与非完成状态的摘要键集一字不增。`completedAt` 由 `finalizeCompletion` 写入，旧台账用 `updatedAt` 兜底。
+- 口径：总耗时 = `completedAt - createdAt`（墙钟，并行子任务不累加）；Token 读取每个会话的 `redlineTimeline.cost`，把全部 provider / model / 计费时段的 `uncached`（输入）、`output`、`cacheRead`、`cacheWrite` 四桶相加，不计算价格。
+- 会话范围：主会话 + `subagents.listDescendants` 的递归子会话，并与台账 `subagents` 的 `sessionId` 取并集去重；`listDescendants` 失败时回退台账。元数据优先取台账（name/purpose/startedAt/endedAt），否则取 catalog 的 label/name/createdAt；子任务耗时 = `(endedAt ?? completedAt) - (startedAt ?? catalog.createdAt)`，无起始时间则缺省。
+- 读不到投影或 cost 不完整：该行 `tokensAvailable: false`、`complete: false`、`missingSessions` 列出会话 id，且该行不写伪造的 0；主任务读不到时汇总各 Token 字段缺省。
+- 渲染：`supervisorDock.tsx` 展开正文与 `contextView.tsx` 状态卡共用 `supervisorCompletion.tsx`（`SupervisorCompletionSummaryView`）；旧摘要没有该键或宿主给出非法形状时整块不渲染。
+- 回归：`tests/channel/goal-supervisor-completion-summary.spec.ts`、`tests/client-logic/supervisor-completion-summary.spec.ts`、`tests/client-ui/supervisor-completion.spec.tsx`。
+
 ## 12. 台账记录一切：子代理 / 销毁溯源 / 判定者
 
 > 2026-12-12 14:40 的事故：宿主被看门狗重启，5 个在跑的子代理同一秒被 disposed，会话日志

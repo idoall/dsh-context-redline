@@ -25,7 +25,13 @@ import type { ChildCapacity } from '../shared/redline-capacity'
 import type { OriginRecord } from '../shared/redline-origins'
 import type { DraftTable } from '../shared/redline-drafts'
 import type { TurnState } from '../shared/redline-turn'
-import type { SupervisorBlockingReview, SupervisorReviewFinding, SupervisorSummary } from '../shared/redline-supervisor'
+import type {
+  SupervisorBlockingReview,
+  SupervisorCompletionSession,
+  SupervisorCompletionSummary,
+  SupervisorReviewFinding,
+  SupervisorSummary,
+} from '../shared/redline-supervisor'
 import type { HandoffComparablePlan, HandoffComparableTask } from '../shared/redline-action-card'
 import { isGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { examReportOf, type ExamReport } from '../shared/redline-exam'
@@ -446,6 +452,11 @@ export interface SupervisorStatusFields {
   readonly subagentDisposed?: true | number
   /** 最近一次阻断性审阅报告的绝对路径；缺省 = 老宿主不提供可点击打开能力。 */
   readonly reviewReportPath?: string
+  /**
+   * 任务完成汇总（总耗时 + 主任务/子任务 Token 明细）。
+   * 旧宿主/旧摘要没有这个键；只有完成时宿主才计算。
+   */
+  readonly completionSummary?: SupervisorCompletionSummary
 }
 
 export type SupervisorStatusSummary = SupervisorSummary & SupervisorStatusFields
@@ -477,6 +488,8 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'reviewReportPath',
   // 审阅停机的结构化发现：只在确实停在里程碑/最终审阅闸门时出现。
   'blockingReview',
+  // 任务完成汇总：只接受逐字段重新证明过的结构；非法整块丢弃。
+  'completionSummary',
 ]
 
 /**
@@ -580,6 +593,139 @@ function blockingReviewOf(raw: unknown): SupervisorBlockingReview | undefined {
   }
 }
 
+const COMPLETION_TEXT_LIMITS = {
+  sessionId: 120,
+  name: 120,
+  purpose: 240,
+  model: 120,
+} as const
+const COMPLETION_MAX_SESSIONS = 256
+const COMPLETION_MAX_MISSING = 256
+
+/** 严格读取可选字符串：缺省 undefined；存在但非字符串 = 整块非法。 */
+function completionTextOf(
+  bag: Record<string, unknown>,
+  key: string,
+  limit: number,
+): { readonly ok: true; readonly value?: string } | { readonly ok: false } {
+  const raw = bag[key]
+  if (raw === undefined) return { ok: true }
+  if (typeof raw !== 'string') return { ok: false }
+  const flat = raw.replace(/\s+/g, ' ').trim()
+  if (flat === '') return { ok: true }
+  return { ok: true, value: flat.length <= limit ? flat : flat.slice(0, limit - 1) + '…' }
+}
+
+/** 严格读取可选非负有限数：缺省 undefined；存在但非法 = 整块非法。 */
+function completionNumberOf(
+  bag: Record<string, unknown>,
+  key: string,
+  required: boolean,
+): { readonly ok: true; readonly value?: number } | { readonly ok: false } {
+  const raw = bag[key]
+  if (raw === undefined) return required ? { ok: false } : { ok: true }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return { ok: false }
+  return { ok: true, value: raw }
+}
+
+/** 重新证明一行任务/子任务用量；任何一处不成立都让整块汇总缺席。 */
+function completionSessionOf(raw: unknown): SupervisorCompletionSession | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  if (bag.role !== 'main' && bag.role !== 'subagent') return undefined
+  if (typeof bag.tokensAvailable !== 'boolean') return undefined
+  const tokensAvailable = bag.tokensAvailable
+  const sessionId = completionTextOf(bag, 'sessionId', COMPLETION_TEXT_LIMITS.sessionId)
+  const name = completionTextOf(bag, 'name', COMPLETION_TEXT_LIMITS.name)
+  const purpose = completionTextOf(bag, 'purpose', COMPLETION_TEXT_LIMITS.purpose)
+  const model = completionTextOf(bag, 'model', COMPLETION_TEXT_LIMITS.model)
+  const elapsedMs = completionNumberOf(bag, 'elapsedMs', false)
+  const inputTokens = completionNumberOf(bag, 'inputTokens', tokensAvailable)
+  const outputTokens = completionNumberOf(bag, 'outputTokens', tokensAvailable)
+  const cacheReadTokens = completionNumberOf(bag, 'cacheReadTokens', tokensAvailable)
+  const cacheWriteTokens = completionNumberOf(bag, 'cacheWriteTokens', tokensAvailable)
+  const totalTokens = completionNumberOf(bag, 'totalTokens', tokensAvailable)
+  if (!sessionId.ok || !name.ok || !purpose.ok || !model.ok
+    || !elapsedMs.ok || !inputTokens.ok || !outputTokens.ok
+    || !cacheReadTokens.ok || !cacheWriteTokens.ok || !totalTokens.ok) return undefined
+  return {
+    role: bag.role,
+    tokensAvailable,
+    ...(sessionId.value === undefined ? {} : { sessionId: sessionId.value }),
+    ...(name.value === undefined ? {} : { name: name.value }),
+    ...(purpose.value === undefined ? {} : { purpose: purpose.value }),
+    ...(model.value === undefined ? {} : { model: model.value }),
+    ...(elapsedMs.value === undefined ? {} : { elapsedMs: elapsedMs.value }),
+    ...(inputTokens.value === undefined ? {} : { inputTokens: inputTokens.value }),
+    ...(outputTokens.value === undefined ? {} : { outputTokens: outputTokens.value }),
+    ...(cacheReadTokens.value === undefined ? {} : { cacheReadTokens: cacheReadTokens.value }),
+    ...(cacheWriteTokens.value === undefined ? {} : { cacheWriteTokens: cacheWriteTokens.value }),
+    ...(totalTokens.value === undefined ? {} : { totalTokens: totalTokens.value }),
+  }
+}
+
+/**
+ * 任务完成汇总的线形状：严格逐字段证明；任何非法值都整块丢弃，绝不半渲染。
+ *
+ * 只有旧宿主/旧摘要没有这个键（undefined = 不画）；非法/负数/坏 role/缺字段
+ * 同样不画，卡片保持既有完成摘要的样子。
+ */
+function completionSummaryOf(raw: unknown): SupervisorCompletionSummary | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  if (typeof bag.complete !== 'boolean') return undefined
+  if (!Array.isArray(bag.sessions) || bag.sessions.length === 0 || bag.sessions.length > COMPLETION_MAX_SESSIONS) {
+    return undefined
+  }
+  const elapsedMs = completionNumberOf(bag, 'elapsedMs', true)
+  const createdAt = completionNumberOf(bag, 'createdAt', true)
+  const completedAt = completionNumberOf(bag, 'completedAt', true)
+  const inputTokens = completionNumberOf(bag, 'inputTokens', false)
+  const outputTokens = completionNumberOf(bag, 'outputTokens', false)
+  const cacheReadTokens = completionNumberOf(bag, 'cacheReadTokens', false)
+  const cacheWriteTokens = completionNumberOf(bag, 'cacheWriteTokens', false)
+  const totalTokens = completionNumberOf(bag, 'totalTokens', false)
+  if (!elapsedMs.ok || elapsedMs.value === undefined
+    || !createdAt.ok || createdAt.value === undefined
+    || !completedAt.ok || completedAt.value === undefined
+    || !inputTokens.ok || !outputTokens.ok || !cacheReadTokens.ok
+    || !cacheWriteTokens.ok || !totalTokens.ok) return undefined
+  const sessions: SupervisorCompletionSession[] = []
+  let hasMain = false
+  for (const item of bag.sessions) {
+    const session = completionSessionOf(item)
+    if (session === undefined) return undefined
+    if (session.role === 'main') hasMain = true
+    sessions.push(session)
+  }
+  if (!hasMain) return undefined
+  let missingSessions: string[] | undefined
+  if (bag.missingSessions !== undefined) {
+    if (!Array.isArray(bag.missingSessions) || bag.missingSessions.length > COMPLETION_MAX_MISSING) return undefined
+    const ids: string[] = []
+    for (const item of bag.missingSessions) {
+      if (typeof item !== 'string') return undefined
+      const id = item.replace(/\s+/g, ' ').trim()
+      if (id === '') continue
+      ids.push(id.length <= COMPLETION_TEXT_LIMITS.sessionId ? id : id.slice(0, COMPLETION_TEXT_LIMITS.sessionId - 1) + '…')
+    }
+    missingSessions = ids
+  }
+  return {
+    elapsedMs: elapsedMs.value,
+    createdAt: createdAt.value,
+    completedAt: completedAt.value,
+    ...(inputTokens.value === undefined ? {} : { inputTokens: inputTokens.value }),
+    ...(outputTokens.value === undefined ? {} : { outputTokens: outputTokens.value }),
+    ...(cacheReadTokens.value === undefined ? {} : { cacheReadTokens: cacheReadTokens.value }),
+    ...(cacheWriteTokens.value === undefined ? {} : { cacheWriteTokens: cacheWriteTokens.value }),
+    ...(totalTokens.value === undefined ? {} : { totalTokens: totalTokens.value }),
+    complete: bag.complete,
+    ...(missingSessions === undefined ? {} : { missingSessions }),
+    sessions,
+  }
+}
+
 /**
  * 把一个不可信的 `guard.supervisor` 回答读成摘要。
  *
@@ -653,6 +799,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ? bag.reviewReportPath
     : undefined
   const blockingReview = blockingReviewOf(bag.blockingReview)
+  const completionSummary = completionSummaryOf(bag.completionSummary)
   return {
     ...rest,
     ...(guardTier === undefined ? {} : { guardTier }),
@@ -673,6 +820,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(subagentDisposed === undefined ? {} : { subagentDisposed }),
     ...(reviewReportPath === undefined ? {} : { reviewReportPath }),
     ...(blockingReview === undefined ? {} : { blockingReview }),
+    ...(completionSummary === undefined ? {} : { completionSummary }),
   } as SupervisorStatusSummary
 }
 

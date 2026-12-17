@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>任务完成汇总 Demo · Context Redline</title>
+<style>
+  :root {
+    --page: #f4f5f7;
+    --card: #ffffff;
+    --card-soft: #f8f9fb;
+    --ink: #18181b;
+    --ink-2: #52525b;
+    --ink-3: #71717a;
+    --line: #e4e4e7;
+    --line-soft: #f0f0f2;
+    --brand: #4f46e5;
+    --brand-soft: #eef2ff;
+    --ok: #15803d;
+    --ok-soft: #ecfdf3;
+    --track: #eef0f3;
+    --input: #4f46e5;
+    --output: #0f766e;
+    --cache: #a5b4fc;
+    --shadow: 0 12px 32px rgba(16, 18, 23, .08), 0 2px 6px rgba(16, 18, 23, .04);
+  }
+  body[data-theme="dark"] {
+    --page: #171719;
+    --card: #232326;
+    --card-soft: #2a2a2e;
+    --ink: #f4f4f5;
+    --ink-2: #d4d4d8;
+    --ink-3: #a1a1aa;
+    --line: #3a3a40;
+    --line-soft: #303035;
+    --brand: #818cf8;
+    --brand-soft: #2a2a4a;
+    --ok: #4ade80;
+    --ok-soft: #1d3326;
+    --track: #34343a;
+    --input: #818cf8;
+    --output: #2dd4bf;
+    --cache: #6366f1;
+    --shadow: 0 12px 32px rgba(0, 0, 0, .35);
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    min-height: 100vh;
+    background: var(--page);
+    color: var(--ink);
+    font: 13.5px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    padding: 32px 18px 48px;
+  }
+  .demo-bar {
+    max-width: 920px; margin: 0 auto 14px; display: flex; align-items: center; gap: 10px;
+  }
+  .demo-bar .tag {
+    font-size: 12px; color: var(--brand); background: var(--brand-soft); border-radius: 999px; padding: 2px 10px; font-weight: 600;
+  }
+  .demo-bar .sub { font-size: 12px; color: var(--ink-3); }
+  .demo-bar button {
+    margin-left: auto; border: 1px solid var(--line); background: var(--card); color: var(--ink-2);
+    border-radius: 8px; padding: 5px 10px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .card {
+    max-width: 920px; margin: 0 auto; background: var(--card); border: 1px solid var(--line);
+    border-radius: 16px; box-shadow: var(--shadow); overflow: hidden;
+  }
+  .hero { padding: 22px 24px 20px; border-bottom: 1px solid var(--line-soft); }
+  .hero-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .check {
+    width: 34px; height: 34px; border-radius: 50%; background: var(--ok-soft); color: var(--ok);
+    display: grid; place-items: center; font-size: 18px; font-weight: 700; flex: none;
+  }
+  .hero h1 { margin: 0; font-size: 19px; letter-spacing: -.01em; }
+  .pill {
+    font-size: 11.5px; color: var(--ok); background: var(--ok-soft); border-radius: 999px; padding: 2px 9px; font-weight: 600;
+  }
+  .run-id { margin-left: auto; font-size: 11.5px; color: var(--ink-3); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .goal { margin: 12px 0 0; color: var(--ink-2); font-size: 13px; }
+  .metrics {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line-soft);
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .metric { background: var(--card); padding: 20px 24px; }
+  .metric .label { font-size: 12px; color: var(--ink-3); display: flex; align-items: center; gap: 6px; }
+  .metric .label .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+  .metric .value { font-size: 30px; line-height: 1.25; letter-spacing: -.02em; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .metric .hint { font-size: 12px; color: var(--ink-3); margin-top: 4px; }
+  .section { padding: 20px 24px; border-bottom: 1px solid var(--line-soft); }
+  .section:last-of-type { border-bottom: 0; }
+  .section-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 14px; }
+  .section-head h2 { margin: 0; font-size: 13px; }
+  .section-head .note { font-size: 12px; color: var(--ink-3); margin-left: auto; }
+  .token-total { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+  .token-total strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+  .token-total span { font-size: 12px; color: var(--ink-3); }
+  .stack { height: 10px; border-radius: 999px; overflow: hidden; display: flex; background: var(--track); margin-bottom: 14px; }
+  .stack .seg-input { background: var(--input); }
+  .stack .seg-output { background: var(--output); }
+  .stack .seg-cache { background: var(--cache); }
+  .legend { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .legend-item { background: var(--card-soft); border: 1px solid var(--line-soft); border-radius: 10px; padding: 10px 12px; }
+  .legend-item .k { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+  .legend-item .swatch { width: 8px; height: 8px; border-radius: 2px; }
+  .legend-item .swatch.input { background: var(--input); }
+  .legend-item .swatch.output { background: var(--output); }
+  .legend-item .swatch.cache { background: var(--cache); }
+  .legend-item .v { font-size: 16px; font-weight: 600; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .legend-item .p { font-size: 11.5px; color: var(--ink-3); }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line-soft); border-radius: 10px; }
+  table { width: 100%; border-collapse: collapse; min-width: 720px; font-size: 12.5px; }
+  th { text-align: left; font-weight: 600; color: var(--ink-3); font-size: 11.5px; padding: 10px 12px; background: var(--card-soft); border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
+  td { padding: 10px 12px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; }
+  .role { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
+  .role .badge { font-size: 10.5px; border-radius: 4px; padding: 1px 5px; font-weight: 600; }
+  .role.main .badge { color: var(--brand); background: var(--brand-soft); }
+  .role.child .badge { color: var(--ink-2); background: var(--card-soft); border: 1px solid var(--line); }
+  .task-name { color: var(--ink-2); }
+  tr.total-row td { background: var(--card-soft); font-weight: 700; }
+  .footer-note { padding: 13px 24px 15px; background: var(--card-soft); color: var(--ink-3); font-size: 11.5px; line-height: 1.7; }
+  .footer-note b { color: var(--ink-2); font-weight: 600; }
+  .demo-note { max-width: 920px; margin: 14px auto 0; color: var(--ink-3); font-size: 11.5px; line-height: 1.7; }
+  @media (max-width: 640px) {
+    body { padding: 16px 10px 30px; }
+    .hero, .section { padding-left: 16px; padding-right: 16px; }
+    .metric { padding: 16px; }
+    .metric .value { font-size: 24px; }
+    .metrics, .legend { grid-template-columns: 1fr; }
+    .run-id { margin-left: 0; width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="demo-bar">
+  <span class="tag">Demo · 设计示意</span>
+  <span class="sub">Action Card 创建的新会话 · 任务完成后汇总</span>
+  <button type="button" id="themeToggle">切换深色</button>
+</div>
+<main class="card">
+  <header class="hero">
+    <div class="hero-top">
+      <div class="check">✓</div>
+      <h1>任务已完成</h1>
+      <span class="pill">全部任务完成</span>
+      <span class="run-id">run · 20261216-computebazi-put-session-ssjt</span>
+    </div>
+    <p class="goal">目标：账户生辰档案从首访录入、保存到「我的命书」页的完整闭环，并完成文档与门禁收口。</p>
+  </header>
+
+  <section class="metrics">
+    <div class="metric">
+      <div class="label"><span class="dot"></span>总耗时</div>
+      <div class="value">01:42:18</div>
+      <div class="hint">从创建会话到全部任务完成（含子任务与等待）</div>
+    </div>
+    <div class="metric">
+      <div class="label"><span class="dot"></span>总 Token 消耗</div>
+      <div class="value">86,560,549</div>
+      <div class="hint">主任务 + 全部子任务合计 · 输入 / 输出 / 缓存读取</div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2>Token 构成</h2>
+      <span class="note">不计算价格，仅统计用量</span>
+    </div>
+    <div class="token-total"><strong>86,560,549</strong><span>tokens · 主任务与全部子任务递归合计</span></div>
+    <div class="stack" aria-label="Token 构成占比">
+      <div class="seg-input" style="width:2.1%"></div>
+      <div class="seg-output" style="width:0.11%"></div>
+      <div class="seg-cache" style="width:97.79%"></div>
+    </div>
+    <div class="legend">
+      <div class="legend-item">
+        <div class="k"><span class="swatch input"></span>输入</div>
+        <div class="v">1,817,803</div>
+        <div class="p">2.1%</div>
+      </div>
+      <div class="legend-item">
+        <div class="k"><span class="swatch output"></span>输出</div>
+        <div class="v">95,450</div>
+        <div class="p">0.11%</div>
+      </div>
+      <div class="legend-item">
+        <div class="k"><span class="swatch cache"></span>缓存读取</div>
+        <div class="v">84,647,296</div>
+        <div class="p">97.79%</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2>主任务与子任务明细</h2>
+      <span class="note">主任务 1 个 · 子任务 4 个</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>来源</th>
+            <th>模型</th>
+            <th>耗时</th>
+            <th class="num">输入</th>
+            <th class="num">输出</th>
+            <th class="num">缓存读取</th>
+            <th class="num">合计</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="role main"><span class="badge">主任务</span><span class="task-name">指挥会话</span></span></td>
+            <td>deepseek-v4.1-flash</td>
+            <td>01:42:18</td>
+            <td class="num">420,000</td>
+            <td class="num">22,500</td>
+            <td class="num">20,000,000</td>
+            <td class="num">20,442,500</td>
+          </tr>
+          <tr>
+            <td><span class="role child"><span class="badge">子任务</span><span class="task-name">T1 实现 · API 与迁移</span></span></td>
+            <td>deepseek-v4.1-flash</td>
+            <td>00:28:40</td>
+            <td class="num">500,000</td>
+            <td class="num">26,000</td>
+            <td class="num">22,000,000</td>
+            <td class="num">22,526,000</td>
+          </tr>
+          <tr>
+            <td><span class="role child"><span class="badge">子任务</span><span class="task-name">T2 实现 · 录入与保存</span></span></td>
+            <td>deepseek-v4.1-flash</td>
+            <td>00:22:15</td>
+            <td class="num">450,000</td>
+            <td class="num">24,000</td>
+            <td class="num">20,000,000</td>
+            <td class="num">20,474,000</td>
+          </tr>
+          <tr>
+            <td><span class="role child"><span class="badge">子任务</span><span class="task-name">T3 实现 · 命书页骨架</span></span></td>
+            <td>deepseek-v4.1-flash</td>
+            <td>00:15:05</td>
+            <td class="num">300,000</td>
+            <td class="num">15,000</td>
+            <td class="num">15,000,000</td>
+            <td class="num">15,315,000</td>
+          </tr>
+          <tr>
+            <td><span class="role child"><span class="badge">子任务</span><span class="task-name">T4/T5 验证与收口</span></span></td>
+            <td>deepseek-v4.1-flash</td>
+            <td>00:09:30</td>
+            <td class="num">147,803</td>
+            <td class="num">7,950</td>
+            <td class="num">7,647,296</td>
+            <td class="num">7,803,049</td>
+          </tr>
+          <tr class="total-row">
+            <td>合计（主任务 + 全部子任务）</td>
+            <td>—</td>
+            <td>01:42:18</td>
+            <td class="num">1,817,803</td>
+            <td class="num">95,450</td>
+            <td class="num">84,647,296</td>
+            <td class="num">86,560,549</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="footer-note">
+    <b>统计口径</b>：总耗时按从创建会话到全部任务完成计算；子任务并行时各自耗时可能重叠，不相加。Token 为主任务与全部子任务（含递归子会话）的合计，仅统计输入、输出、缓存读取、缓存写入，不计算价格。
+  </div>
+</main>
+<p class="demo-note">插件完成卡已接入此汇总（Demo 仍为模拟数据）。</p>
+<script>
+  const btn = document.getElementById('themeToggle');
+  btn.addEventListener('click', () => {
+    const dark = document.body.dataset.theme === 'dark';
+    document.body.dataset.theme = dark ? '' : 'dark';
+    btn.textContent = dark ? '切换深色' : '切换浅色';
+  });
+</script>
+</body>
+</html>
