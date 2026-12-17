@@ -19,6 +19,9 @@ import { PREFLIGHT_FIXABLE, makeChildCard, type ChildCardProps } from '../../src
 import { REDLINE_EXAM_ITEMS, examReportOfItems, type ExamItem } from '../../src/shared/redline-exam'
 import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeSummary } from '../../src/client/components/contextView'
 import {
+  endMergeAction, startMergeAction, type MergeActionToken,
+} from '../../src/client/components/mergeActionBus'
+import {
   DICT_EN, DICT_ZH,
 } from '../../src/client/i18n'
 import type {
@@ -1707,5 +1710,292 @@ describe('explicit worktree cleanup (docs/26 §二十二)', () => {
     await settle(20)
     assert.deepEqual(stubs.cleanups[1]?.input, { runId: 'run-merge', force: true })
     assert.equal(stubs.refreshes > 0, true, '成功之后让卡片重新读一次宿主状态')
+  })
+})
+
+describe('r7 · 合并/清理动作 token 释放与异常路径', () => {
+  test('cleanup 同步 throw 与 rejected Promise 都释放 token、复位 busy 并显示错误原文', async () => {
+    const merged = {
+      merged: { from: 'guard/run-merge', fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1 },
+    }
+    let call = 0
+    let ended = 0
+    const m = await mount(h(WorktreeMergeArea, {
+      sessionId: 'session-merge-token-release',
+      summary: summaryOf(merged),
+      t,
+      previewMerge: () => Promise.resolve({ ok: true as const, value: previewSnapshot('session-merge-token-release') }),
+      applyMerge: () => Promise.resolve({
+        ok: true as const,
+        value: {
+          sessionId: 'session-merge-token-release',
+          applied: { mergeSha: 'abc1234def5678', sourceBranch: 'guard/run-merge', targetBranch: 'dev' },
+        } as unknown as MergeAppliedSnapshot,
+      }),
+      cleanup: (() => {
+        call += 1
+        if (call === 1) throw new Error('sync boom')
+        return Promise.reject(new Error('async boom'))
+      }) as never,
+      onActionStart: () => {},
+      onActionEnd: () => { ended += 1 },
+    }))
+    try {
+      const cleanupBtn = (): HTMLButtonElement => byTestId<HTMLButtonElement>(m.container, 'cleanup-run') as HTMLButtonElement
+      await click(cleanupBtn(), 10)
+      await settle(20)
+      assert.equal(call, 1, '第一次点击调用 cleanup')
+      assert.equal(ended, 1, '同步 throw 后 token 仍被释放（onActionEnd 收到当前代 token）')
+      assert.equal(cleanupBtn().disabled, false, '同步 throw 后清理按钮复位可用')
+      assert.match(text(byTestId(m.container, 'cleanup-error') as HTMLElement), /sync boom/, '同步 throw 的错误原文必须可见')
+      await click(cleanupBtn(), 10)
+      await settle(20)
+      assert.equal(call, 2, '第二次点击再次调用 cleanup')
+      assert.equal(ended, 2, 'rejected Promise 后 token 仍被释放')
+      assert.equal(cleanupBtn().disabled, false, 'rejected Promise 后清理按钮复位可用')
+      assert.match(text(byTestId(m.container, 'cleanup-error') as HTMLElement), /async boom/, 'rejected Promise 的错误原文必须可见')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('applyMerge 同步 throw 也释放 token、复位 busy 并显示错误原文', async () => {
+    const merged = {
+      merged: { from: 'guard/run-merge', fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1 },
+    }
+    let ended = 0
+    const m = await mount(h(WorktreeMergeArea, {
+      sessionId: 'session-merge-apply-sync-throw',
+      summary: summaryOf({ ...merged, merged: undefined }),
+      t,
+      previewMerge: () => Promise.resolve({ ok: true as const, value: previewSnapshot('session-merge-apply-sync-throw') }),
+      applyMerge: (() => { throw new Error('apply sync boom') }) as never,
+      cleanup: () => Promise.resolve({ ok: true as const, value: { alreadyClean: false } }),
+      onActionStart: () => {},
+      onActionEnd: () => { ended += 1 },
+    }))
+    try {
+      await click(targetButton(m.container, 'dev') as HTMLElement, 10)
+      await settle(20)
+      const confirm = confirmButton(document.body)
+      assert.ok(confirm !== null, '预览弹窗必须打开')
+      await click(confirm, 10)
+      await settle(20)
+      assert.equal(ended, 1, 'applyMerge 同步 throw 后 token 仍被释放')
+      const error = byTestId(document.body, 'merge-apply-error')
+      assert.ok(error !== null, '同步 throw 的错误必须显示')
+      assert.match(text(error as HTMLElement), /apply sync boom/)
+      const confirmAfter = confirmButton(document.body) as HTMLButtonElement
+      assert.equal(confirmAfter.disabled, false, '同步 throw 后确认按钮不被 busy 卡死')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('同会话 run 切换后 A 的迟到清理回包不得复位 B 的 busy/错误（代次丢弃）', async () => {
+    const merged = {
+      merged: { from: 'guard/run-A', fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1 },
+    }
+    const pending = new Map<string, Deferred<{ ok: true; value: { alreadyClean: boolean } } | { ok: false; code: string; message: string }>>()
+    const started: MergeActionToken[] = []
+    const ended: MergeActionToken[] = []
+    const cleanup = ((_sid: string, input: { runId: string }) => {
+      const d = deferred<{ ok: true; value: { alreadyClean: boolean } } | { ok: false; code: string; message: string }>()
+      pending.set(input.runId, d)
+      return d.promise
+    }) as never
+    const render = (runId: string): ReactElement => h(WorktreeMergeArea, {
+      sessionId: 'session-run-switch',
+      summary: summaryOf({ runId, ...merged }),
+      t,
+      previewMerge: () => Promise.resolve({ ok: true as const, value: previewSnapshot('session-run-switch') }),
+      applyMerge: () => Promise.resolve({
+        ok: true as const,
+        value: { sessionId: 'session-run-switch', applied: { mergeSha: 'abc1234def5678', sourceBranch: `guard/${runId}`, targetBranch: 'dev' } } as unknown as MergeAppliedSnapshot,
+      }),
+      cleanup,
+      onActionStart: (token) => { started.push(token) },
+      onActionEnd: (token) => { ended.push(token) },
+    })
+    const m = await mount(render('run-A'))
+    try {
+      const cleanupBtn = (): HTMLButtonElement => byTestId<HTMLButtonElement>(m.container, 'cleanup-run') as HTMLButtonElement
+      await click(cleanupBtn(), 10)
+      assert.ok(pending.has('run-A'), 'run-A 的清理请求在途')
+      assert.equal(started.length, 1, 'run-A 清理进入 onActionStart 一次')
+      assert.equal(started[0]?.sessionId, 'session-run-switch', 'token 记录发起会话')
+      assert.equal(started[0]?.runId, 'run-A', 'token 记录发起 run')
+      assert.equal(cleanupBtn().disabled, true)
+      // 同一会话切到 run-B：旧 cleanupBusy 必须随 run 变化清掉，B 可以发起自己的清理。
+      await m.update(render('run-B'))
+      await settle(10)
+      assert.equal(cleanupBtn().disabled, false, '换 run 后旧 cleanupBusy 必须复位')
+      await click(cleanupBtn(), 10)
+      assert.ok(pending.has('run-B'), 'run-B 的清理请求在途')
+      assert.equal(started.length, 2, 'run-B 清理进入 onActionStart 一次')
+      assert.equal(started[1]?.runId, 'run-B', 'run-B token 记录自己的 run')
+      assert.equal(started[1]?.generation !== started[0]?.generation, true, '换 run 推进了总线代次')
+      assert.equal(cleanupBtn().disabled, true, 'B 清理在途时按钮禁用')
+      assert.equal(text(cleanupBtn()), DICT_EN['merge.cleaning'], 'B 显示清理进行中')
+      // A 的迟到拒绝回包：不得清掉 B 的 busy，也不得把 A 的拒绝文案画到 B 上。
+      await act(async () => {
+        pending.get('run-A')?.resolve({ ok: false, code: 'redline/dirty', message: 'A dirty' })
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      assert.equal(cleanupBtn().disabled, true, 'A 迟到回包后 B 仍必须禁用')
+      assert.equal(text(cleanupBtn()), DICT_EN['merge.cleaning'], 'B 仍显示清理进行中')
+      assert.equal(byTestId(m.container, 'cleanup-error'), null, 'A 的拒绝文案不得落在 B 上')
+      assert.equal(byTestId(m.container, 'cleanup-run-force'), null, 'A 的 dirty 态不得落到 B 上')
+      assert.equal(ended.length, 0, 'A 迟到结算的旧代 token 不得回调 onActionEnd')
+      // B 自己的成功回包正常解除禁用。
+      await act(async () => {
+        pending.get('run-B')?.resolve({ ok: true, value: { alreadyClean: false } })
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      assert.equal(cleanupBtn().disabled, false, 'B 自己结算后按钮恢复可用')
+      assert.equal(byTestId(m.container, 'cleanup-error'), null, 'B 自己成功不出现错误')
+      assert.equal(ended.length, 1, '只有 B 自己的结算才回调 onActionEnd')
+      assert.equal(ended[0]?.sessionId, 'session-run-switch', 'onActionEnd 收到发起会话')
+      assert.equal(ended[0]?.runId, 'run-B', 'onActionEnd 收到的是 B 的 run token')
+      assert.equal(ended[0]?.generation, started[1]?.generation, 'onActionEnd 收到当前代 token')
+      assert.equal(ended[0], started[1], 'onActionEnd 收到的是 B 的 owner token 本体')
+    } finally {
+      await m.unmount()
+    }
+  })
+})
+
+describe('r8 · 共享写动作锁与 handler 入口拒绝（P2-2）', () => {
+  test('共享写锁在途时 cleanup 按钮禁用，绕过 disabled 点击也在 handler 入口被拒绝', async () => {
+    const sessionId = 'session-r8-handler-cleanup'
+    const merged = {
+      merged: { from: 'guard/run-merge', fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1 },
+    }
+    let cleanups = 0
+    const token = startMergeAction(sessionId, 'run-merge')
+    const m = await mount(h(WorktreeMergeArea, {
+      sessionId,
+      summary: summaryOf(merged),
+      t,
+      previewMerge: () => Promise.resolve({ ok: true as const, value: previewSnapshot(sessionId) }),
+      applyMerge: () => Promise.resolve({ ok: true as const, value: { sessionId, applied: { mergeSha: 'abc1234def5678', sourceBranch: 'guard/run-merge', targetBranch: 'dev' } } as unknown as MergeAppliedSnapshot }),
+      cleanup: (() => { cleanups += 1; return Promise.resolve({ ok: true as const, value: { alreadyClean: false } }) }) as never,
+    }))
+    try {
+      const cleanupBtn = byTestId<HTMLButtonElement>(m.container, 'cleanup-run')
+      assert.ok(cleanupBtn !== null, '已合并未清理必须有清理入口')
+      assert.equal(cleanupBtn.disabled, true, '共享写锁在途时清理按钮禁用')
+      // 绕过 disabled：handler 入口必须同步复查共享锁，不能只靠按钮属性。
+      cleanupBtn.disabled = false
+      await click(cleanupBtn, 10)
+      assert.equal(cleanups, 0, '绕过 disabled 点击也必须在 handler 入口被拒绝')
+      await act(async () => { endMergeAction(token) })
+      await settle(10)
+      assert.equal(cleanupBtn.disabled, false, '共享锁结算后清理按钮恢复可用')
+      await click(cleanupBtn, 10)
+      assert.equal(cleanups, 1, '共享锁释放后清理才真正发出')
+    } finally {
+      endMergeAction(token)
+      await m.unmount()
+    }
+  })
+
+  test('共享写锁在途时 confirmMerge 按钮禁用，绕过 disabled 点击也在 handler 入口被拒绝', async () => {
+    const sessionId = 'session-r8-handler-merge'
+    let applies = 0
+    const m = await mount(h(WorktreeMergeArea, {
+      sessionId,
+      summary: summaryOf({ merged: undefined }),
+      t,
+      previewMerge: () => Promise.resolve({ ok: true as const, value: previewSnapshot(sessionId) }),
+      applyMerge: (() => {
+        applies += 1
+        return Promise.resolve({ ok: true as const, value: { sessionId, applied: { mergeSha: 'abc1234def5678', sourceBranch: 'guard/run-merge', targetBranch: 'dev' } } as unknown as MergeAppliedSnapshot })
+      }) as never,
+      cleanup: (() => Promise.resolve({ ok: true as const, value: { alreadyClean: false } })) as never,
+    }))
+    let token: MergeActionToken | null = null
+    try {
+      await click(targetButton(m.container, 'dev') as HTMLElement, 10)
+      const confirm = confirmButton(document.body)
+      assert.ok(confirm !== null, '预览弹窗必须打开')
+      await act(async () => { token = startMergeAction(sessionId, 'run-merge') })
+      await settle(10)
+      const confirmBusy = confirmButton(document.body)
+      assert.ok(confirmBusy !== null)
+      assert.equal(confirmBusy.disabled, true, '共享写锁在途时确认合并按钮禁用')
+      confirmBusy.disabled = false
+      await click(confirmBusy, 10)
+      assert.equal(applies, 0, '绕过 disabled 点击也必须在确认合并 handler 入口被拒绝')
+      await act(async () => { if (token !== null) endMergeAction(token); token = null })
+      await settle(10)
+      const confirmReady = confirmButton(document.body)
+      assert.ok(confirmReady !== null)
+      assert.equal(confirmReady.disabled, false, '共享锁结算后确认按钮恢复可用')
+      await click(confirmReady, 10)
+      assert.equal(applies, 1, '共享锁释放后合并才真正发出')
+    } finally {
+      if (token !== null) endMergeAction(token)
+      await m.unmount()
+    }
+  })
+
+  test('r9 P2-2: 会话 A 写动作在途 → 切 B（先带旧 summary 的瞬态）→ 切回 A：按钮仍禁用且 handler 拒绝，请求 finally 后才解锁', async () => {
+    const sessionA = 'session-p22-a'
+    const sessionB = 'session-p22-b'
+    const mergedOf = (runId: string): Record<string, unknown> => ({
+      runId,
+      merged: { from: `guard/${runId}`, fromSha: 'a'.repeat(40), to: 'dev', toSha: 'b'.repeat(40), mergeSha: 'c'.repeat(40), at: 1 },
+    })
+    const pendingA = deferred<{ ok: true; value: { alreadyClean: boolean } }>()
+    let cleanupsA = 0
+    const cleanup = ((sid: string) => {
+      if (sid === sessionA) {
+        cleanupsA += 1
+        return pendingA.promise
+      }
+      return Promise.resolve({ ok: true as const, value: { alreadyClean: false } })
+    }) as never
+    const render = (sessionId: string, runId: string): ReactElement => h(WorktreeMergeArea, {
+      sessionId,
+      summary: summaryOf({ ...mergedOf(runId), worktreeBranch: `guard/${runId}` }),
+      t,
+      previewMerge: () => Promise.resolve({ ok: true as const, value: previewSnapshot(sessionId) }),
+      applyMerge: () => Promise.resolve({ ok: true as const, value: { sessionId, applied: { mergeSha: 'abc1234def5678', sourceBranch: `guard/${runId}`, targetBranch: 'dev' } } as unknown as MergeAppliedSnapshot }),
+      cleanup,
+    })
+    const m = await mount(render(sessionA, 'run-A'))
+    try {
+      const cleanupBtn = (): HTMLButtonElement => byTestId<HTMLButtonElement>(m.container, 'cleanup-run') as HTMLButtonElement
+      await click(cleanupBtn(), 10)
+      assert.equal(cleanupsA, 1, 'A 的清理请求在途')
+      assert.equal(cleanupBtn().disabled, true, 'A 清理在途时 A 清理按钮禁用')
+      // 切到 B：模拟「新 sessionId B + 旧 summary A」的瞬态渲染。旧实现会在这里
+      // invalidate A 并清空 A 的在途 token，导致切回 A 时按钮提前可用。
+      await m.update(render(sessionB, 'run-A'))
+      await m.update(render(sessionB, 'run-B'))
+      await settle(10)
+      const bBtn = cleanupBtn()
+      assert.ok(bBtn !== null, 'B 的清理入口存在')
+      assert.equal(bBtn.disabled, false, 'A 的在途 token 不锁 B（条目按 sessionId 隔离）')
+      // 切回 A：A 的请求仍挂起，按钮必须仍禁用，绕过 disabled 的 handler 也必须拒绝。
+      await m.update(render(sessionA, 'run-A'))
+      await settle(10)
+      assert.ok(cleanupBtn() !== null, '切回 A 后清理入口存在')
+      assert.equal(cleanupBtn().disabled, true, '切回 A 后在途请求仍必须禁用清理按钮')
+      const btn = cleanupBtn()
+      btn.disabled = false
+      await click(btn, 10)
+      assert.equal(cleanupsA, 1, '绕过 disabled 点击也必须在 handler 入口被拒绝')
+      // 只有请求自身 finally 结算后才解锁。
+      await act(async () => {
+        pendingA.resolve({ ok: true, value: { alreadyClean: false } })
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+      await settle(10)
+      assert.equal(cleanupBtn().disabled, false, 'A 请求自身 finally 结算后清理按钮才恢复可用')
+    } finally {
+      await m.unmount()
+    }
   })
 })

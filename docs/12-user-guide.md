@@ -232,7 +232,8 @@ L2 就是督导运行，也是唯一产品路径：新建带规则的对话恒�
 
 | 时机 | 命令 | 查什么 |
 |---|---|---|
-| 出卡前 | `node <插件安装目录>/lib/cli/guard-card-lint.js --card <卡文件> --root <目标仓库>`（或 `--tasks` / `--probes` / stdin） | 任务表 4 列、scope 必填且**无依赖的**写域不得重叠、无顶层通配；探针不含 shell 语法且 `node` / `pnpm` 目标按“发车后运行目录基线”解析（目标基线 ∪ `carryIn` 引入 ∪ 前置/本任务新建）；验收要求写入的路径必须在该任务写域内（只读参考 / 禁止修改的不算）；四个字段各自不超过 `docs/13` 的每段字符上限；无禁用词；产品场景矩阵四类齐全 |
+| 出卡前（Action Card） | `node <插件安装目录>/lib/cli/guard-card-lint.js --json-card <json文件> --root <目标仓库>`（可选 `--base <分支>`） | JSON 语法与 schema；体检 8 项；计划一致性（`carryIn` 来源可读性、落点 vs 基线/`--base`、本机大小写语义、写域/依赖/验收越界）；红退出 1，黄逐条 `⚠` 提醒、退出 0；零模型调用、不执行探针 |
+| 出卡前（旧 Markdown 卡，可选兼容） | `node <插件安装目录>/lib/cli/guard-card-lint.js --card <卡文件> --root <目标仓库>`（或 `--tasks` / `--probes` / stdin） | 任务表 4 列、scope 必填且**无依赖的**写域不得重叠、无顶层通配；探针不含 shell 语法且 `node` / `pnpm` 目标按“发车后运行目录基线”解析（目标基线 ∪ `carryIn` 引入 ∪ 前置/本任务新建）；验收要求写入的路径必须在该任务写域内（只读参考 / 禁止修改的不算）；四个字段各自不超过 `docs/13` 的每段字符上限；无禁用词；产品场景矩阵四类齐全；不跑体检 8 项 |
 | 改文档后 | `node scripts/doc-drift-scan.mjs` | 失效相对链接、未闭环 `TODO` / `TBD` 占位、`docs/23` 与 `docs/24` 的 handoff 字符预算是否一致 |
 
 - 红灯先看 `--json` 输出的 `problems[].code`，逐条改；不要用「我检查过了」代替退出码。

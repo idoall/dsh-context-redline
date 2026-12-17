@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, test } from 'vitest'
 import {
   HANDOFF_SKILL_CONTENT,
+  HANDOFF_SKILL_DESCRIPTION,
   HANDOFF_SKILL_NAME,
   guardCardLintPath,
   handoffSkillContentOf,
@@ -30,8 +31,14 @@ import {
   SUPERVISED_HANDOFF_ACTION,
   supervisedHandoffCardSchema,
   supervisedHandoffDetailsSchema,
+  supervisedHandoffPayloadSchema,
   supervisedHandoffRecommendationsSchema,
+  supervisedHandoffTaskSchema,
+  handoffTaskTableOf,
 } from '../../src/shared/redline-action-card'
+import { parseSupervisorTasks } from '../../src/host/goal-supervisor/create'
+import { runExam } from '../../src/host/preflight-exam'
+import { acceptanceProblemsOf, humanActionHitsOf } from '../../src/shared/redline-exam'
 
 const content = HANDOFF_SKILL_CONTENT
 
@@ -914,6 +921,33 @@ describe('context handoff skill (slim card)', () => {
     assert.ok(!HANDOFF_SKILL_CONTENT.includes('exec/evalEffort'), 'abbreviated key names break strict parsing')
   })
 
+  test('P3-1 技能目录描述与真实 recommendations schema 对齐：只承诺真实字段，严格模式由宿主按卡片形状判定', () => {
+    const description = HANDOFF_SKILL_DESCRIPTION
+    // 公开描述列出的推荐字段必须与真实 schema（减去已废弃的 wantStrict）逐字一致。
+    const match = /recommendation fields are exactly ([^;.]+)/.exec(description)
+    assert.ok(match !== null, 'the catalog description must list the real recommendation fields explicitly')
+    const listed = match[1].split(',').map(name => name.trim().replace(/^and\s+/, '')).filter(Boolean)
+    const deprecated = new Set(['wantStrict'])
+    const schemaKeys = Object.keys(supervisedHandoffRecommendationsSchema.shape).filter(key => !deprecated.has(key))
+    assert.deepEqual([...listed].sort(), [...schemaKeys].sort(), 'the description must name exactly the real recommendation fields')
+    assert.ok(!description.includes('wantStrict'), 'the retired wantStrict hint must not be promised in the catalog')
+    // 旧描述把不存在的字段承诺写进对外文案：模型/回退/多模态视觉模型/严格模式开关都不是 recommendations 字段。
+    for (const retired of [
+      'executor and evaluator fallback models',
+      'the visual-evidence toggle and its multimodal witness model',
+      'strict enforce mode',
+      'evaluator model and reasoning effort,',
+    ]) {
+      assert.ok(!description.includes(retired), `retired description promise must stay gone: ${retired}`)
+    }
+    assert.ok(!/multimodal/i.test(description), 'no multimodal witness model field is promised')
+    assert.ok(!/fallback models?/i.test(description), 'no fallback model field is promised')
+    // 正文与描述都说清：严格模式由宿主按卡片形状判定；没有专有字段的模型/回退/视觉模型选择只写 notes 或决策表正文。
+    assert.match(description, /strict mode is decided by the host from the card's shape/i)
+    assert.match(description, /notes or the decision-table body/i)
+    assert.ok(content.includes('严格模式由系统按卡片形状判定'), 'the skill body keeps the same host-decided strict-mode rule')
+  })
+
   test('the card names the optional task kind and its two hard limits', () => {
     // 需求：任务类型 `kind` 可选（behavior | refactor | docs，缺省 behavior）。
     // docs 只出文档 / 证据；refactor 必须有探针，且默认不动 tests/**——要改测试就只有一条路：
@@ -978,4 +1012,163 @@ test('首条任务禁止写只有人能做的界面动作（锚定会话没有�
   assert.match(HANDOFF_SKILL_CONTENT, /一个只能读文件、写文件、跑探针的会话，能独立完成它吗/)
   // 反例守卫：技能里不能再出现「让人点按钮」式的首条任务示范。
   assert.doesNotMatch(HANDOFF_SKILL_CONTENT, /首条任务：.*点[『「]/)
+})
+
+describe('技能口径与体检判据自洽（出卡链路 P1/P2）', () => {
+  test('技能里的验收示例送进体检全绿；旧的无锚点 UI 示例会被判红（反例）', async () => {
+    const anchorSection = sectionOf(content, '## 用户/产品视角验收清单')
+    const goodExamples: string[] = []
+    for (const line of anchorSection.split('\n')) {
+      const marker = line.indexOf('→ ✓ ')
+      if (marker >= 0) goodExamples.push(line.slice(marker + '→ ✓ '.length).trim())
+    }
+    assert.ok(goodExamples.length >= 2, `expected at least two ✓ examples: ${JSON.stringify(goodExamples)}`)
+    const uiLine = content.split('\n').find(line => line.includes('UI 验收归人')) ?? ''
+    const uiMatch = /「([^」]+)」/.exec(uiLine)
+    assert.ok(uiMatch !== null, `UI acceptance example must be quoted: ${uiLine}`)
+    const uiAcceptance = uiMatch[1]
+    assert.ok(!/[|;`"\r\n]/.test(uiAcceptance), 'UI acceptance example must be legal as one tasks[].acceptance JSON item')
+    const taskExample = fencedAfter(content, '任务表（').trim().split('\n')[0] ?? ''
+    const taskAcceptance = taskExample.split('|')[2]?.trim() ?? ''
+    assert.ok(taskAcceptance.length > 0, 'the task table example must carry an acceptance cell')
+    const examples = [...goodExamples, uiAcceptance, taskAcceptance]
+    for (const example of examples) {
+      assert.deepEqual(acceptanceProblemsOf([example]), [], `example must pass acceptance.machine: ${example}`)
+    }
+    assert.deepEqual(humanActionHitsOf(examples.join('\n')), [], 'examples must not contain human-only actions')
+    // UI 验收示例也要能原样作为 JSON 数组的一项通过 schema。
+    assert.equal(
+      supervisedHandoffTaskSchema.safeParse({
+        id: 'T1',
+        title: 'UI 验收',
+        acceptance: [uiAcceptance],
+        scope: ['evidence/'],
+      }).success,
+      true,
+      'UI acceptance example must satisfy the strict tasks[].acceptance schema',
+    )
+    // 送进真正的 runExam（与宿主 guard.preflight 同一份执行层），不只判第 2 项函数。
+    const examOf = (acceptance: string) => runExam({
+      cwd: process.cwd(),
+      goal: '把交接卡示例送进体检：`node --version` 退出码 0',
+      acceptance,
+      tasks: [{ id: 'T1', scope: ['evidence/'], acceptance: 'evidence/preflight.md 存在' }],
+      probes: [],
+      costEstimate: '约 1 万 tokens / 半天',
+    })
+    const exam = await examOf(examples.join('；'))
+    assert.equal(exam.items.find(item => item.id === 'acceptance.machine')?.level, 'green', JSON.stringify(exam.items))
+    assert.equal(exam.items.some(item => item.level === 'red'), false, JSON.stringify(exam.items))
+    // 反例：旧的无锚点 UI 示例必须被判红（证明上面的绿不是恒绿）。
+    const oldUi = '用户勾选后预检出现黄色『会话权限』行'
+    assert.notDeepEqual(acceptanceProblemsOf([oldUi]), [], 'the retired UI example must be red')
+    const oldExam = await examOf(oldUi)
+    assert.equal(oldExam.items.find(item => item.id === 'acceptance.machine')?.level, 'red')
+  })
+
+  test('Action Card 只以 --json-card 为唯一必跑门；--card 明确为旧 Markdown 兼容可选路径', () => {
+    const section = sectionOf(content, '## 出卡前自检')
+    const lines = section.split('\n')
+    const actionLine = lines.find(line => line.includes('--json-card <json文件>')) ?? ''
+    assert.ok(actionLine.includes('退出码必须为 0'), actionLine)
+    assert.ok(actionLine.includes('唯一必跑门'), actionLine)
+    const legacyLine = lines.find(line => line.includes('--card <卡文件>')) ?? ''
+    assert.ok(legacyLine.length > 0, 'legacy markdown path must be named explicitly')
+    assert.ok(legacyLine.includes('旧 Markdown 卡'), legacyLine)
+    assert.ok(legacyLine.includes('可选'), legacyLine)
+    assert.ok(!legacyLine.includes('退出码必须为 0'), 'legacy --card must not be a mandatory gate')
+    assert.ok(!legacyLine.startsWith('- 机器自检：'), 'the old mandatory wording is retired')
+    assert.match(section, /零模型调用/, 'the skill states --json-card makes zero model calls')
+    assert.match(section, /--base/, '--base guidance stays attached to --json-card')
+    assert.ok(!section.includes('退出码必须为 0；\n  红灯按'), 'the old --card mandatory bullet is gone')
+  })
+
+  test('P3-2 零探针边界文案与宿主真实行为一致：模型探活在发车预检，第 6 项真跑需显式 dryRun:true 默认灰不执行', () => {
+    const boundary = '模型探活发生在发车预检；第 6 项真跑需调用方显式传 dryRun:true（默认灰、不执行）'
+    assert.ok(content.includes(boundary), 'the skill must state the accurate zero-probe boundary')
+    for (const retired of [
+      '模型探活与真实探针结果以发车预检为准',
+      '第 6 项真跑与模型探活以发车预检为准',
+    ]) {
+      assert.ok(!content.includes(retired), `misleading zero-probe promise must stay gone: ${retired}`)
+    }
+  })
+
+  test('Action Card 字段清单含 carryIn，验收规则说明 JSON 数组每项一条并禁止字符', () => {
+    const cardSection = sectionOf(content, '## 附 Action Card')
+    assert.match(cardSection, /carryIn\?/, 'the field list names tasks[].carryIn')
+    assert.match(cardSection, /carryIn\?\[\{from,path\}\]/, 'the field list names the carryIn shape')
+    const anchorSection = sectionOf(content, '## 用户/产品视角验收清单')
+    for (const clause of ['字符串数组', '数组元素', '禁止', '；', '|', '引号', '反引号', '换行']) {
+      assert.ok(anchorSection.includes(clause), `JSON acceptance rule must state ${clause}`)
+    }
+    assert.match(anchorSection, /多个数组元素/, 'split with array elements, not ； inside one item')
+    assert.ok(!/每条验收按 `；` 分条/.test(anchorSection), 'the old unconditional ； split wording is retired')
+  })
+
+  test('P3-1 验收措辞与真实 schema / 发车切分一致：全角 ； 与单引号能过 schema，但全角 ； 发车时被切分', () => {
+    const anchorSection = sectionOf(content, '## 用户/产品视角验收清单')
+    // 技能必须点名真实被 schema 拒绝的 ASCII 字符，并单独交代全角 ； 与单引号。
+    for (const clause of ['全角', '单引号', 'schema', '发车', '切分']) {
+      assert.ok(anchorSection.includes(clause), `acceptance wording must mention ${clause}`)
+    }
+    assert.ok(
+      !/每个元素\*\*禁止\*\*含[^。\n]*；[^。\n]*schema 会直接拒绝/.test(anchorSection),
+      'the old wording that claims schema rejects the full-width ； is retired',
+    )
+    assert.ok(
+      /全角[^。\n]{0,24}；[^。\n]{0,40}(?:切分|分隔|变两条|分成两条)/.test(anchorSection),
+      'the skill explains that full-width ； is split at launch',
+    )
+    // 真实结论：schema 只拒 ASCII ; | " 反引号 与换行；全角 ； 与单引号能过。
+    const task = (acceptance: string[]) => supervisedHandoffTaskSchema.safeParse({
+      id: 'T1', title: '验收口径', acceptance, scope: ['evidence/'],
+    })
+    assert.equal(task(['证据 A 存在；证据 B 存在']).success, true, '全角 ； 能过 schema')
+    assert.equal(task(["检查 'x' 存在"]).success, true, '单引号能过 acceptance schema')
+    for (const bad of ['a;b', 'a|b', 'a"b', 'a`b', 'a\nb']) {
+      assert.equal(task([bad]).success, false, `schema 必须拒绝 ${JSON.stringify(bad)}`)
+    }
+    // 真实发车切分：handoffTaskTableOf 用 ';' 连接，parseSupervisorTasks 按 [;；] 切回。
+    const fullWidth = task(['证据 A 存在；证据 B 存在'])
+    assert.equal(fullWidth.success, true)
+    if (fullWidth.success) {
+      const table = handoffTaskTableOf([fullWidth.data])
+      const parsed = parseSupervisorTasks(table)
+      assert.equal(parsed?.[0]?.acceptance.length, 2, '一个含全角 ； 的元素在发车时变成两条验收')
+    }
+    const singleQuote = task(["检查 'x' 存在"])
+    assert.equal(singleQuote.success, true)
+    if (singleQuote.success) {
+      const parsed = parseSupervisorTasks(handoffTaskTableOf([singleQuote.data]))
+      assert.equal(parsed?.[0]?.acceptance.length, 1, '单引号不会把一条验收切成两条')
+    }
+  })
+
+  test('P3-2 worktreeFrom 不是卡片字段：skills 不再声称卡里指定，--base 由发车时选定的基础分支决定', () => {
+    const section = sectionOf(content, '## 出卡前自检')
+    assert.ok(!content.includes('卡里指定了基础分支（`worktreeFrom`）'), 'old false card-field claim is retired')
+    assert.match(section, /不是卡片字段|不是卡字段/, 'skill states worktreeFrom is not a card field')
+    assert.match(section, /发车时[^。\n]{0,24}(?:选定|选择)[^。\n]{0,24}基础分支/, 'base branch is chosen at launch')
+    assert.match(section, /--base <[^>]+>/, '--base takes the chosen branch')
+    assert.match(section, /worktreeFrom/, 'worktreeFrom is named as the launch payload value')
+    const cardSection = sectionOf(content, '## 附 Action Card')
+    const detailsList = /details\{([^}]+(?:\{[^}]*\}[^}]*)*)\}/.exec(cardSection)?.[0] ?? ''
+    assert.ok(!detailsList.includes('worktreeFrom'), 'details field list must not offer worktreeFrom as a card field')
+    // 真实 schema 结论：details strict 拒绝 worktreeFrom；点击载荷 schema 接受它。
+    const details = supervisedHandoffDetailsSchema.safeParse({
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '把导出功能做成可验证的一条切片：`node --version` 退出码 0',
+      acceptance: '`node --version` 退出码 0',
+      discipline: '证据真实；不扩范围',
+      tasks: [{ id: 'T1', title: '导出切片', acceptance: ['evidence/export.csv 存在'], scope: ['evidence/'] }],
+      probes: [{ taskId: 'T1', command: 'node --version' }],
+      worktreeFrom: 'main',
+    })
+    assert.equal(details.success, false, 'details strict schema must reject worktreeFrom')
+    const payload = supervisedHandoffPayloadSchema.safeParse({
+      visualEnabled: false, dangerFullAccess: false, useWorktree: true, worktreeFrom: 'main',
+    })
+    assert.equal(payload.success, true, 'launch payload schema accepts worktreeFrom')
+  })
 })

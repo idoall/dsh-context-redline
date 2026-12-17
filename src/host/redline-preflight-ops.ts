@@ -47,6 +47,7 @@ import {
   cardPlanProblemsOf,
   isTaskKindOf,
   SUPERVISED_HANDOFF_TASK_KINDS,
+  type CardPlanProblem,
   type CardPlanTaskView,
   type SupervisedHandoffTaskKind,
 } from '../shared/redline-card-plan'
@@ -63,6 +64,7 @@ import {
   caseInsensitiveFileSystemAt,
   probeTargetLintOf,
   type CardLintProblem,
+  type CaseInsensitiveAt,
   type CarryInLanding,
   type CarryInLandingReport,
 } from './card-lint'
@@ -977,38 +979,36 @@ export async function preflightScopeCheck(
   return { id, level: 'green', title, detail: String(entries.length) + ' 条 scope 路径都存在' }
 }
 
+/** 计划一致性判定的一次完整结论：逐条问题 + 落点报告。 */
+export interface PreflightPlanAudit {
+  readonly problems: readonly CardPlanProblem[]
+  readonly landing: CarryInLandingReport
+}
+
 /**
- * 计划级红灯（`docs/26` R3/R4/B3/B7/B8）：写域重叠、验收点名越界、引入声明不成立。
+ * 计划级问题列表（与磁盘无关的规则 + 引入来源可读性 + 传入的落点问题）。
  *
- * 为什么必须在**发车前**是红灯：这些错误在运行期才暴露时，代价是一整轮对话、一个
- * 已建好的工作树和一个已经烧掉的模型判官。带病卡片根本不该发车。
- *
- * 为什么只在有问题时追加这一行：没有计划问题就是**没有问题**，多一行“计划没问题”
- * 的绿字是噪音，也会破坏历史载荷的七/八行契约（`guard-preflight.spec.ts`）。
+ * 唯一组装点：`preflightPlanAuditOf`（宿主 `guard.preflight` 与自检 CLI 的
+ * `--json-card` 都走它），规则本身仍在 `shared/redline-card-plan` 与
+ * `host/card-lint`，这里不写第二套。
  */
-export async function preflightPlanCheck(
-  cwd: string,
+async function planProblemsOf(
   tasks: readonly PreflightTask[],
   probes: readonly PreflightProbe[],
-  landingProblems: readonly CardLintProblem[] = [],
-  injectedCaseFacts?: { readonly caseInsensitive: boolean; readonly source: string },
-): Promise<PreflightCheck | null> {
+  caseFacts: CaseInsensitiveAt,
+  landingProblems: readonly CardLintProblem[],
+): Promise<CardPlanProblem[]> {
   const views = cardPlanTasksOf(tasks)
-  // 归属判定的两条门槛，都是「不许制造新误报」（`docs/26` F16）：
-  //   · 任务表为空时，探针归属无从判定 —— 任务表缺失本身是另一个问题，再叠一条
-  //     「表里没有这个任务」只会把「没有表」说成「没这个任务」。自检 CLI 也是在
-  //     `planTasks.length === 0` 时跳过归属判定，这里与它对齐；
-  //   · 只有调用方**显式**给了 `probe.id` 的探针才参与归属判定。历史调用方只传
-  //     cmd/args，`preflightRequestOf` 会把 id 回退成 `cmd`（例如 `node`），那
-  //     不是任务 id，拿它判归属就会给一张本来没有问题的卡多出一条红灯。
-  // 大小写语义在**发起检出**（`cwd`，发车后的运行根通常就是它的工作树）上只读
-  // 探一次，由调用方传进来：同一次预检里的引入落点判定用的必须是同一份事实，
-  // 两处各探一次就可能一个放行一个拒绝（F32）。
-  const caseFacts = injectedCaseFacts ?? await caseInsensitiveFileSystemAt(cwd)
   const planProblems = [
+    // 归属判定的两条门槛，都是「不许制造新误报」（`docs/26` F16）：
+    //   · 任务表为空时，探针归属无从判定 —— 任务表缺失本身是另一个问题，再叠一条
+    //     「表里没有这个任务」只会把「没有表」说成「没这个任务」。自检 CLI 也是在
+    //     `planTasks.length === 0` 时跳过归属判定，这里与它对齐；
+    //   · 只有调用方**显式**给了 `probe.id` 的探针才参与归属判定。历史调用方只传
+    //     cmd/args，`preflightRequestOf` 会把 id 回退成 `cmd`（例如 `node`），那
+    //     不是任务 id，拿它判归属就会给一张本来没有问题的卡多出一条红灯。
     // 探针表必须是真的那一份：`cardPlanProblemsOf` 里「探针指向不存在的任务」
-    // （`probe.task.unknown`）只有在看得到探针时才判得出来。过去这里传空数组，
-    // 于是自检 CLI 会报、发车预检却沉默（违反 R4 的「同一结论」）。预检的探针 id
+    // （`probe.task.unknown`）只有在看得到探针时才判得出来。预检的探针 id
     // 就是它归属的任务 id（`handoffPreflightProbesOf`）。
     ...cardPlanProblemsOf(
       views,
@@ -1024,17 +1024,43 @@ export async function preflightPlanCheck(
     ...acceptanceScopeProblemsOf(views),
   ]
   const carryInProblems = await carryInSourceProblemsOf(views)
-  if (planProblems.length === 0 && carryInProblems.length === 0 && landingProblems.length === 0) return null
-  const messages = [
-    ...planProblems.map(problem => problem.message),
-    ...carryInProblems.map(problem => problem.message),
-    ...landingProblems.map(problem => problem.message),
+  return [
+    ...planProblems,
+    ...carryInProblems,
+    ...landingProblems,
   ]
+}
+
+/**
+ * 计划一致性的唯一入口：大小写事实只探一次，落点 vs 基线只算一次，再交给同一组规则。
+ *
+ * 自检 CLI 直接输出这里的逐条问题码；宿主 `guard.preflight` 把同一组问题压成
+ * `tasks.plan` 一行，并用同一份 `landing` 渲染 scope 行。同一张卡在两处因此同红同绿。
+ */
+export async function preflightPlanAuditOf(input: {
+  readonly cwd: string
+  readonly tasks: readonly PreflightTask[]
+  readonly probes: readonly PreflightProbe[]
+  readonly baseRef?: string
+}): Promise<PreflightPlanAudit> {
+  const caseFacts = await caseInsensitiveFileSystemAt(input.cwd)
+  const landing = await carryInLandingReportOf({
+    baseCwd: input.cwd,
+    tasks: cardPlanTasksOf(input.tasks),
+    ...(input.baseRef === undefined ? {} : { baseRef: input.baseRef }),
+    caseInsensitive: caseFacts.caseInsensitive,
+  })
+  const problems = await planProblemsOf(input.tasks, input.probes, caseFacts, landing.problems)
+  return { problems, landing }
+}
+
+function planCheckOf(problems: readonly CardPlanProblem[]): PreflightCheck | null {
+  if (problems.length === 0) return null
   return {
     id: 'tasks.plan',
     level: 'red',
     title: '计划一致性',
-    detail: messages.join('；') + '；带病发车只会把计划问题推到任务执行时才炸，先改卡',
+    detail: problems.map(problem => problem.message).join('；') + '；带病发车只会把计划问题推到任务执行时才炸，先改卡',
     // 修复建议必须**可执行**：每条红灯旁边都得有能点掉它的做法，否则这行红灯只是
     // 拦人。落点冲突（F22）单独说清楚：同一个落点只能被一条声明占用。
     fix: '改卡片计划：写域重叠的任务加 dependsOn（或拆开目录）、验收点名要写的路径放进该任务 scope、'
@@ -1898,18 +1924,20 @@ export async function runPreflight(ctx: Context, call: RedlineCall): Promise<Pre
   //     了对象（F32）；它已经由 `preflightWorktreeCheck` 判过存在性与形状，这里
   //     原样复用，不另造一份「哪个分支算基线」的定义。
   //   · 大小写语义来自仓库里唯一的那份只读探测。
-  const caseFacts = await caseInsensitiveFileSystemAt(cwd)
   const baseRef = request.worktreeFrom === undefined || request.worktreeFrom.trim() === ''
     ? undefined
     : request.worktreeFrom.trim()
-  // 引入落点 vs 基线：只算一次，scope 行（逐条展示）与 plan 行（判红）共用。
+  // 计划一致性（大小写事实 + 引入落点 vs 基线 + 计划规则 + 来源可读性）只算一次：
+  // scope 行（逐条展示）与 plan 行（判红）共用同一份 landing；自检 CLI 调的是同一个
+  // `preflightPlanAuditOf`，两边因此不会一个说红一个说绿。
   // 每条两条 git 只读调用（`rev-parse --verify --quiet` + `hash-object`），不建任何东西。
-  const landing = await carryInLandingReportOf({
-    baseCwd: cwd,
-    tasks: cardPlanTasksOf(request.tasks),
+  const planAudit = await preflightPlanAuditOf({
+    cwd,
+    tasks: request.tasks,
+    probes: request.probes,
     ...(baseRef === undefined ? {} : { baseRef }),
-    caseInsensitive: caseFacts.caseInsensitive,
   })
+  const landing = planAudit.landing
   const checks = await Promise.all([
     preflightModelCheck(ctx, 'models.evaluator', '评估模型', request.evaluator),
     preflightModelCheck(ctx, 'models.evaluator-fallback', '评估回退模型', request.evaluatorFallback),
@@ -1930,7 +1958,7 @@ export async function runPreflight(ctx: Context, call: RedlineCall): Promise<Pre
   if (permission !== null) checks.push(permission)
   // 计划一致性是**最后**追加的一行，而且只在真的有问题时出现：它回答的是“这张卡
   // 本身能不能成立”，与前面的现场状态（模型、目录、权限）不是一类东西。
-  const plan = await preflightPlanCheck(cwd, request.tasks, request.probes, landing.problems, caseFacts)
+  const plan = planCheckOf(planAudit.problems)
   if (plan !== null) checks.push(plan)
   const carryInDigests = await carryInDigestsOf(cardPlanTasksOf(request.tasks))
   // 上一张同类卡只是**信息**（`docs/26` §二十一）：它不参与 checks、不改变任何等级，

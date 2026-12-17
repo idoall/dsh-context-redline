@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { foldSurface } from '@deepseek-ai/dsh-session-store'
 import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
@@ -48,6 +49,8 @@ interface SurfaceEvent {
   readonly seq: number
   readonly type: string
   readonly data: Record<string, unknown>
+  readonly surfaceOp?: unknown
+  readonly sourceEventSeqs?: readonly number[]
 }
 
 interface Ops {
@@ -65,14 +68,26 @@ const ORIGINAL_USER = '用户原话：保留完整上下文。'
 const ORIGINAL_ASSISTANT = '助手原话：逐字执行并报告结果。'
 const EDITED_USER = '用户改稿：只带这一版。'
 const WORKSPACE_PATH = '/workspace/diagnostic-carrier-spec'
-const USER_SEQ = 11
-const ASSISTANT_SEQ = 12
+const USER_SEQ = 0
+const ASSISTANT_SEQ = 1
 
 function sourceEvents(): SurfaceEvent[] {
   return [
-    { seq: USER_SEQ, type: 'user/message', data: { content: [{ type: 'text', text: ORIGINAL_USER }] } },
-    { seq: ASSISTANT_SEQ, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
+    { seq: USER_SEQ, type: 'user/message', surfaceOp: 'append', data: { content: [{ type: 'text', text: ORIGINAL_USER }] } },
+    { seq: ASSISTANT_SEQ, type: 'assistant/message', surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
   ]
+}
+
+/** 夹具期望值由 DSH 规范实现 `foldSurface` 计算（不复制生产折叠逻辑）。 */
+function currentSurfaceOf(rawEvents: readonly SurfaceEvent[]): SurfaceEvent[] {
+  const nodes = foldSurface(rawEvents as never).nodes
+  return nodes.map(seq => rawEvents[seq]!)
+}
+
+function lastSeqOf(events: readonly SurfaceEvent[]): number {
+  let seq = -1
+  for (const event of events) if (event.seq > seq) seq = event.seq
+  return seq
 }
 
 function textOfMessage(value: unknown): string | undefined {
@@ -91,6 +106,10 @@ function notFound(): Error & { code: string } {
 
 async function boot(options: {
   readonly events?: readonly SurfaceEvent[]
+  /** 真实形状：observeSession.events 返回全量原始日志，surface 由同源过滤得到。 */
+  readonly rawEvents?: readonly SurfaceEvent[]
+  /** 固定会话身份：跨两次捕获模拟同一会话的历史变化。 */
+  readonly sessionId?: string
   readonly capturedThroughSeq?: number
   /** Omit `listEvents`: a hosted session whose turn boundary cannot be read. */
   readonly noBoundary?: boolean
@@ -105,8 +124,14 @@ async function boot(options: {
   // 首条消息真的落盘了。没有这本日志，真实契约就无法被这条 spec 走通。
   const carrierLogs = new Map<string, unknown[]>()
   const carrierAgents = new Map<string, unknown>()
-  let surface: readonly SurfaceEvent[] = options.events === undefined ? sourceEvents() : structuredClone(options.events)
-  let capturedThroughSeq: number | null = options.capturedThroughSeq ?? ASSISTANT_SEQ
+  const rawLog: readonly SurfaceEvent[] = options.rawEvents !== undefined
+    ? structuredClone(options.rawEvents)
+    : options.events === undefined ? sourceEvents() : structuredClone(options.events)
+  let surface: readonly SurfaceEvent[] = options.rawEvents !== undefined
+    ? currentSurfaceOf(rawLog)
+    : structuredClone(rawLog)
+  let capturedThroughSeq: number | null = options.capturedThroughSeq
+    ?? (options.rawEvents === undefined ? ASSISTANT_SEQ : lastSeqOf(rawLog))
 
   ctx.provide('connection', {
     fetch: { register(route: CapturedRoute) { routes.push(route); return () => {} } },
@@ -115,7 +140,7 @@ async function boot(options: {
 
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const sourceSession = createSession(ctx, )
+  const sourceSession = createSession(ctx, options.sessionId as never)
   const sourceAgent = {
     options: { provider: 'provider-exact', model: 'model-exact', reasoningEffort: 'high' },
     session: { id: sourceSession.id, header: { cwd: WORKSPACE_PATH, agentPreset: 'preset-exact' } },
@@ -159,7 +184,7 @@ async function boot(options: {
         header: { id },
         inheritedEventCount: 0,
         cursor: capturedThroughSeq,
-        events: structuredClone(surface),
+        events: structuredClone(rawLog),
         [Symbol.dispose]() { return undefined },
       }
     },
@@ -563,8 +588,8 @@ describe('closed loop: read → decide → plan → confirm → recovery', () =>
     const LONG = '长'.repeat(8193)
     const ops = await boot({
       events: [
-        { seq: USER_SEQ, type: 'user/message', data: { content: [{ type: 'text', text: LONG }] } },
-        { seq: ASSISTANT_SEQ, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
+        { seq: USER_SEQ, type: 'user/message', surfaceOp: 'append', data: { content: [{ type: 'text', text: LONG }] } },
+        { seq: ASSISTANT_SEQ, type: 'assistant/message', surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
       ],
       capturedThroughSeq: ASSISTANT_SEQ,
     })
@@ -628,6 +653,59 @@ describe('closed loop: read → decide → plan → confirm → recovery', () =>
     assert.equal(ops.creates.length, 1, 'recovery replays the frozen operation instead of rebuilding it')
     assert.equal(ops.followups.length, 1)
   })
+  test('an accepted trim stays effective when the raw log carries shadowed old events, even if that history changes', async () => {
+    const LONG = '长'.repeat(8193)
+    const OLD_USER_SEQ = 3
+    const OLD_ASSISTANT_SEQ = 4
+    const oldHistory = (label: string): SurfaceEvent[] => [
+      { seq: 0, type: 'user/message', surfaceOp: 'append', data: { content: [{ type: 'file', name: 'old.pdf' }, { type: 'text', text: label }] } },
+      { seq: 1, type: 'user/message', surfaceOp: 'append', data: { content: [{ type: 'text', text: '旧'.repeat(9000) }] } },
+      { seq: 2, type: 'user/message', surfaceOp: { op: 'replace', startSeq: 0, endSeq: 1 }, sourceEventSeqs: [0, 1], data: { content: [{ type: 'text', text: '压缩摘要' }] } },
+      { seq: OLD_USER_SEQ, type: 'user/message', surfaceOp: 'append', data: { content: [{ type: 'text', text: LONG }] } },
+      { seq: OLD_ASSISTANT_SEQ, type: 'assistant/message', surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
+    ]
+    const SESSION_ID = 'test-session-shadowed-history'
+    const first = await boot({ sessionId: SESSION_ID, rawEvents: oldHistory('旧附件版本 A'), capturedThroughSeq: OLD_ASSISTANT_SEQ })
+    const read = value(await call(first, { op: 'diagnostic.read', sessionId: first.sessionId }))
+    const report = read.report as {
+      reportRevision: string
+      incomplete: boolean
+      readOnly: boolean
+      counts: { entries: number }
+      findings: { id: string; ruleId: string; kind: string; sourceKeys: string[]; actions: string[] }[]
+      migrationBlockers: unknown[]
+    }
+    assert.equal(report.incomplete, false)
+    assert.equal(report.readOnly, false)
+    assert.equal(report.counts.entries, 3, 'only current-surface rows enter the report')
+    assert.deepEqual(report.migrationBlockers, [], 'the shadowed old attachment is not a blocker')
+    const large = report.findings.find(finding => finding.ruleId === 'D02')
+    assert.ok(large !== undefined, JSON.stringify(report.findings.map(finding => finding.id)))
+    assert.deepEqual(large.sourceKeys, [eventKey(first.sessionId, OLD_USER_SEQ, 'user/message')])
+    const decided = value(await call(first, {
+      op: 'diagnostic.decide',
+      sessionId: first.sessionId,
+      expectedDecisionRevision: (read.decisions as { revision: number }).revision,
+      reportRevision: report.reportRevision,
+      action: 'trim',
+      findingId: large.id,
+      sourceKey: { kind: 'event', sourceSessionId: first.sessionId, seq: OLD_USER_SEQ, type: 'user/message' },
+    }))
+    assert.equal((decided.decisions as { counts: { trim: number } }).counts.trim, 1)
+
+    // 影子化历史内容变了、当前 surface 与 cursor 不变：旧事件指纹不得让决定 stale。
+    const second = await boot({ sessionId: SESSION_ID, rawEvents: oldHistory('旧附件版本 B，完全不同的历史正文'), capturedThroughSeq: OLD_ASSISTANT_SEQ })
+    const decisionFile = readFileSync(join(first.home, REDLINE_DATA_DIR_NAME, diagnosticFileName(first.sessionId)), 'utf8')
+    await mkdir(join(second.home, REDLINE_DATA_DIR_NAME), { recursive: true })
+    await writeFile(join(second.home, REDLINE_DATA_DIR_NAME, diagnosticFileName(second.sessionId)), decisionFile, 'utf8')
+    const after = value(await call(second, { op: 'diagnostic.read', sessionId: second.sessionId }))
+    assert.equal((after.decisions as { stale: boolean }).stale, false, 'shadowed history must not make the decision stale')
+    const preview = await plan(second)
+    assert.equal(String(preview.prompt).includes(LONG), false, 'the accepted trim still removes the current row')
+    assert.ok(String(preview.prompt).includes('压缩摘要'))
+    assert.equal((preview.counts as { trimmed: number }).trimmed, 1)
+    assert.equal(preview.diagnosticStale, false)
+  })
 })
 
 // ── 对抗式审查 D1 / D2 的回归断言 ───────────────────────────────────────────
@@ -642,8 +720,8 @@ describe('review regressions: the write gate and a changed rulesVersion', () => 
     const ops = await boot({
       noBoundary: true,
       events: [
-        { seq: USER_SEQ, type: 'user/message', data: { content: [{ type: 'text', text: LONG }] } },
-        { seq: ASSISTANT_SEQ, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
+        { seq: USER_SEQ, type: 'user/message', surfaceOp: 'append', data: { content: [{ type: 'text', text: LONG }] } },
+        { seq: ASSISTANT_SEQ, type: 'assistant/message', surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: ORIGINAL_ASSISTANT }] } } },
       ],
       capturedThroughSeq: ASSISTANT_SEQ,
     })

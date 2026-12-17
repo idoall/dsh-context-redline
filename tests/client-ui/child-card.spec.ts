@@ -15,13 +15,15 @@ import { describe, test, vi } from 'vitest'
 import { makeChildCard, PREFLIGHT_FIXABLE, type ChildCardProps } from '../../src/client/components/childCard'
 import { childRowsOf, type ChildRow } from '../../src/client/childSessions'
 import { DICT_EN } from '../../src/client/i18n'
-import { repoFactsOf, type RepoFacts } from '../../src/client/redlineChannel'
+import { repoFactsOf, type ChildPlan, type RepoFacts } from '../../src/client/redlineChannel'
 import { DANGER_FULL_ACCESS } from '../../src/shared/redline-permission'
 import { REDLINE_EXAM_ITEMS, examReportOfItems, type ExamItem } from '../../src/shared/redline-exam'
 import { makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
 /** 确认框样式表原文：下面两条真机回归就是拿它判的。 */
 const CONFIRM_CSS = readFileSync(join(process.cwd(), 'src/client/styles/childCard.css'), 'utf8')
+/** 共享按钮类已迁到 sharedButtons.css（evidence/review-2026-12-17 §6.4），断言跟到新位置。 */
+const SHARED_BUTTONS_CSS = readFileSync(join(process.cwd(), 'src/client/styles/sharedButtons.css'), 'utf8')
 // 输入框规则是两个选择器共用的一条（确认框 + L2 新建规则对话的字段），单独取它的正文。
 const areaRule = (): string =>
   /\.redline-confirm-task textarea,\s*\.redline-guard-field textarea\s*\{([^}]*)\}/.exec(CONFIRM_CSS)?.[1] ?? ''
@@ -285,6 +287,2381 @@ describe('第 5 张卡：确认框（宿主的五项 + 第一句话由人写）'
   })
 })
 
+describe('P1 · 确认框最终发送全文的手改保护', () => {
+  const MODELS = [
+    { provider: 'provider-a', providerName: 'Provider A', model: 'model-a', modelName: 'Model A', efforts: [] },
+  ]
+  const COUNTS = { total: 2, carried: 1, edited: 1, deleted: 0, trimmed: 0, kept: 0 }
+  const modernPlan = (prompt: string) => ({
+    ...PLAN,
+    prompt,
+    counts: COUNTS,
+    config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
+  })
+  const setArea = async (el: HTMLTextAreaElement, value: string): Promise<void> => {
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      setter?.call(el, value)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  const settle = async (ms = 300): Promise<void> => {
+    await act(async () => { await new Promise(r => setTimeout(r, ms)) })
+  }
+  const finalArea = (m: Mounted): HTMLTextAreaElement => query<HTMLTextAreaElement>(m.container, '[data-redline-final]')
+  const startRecorder = (starts: unknown[][]) => (...args: unknown[]) => {
+    starts.push(args)
+    return Promise.resolve({ ok: true as const, value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null } })
+  }
+  /** 默认全文随首条任务变化的宿主：用来观察「重预览拿到新默认」这一件事。 */
+  const dynamicPlan = (calls: string[]) => (task: string) => {
+    calls.push(task)
+    return Promise.resolve({ ok: true as const, value: modernPlan(task === '' ? PLAN.prompt : '默认全文：' + task) })
+  }
+
+  test('手改最终全文后改首条任务触发重预览：保留手改文本、提示默认已变化并可重置，发车载荷仍是手改文本', async () => {
+    const starts: unknown[][] = []
+    const calls: string[] = []
+    const m = await open({ models: MODELS, plan: dynamicPlan(calls), start: startRecorder(starts) })
+    await openDialog(m)
+    assert.deepEqual(calls, [''], '打开时先拿到默认全文')
+    assert.equal(finalArea(m).value, PLAN.prompt)
+    await setArea(finalArea(m), '我手改后的最终全文')
+    assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 1, '手改后条目统计立即降级')
+    assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 0, '默认尚未变化，不谎报默认已更新')
+    await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '新任务')
+    await settle()
+    assert.deepEqual(calls, ['', '新任务'], '改首条任务确实触发了一次重预览')
+    assert.equal(finalArea(m).value, '我手改后的最终全文', '重预览不得静默覆盖手改全文')
+    const hint = query(m.container, '[data-redline-final-default-changed]')
+    assert.ok(text(hint).includes(DICT_EN['child.confirm.finalDefaultChanged']), '默认全文变化且已手改时给出可观察提示')
+    assert.equal(query(m.container, '[data-redline-final-reset]').tagName, 'BUTTON', '提供重置为默认的入口')
+    assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 1, '重预览后降级统计仍按真实手改状态显示')
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0]?.[0], '新任务', '任务字段照常进载荷')
+    assert.equal(starts[0]?.[2], '我手改后的最终全文', '发车载荷带真实手改文本，而不是新默认')
+    await m.unmount()
+  })
+
+  test('未手改最终全文：重预览后跟随新 plan.prompt 默认更新', async () => {
+    const starts: unknown[][] = []
+    const calls: string[] = []
+    const m = await open({ models: MODELS, plan: dynamicPlan(calls), start: startRecorder(starts) })
+    await openDialog(m)
+    await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '新任务')
+    await settle()
+    assert.deepEqual(calls, ['', '新任务'])
+    assert.equal(finalArea(m).value, '默认全文：新任务', '没手改就继续跟随宿主默认全文')
+    assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 0)
+    assert.equal(queryAll(m.container, '[data-redline-final-reset]').length, 0)
+    assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 0)
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+    assert.equal(starts[0]?.[2], '默认全文：新任务', '未手改时载荷就是最新默认全文')
+    await m.unmount()
+  })
+
+  test('默认变化提示里的重置入口：回到最新默认、撤销降级，之后再次重预览仍跟随默认', async () => {
+    const starts: unknown[][] = []
+    const calls: string[] = []
+    const m = await open({ models: MODELS, plan: dynamicPlan(calls), start: startRecorder(starts) })
+    await openDialog(m)
+    await setArea(finalArea(m), '我手改后的最终全文')
+    await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '新任务')
+    await settle()
+    assert.equal(finalArea(m).value, '我手改后的最终全文')
+    assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 1)
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-final-reset]').click() })
+    assert.equal(finalArea(m).value, '默认全文：新任务', '重置后取最新默认全文')
+    assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 0, '重置后不再提示默认已变化')
+    assert.equal(queryAll(m.container, '[data-redline-final-reset]').length, 0, '没有分叉就不再需要重置')
+    assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 0, '回到默认后条目统计不再降级')
+    await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '第三任务')
+    await settle()
+    assert.equal(finalArea(m).value, '默认全文：第三任务', '重置后手改状态已清，继续跟随默认')
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+    assert.equal(starts[0]?.[2], '默认全文：第三任务')
+    await m.unmount()
+  })
+
+  test('手改后重预览但默认没变：保留手改、不谎报默认已更新、仍可一键重置', async () => {
+    const starts: unknown[][] = []
+    const calls: string[] = []
+    const plan = (task: string) => { calls.push(task); return Promise.resolve({ ok: true as const, value: modernPlan(PLAN.prompt) }) }
+    const m = await open({ models: MODELS, plan, start: startRecorder(starts) })
+    await openDialog(m)
+    await setArea(finalArea(m), '我手改后的最终全文')
+    await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '只改任务不动默认')
+    await settle()
+    assert.deepEqual(calls, ['', '只改任务不动默认'], '确实又预览了一次')
+    assert.equal(finalArea(m).value, '我手改后的最终全文', '默认没变也不覆盖手改')
+    assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 0, '默认没变就不该说默认已更新')
+    assert.equal(queryAll(m.container, '[data-redline-final-reset]').length, 1, '分叉时始终可以重置')
+    assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 1)
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-final-reset]').click() })
+    assert.equal(finalArea(m).value, PLAN.prompt)
+    await m.unmount()
+  })
+
+  test('手改后切档位再切回（两次重预览）：手改全文仍保留，不被任一档位的默认覆盖', async () => {
+    const starts: unknown[][] = []
+    const calls: string[] = []
+    const plan = (task: string) => { calls.push(task); return Promise.resolve({ ok: true as const, value: modernPlan(PLAN.prompt) }) }
+    const m = await open({ models: MODELS, plan, start: startRecorder(starts) })
+    await openDialog(m)
+    await setArea(finalArea(m), '我手改后的最终全文')
+    await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+    await settle(50)
+    await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="none"]').click() })
+    await settle()
+    assert.ok(calls.length >= 2, '切档位后回到 L0 又预览了一次')
+    assert.equal(finalArea(m).value, '我手改后的最终全文', '切档位触发的重预览不得清掉手改全文')
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+    assert.equal(starts[0]?.[2], '我手改后的最终全文')
+    await m.unmount()
+  })
+
+  test('关闭再打开新的确认框：回到默认全文，不残留上一次的手改与提示（现有语义）', async () => {
+    const starts: unknown[][] = []
+    const calls: string[] = []
+    const m = await open({ models: MODELS, plan: dynamicPlan(calls), start: startRecorder(starts) })
+    await openDialog(m)
+    await setArea(finalArea(m), '上一次的手改全文')
+    await act(async () => { query<HTMLElement>(m.container, '[data-redline-confirm] .redline-modal-foot .redline-confirm-btn-cancel').click() })
+    assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 0, '确认框收起')
+    await openDialog(m)
+    assert.equal(finalArea(m).value, PLAN.prompt, '新确认框从最新默认开始')
+    assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 0)
+    assert.equal(queryAll(m.container, '[data-redline-final-reset]').length, 0)
+    assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 0, '新确认框不继承旧的手改降级')
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+    assert.equal(starts[0]?.[2], PLAN.prompt, '新确认框发车载荷是默认全文')
+    await m.unmount()
+  })
+
+  test('关闭确认框后迟到的重预览回包被丢弃，不把旧默认带进新确认框', async () => {
+    let resolveLate: ((answer: { ok: true, value: ReturnType<typeof modernPlan> }) => void) | null = null
+    let calls = 0
+    const plan = (task: string) => {
+      calls += 1
+      if (calls === 2) return new Promise<{ ok: true, value: ReturnType<typeof modernPlan> }>((resolve) => { resolveLate = resolve })
+      return Promise.resolve({ ok: true as const, value: modernPlan(task === '' ? PLAN.prompt : '默认全文：' + task) })
+    }
+    const m = await open({ models: MODELS, plan, start: startRecorder([]) })
+    await openDialog(m)
+    await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '迟到任务')
+    await settle(260)
+    assert.equal(calls, 2, '第二次预览请求已在途')
+    await act(async () => { query<HTMLElement>(m.container, '[data-redline-confirm] .redline-modal-foot .redline-confirm-btn-cancel').click() })
+    assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 0, '确认框收起')
+    await act(async () => { resolveLate?.({ ok: true as const, value: modernPlan('迟到的旧默认') }) })
+    await settle(50)
+    await act(async () => { spawnButton(m).click() })
+    assert.equal(finalArea(m).value, '', '新确认框等待本轮预览，不展示迟到的旧默认全文')
+    await settle(300)
+    assert.equal(finalArea(m).value, PLAN.prompt, '新确认框只采用本轮预览的默认全文')
+    await m.unmount()
+  })
+})
+
+// P2/P3 与审查 Notes：最终全文手改保护在真实边界上的行为。
+// 判定表（每行都是一条可观察期望，测试期望值不取自实现）：
+//   P2-1 空任务首包 prompt:null → 用户先手改 → 默认 A 到达：保留手改、只播种 A、不提示默认已变；
+//   P2-2 默认随后变 B：保留手改、提示默认已变、重置可用且回到 B；
+//   P3-1 重预览等待/进行中 plan=null：手改提示仍在且文案准确，重置按钮禁用、点了也不改文本；
+//   P3-2 重预览失败 plan=null：同上（提示仍在、重置禁用、手改文本不丢）；
+//   P3-3 回包缺 prompt 字段（undefined）：未手改不误报、不降级统计；手改后缺 prompt 时重置禁用、不写 undefined；
+//   Notes 预检进行中手改最终全文：发车载荷必须是点击确认之后的最新文本。
+describe('P2/P3 · 最终全文手改保护的边界（空首包 / plan 缺失窗口 / 缺 prompt 字段）', () => {
+  const MODELS = [
+    { provider: 'provider-a', providerName: 'Provider A', model: 'model-a', modelName: 'Model A', efforts: [] },
+  ]
+  const COUNTS = { total: 2, carried: 1, edited: 1, deleted: 0, trimmed: 0, kept: 0 }
+  const planWith = (prompt: string | null, extra: Record<string, unknown> = {}) => ({
+    ...PLAN,
+    prompt,
+    counts: COUNTS,
+    config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
+    ...extra,
+  })
+  const setArea = async (el: HTMLTextAreaElement, value: string): Promise<void> => {
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      setter?.call(el, value)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  const settle = async (ms = 300): Promise<void> => {
+    await act(async () => { await new Promise(r => setTimeout(r, ms)) })
+  }
+  const finalArea = (m: Mounted): HTMLTextAreaElement => query<HTMLTextAreaElement>(m.container, '[data-redline-final]')
+  const taskArea = (m: Mounted): HTMLTextAreaElement => query<HTMLTextAreaElement>(m.container, '[data-redline-task]')
+  const startRecorder = (starts: unknown[][]) => (...args: unknown[]) => {
+    starts.push(args)
+    return Promise.resolve({ ok: true as const, value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null } })
+  }
+
+  test('P2 空任务首包 prompt:null 时先手改：首个非空默认 A 只播种不谎报，默认变 B 才提示且重置可用', async () => {
+    const starts: unknown[][] = []
+    const refusal = { code: 'redline/empty-task', message: '第一句话必须你自己写' }
+    const prompts: Record<string, string | null> = { '': null, '任务 A': '默认全文：A', '任务 B': '默认全文：B' }
+    const plan = (task: string) => {
+      const prompt = task in prompts ? prompts[task] ?? null : null
+      const value = prompt === null ? planWith(null, { refusal }) : planWith(prompt)
+      return Promise.resolve({ ok: true as const, value: value as unknown as ChildPlan })
+    }
+    const m = await open({ models: MODELS, plan, start: startRecorder(starts) })
+    try {
+      await openDialog(m)
+      assert.equal(finalArea(m).value, '', '空任务首包 prompt:null 不把默认写成 undefined 文本')
+      await setArea(finalArea(m), '我手改后的最终全文')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 1, '首包没有默认全文时手改提示也在')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-final-reset]').disabled, true, '没有当前默认全文时重置按钮禁用')
+      await setArea(taskArea(m), '任务 A')
+      await settle()
+      assert.equal(finalArea(m).value, '我手改后的最终全文', '首个非空默认 A 不得覆盖手改全文')
+      assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 0, '首个非空默认只播种，不谎报默认已变化')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 1, '手改提示仍在')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-final-reset]').disabled, false, '拿到默认 A 后重置可用')
+      await setArea(taskArea(m), '任务 B')
+      await settle()
+      assert.equal(finalArea(m).value, '我手改后的最终全文', '默认 B 到达也不覆盖手改全文')
+      assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 1, 'B 与 A 不同才提示默认已变化')
+      const reset = query<HTMLButtonElement>(m.container, '[data-redline-final-reset]')
+      assert.equal(reset.disabled, false, '重置可用')
+      await act(async () => { reset.click() })
+      assert.equal(finalArea(m).value, '默认全文：B', '重置回到最新默认 B')
+      assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 0, '重置后不再提示默认已变化')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 0, '重置后不再显示手改状态')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P3-1 重预览进行中 plan=null：手改提示仍在、重置禁用且不会写默认', async () => {
+    const starts: unknown[][] = []
+    let calls = 0
+    let resolveSecond: ((answer: { ok: true, value: ChildPlan }) => void) | undefined
+    const plan = (task: string) => {
+      calls += 1
+      if (calls === 1) return Promise.resolve({ ok: true as const, value: planWith('默认 A') as unknown as ChildPlan })
+      if (calls === 2) return new Promise<{ ok: true, value: ChildPlan }>((resolve) => { resolveSecond = resolve })
+      return Promise.resolve({ ok: true as const, value: planWith('默认：' + task) as unknown as ChildPlan })
+    }
+    const m = await open({ models: MODELS, plan, start: startRecorder(starts) })
+    try {
+      await openDialog(m)
+      await setArea(finalArea(m), '我手改后的最终全文')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 1)
+      await setArea(taskArea(m), '新任务')
+      // 改任务立即作废旧 plan：此刻 plan===null，重预览还在 220ms 防抖窗口里。
+      assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 1)
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 1, '重预览等待窗口手改提示仍在')
+      assert.ok(text(query(m.container, '[data-redline-final-edited]')).includes(DICT_EN['child.confirm.finalEdited']), '提示文案准确')
+      assert.equal(finalArea(m).value, '我手改后的最终全文')
+      const during = query<HTMLButtonElement>(m.container, '[data-redline-final-reset]')
+      assert.equal(during.disabled, true, 'plan=null 时重置按钮禁用')
+      await act(async () => { during.click() })
+      assert.equal(finalArea(m).value, '我手改后的最终全文', '禁用重置不得改动手改文本')
+      await settle(260)
+      assert.equal(calls, 2, '第二次预览请求已在途')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 1, '重预览进行中手改提示仍在')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-final-reset]').disabled, true, '请求在途仍没有可重置的默认')
+      await act(async () => { resolveSecond?.({ ok: true as const, value: planWith('默认：新任务') as unknown as ChildPlan }) })
+      await settle(50)
+      assert.equal(finalArea(m).value, '我手改后的最终全文', '新默认到达仍不覆盖手改')
+      assert.equal(queryAll(m.container, '[data-redline-final-default-changed]').length, 1, '默认确实变了才提示')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-final-reset]').disabled, false, '拿到新默认后重置恢复可用')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P3-1 重预览失败 plan=null：手改提示仍在、重置禁用、文本不丢', async () => {
+    const starts: unknown[][] = []
+    const plan = (task: string) => task === ''
+      ? Promise.resolve({ ok: true as const, value: planWith('默认 A') as unknown as ChildPlan })
+      : Promise.resolve({ ok: false as const, code: 'redline/internal', message: 'preview failed' })
+    const m = await open({ models: MODELS, plan, start: startRecorder(starts) })
+    try {
+      await openDialog(m)
+      await setArea(finalArea(m), '我手改后的最终全文')
+      await setArea(taskArea(m), '失败任务')
+      await settle()
+      assert.ok(text(query(m.container, '[role="alert"]')).includes('preview failed'), '预览失败原因仍可观察')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 1, '预览失败后手改提示仍在')
+      assert.ok(text(query(m.container, '[data-redline-final-edited]')).includes(DICT_EN['child.confirm.finalEdited']), '失败窗口文案准确')
+      const reset = query<HTMLButtonElement>(m.container, '[data-redline-final-reset]')
+      assert.equal(reset.disabled, true, '预览失败没有当前默认，重置禁用')
+      assert.equal(finalArea(m).value, '我手改后的最终全文', '失败后手改文本不丢')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P3-2 回包缺 prompt 字段（undefined）：未手改不误报、不降级、重置不写 undefined', async () => {
+    const starts: unknown[][] = []
+    const missingPromptPlan = () => {
+      const rest = { ...planWith('默认 A') } as Record<string, unknown>
+      delete rest.prompt
+      return rest as unknown as ChildPlan
+    }
+    const plan = () => Promise.resolve({ ok: true as const, value: missingPromptPlan() })
+    const m = await open({ models: MODELS, plan, start: startRecorder(starts) })
+    try {
+      await openDialog(m)
+      assert.equal(finalArea(m).value, '', '缺 prompt 不把 undefined 文本写进文本框')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 0, '未手改不得误报手改')
+      assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 0, '未手改不得误降级条目统计')
+      assert.equal(queryAll(m.container, '[data-redline-final-reset]').length, 0, '未手改没有重置入口')
+      await setArea(finalArea(m), '我手改后的最终全文')
+      await setArea(taskArea(m), '再预览')
+      await settle()
+      assert.equal(finalArea(m).value, '我手改后的最终全文', '缺 prompt 回包不覆盖手改文本')
+      assert.equal(queryAll(m.container, '[data-redline-final-edited]').length, 1)
+      const reset = query<HTMLButtonElement>(m.container, '[data-redline-final-reset]')
+      assert.equal(reset.disabled, true, '缺 prompt 时重置按钮禁用')
+      await act(async () => { reset.click() })
+      assert.equal(finalArea(m).value, '我手改后的最终全文', '禁用重置不得写入 undefined')
+      assert.equal(finalArea(m).value.includes('undefined'), false, '文本里不得出现 undefined')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('Notes 预检进行中手改最终全文：发车载荷用最新文本而非点击确认时的旧值', async () => {
+    const starts: unknown[][] = []
+    type PreflightAnswer = Awaited<ReturnType<NonNullable<ChildCardProps['preflight']>>>
+    let resolvePreflight: ((answer: PreflightAnswer) => void) | undefined
+    let preflightCalls = 0
+    const facts = repoFactsOf({ isGit: true, branch: 'dev', worktreeServiceAvailable: true })
+    assert.ok(facts !== null)
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: facts }),
+      preflight: () => {
+        preflightCalls += 1
+        return new Promise<PreflightAnswer>((resolve) => { resolvePreflight = resolve })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: planWith(PLAN.prompt) as unknown as ChildPlan }),
+      start: startRecorder(starts),
+    })
+    try {
+      await openDialog(m)
+      const worktree = query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]')
+      assert.equal(worktree.disabled, false, 'L0 工作树服务可用，开关可勾')
+      await act(async () => { worktree.click() })
+      await settle()
+      await setArea(finalArea(m), '点击确认时的旧全文')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflightCalls, 1, '勾工作树后确认先跑预检')
+      assert.ok(resolvePreflight !== undefined, '预检在途，等待放行')
+      await setArea(finalArea(m), '预检期间手改的最新全文')
+      await act(async () => {
+        resolvePreflight?.({
+          ok: true as const,
+          value: { ok: true as const, elapsedMs: 1, exam: EXAM_GREEN, checks: [{ id: 'worktree.service', level: 'green' as const, title: 't', detail: 'd' }] },
+        })
+      })
+      await settle(50)
+      assert.equal(starts.length, 1, '预检通过后发车一次')
+      assert.equal(starts[0]?.[2], '预检期间手改的最新全文', '发车载荷用最新手改全文')
+    } finally {
+      await m.unmount()
+    }
+  })
+})
+
+// ── P2 复审修复：预检输入快照 + 发车在途关闭保护 ─────────────────────────────
+// 判定表（现状：childCard.tsx confirm/runChildPreflight/close 未绑定预检输入与 busy）：
+//   P2-1a 预检在途改执行模型：旧模型绿灯不得放行新模型；必须用新模型重新预检；新模型红灯拦截且可见。
+//   P2-1b 预检在途改推理档：旧档位绿灯作废，按新档位重新预检，全绿后载荷带新档位才发车。
+//   P2-1c 预检在途改工作树基础分支：plan 先变 null（界面显示准备中），等新预览到达后按新 worktreeFrom 重新预检再发车；旧绿灯不发车。
+//   P2-1d 预检在途改任务表（L2）：旧 runId/预览/体检一起作废，旧绿灯不发车，界面给出可见原因（缺台账），重新准备后按新任务表重新预检。
+//   P2-2a 发车在途（busy）：取消/×/遮罩都不能关闭；失败回包后 busy 复位可再次发车，成功后重开确认按钮可用。
+//   P2-2b busy 时内部 close（切换锚定会话）：busy 防御性复位，重开确认框按钮可用，不永久禁用。
+describe('P2 · 发车预检输入绑定与发车在途关闭保护', () => {
+  type PreflightAnswer = Awaited<ReturnType<NonNullable<ChildCardProps['preflight']>>>
+  type PreflightInput = Parameters<NonNullable<ChildCardProps['preflight']>>[0]
+  type StartAnswer = Awaited<ReturnType<ChildCardProps['start']>>
+  const MODELS = [
+    { provider: 'provider-a', providerName: 'Provider A', model: 'model-a', modelName: 'Model A', efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+    { provider: 'provider-b', providerName: 'Provider B', model: 'model-b', modelName: 'Model B', efforts: [{ id: 'high', name: 'High' }] },
+  ]
+  const modernPlan = (): ChildPlan => ({
+    ...PLAN,
+    config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
+  } as unknown as ChildPlan)
+  const setArea = async (el: HTMLTextAreaElement, value: string): Promise<void> => {
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      setter?.call(el, value)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  const setInput = async (el: HTMLInputElement, value: string): Promise<void> => {
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+      setter?.call(el, value)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  const settle = async (ms = 300): Promise<void> => {
+    await act(async () => { await new Promise(r => setTimeout(r, ms)) })
+  }
+  const choose = async (m: Mounted, picker: 'model' | 'effort', label: string): Promise<void> => {
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-' + picker + ']').click() })
+    const menu = query<HTMLElement>(document.body, '[data-redline-picker-menu="' + picker + '"]')
+    const item = queryAll<HTMLButtonElement>(menu, '[role="menuitemradio"]').find(button => text(button).includes(label))
+    assert.ok(item !== undefined, '找不到选项 ' + label)
+    await act(async () => { item.click() })
+  }
+  const factsWithBranches = () => {
+    const facts = repoFactsOf({ isGit: true, branch: 'dev', localBranches: ['dev', 'feature'], worktreeServiceAvailable: true })
+    assert.ok(facts !== null)
+    return facts
+  }
+  const greenReport = (): PreflightAnswer => ({
+    ok: true as const,
+    value: {
+      ok: true as const, elapsedMs: 1, exam: EXAM_GREEN,
+      checks: [{ id: 'worktree.service', level: 'green' as const, title: 't', detail: 'd' }],
+    },
+  })
+  const redReport = (): PreflightAnswer => ({
+    ok: true as const,
+    value: {
+      ok: true as const, elapsedMs: 1, exam: EXAM_GREEN,
+      checks: [{ id: 'worktree.service', level: 'red' as const, title: 't', detail: 'd' }],
+    },
+  })
+  const startOk = () => Promise.resolve({
+    ok: true as const,
+    value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null },
+  })
+  /** 完整 props（可 update 重渲染）：用于验证 props.models / props.plan 到达时快照 key 的处理。 */
+  const fullProps = (overrides: Partial<ChildCardProps>): ChildCardProps => ({
+    sessionId: 'session-parent',
+    rows: rows(),
+    live: true,
+    turnOpen: false,
+    carriedCount: 1,
+    plan: () => Promise.resolve({ ok: true as const, value: PLAN }),
+    start: () => startOk(),
+    planAnchor: () => Promise.resolve({
+      ok: true as const,
+      value: {
+        snapshot: '目标：目标\n\n验收：验收\n\n纪律：纪律', snapshotFingerprint: 'sf', requestFingerprint: 'rf',
+        title: '目标', workspaceId: 'workspace', config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
+        cwd: '/Volumes/SSD/Home/lionm4/my_project/_AI/x9Copy',
+      },
+    }),
+    prepareGuard: () => Promise.resolve({ ok: true as const, value: { runId: 'run-default', root: '/tmp/run-default', files: ['tasks.json'] } }),
+    startAnchor: () => Promise.resolve({
+      ok: true as const,
+      value: { sessionId: 'session-anchor-test', title: '目标', mode: 'created' as const, delivery: 'sent' as const, messageId: 'm1' },
+    }),
+    openSession: () => {},
+    ...overrides,
+  } as unknown as ChildCardProps)
+
+  test('P2-1a 预检在途改执行模型：旧模型绿灯不得放行新模型，必须用新模型重新预检且新模型红灯可见拦截', async () => {
+    const starts: unknown[][] = []
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      const worktree = query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]')
+      assert.equal(worktree.disabled, false, '工作树服务可用，勾选后可进入预检分支')
+      await act(async () => { worktree.click() })
+      await settle()
+      const ok = query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]')
+      assert.equal(ok.disabled, false, '工作树预览就绪后可确认')
+      await act(async () => { ok.click() })
+      await settle(20)
+      assert.equal(preflights.length, 1, '确认先跑一次预检')
+      assert.deepEqual(preflights[0]?.evaluator, { provider: 'provider-a', model: 'model-a' }, '预检绑定点击时的执行模型')
+
+      // 预检在途：用户把执行模型从 A 换成 B（不触发 plan=null）。
+      await choose(m, 'model', 'Model B')
+      assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 1)
+      assert.equal(queryAll(m.container, '[data-redline-preflight]').length, 0, '换执行模型立即作废在途预检状态（不把旧绿灯/旧在途显示给新模型）')
+      // 旧模型 A 的绿灯回包到达：绝不能直接放行 B。
+      await act(async () => { resolvers[0]?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 0, '旧模型的绿灯报告不得放行新模型')
+      assert.equal(preflights.length, 2, '输入变化后必须用新模型重新预检，不能沿用旧报告')
+      assert.deepEqual(preflights[1]?.evaluator, { provider: 'provider-b', model: 'model-b' }, '第二次预检的模型就是当前新模型')
+
+      // 新模型 B 的预检红灯：拦截并发车按钮上方可见。
+      await act(async () => { resolvers[1]?.(redReport()) })
+      await settle(30)
+      assert.equal(starts.length, 0, '新模型红灯不得发车')
+      const red = query<HTMLElement>(m.container, '[data-redline-preflight-check="worktree.service"]')
+      assert.equal(red.getAttribute('data-level'), 'red', '新输入的红灯结果必须显示在界面上')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-1b 预检在途改推理档：旧档位绿灯作废，按新档位重新预检，全绿后载荷带新档位才发车', async () => {
+    const starts: unknown[][] = []
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      await settle()
+      await choose(m, 'effort', 'High')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 1)
+      assert.deepEqual(preflights[0]?.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
+      // 预检在途把推理档从 High 改成 Low。
+      await choose(m, 'effort', 'Low')
+      assert.equal(queryAll(m.container, '[data-redline-preflight]').length, 0, '换推理档立即作废在途预检状态')
+      await act(async () => { resolvers[0]?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 0, '旧推理档的绿灯不得放行新推理档')
+      assert.equal(preflights.length, 2, '新推理档必须重新预检')
+      assert.deepEqual(preflights[1]?.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' })
+      assert.equal(starts.length, 0, '新推理档预检未回包前不得发车')
+      await act(async () => { resolvers[1]?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 1, '新推理档全绿后发车一次')
+      assert.deepEqual(starts[0]?.[3], { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' }, '发车载荷带最新推理档')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-1c 预检在途改工作树基础分支：plan=null 有可见反馈，等新预览后按新 worktreeFrom 重新预检，旧绿灯不放行', async () => {
+    const starts: unknown[][] = []
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const planWorktreeArgs: unknown[] = []
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: (...args: unknown[]) => {
+        planWorktreeArgs.push(args[5])
+        return Promise.resolve({ ok: true as const, value: modernPlan() })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      await settle()
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 1)
+      assert.equal(preflights[0]?.worktreeFrom, undefined, '默认当前分支不发 worktreeFrom')
+
+      // 预检在途：把基础分支从当前分支 dev 改成 feature → plan=null，220ms 后重预览。
+      const select = query<HTMLSelectElement>(m.container, '[data-redline-anchor-worktree-from="child"]')
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
+        setter?.call(select, 'feature')
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      assert.ok(text(query(m.container, '[data-redline-confirm]')).includes(DICT_EN['child.confirm.preparing']), 'plan=null 时确认框显示准备中，不是静默无反馈')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true, '新预览就绪前确认按钮禁用')
+
+      // 旧预检绿灯现在才回：绝不能用旧 worktreeFrom 发车，也不能静默结束。
+      await act(async () => { resolvers[0]?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 0, '旧工作树基础分支的绿灯不得放行新输入')
+      assert.equal(queryAll(m.container, '[data-redline-preflight="done"]').length, 0, '旧基础分支的绿灯报告不得回写显示（已作废）')
+      assert.equal(preflights.length, 1, '新预览未就绪前不重复预检旧输入')
+
+      // 等新预览到达（220ms 防抖）并让异步循环重新预检：自动按新 worktreeFrom 重新预检。
+      await settle(300)
+      await settle(60)
+      assert.deepEqual(planWorktreeArgs[planWorktreeArgs.length - 1], { worktree: true, worktreeFrom: 'feature' }, '重预览携带新基础分支')
+      assert.equal(preflights.length, 2, '新预览就绪后必须按新输入重新预检')
+      assert.equal(preflights[1]?.worktree, true)
+      assert.equal(preflights[1]?.worktreeFrom, 'feature', '第二次预检发送新的基础分支')
+      assert.equal(starts.length, 0, '第二次预检未回包前不得发车')
+      await act(async () => { resolvers[1]?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 1, '新输入重新预检全绿后才发车一次')
+      assert.deepEqual(starts[0]?.[8], { worktree: true, worktreeFrom: 'feature' }, '发车载荷带最新工作树意图')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-1d 预检在途改任务表（L2）：旧绿灯不放行，作废 runId/预览并给出可见原因；重新准备后按新任务表重新预检', async () => {
+    const starts: unknown[][] = []
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    let preparedRuns = 0
+    const m = await open({
+      models: MODELS,
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      prepareGuard: () => {
+        preparedRuns += 1
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-task-' + String(preparedRuns), root: '/tmp/run-task', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      // 准备台账先体检一次（不变更输入），回绿后拿到 runId 并触发预览。
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(300)
+      assert.equal(preparedRuns, 1)
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '台账与预览就绪后可确认')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 2, '确认时第二次预检（第一次用于准备台账）')
+      assert.equal(preflights[1]?.tasks[0]?.id, 'T1')
+
+      // 预检在途改任务表：runId 作废、plan=null、旧体检作废。
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T2 | 改表 | 通过 | src/client')
+      await settle(20)
+      assert.ok(text(query(m.container, '[data-redline-confirm]')).includes(DICT_EN['child.confirm.preparing']), 'plan=null 时确认框显示准备中')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']), '缺台账给出可操作原因，不是静默无反馈')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true)
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 0, '旧任务表的绿灯不得发车')
+      assert.equal(queryAll(m.container, '[data-redline-preflight="done"]').length, 0, '旧任务表的绿灯报告不得回写显示（已作废）')
+      assert.equal(preflights.length, 2, '新输入在重新准备前不会用旧台账/旧预览直接发车')
+
+      // 人重新准备台账：新任务表重新体检、新 runId、再预览、确认时再按新输入预检。
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(300)
+      assert.equal(preparedRuns, 2)
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 4, '重新确认必须按当前输入重新预检')
+      assert.equal(preflights[3]?.tasks[0]?.id, 'T2', '重新预检发送新任务表')
+      assert.equal(preflights[3]?.runId, 'run-task-2', '重新预检绑定新 runId')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 1, '新输入重新预检全绿后发车一次')
+      assert.equal(starts[0]?.[7], 'run-task-2', '发车载荷携带新 runId')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-1e 预检在途工作树事实到达（台账冻结事实变化）：旧 runId 失效并需重新准备，旧绿灯不放行，重准备后按新事实预检发车', async () => {
+    const starts: unknown[][] = []
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const prepared: { worktreeMode?: string }[] = []
+    let resolveRepo: ((answer: { ok: true, value: RepoFacts }) => void) | undefined
+    const m = await open({
+      models: MODELS,
+      readRepo: () => new Promise<{ ok: true, value: RepoFacts }>((resolve) => { resolveRepo = resolve }),
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      prepareGuard: (input) => {
+        prepared.push({ ...(input.worktreeMode === undefined ? {} : { worktreeMode: input.worktreeMode }) })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-snap', root: '/tmp/run-snap', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(300)
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '台账与预览就绪')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 2, '确认时按当前（未含仓库事实）输入预检')
+
+      // 仓库事实在预检在途到达：childRepo / childWorktreeBase 更新，不经过任何输入变更处理器。
+      await act(async () => { resolveRepo?.({ ok: true as const, value: factsWithBranches() }) })
+      await settle(20)
+      // P2-5：仓库事实让台账冻结的 worktreeMode 从 plugin 变 dsh：旧 runId 立即失效，须重新准备。
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', '仓库事实变化必须清旧 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']))
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true)
+      // 旧快照（兼容模式台账）的绿灯回包：绝不能用旧 runId 发车，也不得自动拿旧台账继续。
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(40)
+      assert.equal(starts.length, 0, '快照已变，旧绿灯不得发车')
+      assert.equal(preflights.length, 2, '旧台账失效后等待重新准备，不自动继续预检')
+      // 重新准备：新台账按 DSH 模式冻结，再预览/确认预检/发车。
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+      assert.equal(preflights.length, 3, '重新准备发起新预检')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await act(async () => { await new Promise(r => setTimeout(r, 320)) })
+      assert.deepEqual(prepared, [{ worktreeMode: 'plugin' }, { worktreeMode: 'dsh' }], '重新准备按新仓库事实冻结台账')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-snap')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+      assert.equal(preflights.length, 4, '确认按新台账重新预检')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 1, '新快照重新预检全绿后发车一次')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-2a 发车在途 busy：取消/×/遮罩关闭都禁用或无效；失败回包复位 busy 可再试，成功后重开确认按钮可用', async () => {
+    let startCalls = 0
+    let resolveFirst: ((answer: StartAnswer) => void) | undefined
+    const m = await open({
+      plan: () => Promise.resolve({ ok: true as const, value: PLAN }),
+      start: () => {
+        startCalls += 1
+        if (startCalls === 1) return new Promise<StartAnswer>((resolve) => { resolveFirst = resolve })
+        return startOk()
+      },
+    })
+    try {
+      await openDialog(m)
+      const ok = query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]')
+      assert.equal(ok.disabled, false)
+      await act(async () => { ok.click() })
+      await settle(20)
+      assert.equal(startCalls, 1, '发车请求在途')
+      const cancel = query<HTMLButtonElement>(m.container, '[data-redline-confirm] .redline-confirm-btn-cancel')
+      const closeButton = query<HTMLButtonElement>(m.container, '[data-redline-confirm] .redline-modal-close')
+      assert.equal(cancel.disabled, true, '发车在途：取消按钮禁用')
+      assert.equal(closeButton.disabled, true, '发车在途：× 关闭按钮禁用')
+      const backdrop = query<HTMLElement>(m.container, '.redline-modal-backdrop')
+      await act(async () => { backdrop.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+      await settle(10)
+      assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 1, '发车在途：遮罩点击不能关闭确认框')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true, '发车在途：确认按钮禁用')
+
+      // 失败回包：busy 复位、错误可见、能再次点击发车。
+      await act(async () => { resolveFirst?.({ ok: false as const, code: 'redline/internal', message: '宿主炸了' }) })
+      await settle(30)
+      assert.ok(text(query(m.container, '[data-redline-confirm]')).includes('宿主炸了'), '失败原因照原文展示')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm] .redline-confirm-btn-cancel').disabled, false, '失败后取消恢复可用')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '失败回包后 busy 复位，确认按钮可再次操作')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(startCalls, 2, '失败后可再次发车')
+      assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 0, '成功后关闭确认框')
+
+      // 成功后重开：busy 已复位，确认按钮可用。
+      await openDialog(m)
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '成功后重开确认按钮可用')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-2b busy 时 runId 输入与切换出口不可操作：失败后恢复可用，重开确认按钮可用', async () => {
+    let resolveStart: ((answer: StartAnswer) => void) | undefined
+    let startCalls = 0
+    const m = await open({
+      models: MODELS,
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      prepareGuard: () => Promise.resolve({ ok: true as const, value: { runId: 'run-close', root: '/tmp/run-close', files: ['tasks.json'] } }),
+      start: () => {
+        startCalls += 1
+        return new Promise<StartAnswer>((resolve) => { resolveStart = resolve })
+      },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(300)
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, 'L2 台账与预览就绪')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(startCalls, 1, '发车在途 busy=true')
+
+      // 发车在途：runId 输入禁用，事件处理器也守住；不能清空它让切换出口出现并 close()。
+      const runInput = query<HTMLInputElement>(m.container, '[data-redline-child-run-id]')
+      assert.equal(runInput.disabled, true, '发车在途 runId 输入禁用')
+      await setInput(runInput, '')
+      assert.equal(queryAll(m.container, '[data-redline-guard-switch-anchor]').length, 0, '在途不能清空 runId 暴露切换出口')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready', '在途输入被忽略，台账状态不被改写')
+      assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 1, '在途不能经切换出口关掉确认框')
+
+      // 失败回包：busy 复位，输入恢复可用且保留原 runId，再清空才出现可用的切换出口。
+      await act(async () => { resolveStart?.({ ok: false as const, code: 'redline/internal', message: '宿主失败' }) })
+      await settle(30)
+      const afterFailure = query<HTMLInputElement>(m.container, '[data-redline-child-run-id]')
+      assert.equal(afterFailure.disabled, false, '失败后 runId 输入恢复可用')
+      assert.equal(afterFailure.value, 'run-close', '被守卫忽略的输入不会真的清掉 runId')
+      await setInput(afterFailure, '')
+      const switchButton = query<HTMLButtonElement>(m.container, '[data-redline-guard-switch-anchor]')
+      assert.equal(switchButton.disabled, false, '失败后切换出口可用')
+      await act(async () => { switchButton.click() })
+      await settle(20)
+      assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 0, '非 busy 时可切换到锚定会话')
+      assert.equal(queryAll(m.container, '[data-redline-anchor-modal]').length, 1, '锚定会话弹窗打开')
+      // 关掉锚定弹窗，回到卡片重开子会话确认框。
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-anchor-modal] .redline-modal-close').click() })
+      await settle(10)
+      await openDialog(m)
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, 'close() 复位 busy 后重开确认按钮可用，不永久禁用')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-1a 预检失败面板重试可用：第二次 preflight 被调用，绿后恢复发车', async () => {
+    const starts: unknown[][] = []
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    let call = 0
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      preflight: (input) => {
+        preflights.push(input)
+        call += 1
+        if (call === 1) return Promise.resolve({ ok: false as const, code: 'redline/internal', message: '体检服务暂时不可用' })
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      const worktree = query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]')
+      await act(async () => { worktree.click() })
+      await settle(300)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(preflights.length, 1)
+      assert.equal(queryAll(m.container, '[data-redline-preflight="failed"]').length, 1, '第一次预检失败面板可见')
+      const retry = query<HTMLButtonElement>(m.container, '[data-redline-preflight-retry]')
+      await act(async () => { retry.click() })
+      await settle(20)
+      assert.equal(preflights.length, 2, '预检失败态下重试必须发起第二次体检')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 1, '第二次体检全绿后恢复发车一次')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-1b L2 初始准备失败（plan===null）重试可恢复：第二次 preflight 后重建台账', async () => {
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    let preparers = 0
+    let call = 0
+    const m = await open({
+      models: MODELS,
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: (input) => {
+        preflights.push(input)
+        call += 1
+        if (call === 1) return Promise.resolve({ ok: false as const, code: 'redline/internal', message: '体检服务暂时不可用' })
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      prepareGuard: () => {
+        preparers += 1
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-retry', root: '/tmp/run-retry', files: ['tasks.json'] } })
+      },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(30)
+      assert.equal(preflights.length, 1)
+      assert.equal(queryAll(m.container, '[data-redline-child-prepare-error]').length, 1, '准备失败原因可见')
+      const retry = query<HTMLButtonElement>(m.container, '[data-redline-preflight-retry]')
+      await act(async () => { retry.click() })
+      await settle(20)
+      assert.equal(preflights.length, 2, 'plan===null 的 L2 准备失败重试也必须发起第二次体检')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(preparers, 1, '第二次体检全绿后继续建台账')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready', '准备恢复为就绪')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-retry')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-4 prepareGuard reject：不卡 preparing、展示具体报错、无未处理 rejection，修改后可重试成功', async () => {
+    const preflights: PreflightInput[] = []
+    let preparers = 0
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const m = await open({
+      models: MODELS,
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: () => {
+        preparers += 1
+        if (preparers === 1) return Promise.reject(new Error('台账服务暂时不可用 E_PREPARE_DOWN'))
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-after-reject', root: '/tmp/run-after-reject', files: ['tasks.json'] } })
+      },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(50)
+      assert.equal(preparers, 1, '第一次 prepareGuard 被调用并 reject')
+      assert.equal(preflights.length, 1, '准备前先体检一次')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'failed',
+        'prepareGuard reject 后必须离开 preparing 进入 failed')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').disabled, false,
+        '准备按钮必须恢复可点，不能永久禁用')
+      const alert = query(m.container, '[data-redline-child-prepare-error]')
+      assert.ok(text(alert).includes('台账服务暂时不可用 E_PREPARE_DOWN'), '可见错误保留具体 Error.message，不折叠成通用文案')
+      assert.equal(unhandled.length, 0, '异步准备 IIFE 不得产生未处理 Promise rejection')
+
+      // 修改字段后再次点准备：新的 prepareGuard 成功，台账就绪且错误提示消失。
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 重试落盘 | 文件存在 | src/client')
+      await settle(20)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(50)
+      assert.equal(preparers, 2, '修改后可重新点准备，再次调用 prepareGuard')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready',
+        '重试成功后准备状态恢复 ready')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-after-reject')
+      assert.equal(queryAll(m.container, '[data-redline-child-prepare-error]').length, 0, '成功后错误提示消失')
+      assert.equal(unhandled.length, 0, '全过程无未处理 rejection')
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      await m.unmount()
+    }
+  })
+
+  test('P2-3a 未勾选工作树且 readRepo 在 prepareGuard 在途到达：规范化 key 不变，成功 runId 不被作废、不重复 prepare', async () => {
+    const preflights: PreflightInput[] = []
+    const prepared: unknown[] = []
+    let resolveRepo: ((answer: { ok: true; value: RepoFacts }) => void) | undefined
+    let resolvePrepare: ((answer: Awaited<ReturnType<ChildCardProps['prepareGuard']>>) => void) | undefined
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => new Promise<{ ok: true; value: RepoFacts }>((resolve) => { resolveRepo = resolve }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      prepareGuard: (input) => {
+        prepared.push(input)
+        return new Promise<Awaited<ReturnType<ChildCardProps['prepareGuard']>>>((resolve) => { resolvePrepare = resolve })
+      },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(20)
+      assert.equal(prepared.length, 1)
+      assert.equal((prepared[0] as { worktree?: boolean }).worktree, undefined, '未勾选工作树：台账载荷不带 worktree')
+      // 仓库事实在 prepareGuard 在途到达：base ''→'dev'、mode plugin→dsh；未勾选时载荷逐字节未变。
+      await act(async () => { resolveRepo?.({ ok: true as const, value: factsWithBranches() }) })
+      await settle(20)
+      await act(async () => { resolvePrepare?.({ ok: true as const, value: { runId: 'run-repo-late', root: '/tmp/run-repo-late', files: ['tasks.json'] } }) })
+      await settle(50)
+      assert.equal(prepared.length, 1, '不重复 prepare')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-repo-late', '仓库事实迟到不得作废成功的 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(queryAll(m.container, '[data-redline-guard-missing]').length, 0, '不显示缺台账提示')
+      await settle(350)
+      assert.equal(prepared.length, 1, '重预览也不重复 prepare')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-repo-late', '重预览后 runId 仍保留')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-3a-checked 勾选工作树时 readRepo 在 prepare 在途到达：worktreeMode 变化使规范化 key 改变，作废准备且旧结果不得发车', async () => {
+    const preflights: PreflightInput[] = []
+    const prepared: { worktree?: boolean; worktreeMode?: string }[] = []
+    let resolveRepo: ((answer: { ok: true; value: RepoFacts }) => void) | undefined
+    let resolvePrepare: ((answer: Awaited<ReturnType<ChildCardProps['prepareGuard']>>) => void) | undefined
+    const starts: unknown[][] = []
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => new Promise<{ ok: true; value: RepoFacts }>((resolve) => { resolveRepo = resolve }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      prepareGuard: (input) => {
+        prepared.push({
+          worktree: input.worktree,
+          ...(input.worktreeMode === undefined ? {} : { worktreeMode: input.worktreeMode }),
+        })
+        return new Promise<Awaited<ReturnType<ChildCardProps['prepareGuard']>>>((resolve) => { resolvePrepare = resolve })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(20)
+      assert.equal(prepared.length, 1)
+      assert.equal(prepared[0]?.worktree, true)
+      assert.equal(prepared[0]?.worktreeMode, 'plugin', '仓库事实未到：按兼容模式发起准备')
+      // 仓库事实在 prepareGuard 在途到达：勾选时 worktreeMode plugin→dsh 属于真实载荷变化。
+      await act(async () => { resolveRepo?.({ ok: true as const, value: factsWithBranches() }) })
+      await settle(20)
+      await act(async () => { resolvePrepare?.({ ok: true as const, value: { runId: 'run-checked-abandon', root: '/tmp/run-checked-abandon', files: ['tasks.json'] } }) })
+      await settle(50)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', '勾选工作树时 facts 变化必须作废旧准备')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']), '提示重新准备')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true, '旧准备结果不得确认发车')
+      assert.equal(starts.length, 0)
+      assert.equal(preflights.length, 1, '不拿旧绿灯自动继续')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-3b 准备在途 props.models 更新改变已选模型：快照 key 变化作废准备', async () => {
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const prepared: unknown[] = []
+    const p = fullProps({
+      models: MODELS,
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      prepareGuard: (input) => {
+        prepared.push(input)
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-model', root: '/tmp/run-model', files: ['tasks.json'] } })
+      },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await choose(m, 'model', 'Model B')
+      await settle(30)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 1)
+      assert.deepEqual(preflights[0]?.evaluator, { provider: 'provider-b', model: 'model-b' }, '点击快照绑定 Model B')
+      // props.models 在预检在途更新（Model B 不在新模型目录里）：selectedModel 失效，快照 evaluator/key 变化。
+      await m.update(h(Card, { ...p, models: [MODELS[0]] }))
+      assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 1)
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(prepared.length, 0, 'models 变化改变快照 key：不得用旧快照建台账')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle', '复位 idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']), '提示重新准备')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-3c prepareGuard 载荷来自点击快照：工作树模式/基础分支/评估模型与界面一致', async () => {
+    const prepared: { worktree?: boolean; worktreeMode?: string; worktreeFrom?: string; evaluator?: unknown; runId?: string; tasks?: string }[] = []
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: () => Promise.resolve(greenReport()),
+      prepareGuard: (input) => {
+        prepared.push({
+          ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+          ...(input.worktreeMode === undefined ? {} : { worktreeMode: input.worktreeMode }),
+          ...(input.worktreeFrom === undefined ? {} : { worktreeFrom: input.worktreeFrom }),
+          ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }),
+          ...(input.runId === undefined ? {} : { runId: input.runId }),
+          tasks: input.tasks,
+        })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-snap-payload', root: '/tmp/run-snap-payload', files: ['tasks.json'] } })
+      },
+    })
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      const select = query<HTMLSelectElement>(m.container, '[data-redline-anchor-worktree-from="child"]')
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
+        setter?.call(select, 'feature')
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await choose(m, 'model', 'Model A')
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(30)
+      assert.equal(prepared.length, 1)
+      assert.equal(prepared[0]?.worktree, true)
+      assert.equal(prepared[0]?.worktreeMode, 'dsh', '工作树模式来自点击快照（服务可用）')
+      assert.equal(prepared[0]?.worktreeFrom, 'feature', '基础分支来自点击快照')
+      assert.deepEqual(prepared[0]?.evaluator, { provider: 'provider-a', model: 'model-a' }, '评估模型来自点击快照')
+      assert.equal(prepared[0]?.runId, undefined)
+      assert.equal(prepared[0]?.tasks, 'T1 | 落盘 | 文件存在 | src/client')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-4a 卸载时等待预览的 20ms 轮询停止：不再排新定时器', async () => {
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    let planCalls = 0
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => {
+        planCalls += 1
+        if (planCalls <= 2) return Promise.resolve({ ok: true as const, value: modernPlan() })
+        return new Promise<{ ok: true; value: ChildPlan }>(() => {})
+      },
+      preflight: () => new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) }),
+      start: () => startOk(),
+    })
+    const m = await mount(h(Card, p))
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    try {
+      await openDialog(m)
+      const worktree = query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]')
+      await act(async () => { worktree.click() })
+      await settle(300)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(resolvers.length, 1, '预检在途')
+      // 改基础分支让 plan=null 且新预览挂起；旧预检回包后循环进入 waitForChildPlan 的 20ms 轮询。
+      const select = query<HTMLSelectElement>(m.container, '[data-redline-anchor-worktree-from="child"]')
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
+        setter?.call(select, 'feature')
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(40)
+      const pollsOf20 = (): number => timeoutSpy.mock.calls.filter(call => call[1] === 20).length
+      assert.ok(pollsOf20() >= 1, '已进入 20ms 等待预览轮询')
+      await m.unmount()
+      const afterUnmount = pollsOf20()
+      await new Promise(resolve => setTimeout(resolve, 80))
+      assert.equal(pollsOf20(), afterUnmount, '卸载后不得继续排 20ms 轮询定时器')
+    } finally {
+      timeoutSpy.mockRestore()
+    }
+  })
+
+  test('P2-4b 卸载后在途预检绿灯回包不得调用 props.start 发车', async () => {
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const starts: unknown[][] = []
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      preflight: () => new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    await openDialog(m)
+    const worktree = query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]')
+    await act(async () => { worktree.click() })
+    await settle(300)
+    await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+    await settle(20)
+    assert.equal(resolvers.length, 1, '预检在途')
+    await m.unmount()
+    await act(async () => {
+      resolvers.shift()?.(greenReport())
+      await Promise.resolve()
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    assert.equal(starts.length, 0, '卸载后回包不得发车')
+  })
+
+  test('P2-5a 预检在途改模型后再次点确认：单飞复用同循环，只按新模型预检并只发一次', async () => {
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const starts: unknown[][] = []
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      const worktree = query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]')
+      await act(async () => { worktree.click() })
+      await settle(300)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 1)
+      assert.deepEqual(preflights[0]?.evaluator, { provider: 'provider-a', model: 'model-a' })
+      // 预检在途换 Model B：旧体检作废、确认按钮立刻可点。
+      await choose(m, 'model', 'Model B')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 1, '单飞：重复确认复用现有循环，不并行发起第二次预检')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(preflights.length, 2, '旧模型回包后按新快照 Model B 重新预检一次')
+      assert.deepEqual(preflights[1]?.evaluator, { provider: 'provider-b', model: 'model-b' })
+      assert.equal(starts.length, 0, '新模型预检未回包不发车')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 1, '两路都回绿也只发车一次')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-5b 双击重试只发起一次第二次预检并只发一次车', async () => {
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    const starts: unknown[][] = []
+    let call = 0
+    const m = await open({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      preflight: (input) => {
+        preflights.push(input)
+        call += 1
+        if (call === 1) return Promise.resolve({ ok: false as const, code: 'redline/internal', message: '第一次失败' })
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    try {
+      await openDialog(m)
+      const worktree = query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]')
+      await act(async () => { worktree.click() })
+      await settle(300)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(preflights.length, 1)
+      const retry = query<HTMLButtonElement>(m.container, '[data-redline-preflight-retry]')
+      await act(async () => { retry.click(); retry.click() })
+      await settle(20)
+      assert.equal(preflights.length, 2, '双击重试只发起一次第二次预检')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(starts.length, 1, '只发一次车')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-5c 双击确认（无预检路径）：同步 starting 防重入，只调用一次 props.start', async () => {
+    let startCalls = 0
+    let resolveStart: ((answer: StartAnswer) => void) | undefined
+    const m = await open({
+      plan: () => Promise.resolve({ ok: true as const, value: PLAN }),
+      start: () => {
+        startCalls += 1
+        return new Promise<StartAnswer>((resolve) => { resolveStart = resolve })
+      },
+    })
+    try {
+      await openDialog(m)
+      const ok = query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]')
+      await act(async () => { ok.click(); ok.click() })
+      assert.equal(startCalls, 1, '同一 tick 双击确认只发一次 start')
+      await act(async () => { resolveStart?.({ ok: true as const, value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null } }) })
+      await settle(20)
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P3-1 同输入 preview 回包不中止正在等待的 L2 准备台账', async () => {
+    const preflights: PreflightInput[] = []
+    const resolvers: ((answer: PreflightAnswer) => void)[] = []
+    let preparers = 0
+    let planCalls = 0
+    const planAnswer = () => Promise.resolve({ ok: true as const, value: modernPlan() })
+    const p = fullProps({
+      models: MODELS,
+      plan: () => { planCalls += 1; return planAnswer() },
+      preflight: (input) => {
+        preflights.push(input)
+        return new Promise<PreflightAnswer>((resolve) => { resolvers.push(resolve) })
+      },
+      prepareGuard: () => {
+        preparers += 1
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-same-preview', root: '/tmp/run-same-preview', files: ['tasks.json'] } })
+      },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await setInput(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]'), 'run-manual')
+      await settle(350)
+      const planCallsBeforeUpdate = planCalls
+      assert.ok(planCallsBeforeUpdate >= 1, 'runId 到手后预览就绪')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(20)
+      assert.equal(preflights.length, 1)
+      // 同输入重预览：新的 plan 回调返回同一份 plan（同快照 key/revision），220ms 后回包。
+      await m.update(h(Card, { ...p, plan: () => { planCalls += 1; return planAnswer() } }))
+      await settle(320)
+      assert.ok(planCalls > planCallsBeforeUpdate, '同输入 preview 回包已到达')
+      assert.equal(queryAll(m.container, '[data-redline-preflight="running"]').length, 1, '同输入 preview 不得作废在途预检/准备')
+      await act(async () => { resolvers.shift()?.(greenReport()) })
+      await settle(30)
+      assert.equal(preparers, 1, '准备台账继续完成，不被同输入 preview 回包中止')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-same-preview')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  // ── P2 复审 r4 修复：L2 台账冻结后，执行模型/推理档/仓库事实变化必须作废旧台账 ──
+  // 判定表（现状：onRoute/onEffort 只清预检；prepare 成功不记快照；确认只认 runId 非空）：
+  //   P2-6a prepare（冻结 evaluator A）→ 换执行模型 B → 旧 runId 清空/idle/runMissing 可见/确认禁用；
+  //         重新 prepare 的 prepareGuard 载荷带 B；确认用新 runId 与 B 发车。
+  //   P2-6b prepare（无推理档）→ 换推理档 high → 旧 runId 失效；重新 prepare 载荷带 reasoningEffort high；确认带新档。
+  //   P2-6c prepare（工作树模式 plugin/无 worktreeFrom）→ 仓库事实迟到（dsh/'dev'）→ runId 失效可见；
+  //         重新 prepare 载荷带新工作树事实；确认用新 runId 与新工作树意图。
+  //   P2-6d prepare（Model B）→ props.models 更新使 B 失效（selectedModel 变化）→ runId 失效可见，需重新准备。
+  //   P2-6e 正常同输入 prepare 后确认：仍用原 runId，不被误清、不重复 prepare。
+  test('P2-6a L2 台账就绪后改执行模型：旧 runId 失效可见，重新 prepare 带新 evaluator，确认用新 runId 发车', async () => {
+    const prepared: { evaluator?: unknown; runId?: string }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    let runSeq = 0
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({
+          ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }),
+          ...(input.runId === undefined ? {} : { runId: input.runId }),
+        })
+        runSeq += 1
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-model-' + String(runSeq), root: '/tmp/run-model', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await settle(320)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 1)
+      assert.deepEqual(prepared[0]?.evaluator, { provider: 'provider-a', model: 'model-a' }, '首次 prepare 冻结 Model A')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-model-1')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+
+      // 台账就绪后换执行模型：旧台账冻结的是 A，不能继续给 B 发车。
+      await choose(m, 'model', 'Model B')
+      await settle(30)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', '换模型必须清掉旧 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle', '台账回到未准备')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']), '给出既有缺台账提示')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true, '旧台账不得确认发车')
+
+      // 重新准备：prepareGuard 载荷必须带新的 evaluator B。
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 2)
+      assert.deepEqual(prepared[1]?.evaluator, { provider: 'provider-b', model: 'model-b' }, '新 prepareGuard 载荷带新 evaluator')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-model-2')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false)
+
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(preflights.length, 3, '首次准备 + 重新准备 + 确认各体检一次')
+      assert.deepEqual(preflights[1]?.evaluator, { provider: 'provider-b', model: 'model-b' }, '重新准备体检用 Model B')
+      assert.deepEqual(preflights[2]?.evaluator, { provider: 'provider-b', model: 'model-b' }, '确认体检也用 Model B')
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0]?.[7], 'run-model-2', '发车带新台账 runId')
+      assert.equal((starts[0]?.[3] as { model?: string } | undefined)?.model, 'model-b', '发车执行模型是 Model B')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-6b L2 台账就绪后改推理档：旧 runId 失效可见，重新 prepare 载荷带新 reasoningEffort', async () => {
+    const prepared: { evaluator?: unknown; runId?: string }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    let runSeq = 0
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({
+          ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }),
+          ...(input.runId === undefined ? {} : { runId: input.runId }),
+        })
+        runSeq += 1
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-effort-' + String(runSeq), root: '/tmp/run-effort', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await settle(320)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 1)
+      assert.deepEqual(prepared[0]?.evaluator, { provider: 'provider-a', model: 'model-a' })
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-effort-1')
+
+      await choose(m, 'effort', 'High')
+      await settle(30)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', '换推理档必须清掉旧 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']))
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true)
+
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 2)
+      assert.deepEqual(prepared[1]?.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' }, '新 prepareGuard 载荷带新推理档')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-effort-2')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false)
+
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(preflights.length, 3)
+      assert.deepEqual(preflights[1]?.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
+      assert.deepEqual(preflights[2]?.evaluator, { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' })
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0]?.[7], 'run-effort-2')
+      assert.equal((starts[0]?.[3] as { reasoningEffort?: string } | undefined)?.reasoningEffort, 'high', '发车配置带新推理档')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-6c L2 台账就绪后仓库事实迟到（worktreeMode/worktreeFrom 变化）：旧 runId 失效可见，重准备用新工作树事实', async () => {
+    const prepared: { worktree?: boolean; worktreeMode?: string; worktreeFrom?: string; evaluator?: unknown; runId?: string }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    let resolveRepo: ((answer: { ok: true; value: RepoFacts }) => void) | undefined
+    let runSeq = 0
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => new Promise<{ ok: true; value: RepoFacts }>((resolve) => { resolveRepo = resolve }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({
+          ...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+          ...(input.worktreeMode === undefined ? {} : { worktreeMode: input.worktreeMode }),
+          ...(input.worktreeFrom === undefined ? {} : { worktreeFrom: input.worktreeFrom }),
+          ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }),
+          ...(input.runId === undefined ? {} : { runId: input.runId }),
+        })
+        runSeq += 1
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-wt-' + String(runSeq), root: '/tmp/run-wt', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await settle(320)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 1)
+      assert.equal(prepared[0]?.worktree, true)
+      assert.equal(prepared[0]?.worktreeMode, 'plugin', '仓库事实未到：台账按兼容模式冻结')
+      assert.equal(prepared[0]?.worktreeFrom, undefined)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-wt-1')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+
+      // 仓库事实在 prepare 完成后才到：当前分支不在本地分支列表，默认基础分支 dev 成为 worktreeFrom，模式也变 dsh。
+      const lateFacts = repoFactsOf({ isGit: true, branch: 'main', localBranches: ['dev', 'feature'], worktreeServiceAvailable: true })
+      assert.ok(lateFacts !== null)
+      await act(async () => { resolveRepo?.({ ok: true as const, value: lateFacts }) })
+      await settle(30)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', '仓库事实变化必须清掉旧 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']))
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true, '旧台账不得确认发车')
+
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 2)
+      assert.equal(prepared[1]?.worktree, true)
+      assert.equal(prepared[1]?.worktreeMode, 'dsh', '新 prepareGuard 载荷用新工作树模式')
+      assert.equal(prepared[1]?.worktreeFrom, 'dev', '新 prepareGuard 载荷带新基础分支')
+      assert.equal(prepared[1]?.evaluator !== undefined, true)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-wt-2')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false)
+
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(preflights.length, 3, '首次准备 + 重新准备 + 确认各体检一次')
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0]?.[7], 'run-wt-2')
+      assert.deepEqual(starts[0]?.[8], { worktree: true, worktreeFrom: 'dev' }, '发车工作树意图与冻结台账一致')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-6d L2 台账就绪后 props.models 更新使已选模型变化：旧 runId 失效可见并需重新准备', async () => {
+    const prepared: { evaluator?: unknown; runId?: string }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    let runSeq = 0
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({
+          ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }),
+          ...(input.runId === undefined ? {} : { runId: input.runId }),
+        })
+        runSeq += 1
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-models-' + String(runSeq), root: '/tmp/run-models', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await choose(m, 'model', 'Model B')
+      await settle(320)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 1)
+      assert.deepEqual(prepared[0]?.evaluator, { provider: 'provider-b', model: 'model-b' })
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-models-1')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+
+      // props.models 更新把 Model B 从目录里拿掉：selectedModel 从 B 变成 undefined，冻结台账的 evaluator 不再等于当前。
+      await m.update(h(Card, { ...p, models: [MODELS[0]] }))
+      await settle(30)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', 'models 更新改了 selectedModel 必须清旧 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']))
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true)
+
+      await choose(m, 'model', 'Model A')
+      await settle(30)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 2)
+      assert.deepEqual(prepared[1]?.evaluator, { provider: 'provider-a', model: 'model-a' })
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-models-2')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0]?.[7], 'run-models-2')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-6e 正常同输入 prepare 后确认仍用原 runId，不被误清也不重复 prepare', async () => {
+    const prepared: { evaluator?: unknown; runId?: string }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-stable', root: '/tmp/run-stable', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await settle(320)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(320)
+      assert.equal(prepared.length, 1)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-stable')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '同输入台账就绪可确认')
+
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(prepared.length, 1, '同输入确认不重复准备台账')
+      assert.equal(preflights.length, 2, '准备一次 + 确认一次体检')
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0]?.[7], 'run-stable', '确认仍用原 runId 发车')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  // ── 复审 r5 修复：L2 准备一次后的台账 key 稳定性（P1 / P2-1 / P2-2）──
+  test('P1 真实空任务预览无 config + L2 输入首条任务后只准备一次：runId 保留、确认可用', async () => {
+    const prepared: { evaluator?: unknown }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    const emptyPlan = {
+      ...PLAN,
+      prompt: null,
+      metrics: null,
+      refusal: { code: 'redline/empty-task', message: 'empty task' },
+      config: undefined,
+    } as unknown as ChildPlan
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: (...args: unknown[]) => {
+        const runId = typeof args[4] === 'string' ? args[4] : undefined
+        return Promise.resolve({ ok: true as const, value: runId === undefined ? emptyPlan : modernPlan() })
+      },
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-once', root: '/tmp/run-once', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      // L2 下输入首条任务与规则：首条任务在 L0 下是空任务，预览没有 config。
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '首条任务 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(350)
+      assert.equal(prepared.length, 1, '只准备一次')
+      assert.deepEqual(prepared[0]?.evaluator, { provider: 'provider-a', model: 'model-a' }, '准备前已从稳定目录 seed 默认模型 A，prepareGuard 与界面 evaluator 同源')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-once', '准备成功后的 runId 不被重预览误清')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '台账就绪后确认可用')
+      await settle(350)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-once', '再等一轮预览仍保留 runId')
+      assert.equal(prepared.length, 1, '不重复准备')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(starts.length, 1, '确认发车一次')
+      assert.deepEqual(preflights[preflights.length - 1]?.evaluator, { provider: 'provider-a', model: 'model-a' }, '确认体检的 evaluator 与最终默认模型一致')
+      assert.equal(starts[0]?.[7], 'run-once', '发车带已保留的 runId')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  for (const [label, models] of [
+    ['models:[]', [] as typeof MODELS],
+    ['缺少 config 模型', [MODELS[1]] as typeof MODELS],
+  ] as const) {
+    test(`P1 ${label} 时 prepare→preview 不误清台账：只 prepare 一次、runId 保留`, async () => {
+      const prepared: { evaluator?: unknown }[] = []
+      const starts: unknown[][] = []
+      const p = fullProps({
+        models,
+        readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+        plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+        preflight: () => Promise.resolve(greenReport()),
+        prepareGuard: (input) => {
+          prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+          return Promise.resolve({ ok: true as const, value: { runId: 'run-stable-models', root: '/tmp/run-stable-models', files: ['tasks.json'] } })
+        },
+        start: (...args: unknown[]) => { starts.push(args); return startOk() },
+      })
+      const m = await mount(h(Card, p))
+      try {
+        await openDialog(m)
+        await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+        await settle(30)
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+        await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+        await settle(350)
+        assert.equal(prepared.length, 1, '只准备一次')
+        assert.deepEqual(prepared[0]?.evaluator, { provider: 'provider-a', model: 'model-a' }, 'prepareGuard 冻结默认模型 A')
+        assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-stable-models', '重预览不误清 runId')
+        assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+        assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '确认可用')
+        await settle(350)
+        assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-stable-models')
+        assert.equal(prepared.length, 1, '不因 preview 往返重复 prepare')
+        await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+        await settle(30)
+        assert.equal(starts.length, 1)
+        assert.equal(starts[0]?.[7], 'run-stable-models')
+      } finally {
+        await m.unmount()
+      }
+    })
+  }
+
+  test('P1 models:[] 且准备前没有任何 config：宿主默认首次到达时重绑基线，不误清 runId 且只 prepare 一次', async () => {
+    const prepared: { evaluator?: unknown }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    const emptyPlan = {
+      ...PLAN,
+      prompt: null,
+      metrics: null,
+      refusal: { code: 'redline/empty-task', message: 'empty task' },
+      config: undefined,
+    } as unknown as ChildPlan
+    const p = fullProps({
+      models: [],
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: (...args: unknown[]) => {
+        const runId = typeof args[4] === 'string' ? args[4] : undefined
+        return Promise.resolve({ ok: true as const, value: runId === undefined ? emptyPlan : modernPlan() })
+      },
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-rebase', root: '/tmp/run-rebase', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '首条任务 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(350)
+      assert.equal(prepared.length, 1, '只准备一次')
+      assert.equal(prepared[0]?.evaluator, undefined, '准备时没有默认模型：prepareGuard 不带 evaluator，宿主按发起会话默认执行')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-rebase', '首次默认 config 到达不误清 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '确认可用')
+      await settle(350)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-rebase')
+      assert.equal(prepared.length, 1)
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(starts.length, 1)
+      assert.deepEqual(preflights[preflights.length - 1]?.evaluator, { provider: 'provider-a', model: 'model-a' }, '生效 evaluator 与宿主默认 config 一致')
+      assert.equal(starts[0]?.[7], 'run-rebase')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P1 准备成功后重预览改写默认 config：冻结的 evaluator 不被自动改写，runId 保留且不重复 prepare', async () => {
+    const prepared: { evaluator?: unknown }[] = []
+    const starts: unknown[][] = []
+    const planWithB = (): ChildPlan => ({
+      ...PLAN,
+      config: { agentPreset: 'standard', provider: 'provider-b', model: 'model-b' },
+    } as unknown as ChildPlan)
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: () => Promise.resolve(greenReport()),
+      prepareGuard: (input) => {
+        prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-frozen', root: '/tmp/run-frozen', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(350)
+      assert.equal(prepared.length, 1)
+      assert.deepEqual(prepared[0]?.evaluator, { provider: 'provider-a', model: 'model-a' })
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-frozen')
+      // 重预览（props.plan 换新回调）带回另一个默认 config B：已冻结的 evaluator/选择不得被自动改写。
+      await m.update(h(Card, { ...p, plan: () => Promise.resolve({ ok: true as const, value: planWithB() }) }))
+      await settle(350)
+      assert.equal(prepared.length, 1, '重预览不重复 prepare')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-frozen', 'runId 不被误清')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '确认可用')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0]?.[7], 'run-frozen')
+      assert.deepEqual(starts[0]?.[3], { provider: 'provider-a', model: 'model-a' }, '发车执行模型仍是冻结的 A，与 prepareGuard 一致')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-1 未勾选工作树 + 仓库事实迟到：runId 保留、不重复 prepare', async () => {
+    const prepared: { worktree?: boolean }[] = []
+    let resolveRepo: ((answer: { ok: true; value: RepoFacts }) => void) | undefined
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => new Promise<{ ok: true; value: RepoFacts }>((resolve) => { resolveRepo = resolve }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: () => Promise.resolve(greenReport()),
+      prepareGuard: (input) => {
+        prepared.push({ ...(input.worktree === undefined ? {} : { worktree: input.worktree }) })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-unchecked', root: '/tmp/run-unchecked', files: ['tasks.json'] } })
+      },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(350)
+      assert.equal(prepared.length, 1)
+      assert.equal(prepared[0]?.worktree, undefined, '未勾选工作树，台账载荷不带 worktree')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-unchecked')
+      await act(async () => { resolveRepo?.({ ok: true as const, value: factsWithBranches() }) })
+      await settle(350)
+      assert.equal(prepared.length, 1, '未勾选工作树时仓库事实迟到不重复 prepare')
+      assert.equal(prepared[0]?.worktree, undefined)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-unchecked', '仓库事实迟到不误清有效 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(queryAll(m.container, '[data-redline-guard-missing]').length, 0, '不显示缺台账提示')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-2 手填 runId + props.models 迟到移除所选模型：旧 runId 失效可见且不得发车', async () => {
+    const starts: unknown[][] = []
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await choose(m, 'model', 'Model B')
+      await settle(30)
+      await setInput(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]'), 'run-manual-b')
+      await settle(350)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-manual-b')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '手填 runId 绑定当前台账事实后可确认')
+      await m.update(h(Card, { ...p, models: [MODELS[0]] }))
+      await settle(30)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', 'models 迟到改变 evaluator 必须清旧 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']), '给出缺台账提示')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true, '旧事实不得确认发车')
+      assert.equal(starts.length, 0)
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-2 手填 runId + 仓库事实迟到（勾选工作树）：旧 runId 失效可见', async () => {
+    let resolveRepo: ((answer: { ok: true; value: RepoFacts }) => void) | undefined
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => new Promise<{ ok: true; value: RepoFacts }>((resolve) => { resolveRepo = resolve }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await setInput(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]'), 'run-manual-repo')
+      await settle(350)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-manual-repo')
+      await act(async () => { resolveRepo?.({ ok: true as const, value: factsWithBranches() }) })
+      await settle(30)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', '仓库事实迟到必须清掉手填 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']))
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true, '旧工作树事实不得确认发车')
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('P2-2 准备成功后手改 runId 一个字仍受台账事实保护：仓库事实迟到会失效可见', async () => {
+    let resolveRepo: ((answer: { ok: true; value: RepoFacts }) => void) | undefined
+    const prepared: unknown[] = []
+    const p = fullProps({
+      models: MODELS,
+      readRepo: () => new Promise<{ ok: true; value: RepoFacts }>((resolve) => { resolveRepo = resolve }),
+      plan: () => Promise.resolve({ ok: true as const, value: modernPlan() }),
+      preflight: () => Promise.resolve(greenReport()),
+      prepareGuard: (input) => {
+        prepared.push(input)
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-edit-1', root: '/tmp/run-edit-1', files: ['tasks.json'] } })
+      },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-worktree-checkbox="child"]').click() })
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(350)
+      assert.equal(prepared.length, 1)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-edit-1')
+      await setInput(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]'), 'run-edit-2')
+      await settle(350)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-edit-2')
+      await act(async () => { resolveRepo?.({ ok: true as const, value: factsWithBranches() }) })
+      await settle(30)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, '', '改一个字后仍须绑定当前事实，仓库事实迟到必须失效')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'idle')
+      assert.ok(text(query(m.container, '[data-redline-guard-missing="1"]')).includes(DICT_EN['guard.child.runMissing']))
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, true)
+    } finally {
+      await m.unmount()
+    }
+  })
+  test('P2-1 models:[] 准备成功冻结 evaluator:null 后模型目录先到：seed 不改写已冻结台账，runId 保留、不重复 prepare', async () => {
+    const prepared: { evaluator?: unknown }[] = []
+    const preflights: PreflightInput[] = []
+    const starts: unknown[][] = []
+    const emptyPlan = {
+      ...PLAN,
+      prompt: null,
+      metrics: null,
+      refusal: { code: 'redline/empty-task', message: 'empty task' },
+      config: undefined,
+    } as unknown as ChildPlan
+    const p = fullProps({
+      models: [],
+      readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+      plan: (...args: unknown[]) => {
+        const runId = typeof args[4] === 'string' ? args[4] : undefined
+        return Promise.resolve({ ok: true as const, value: runId === undefined ? emptyPlan : modernPlan() })
+      },
+      preflight: (input) => {
+        preflights.push(input)
+        return Promise.resolve(greenReport())
+      },
+      prepareGuard: (input) => {
+        prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+        return Promise.resolve({ ok: true as const, value: { runId: 'run-seed-late', root: '/tmp/run-seed-late', files: ['tasks.json'] } })
+      },
+      start: (...args: unknown[]) => { starts.push(args); return startOk() },
+    })
+    const m = await mount(h(Card, p))
+    try {
+      await openDialog(m)
+      await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+      await settle(30)
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-task]'), '首条任务 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+      await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+      await settle(30)
+      assert.equal(prepared.length, 1)
+      assert.equal(prepared[0]?.evaluator, undefined, '准备时没有默认模型：prepareGuard 不带 evaluator')
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-seed-late')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      // 220ms 重预览 config 还没到，模型目录先到 [A]：seed 不得改变已冻结台账的 evaluator 基线。
+      await m.update(h(Card, { ...p, models: [MODELS[0]] }))
+      await settle(20)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-seed-late', 'seed 到达不得清掉已成功冻结的 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready', '准备状态保持 ready')
+      assert.equal(prepared.length, 1, 'seed 到达不重复 prepare')
+      await settle(350)
+      assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-seed-late', '重预览 config A 到达后仍保留 runId')
+      assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+      assert.equal(prepared.length, 1, '全过程只 prepare 一次')
+      assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '确认可用')
+      await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+      await settle(30)
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0]?.[7], 'run-seed-late')
+      assert.deepEqual(starts[0]?.[3], { provider: 'provider-a', model: 'model-a' }, '默认 config A 到达后按重绑基线发车')
+      assert.deepEqual(preflights[preflights.length - 1]?.evaluator, { provider: 'provider-a', model: 'model-a' })
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  for (const [label, initialModels, expectedPreparedEvaluator] of [
+    ['models:[]（默认 config A 冻结后）', [] as typeof MODELS, undefined],
+    ['目录只含 A', [MODELS[0]] as typeof MODELS, { provider: 'provider-a', model: 'model-a' }],
+  ] as const) {
+    test(`P2-2 ${label} 重预览 config B 且目录不含 A：已冻结 A 不被挤掉，runId 保留且 start 仍带 A`, async () => {
+      const prepared: { evaluator?: unknown }[] = []
+      const preflights: PreflightInput[] = []
+      const starts: unknown[][] = []
+      const emptyPlan = {
+        ...PLAN,
+        prompt: null,
+        metrics: null,
+        refusal: { code: 'redline/empty-task', message: 'empty task' },
+        config: undefined,
+      } as unknown as ChildPlan
+      const planWithB = (): ChildPlan => ({
+        ...PLAN,
+        config: { agentPreset: 'standard', provider: 'provider-b', model: 'model-b' },
+      } as unknown as ChildPlan)
+      const p = fullProps({
+        models: initialModels,
+        readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+        plan: (...args: unknown[]) => {
+          const runId = typeof args[4] === 'string' ? args[4] : undefined
+          return Promise.resolve({ ok: true as const, value: runId === undefined ? emptyPlan : modernPlan() })
+        },
+        preflight: (input) => {
+          preflights.push(input)
+          return Promise.resolve(greenReport())
+        },
+        prepareGuard: (input) => {
+          prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+          return Promise.resolve({ ok: true as const, value: { runId: 'run-freeze-a', root: '/tmp/run-freeze-a', files: ['tasks.json'] } })
+        },
+        start: (...args: unknown[]) => { starts.push(args); return startOk() },
+      })
+      const m = await mount(h(Card, p))
+      try {
+        await openDialog(m)
+        await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+        await settle(30)
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+        await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+        await settle(350)
+        assert.equal(prepared.length, 1)
+        assert.deepEqual(prepared[0]?.evaluator, expectedPreparedEvaluator, '准备阶段冻结的 evaluator 与场景一致')
+        assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-freeze-a', '准备成功保留 runId')
+        // 重预览把宿主默认 config 改成 B，模型目录只含 B（不再含冻结的 A）。
+        await m.update(h(Card, {
+          ...p,
+          models: [MODELS[1]],
+          plan: (...args: unknown[]) => {
+            const runId = typeof args[4] === 'string' ? args[4] : undefined
+            return Promise.resolve({ ok: true as const, value: runId === undefined ? emptyPlan : planWithB() })
+          },
+        }))
+        await settle(350)
+        assert.equal(prepared.length, 1, '重预览不重复 prepare')
+        assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-freeze-a', '重预览默认 config B 不得挤掉已冻结 A 的 runId')
+        assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+        assert.equal(queryAll(m.container, '[data-redline-guard-missing]').length, 0, '不显示缺台账提示')
+        assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '确认可用')
+        await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').click() })
+        await settle(30)
+        assert.equal(starts.length, 1)
+        assert.equal(starts[0]?.[7], 'run-freeze-a', '发车带原台账 runId')
+        assert.deepEqual(starts[0]?.[3], { provider: 'provider-a', model: 'model-a' }, '发车仍用冻结的 A 而不是新默认 B')
+        assert.deepEqual(preflights[preflights.length - 1]?.evaluator, { provider: 'provider-a', model: 'model-a' })
+      } finally {
+        await m.unmount()
+      }
+    })
+  }
+
+  // P2（复审 r7）：close() 与切会话 effect 对齐清理默认模型/选择/推理档/手选标记。
+  // 判定表：
+  //   ① 首次打开（L0 预览）学到宿主默认 A；关闭后目录只剩 B / 变空；重开立刻切 L2（无预览，plan=null）
+  //      → 准备载荷按新目录 seed B，或 evaluator 为空跟随会话默认；绝不带已移除的 A。
+  //   ② 准备成功后的重预览也不把旧 A 找回或把旧 A 冻结进台账。
+  for (const scenario of [
+    {
+      label: 'models 只含 B',
+      nextModels: [MODELS[1]] as typeof MODELS,
+      nextConfig: { provider: 'provider-b', model: 'model-b' } as { provider: string; model: string } | undefined,
+      expectedEvaluator: { provider: 'provider-b', model: 'model-b' } as { provider: string; model: string } | undefined,
+      expectedLabel: 'Model B',
+    },
+    {
+      label: 'models:[]',
+      nextModels: [] as typeof MODELS,
+      nextConfig: undefined as { provider: string; model: string } | undefined,
+      expectedEvaluator: undefined as { provider: string; model: string } | undefined,
+      expectedLabel: null as string | null,
+    },
+  ]) {
+    test(`P2 close 后目录移除旧默认 A（${scenario.label}）：重开选 L2 准备不带 A，也不把旧 A 冻结进台账`, async () => {
+      const prepared: { evaluator?: unknown }[] = []
+      let currentConfig: { provider: string; model: string } | undefined = { provider: 'provider-a', model: 'model-a' }
+      const planFor = (config: { provider: string; model: string } | undefined): ChildPlan => (
+        config === undefined
+          ? { ...PLAN } as unknown as ChildPlan
+          : { ...PLAN, config: { agentPreset: 'standard', provider: config.provider, model: config.model } } as unknown as ChildPlan
+      )
+      const p = fullProps({
+        models: MODELS,
+        readRepo: () => Promise.resolve({ ok: true as const, value: factsWithBranches() }),
+        plan: () => Promise.resolve({ ok: true as const, value: planFor(currentConfig) }),
+        preflight: () => Promise.resolve(greenReport()),
+        prepareGuard: (input) => {
+          prepared.push({ ...(input.evaluator === undefined ? {} : { evaluator: input.evaluator }) })
+          return Promise.resolve({ ok: true as const, value: { runId: 'run-reopen-clean', root: '/tmp/run-reopen-clean', files: ['tasks.json'] } })
+        },
+      })
+      const m = await mount(h(Card, p))
+      try {
+        // 首次打开：L0 预览学到宿主默认 A（模型目录此时含 A）。
+        await openDialog(m)
+        assert.ok(text(query(m.container, '[data-redline-model]')).includes('Model A'), '首次打开已学到默认模型 A')
+        // 手选推理档与模型都算「用户手选」，关闭后必须一起复位，重开按新目录从头开始。
+        await choose(m, 'effort', 'High')
+        // 关闭：把默认模型/选择/推理档一起清掉（与切会话一致）。
+        await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-confirm] .redline-modal-close').click() })
+        assert.equal(queryAll(m.container, '[data-redline-confirm]').length, 0, '确认框已关闭')
+        // 关闭期间模型目录移除 A（变成只含 B 或空），宿主新默认也随目录更新。
+        currentConfig = scenario.nextConfig
+        await m.update(h(Card, { ...p, models: scenario.nextModels }))
+        // 重开立刻选 L2：此时 runId 为空不请求预览（plan=null），不得沿用关闭前的陈旧 A。
+        await act(async () => { spawnButton(m).click() })
+        await act(async () => { query<HTMLInputElement>(m.container, '[data-redline-guard-tier="supervised"]').click() })
+        await settle(30)
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-goal]'), '目标 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-acceptance]'), '验收 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-discipline]'), '纪律 A')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-cost]'), '小')
+        await setArea(query<HTMLTextAreaElement>(m.container, '[data-redline-child-tasks]'), 'T1 | 落盘 | 文件存在 | src/client')
+        await act(async () => { query<HTMLButtonElement>(m.container, '[data-redline-child-prepare]').click() })
+        await settle(30)
+        assert.equal(prepared.length, 1, '只准备一次')
+        assert.notDeepEqual(prepared[0]?.evaluator, { provider: 'provider-a', model: 'model-a' }, 'prepareGuard 不得带已从目录移除的旧 A')
+        assert.deepEqual(prepared[0]?.evaluator, scenario.expectedEvaluator, '按新目录 seed 或空 evaluator 跟随会话默认')
+        assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-reopen-clean', '准备成功保留 runId')
+        assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+        // 准备后的重预览（新默认 B / 无 config）不得把旧 A 找回来冻结进台账，也不得误清 runId。
+        await settle(350)
+        assert.equal(prepared.length, 1, '重预览不重复 prepare')
+        assert.equal(query<HTMLInputElement>(m.container, '[data-redline-child-run-id]').value, 'run-reopen-clean', 'runId 保持')
+        assert.equal(query(m.container, '[data-redline-child-run]').getAttribute('data-redline-child-run'), 'ready')
+        assert.equal(text(query(m.container, '[data-redline-model]')).includes('Model A'), false, '模型选择器不再显示已移除的 A')
+        if (scenario.expectedLabel !== null) {
+          assert.ok(text(query(m.container, '[data-redline-model]')).includes(scenario.expectedLabel), '显示新目录默认模型')
+        }
+        assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-confirm-ok]').disabled, false, '确认可用')
+      } finally {
+        await m.unmount()
+      }
+    })
+  }
+
+})
+
 describe('按 demo 撤下的两块（2026-10-02 用户裁定 + 2026-10-07 复核）', () => {
   // 这两样都是用户让删过的：官方团队整块（成员名册 / 任务板）与「标为已查看」。
   // 2026-10-06/07 被按 docs/10 又做回了插件，2026-10-07 用户裁定「按 demo 撤掉」⟹ 这里锁死"不出现"。
@@ -453,7 +2830,7 @@ describe('弹窗设计的三条确认项', () => {
   })
 
   test('主操作是插件自己的强调色实底，不再用 layer-3 的 tonal', () => {
-    const ok = ruleOf('.redline-confirm-btn-ok')
+    const ok = /\.redline-confirm-btn-ok\s*\{([^}]*)\}/.exec(SHARED_BUTTONS_CSS)?.[1] ?? ''
     assert.ok(/--redline-dlg-accent\b/.test(ok), '主按钮用插件强调色（宿主 brand 是单色，做不出品牌色主操作）')
     assert.ok(/--redline-dlg-accent-ink/.test(ok), '文字取强调色的前景色')
     assert.ok(!/bg-layer-3/.test(ok), '不再用 tonal 底')

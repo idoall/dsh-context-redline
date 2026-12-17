@@ -32,7 +32,9 @@ import type {
   SupervisorReviewFinding,
   SupervisorSummary,
 } from '../shared/redline-supervisor'
-import type { HandoffComparablePlan, HandoffComparableTask } from '../shared/redline-action-card'
+import { comparablePlanOfWire, type HandoffComparablePlan, type SupervisedHandoffTaskKind } from '../shared/redline-action-card'
+// 兼容旧导入路径：真正的严格解析只在 shared/redline-action-card.ts 一份。
+export { comparablePlanOfWire }
 import { isGuardTier, type GuardTier } from '../shared/redline-guard-tier'
 import { examReportOf, type ExamReport } from '../shared/redline-exam'
 import {
@@ -488,6 +490,10 @@ const SUPERVISOR_ADDED_KEYS: readonly string[] = [
   'reviewReportPath',
   // 审阅停机的结构化发现：只在确实停在里程碑/最终审阅闸门时出现。
   'blockingReview',
+  // 审阅闸门的机器可读结论：必须逐字段重新证明，畸形形状整块丢弃，
+  // 绝不随 rest 原样进入客户端（否则只有 retryable:true 的畸形值可能把
+  // fail 闸门当成普通继续）。
+  'reviewGate',
   // 任务完成汇总：只接受逐字段重新证明过的结构；非法整块丢弃。
   'completionSummary',
 ]
@@ -591,6 +597,30 @@ function blockingReviewOf(raw: unknown): SupervisorBlockingReview | undefined {
     kind, round, verdict: 'fail', batchTaskIds, findings,
     ...(reportPath === undefined ? {} : { reportPath }),
   }
+}
+
+/**
+ * 审阅闸门结论的严格线形状：`outcome` 只认 `'fail' | 'insufficient'`，
+ * `round` 必须是正整数，`final` / `retryable` 必须是布尔；任一字段缺失或
+ * 类型不对整块丢弃（返回 undefined），客户端据此退回旧的安全语义。
+ */
+function reviewGateOf(raw: unknown): SupervisorSummary['reviewGate'] {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  const outcome = bag.outcome === 'fail' || bag.outcome === 'insufficient' ? bag.outcome : undefined
+  const round = typeof bag.round === 'number' && Number.isInteger(bag.round) && bag.round > 0
+    ? bag.round
+    : undefined
+  const final = typeof bag.final === 'boolean' ? bag.final : undefined
+  const retryable = typeof bag.retryable === 'boolean' ? bag.retryable : undefined
+  if (outcome === undefined || round === undefined || final === undefined || retryable === undefined) {
+    return undefined
+  }
+  // retryable 的语义只有一个：outcome 是「未证明」的 insufficient。不一致的
+  // 组合（例如 outcome:'fail' + retryable:true）同样整块丢弃，绝不把 fail 闸门
+  // 当普通继续。
+  if (retryable !== (outcome === 'insufficient')) return undefined
+  return { outcome, round, final, retryable }
 }
 
 const COMPLETION_TEXT_LIMITS = {
@@ -799,6 +829,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ? bag.reviewReportPath
     : undefined
   const blockingReview = blockingReviewOf(bag.blockingReview)
+  const reviewGate = reviewGateOf(bag.reviewGate)
   const completionSummary = completionSummaryOf(bag.completionSummary)
   return {
     ...rest,
@@ -820,6 +851,7 @@ export function supervisorSummaryOf(raw: unknown): SupervisorStatusSummary | nul
     ...(subagentDisposed === undefined ? {} : { subagentDisposed }),
     ...(reviewReportPath === undefined ? {} : { reviewReportPath }),
     ...(blockingReview === undefined ? {} : { blockingReview }),
+    ...(reviewGate === undefined ? {} : { reviewGate }),
     ...(completionSummary === undefined ? {} : { completionSummary }),
   } as SupervisorStatusSummary
 }
@@ -1481,6 +1513,14 @@ export interface GuardPreflightInput {
      * 少传它等于让那条规则在卡片预检里永远沉默。
      */
     readonly acceptance?: string
+    /**
+     * 任务类型（`behavior`/`refactor`/`docs`/`experiment`）。
+     *
+     * 必须转发：宿主 `tasks.plan` 要判「声明 refactor/experiment 的任务有没有探针」，
+     * 少传这个字段，同一条规则在自检 CLI 会报、在卡片预检却沉默（`docs/26` R4）。
+     * 无值时不出这个键，老调用方的载荷逐字节不变。
+     */
+    readonly kind?: SupervisedHandoffTaskKind
   }[]
   readonly probes: readonly { readonly id?: string; readonly cmd: string; readonly args: readonly string[] }[]
   readonly evaluator?: PreflightRoute
@@ -1549,53 +1589,6 @@ export function preflightCheckOf(raw: unknown): PreflightCheck | null {
 }
 
 /** 严格解析：任何一条读不懂就没有报告（`null`），调用方据此报可读错误。 */
-/**
- * 读回宿主给出的「上一张卡的可比投影」（`docs/26` §二十一）。
- *
- * 严格的形状判定：任何一项不成形就整块丢弃（返回 `undefined` = `fresh`）。宁可少显示
- * 一句对比，也不拿半块数据去算差异 —— 那会给人一个看着可信、其实错了的结论。
- */
-export function comparablePlanOfWire(raw: unknown): HandoffComparablePlan | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const bag = raw as Record<string, unknown>
-  const goal = typeof bag.goal === 'string' ? bag.goal : null
-  const acceptance = typeof bag.acceptance === 'string' ? bag.acceptance : null
-  const discipline = typeof bag.discipline === 'string' ? bag.discipline : null
-  if (goal === null || acceptance === null || discipline === null) return undefined
-  if (!Array.isArray(bag.tasks) || !Array.isArray(bag.probes)) return undefined
-  const tasks: HandoffComparableTask[] = []
-  for (const item of bag.tasks) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
-    const task = item as Record<string, unknown>
-    if (typeof task.id !== 'string' || typeof task.title !== 'string') return undefined
-    if (!Array.isArray(task.scope) || !task.scope.every(entry => typeof entry === 'string')) return undefined
-    if (!Array.isArray(task.dependsOn) || !task.dependsOn.every(entry => typeof entry === 'string')) return undefined
-    if (!Array.isArray(task.carryIn)) return undefined
-    const carryIn: { from: string; path: string }[] = []
-    for (const entry of task.carryIn) {
-      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined
-      const shaped = entry as Record<string, unknown>
-      if (typeof shaped.from !== 'string' || typeof shaped.path !== 'string') return undefined
-      carryIn.push({ from: shaped.from, path: shaped.path })
-    }
-    tasks.push({
-      id: task.id,
-      title: task.title,
-      scope: task.scope,
-      dependsOn: task.dependsOn,
-      carryIn,
-    })
-  }
-  const probes: { taskId: string; command: string }[] = []
-  for (const item of bag.probes) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
-    const probe = item as Record<string, unknown>
-    if (typeof probe.taskId !== 'string' || typeof probe.command !== 'string') return undefined
-    probes.push({ taskId: probe.taskId, command: probe.command })
-  }
-  return { goal, acceptance, discipline, tasks, probes }
-}
-
 export function preflightReportOf(raw: unknown): PreflightReport | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const bag = raw as Record<string, unknown>
@@ -1611,15 +1604,20 @@ export function preflightReportOf(raw: unknown): PreflightReport | null {
   // 可比投影读不懂就**丢掉这一条**，绝不让整份报告失效：那会把一次只读体检变成
   // "预检失败"，而对比只是卡面上的一句话（`docs/26` §二十一 K10）。
   const previousPlan = comparablePlanOfWire(bag.previousPlan)
-  // 体检报告读不懂就**丢掉这一条**，不让整份预检失效：会阻塞发车的是 checks，体检是
-  // 新增的 8 项归并（与 previousPlan 同一条宽容原则）。
-  const exam = bag.exam === undefined ? null : examReportOf(bag.exam)
+  // 体检报告存在却读不懂 = 整份报告不可读（fail-closed）；只有旧宿主完全不返回 exam
+  // 键时才按缺失兼容，绝不让「读不懂的 exam」悄悄变成「没有体检」而放行。
+  let exam: ExamReport | undefined
+  if (bag.exam !== undefined) {
+    const parsedExam = examReportOf(bag.exam)
+    if (parsedExam === null) return null
+    exam = parsedExam
+  }
   return {
     ok: true,
     checks,
     elapsedMs: bag.elapsedMs,
     ...(previousPlan === undefined ? {} : { previousPlan }),
-    ...(exam === null ? {} : { exam }),
+    ...(exam === undefined ? {} : { exam }),
   }
 }
 
@@ -1643,12 +1641,14 @@ export async function preflight(
       ...(task.id === undefined ? {} : { id: task.id }),
       scope: [...task.scope],
       ...(task.dependsOn === undefined || task.dependsOn.length === 0 ? {} : { dependsOn: [...task.dependsOn] }),
-      // 两个可选字段只在**有值**时透传：无值时键根本不出现，老调用方的载荷逐字节
+      // 三个可选字段只在**有值**时透传：无值时键根本不出现，老调用方的载荷逐字节
       // 不变（新增字段不许改变任何历史请求的形状）。
       ...(task.carryIn === undefined
         ? {}
         : { carryIn: task.carryIn.map(entry => ({ from: entry.from, path: entry.path })) }),
       ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }),
+      // kind 与 carryIn/acceptance 同一条规则：有值才出现，无值时老载荷形状不变。
+      ...(task.kind === undefined ? {} : { kind: task.kind }),
     })),
     probes: input.probes.map(probe => ({
       ...(probe.id === undefined ? {} : { id: probe.id }),

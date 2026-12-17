@@ -50,9 +50,11 @@ describe('createContextTimelineDefinition', () => {
   test('carries the supported projection contract on one unit', () => {
     const def = createContextTimelineDefinition({}, () => false)
     assert.equal(def.key, 'redlineTimeline')
-    // 25（2026-11-23）：系统提示词改为“所有幸存 system/message 之和”，压缩遮蔽的
-    // 系统消息同步移出；旧缓存行按旧规则记的数值是错的，必须重 fold。
-    assert.equal(def.stateVersion, 25)
+    // 27（2026-12-17）：文件操作记录 FileOpRecord 增加可选的 truncated 标记（宿主
+    // callNames.truncated 在结果期透传到 state.fileOps/wire/detail），且 >16KB 参数
+    // 改为按工具字段贪心保留完整字段；旧缓存行缺少截断标记与正确的字段优先级，按
+    // 版本失效并从日志重折。
+    assert.equal(def.stateVersion, 27)
     assert.equal(typeof def.init, 'function')
     assert.equal(typeof def.apply, 'function')
     // The supported registry contract: stateSchema + a REQUIRED wire block.

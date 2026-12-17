@@ -58,6 +58,8 @@ import './styles/events.css'
 // fileCard.css 已随孤岛 B（已删的上游五卡）删除（docs/10 M6-17）
 import './styles/modal.css'
 import './styles/browser.css'
+// 共享确认按钮类：必须在 stats.css 之后导入以保持原有层叠覆盖关系。
+import './styles/sharedButtons.css'
 import './styles/childCard.css'
 // 「上下文体检」卡（docs/19 §7）：自有 redline- 命名空间与自有 --redline-diag-* 令牌。
 import './styles/diagnostics.css'

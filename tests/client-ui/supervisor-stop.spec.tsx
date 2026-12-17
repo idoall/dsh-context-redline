@@ -432,7 +432,8 @@ describe('dock auto-expand policy for the three new facts', () => {
 })
 
 describe('审阅未通过：说清为什么，并直接给出人工选择', () => {
-  const oldReason = '里程碑审阅未通过（第 1 轮）：见 review/round-1.md。缺什么：审阅报告点名的功能缺陷还没修完。下一步：按审阅报告回退并重开相关任务修复，修复后重新验收；不能直接继续'
+  // 用宿主真实 copy 作为旧摘要的 blockedReason，不再手写一份不含旧按钮名的假文案。
+  const oldReason = reviewBlockedCopyOf({ final: false, round: 1, completed: 3, path: 'review/round-1.md' }).reason
   function milestoneSummary(over: Partial<SupervisorStatusSummary> = {}): SupervisorStatusSummary {
     return summaryOf({
       phase: 'blocked',
@@ -482,12 +483,95 @@ describe('审阅未通过：说清为什么，并直接给出人工选择', () =
     assert.ok(stopped.includes('T1、T2、T3'), 'names the reviewed batch instead of claiming T4 was reached')
     assert.equal(stopped.includes('停在：T4'), false, 'a milestone gate stops after T3, not inside T4')
     assert.ok(stopped.includes('回退并重开任务'), 'offers the rollback/reopen choice in plain words')
-    assert.ok(stopped.includes('人工放行并继续'), 'offers the explicit human override choice')
+    assert.ok(stopped.includes('人工放行本轮'), 'offers the explicit human override choice with the new label')
+    assert.ok(stopped.includes(DICT_ZH['supervisor.stopped.review.next']),
+      'the fixed guidance names the same override label as the button')
+    assert.equal(query<HTMLButtonElement>(m.container, '[data-redline-supervisor-resume]').textContent,
+      DICT_ZH['supervisor.stopped.review.override'], 'fail/旧摘要的人工放行按钮与指引同文')
+    // fail 闸门 / 旧摘要没有普通重试按钮（showRetry=false），固定文案不得点名一个不存在的按钮。
+    assert.equal(stopped.includes('继续运行（重试审阅）'), false, 'fail/旧摘要不出现重试指引')
+    assert.equal(hasNotice(m, '[data-redline-supervisor-stopped-retry-hint="1"]'), false, '不渲染重试指引段落')
+    assert.equal(hasNotice(m, '[data-redline-supervisor-override="1"]'), true, 'fail 仍提供显式人工放行')
     const body = noticeText(m, '[data-redline-supervisor-dock-body="1"]')
     assert.ok(body !== null)
     assert.equal(body.includes('运行已暂停：发生了什么：里程碑审阅未通过'), false, 'the old copy is not repeated as a second red box')
     assert.ok(m.container.querySelector('[data-redline-supervisor-resume]') !== null, 'override button is directly on the dock card')
     assert.ok(m.container.querySelector('[data-redline-supervisor-rollback]') !== null, 'rollback button is directly on the dock card')
+    await m.unmount()
+  })
+
+  test('P3-1: insufficient 闸门出现普通重试指引，点名的按钮真实渲染', async () => {
+    // 真实 insufficient 摘要只有 reviewGate/gate 文案，blockingReview 只对 fail 阻断返回：
+    // 这里不再塞 host 不会产生的 blockingReview，走通用停机分支验证 retryHint。
+    const m = await mountDock(milestoneSummary({
+      blockedReason: '里程碑审阅不可用（第 1 轮）：审阅模型没有给出可用结论',
+      reviewGate: { outcome: 'insufficient', round: 1, final: false, retryable: true },
+      blockingReview: undefined,
+    }), kitZh)
+    const stopped = noticeText(m, '[data-redline-supervisor-stopped="1"]') ?? ''
+    assert.equal(hasNotice(m, '[data-redline-supervisor-stopped-review]'), false,
+      '真实 insufficient 走通用停机分支，不画结构化 fail 审阅发现')
+    assert.ok(stopped.includes('继续运行（重试审阅）'), 'insufficient 指引可以点名的重试按钮')
+    const hint = noticeText(m, '[data-redline-supervisor-stopped-retry-hint="1"]')
+    assert.ok(hint !== null && hint.includes('继续运行（重试审阅）'), 'insufficient 出现独立的重试指引段落')
+    const retryBtn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-resume]')
+    assert.equal(retryBtn.textContent, DICT_ZH['supervisor.stopped.review.retry'], '重试按钮真实存在')
+    const overrideBtn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-override]')
+    assert.equal(overrideBtn.textContent, DICT_ZH['supervisor.stopped.review.override'],
+      'insufficient 的显式放行按钮与指引同文')
+    await m.unmount()
+  })
+
+  test('P2-1: 先点回退一次进入确认态，再点继续后回退必须回到未武装态', async () => {
+    const resumeCalls: string[] = []
+    const rollbackCalls: string[] = []
+    // 继续后仍是同一张停机卡片（例如审阅仍不可用），回退按钮仍可见：
+    // 旧实现只清 overrideArmed，rollbackArmed 会残留成一次点击就能回退。
+    const stillStopped = milestoneSummary({
+      blockedReason: '里程碑审阅不可用（第 1 轮）：审阅模型仍没有给出可用结论',
+      reviewGate: { outcome: 'insufficient', round: 1, final: false, retryable: true },
+    })
+    const m = await mountDock(milestoneSummary({
+      reviewGate: { outcome: 'insufficient', round: 1, final: false, retryable: true },
+    }), kitZh, {
+      resumeSupervisor: async (_sid, _runId, options) => {
+        resumeCalls.push(options?.overrideMilestone === true ? 'override' : 'plain')
+        return { ok: true, value: stillStopped }
+      },
+      rollbackSupervisor: async () => {
+        rollbackCalls.push('rollback')
+        return { ok: true, value: activeSummary }
+      },
+    })
+    const rollbackBtn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback]')
+    const retryBtn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-resume]')
+    await click(rollbackBtn)
+    assert.match(rollbackBtn.textContent ?? '', /再点一次确认回退/, '第一次点击回退进入确认态')
+    await click(retryBtn)
+    await flushMicrotasks()
+    assert.deepEqual(resumeCalls, ['plain'], '继续动作已执行')
+    const rollbackAgain = m.container.querySelector<HTMLButtonElement>('[data-redline-supervisor-rollback]')
+    assert.ok(rollbackAgain !== null, '动作完成后仍可看到回退入口')
+    assert.equal(rollbackAgain.textContent, DICT_ZH['supervisor.stopped.review.rollback'],
+      '继续动作开始后回退确认态必须清零，不能一次点击就回退')
+    await click(rollbackAgain)
+    assert.equal(rollbackCalls.length, 0, '再次点击回退只进入确认态，不直接执行')
+    await m.unmount()
+  })
+
+  test('P2-1: 快照变化后残留的回退确认态必须清零', async () => {
+    let current = milestoneSummary()
+    const m = await mountDock(current, kitZh, {
+      readSupervisor: async () => ({ ok: true, value: current }),
+      pollMs: 15,
+    })
+    const rollbackBtn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback]')
+    await click(rollbackBtn)
+    assert.match(rollbackBtn.textContent ?? '', /再点一次确认回退/)
+    current = milestoneSummary({ blockedReason: oldReason + '（第 2 轮）' })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 45)) })
+    const fresh = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback]')
+    assert.equal(fresh.textContent, DICT_ZH['supervisor.stopped.review.rollback'], '新快照到达后确认态不跨快照残留')
     await m.unmount()
   })
 
@@ -497,8 +581,39 @@ describe('审阅未通过：说清为什么，并直接给出人工选择', () =
     const stopped = noticeText(m, '[data-redline-supervisor-stopped="1"]')
     assert.ok(stopped !== null)
     assert.ok(stopped.includes('里程碑审阅未通过'), 'keeps using the host copy when no structured findings exist')
-    assert.ok(m.container.querySelector('[data-redline-supervisor-resume]') !== null)
-    assert.ok(m.container.querySelector('[data-redline-supervisor-rollback]') !== null)
+    const overrideBtn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-override="1"]')
+    const rollbackBtn = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback="1"]')
+    assert.equal(overrideBtn.textContent, DICT_ZH['supervisor.stopped.review.override'], '渲染的是「人工放行本轮」')
+    assert.equal(rollbackBtn.textContent, DICT_ZH['supervisor.stopped.review.rollback'])
+    assert.ok(stopped.includes(`「${overrideBtn.textContent ?? ''}」`),
+      '宿主真实停机文案点名的按钮文案必须等于实际渲染按钮文本')
+    assert.ok(stopped.includes(`「${rollbackBtn.textContent ?? ''}」`),
+      '回退按钮文案也必须与宿主真实指引一致')
+    assert.equal(oldReason.includes('人工放行并继续'), false, '旧按钮名不再出现在真实宿主 copy 里')
+    assert.equal(hasNotice(m, '[data-redline-supervisor-stopped-retry-hint="1"]'), false,
+      'fail/旧摘要没有普通重试动作，不渲染重试指引段落')
+    await m.unmount()
+  })
+
+  test('手动折叠/展开卡片后人工放行与回退的确认态都清零', async () => {
+    const m = await mountDock(milestoneSummary({
+      reviewGate: { outcome: 'fail', round: 1, final: false, retryable: false },
+    }), kitZh)
+    const toggle = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-dock-toggle="1"]')
+    const overrideBtn = (): HTMLButtonElement => query<HTMLButtonElement>(m.container, '[data-redline-supervisor-override="1"]')
+    const rollbackBtn = (): HTMLButtonElement => query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback="1"]')
+    await click(overrideBtn())
+    assert.equal(overrideBtn().textContent, DICT_ZH['supervisor.stopped.review.overrideArmed'])
+    await click(toggle)
+    await click(toggle)
+    assert.equal(overrideBtn().textContent, DICT_ZH['supervisor.stopped.review.override'],
+      '折叠/展开后人工放行确认态必须清零')
+    await click(rollbackBtn())
+    assert.equal(rollbackBtn().textContent, DICT_ZH['supervisor.stopped.review.rollbackArmed'])
+    await click(toggle)
+    await click(toggle)
+    assert.equal(rollbackBtn().textContent, DICT_ZH['supervisor.stopped.review.rollback'],
+      '折叠/展开后回退确认态必须清零')
     await m.unmount()
   })
 

@@ -16,6 +16,12 @@ import { afterEach, describe, test } from 'vitest'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import { dropDraft, listDrafts, planAnchor, planChild, preflight, readCarrierModels, readRow, saveDraft, startAnchor, startChild } from '../../src/client/redlineChannel'
+import {
+  handoffGuardPreflightFieldsOf,
+  supervisedHandoffDetailsSchema,
+  supervisedHandoffPayloadSchema,
+  supervisedHandoffPlanOf,
+} from '../../src/shared/redline-action-card'
 
 interface Call { url: string, init: RequestInit | undefined }
 
@@ -343,5 +349,115 @@ describe('F14 · 卡片预检的请求体透传 carryIn / acceptance', () => {
     assert.deepEqual(task, { id: 'T1', scope: ['apps/web/src'] })
     assert.equal('carryIn' in task, false, 'carryIn 无值时不出现')
     assert.equal('acceptance' in task, false, 'acceptance 无值时不出现')
+  })
+
+  test('F14 kind 有值时原样透传，无值时键不出现（refactor/experiment 缺探针的规则不能沉默）', async () => {
+    stubFetch(() => envelope(report))
+    await preflight('s1', {
+      tasks: [{ id: 'T1', scope: ['src'], kind: 'refactor' }],
+      probes: [],
+      acceptance: '全部验收通过',
+    })
+    const body = bodyOf(calls[0]!)
+    const task = (body.tasks as Record<string, unknown>[])[0]!
+    assert.equal(task.kind, 'refactor', 'kind 必须随任务行发给宿主')
+
+    calls.length = 0
+    stubFetch(() => envelope(report))
+    await preflight('s1', {
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      probes: [],
+      acceptance: '全部验收通过',
+    })
+    const plainTask = (bodyOf(calls[0]!).tasks as Record<string, unknown>[])[0]!
+    assert.equal('kind' in plainTask, false, '没声明 kind 时请求体里不出现这个键')
+  })
+})
+
+describe('guard.preflight 报告不可读不得静默', () => {
+  test('畸形 exam（存在但读不懂）让 preflight 返回可观察的 internal 失败，而不是当作通过', async () => {
+    stubFetch(() => envelope({ ok: true, checks: [], elapsedMs: 1, exam: { broken: true } }))
+    const answer = await preflight('s1', {
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      probes: [],
+      acceptance: '全部验收通过',
+      goal: '把导出功能做成可验证的端到端切片',
+    })
+    assert.equal(answer.ok, false)
+    if (answer.ok) return
+    assert.equal(answer.code, REDLINE_ERROR.internal)
+    assert.match(answer.message, /unreadable report/)
+  })
+
+  test('畸形 checks 同样返回可观察失败，保留 code/message', async () => {
+    stubFetch(() => envelope({ ok: true, checks: [{ id: 'x' }], elapsedMs: 1 }))
+    const answer = await preflight('s1', {
+      tasks: [{ id: 'T1', scope: ['src'] }],
+      probes: [],
+      acceptance: '全部验收通过',
+    })
+    assert.equal(answer.ok, false)
+    if (answer.ok) return
+    assert.equal(answer.code, REDLINE_ERROR.internal)
+    assert.match(answer.message, /unreadable report/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// P3-2：shared plan→guard.preflight 派生字段必须被 channel 的 wire 映射逐一转发，
+// 不许多、不许少（visualEnabled → visual.enabled 的映射保留）。
+// ---------------------------------------------------------------------------
+
+describe('P3-2 · guard.preflight wire 字段集合与共享派生对齐', () => {
+  test('共享派生出的每个字段都进入请求体，visual 包装与字段集合完全对齐', async () => {
+    const details = supervisedHandoffDetailsSchema.safeParse({
+      firstTask: '先读计划再开工',
+      goal: '把导出功能做成可验证的一条端到端切片',
+      acceptance: 'pnpm exec tsc --noEmit 退出码 0',
+      discipline: '证据真实',
+      costEstimate: '约 5 万 tokens / 半天',
+      tasks: [{ id: 'T1', title: '导出切片', acceptance: ['src/export.csv 存在'], scope: ['src'] }],
+      probes: [{ taskId: 'T1', command: 'node --version' }],
+    })
+    assert.equal(details.success, true)
+    if (!details.success) return
+    const payloadRaw = {
+      useWorktree: true,
+      visualEnabled: true,
+      dangerFullAccess: true,
+      evaluator: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+      evaluatorFallback: { provider: 'provider-b', model: 'model-b' },
+      worktreeFrom: 'dev',
+      costEstimate: '约 9 万 tokens / 半天',
+    }
+    const payload = supervisedHandoffPayloadSchema.safeParse(payloadRaw)
+    assert.equal(payload.success, true)
+    if (!payload.success) return
+    const plan = supervisedHandoffPlanOf(details.data, payload.data)
+    assert.equal(plan.ok, true)
+    if (!plan.ok) return
+    const fields = handoffGuardPreflightFieldsOf(plan.plan, details.data)
+    stubFetch(() => envelope({ ok: true, checks: [], elapsedMs: 1 }))
+    const answer = await preflight('s1', { ...fields, cardId: 'card-wire' })
+    assert.equal(answer.ok, true, JSON.stringify(answer))
+    const body = bodyOf(calls[0]!)
+    const expectedKeys = [
+      'op', 'sessionId', 'tasks', 'probes', 'evaluator', 'evaluatorFallback', 'visual', 'worktree',
+      'worktreeFrom', 'acceptance', 'goal', 'costEstimate', 'guardTier', 'permissionPreset', 'cardId',
+    ].sort()
+    assert.deepEqual(Object.keys(body).sort(), expectedKeys, '请求体字段集合必须与共享派生映射完全对齐')
+    assert.deepEqual(body.tasks, fields.tasks)
+    assert.deepEqual(body.probes, fields.probes)
+    assert.deepEqual(body.evaluator, fields.evaluator)
+    assert.deepEqual(body.evaluatorFallback, fields.evaluatorFallback)
+    assert.deepEqual(body.visual, { enabled: fields.visualEnabled })
+    assert.equal(body.worktree, fields.worktree)
+    assert.equal(body.worktreeFrom, fields.worktreeFrom)
+    assert.equal(body.acceptance, fields.acceptance)
+    assert.equal(body.goal, fields.goal)
+    assert.equal(body.costEstimate, fields.costEstimate)
+    assert.equal(body.guardTier, fields.guardTier)
+    assert.equal(body.permissionPreset, fields.permissionPreset)
+    assert.equal(body.cardId, 'card-wire')
   })
 })

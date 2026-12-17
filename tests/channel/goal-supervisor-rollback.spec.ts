@@ -110,6 +110,11 @@ describe('goal-supervisor rollback', () => {
       status: 'blocked',
       goalBlocked: milestone,
       goalBlockKind: 'milestone',
+      reviewGate: { round: 1, final: false, outcome: 'fail' as const, at: Date.now() },
+      milestoneOverride: {
+        round: 1, final: false, at: Date.now(), reason: '旧放行',
+        tasks: [], taskCount: before.tasks.length,
+      },
       tasks: [
         {
           ...before.tasks[0]!,
@@ -132,9 +137,47 @@ describe('goal-supervisor rollback', () => {
     assert.equal(state.goalBlockKind, 'milestone', 'the milestone source survives a sibling-only rollback')
     assert.equal(state.goalBlocked, milestone)
     assert.equal(state.status, 'blocked')
+    assert.equal(state.reviewGate?.outcome, 'fail', 'a sibling-only rollback keeps the review gate')
+    assert.equal(state.milestoneOverride?.reason, '旧放行', 'a sibling-only rollback keeps the override credential')
     const refused = await resumeBlockedRun(new GuardStore(join(cwd, 'docs/guard', runId)))
     assert.equal(refused.ok, false)
     assert.equal(refused.ok === false ? refused.code : '', 'milestone-pending', 'the gate still refuses continue')
+  })
+
+  test('reopening a DONE task clears reviewGate and milestoneOverride', async () => {
+    const cwd = await repo()
+    const runId = await prepared(cwd)
+    const tasksPath = join(cwd, 'docs/guard', runId, 'tasks.json')
+    const before = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+    await run('git', ['add', '.'], { cwd })
+    await run('git', ['commit', '-qm', 'guard: T1 DONE'], { cwd })
+    await run('git', ['tag', '-a', `guard/${runId}/T1`, '-m', 'T1'], { cwd })
+    await writeFile(tasksPath, JSON.stringify({
+      ...before,
+      status: 'blocked',
+      goalBlocked: '最终验收未通过：返工次数耗尽',
+      goalBlockKind: 'milestone',
+      reviewGate: { round: 1, final: true, outcome: 'fail', at: Date.now() },
+      milestoneOverride: {
+        round: 1, final: true, at: Date.now(), reason: '旧放行',
+        tasks: [], taskCount: before.tasks.length,
+      },
+      tasks: [
+        { ...before.tasks[0]!, status: 'DONE', checkpointRef: `guard/${runId}/T1` },
+        { ...before.tasks[1]!, status: 'TODO' },
+      ],
+      activeTaskIds: [],
+    }, null, 2), 'utf8')
+
+    const outcome = await rollbackRun({ cwd, runId, sessionId: 'session-owner' })
+    assert.equal(outcome.ok, true)
+    if (!outcome.ok) return
+    assert.equal(outcome.report.taskId, 'T1', 'the DONE task is reopened')
+    const state = JSON.parse(await readFile(tasksPath, 'utf8')) as GuardState
+    assert.equal(state.tasks.find(task => task.id === 'T1')?.status, 'TODO')
+    assert.equal(state.status, 'active')
+    assert.equal(state.reviewGate, undefined, 'the stale review gate is cleared when the reviewed task is reopened')
+    assert.equal(state.milestoneOverride, undefined, 'the stale override credential is cleared too')
   })
 
   test('a rollback keeps a runtime switch that landed while it ran', async () => {

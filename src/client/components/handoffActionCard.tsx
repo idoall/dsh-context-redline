@@ -36,17 +36,19 @@ import {
   SUPERVISED_HANDOFF_ACTION,
   comparablePlanOf,
   compareHandoffPlans,
+  handoffGuardPreflightFieldsOf,
   handoffComparisonOf,
-  handoffPreflightProbesOf,
-  handoffPreflightTasksOf,
   supervisedHandoffDetailsSchema,
+  supervisedHandoffPayloadSchema,
+  supervisedHandoffPlanOf,
   type HandoffCheckSummary,
   type HandoffComparablePlan,
   type SupervisedHandoffDetails,
 } from '../../shared/redline-action-card'
-import { DANGER_FULL_ACCESS, HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../shared/redline-permission'
+import { HANDOFF_DANGER_FULL_ACCESS_DEFAULT } from '../../shared/redline-permission'
 import { CARD_SCHEDULE_CANCEL_VERB, cardScheduleProblemOf } from '../../shared/redline-card-schedule'
 import { examReportOf, type ExamReport } from '../../shared/redline-exam'
+import { REDLINE_ERROR } from '../../shared/redline-errors'
 import { strictModeDecisionOf } from '../../shared/redline-strict-mode'
 import {
   browserStorageOf, preselectExecutorOf, readModelPrefs, resolveEffortForModel, resolvePrefsAgainstCatalog,
@@ -59,7 +61,7 @@ import {
 import type { Translate } from '../i18n'
 import {
   carrierModelsOf, carrierSessionModelOf, comparablePlanOfWire, preflight as preflightGuard, readCarrierModels,
-  readSupervisor, type CarrierModelOption, type HandoffSessionModel, type SupervisorStatusSummary,
+  readSupervisor, type CarrierModelOption, type GuardPreflightInput, type HandoffSessionModel, type SupervisorStatusSummary,
 } from '../redlineChannel'
 import { openSessionVia, type ClientCtx } from '../services'
 
@@ -92,16 +94,38 @@ interface LaunchedData {
   /**
    * 决策记录里的体检报告（宿主 `record(...)` 写回的 `exam`）。
    *
-   * 为什么要读它：`checks` 非空时自动预检会被跳过（避免两套结论同屏），过去只读
-   * `checks` 的卡片因此**丢了**那份红灯结论 —— 一张失败重试过的卡会把「发车/定时」
-   * 重新放开。`undefined` = 历史记录没带体检，行为与改动前一致。
+   * 为什么要读它：`checks` 非空且未编辑控件时以决策记录为权威、不重跑自动预检；
+   * `checks` 为空时挂载/编辑后按当前 plan 自动预检（无需编辑也可运行并覆盖空
+   * `checks` 的旧错误）；`checks` 非空时仅 `editedSinceDecision && costSettled` 才
+   * 重跑。仅当 `autoPreflightState === 'ok'`、`autoChecks.length > 0`、
+   * `autoResultDecisionKey === decisionRecordKey`，且 `checkList` 为空或
+   * `editedSinceDecision` 时，才由 `recordOverridden` 覆盖记录；空报告不覆盖。
+   * `recordExamIssues` 仅在 `checkList` 非空且 `!recordOverridden` 时按 id 去重
+   * 追加/展示。过去只读 `checks` 的卡片因此 **丢了**记录里那份红灯结论 —— 一张
+   * 失败重试过的卡会把「发车/定时」重新放开。
+   * `undefined` = 历史记录没带体检，行为与改动前一致。
    */
   readonly exam?: ExamReport
   /** 由记录里的体检派生的红/黄项（与 `checks` 同形，供同一份清单渲染）。 */
   readonly examIssues: readonly HandoffCheckSummary[]
   /** 记录里的体检有没有红灯（`exam` 缺失时恒 false）。 */
   readonly recordExamRed: boolean
+  /**
+   * 记录里的 `exam` 键存在但读不懂（畸形/残缺/非对象）。
+   *
+   * 与 `exam === undefined`（旧记录根本没有这个键）是两件事：旧记录兼容；存在却
+   * 读不懂是 fail-closed —— 必须展示错误并禁用发车，绝不能被 `?? undefined` 静默吞掉。
+   */
+  readonly examUnreadable: boolean
 }
+
+/**
+ * 卡片挂载时自动预检的可观察状态。
+ *
+ * `ok` 只表示「预检 RPC 成功且报告可读」，不代表没有红灯（红灯由 checks/exam 判定）；
+ * `failed` 表示 RPC 失败或报告不可读，按 docs/30 fail-closed：禁用主按钮、显示错误并可重试。
+ */
+type AutoPreflightState = 'idle' | 'pending' | 'ok' | 'failed'
 
 /** 体检报告 → 卡片清单里的一行（只挑红/黄：灰=未启用，绿不展示）。 */
 export function examIssuesOf(report: ExamReport | undefined): HandoffCheckSummary[] {
@@ -155,9 +179,11 @@ export function launchedOfData(data: Readonly<Record<string, unknown>> | undefin
     const value = data?.[key]
     return typeof value === 'string' && value !== '' ? value : undefined
   }
-  // 体检报告读不懂就整块丢掉：多一句信息不该让整张卡变成 fallback。历史记录没有这个键
-  // 时结果是 undefined —— 与改动前逐字相同的路径。
-  const exam = examReportOf(data?.exam) ?? undefined
+  // 体检报告读不懂不能静默当成「没有体检」：键缺席（旧记录）才是 undefined；键存在
+  // 但 examReportOf 读不懂时标记 examUnreadable，由卡片展示错误并禁用发车。
+  const rawExam = data?.exam
+  const exam = rawExam === undefined ? undefined : examReportOf(rawExam) ?? undefined
+  const examUnreadable = rawExam !== undefined && exam === undefined
   return {
     ...(text('sessionId') === undefined ? {} : { sessionId: text('sessionId') }),
     ...(text('runId') === undefined ? {} : { runId: text('runId') }),
@@ -170,6 +196,7 @@ export function launchedOfData(data: Readonly<Record<string, unknown>> | undefin
     ...(exam === undefined ? {} : { exam }),
     examIssues: examIssuesOf(exam),
     recordExamRed: exam !== undefined && exam.items.some(item => item.level === 'red'),
+    examUnreadable,
   }
 }
 
@@ -234,6 +261,11 @@ function labelOf(model: CarrierModelOption | undefined): string {
   return model === undefined ? '' : `${model.provider}/${model.model}`
 }
 
+/** 卡片身份 key：cardId + sessionId；任一变化都让内层重新挂载（r6 P2-1 / P2-4 / P2-5）。 */
+function cardIdentityKeyOf(cardId: string, sessionId: string): string {
+  return `${cardId}\n${sessionId}`
+}
+
 /** One model route for the payload, or undefined when the row is "follow". */
 function routeOf(models: readonly CarrierModelOption[], index: number, effort: string): Record<string, string> | undefined {
   // `-1` means "follow the session": `Array.prototype.at(-1)` would read the LAST
@@ -253,13 +285,113 @@ function indexOfRoute(models: readonly CarrierModelOption[], route: HandoffRoute
   return models.findIndex(model => model.provider === route.provider && model.model === route.model)
 }
 
+/** 一次模型控件状态的重新派生结果（挂载/目录到达/重试时派生）。 */
+interface ModelSelections {
+  readonly execIndex: number
+  readonly execEffort: string
+  readonly execFollowing: boolean
+  readonly execSessionUnavailable: boolean
+  readonly evalIndex: number
+  readonly evalEffort: string
+  readonly execFallbackIndex: number
+  readonly execFallbackEffort: string
+  readonly evalFallbackIndex: number
+  readonly evalFallbackEffort: string
+  readonly visualIndex: number
+  readonly visualEffort: string
+  readonly stale: readonly string[]
+}
+
+/**
+ * 从本地偏好 + 当前目录 + 发起会话模型重新派生全部模型控件状态。
+ *
+ * 为什么不能只靠挂载时的 state：目录到达/重试（以及重试成功后）都要按当前目录
+ * 重新派生，人上一张卡选了却没点击的评估/回退/视觉模型不在 localStorage 里
+ * （只有点击成功才 remember），详情变化或迟到的目录响应若沿用旧 state 就会被
+ * 带进自动预检与发车载荷（review-action-card-r4 P2-1）。r6 起换卡由 cardIdentityKey
+ * 重新挂载，不再复用同一实例；挂载后目录异步到达仍走这份派生，结果与「新挂载一个
+ * 实例」逐字一致。执行模型由 rememberExecutor 立即持久化，按存储重新派生即保留
+ * 人的显式选择。
+ */
+function modelSelectionsOf(
+  models: readonly CarrierModelOption[],
+  sessionModel: HandoffSessionModel | undefined,
+  recommendations: SupervisedHandoffDetails['recommendations'],
+): ModelSelections {
+  const resolved = resolvePrefsAgainstCatalog(readModelPrefs(browserStorageOf()), models)
+  // 执行模型只有四档优先级，判定全在 `preselectExecutorOf` 里（`docs/26` §二十 E1–E4）：
+  // 这里只把结果放进状态并渲染，不再写第二份 if/else。
+  const execPreselect = preselectExecutorOf({
+    models,
+    prefs: resolved,
+    sessionModel,
+    ...(recommendations?.executorEffort === undefined ? {} : { suggestedEffort: recommendations.executorEffort }),
+  })
+  const evalIndex = indexOfRoute(models, resolved.prefs.evaluator)
+  const evalFallbackIndex = indexOfRoute(models, resolved.prefs.evaluatorFallback)
+  const execFallbackIndex = indexOfRoute(models, resolved.prefs.executorFallback)
+  const visualIndex = indexOfRoute(models, resolved.prefs.visual)
+  return {
+    execIndex: execPreselect.index,
+    execEffort: execPreselect.effort,
+    execFollowing: execPreselect.following,
+    execSessionUnavailable: execPreselect.sessionModelUnavailable,
+    evalIndex,
+    evalEffort: resolved.prefs.evaluatorEffort ?? recommendations?.evaluatorEffort ?? '',
+    evalFallbackIndex,
+    evalFallbackEffort: resolveEffortForModel(models, evalFallbackIndex, resolved.prefs.evaluatorFallbackEffort ?? '', ''),
+    execFallbackIndex,
+    execFallbackEffort: resolveEffortForModel(models, execFallbackIndex, resolved.prefs.executorFallbackEffort ?? '', ''),
+    visualIndex,
+    visualEffort: resolveEffortForModel(models, visualIndex, resolved.prefs.visualEffort ?? '', ''),
+    stale: resolved.stale,
+  }
+}
+
 /** Parse-or-fallback wrapper: hooks may only run when `details` is valid. */
 export function HandoffActionCardBody(props: HandoffCardFrameProps): ReactNode {
   const parsed = supervisedHandoffDetailsSchema.safeParse(props.proposal.details)
   // A card whose details fail the schema shows the frame's own fallback
   // (title + Not now) instead of a blank body or a crash.
   if (!parsed.success) return props.fallback as ReactNode
-  return h(HandoffCardView, { ...props, details: parsed.data })
+  // 换卡（cardId 或 sessionId 变化）用 key 让内层整个重新挂载：上一张卡的
+  // priorRun / collapsed / 目录 / 自动预检 / 未提交控件全部自然回到首次挂载值，
+  // 绝不残留。也比在渲染期清 ref 更符合 React 并发渲染的纯渲染要求——被丢弃的
+  // 渲染不会漏改任何 ref 或抑制标记（review-action-card-r6 P2-1 / P2-4 / P2-5）。
+  const cardIdentityKey = cardIdentityKeyOf(props.proposal.cardId, props.sessionId)
+  return h(HandoffCardView, { ...props, key: cardIdentityKey, details: parsed.data })
+}
+
+/**
+ * 自动预检请求 = 当前点击载荷经共享 plan 派生后的同一份输入。
+ *
+ * 点击路径：`payloadOf()` → 宿主 `supervisedHandoffPlanOf` → `preflightOf` 的
+ * `guard.preflight` 请求。自动预检在客户端提前算同一份 plan，再按同一字段形状发出：
+ * evaluator / evaluatorFallback 及其 effort、tasks（含 kind/carryIn）、probes、
+ * worktree、visual、acceptance、goal、costEstimate、guardTier、权限、cardId 一个不少。
+ * 绝不再手写第二份字段清单 —— 漏一个字段就会让自动预检与点击/宿主给出相反结论。
+ */
+export function autoPreflightInputOf(
+  details: SupervisedHandoffDetails,
+  payload: Record<string, unknown>,
+  cardId: string,
+): { readonly ok: true; readonly input: GuardPreflightInput } | { readonly ok: false; readonly reason: string } {
+  const parsed = supervisedHandoffPayloadSchema.safeParse(payload)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    return {
+      ok: false,
+      reason: `the current controls do not match the card contract: ${issue.path.join('.')} ${issue.message}`.trim(),
+    }
+  }
+  const merged = supervisedHandoffPlanOf(details, parsed.data)
+  if (!merged.ok) return { ok: false, reason: merged.reason }
+  const plan = merged.plan
+  // 与宿主 preflightOf 共用同一份 plan→guard.preflight 字段派生；客户端只多带 cardId。
+  return {
+    ok: true,
+    input: { ...handoffGuardPreflightFieldsOf(plan, details), cardId },
+  }
 }
 
 interface HandoffCardViewProps extends HandoffCardFrameProps {
@@ -276,6 +408,8 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
   const [models, setModels] = useState<readonly CarrierModelOption[]>([])
   const [catalogFailed, setCatalogFailed] = useState(false)
+  /** 目录是否已属于当前卡：pending = 等新目录，ready = 可派生，failed = 失败提示。 */
+  const [catalogStatus, setCatalogStatus] = useState<'pending' | 'ready' | 'failed'>('pending')
   const [expanded, setExpanded] = useState(false)
   const [execIndex, setExecIndex] = useState(-1)
   const [execEffort, setExecEffort] = useState(recommendations?.executorEffort ?? '')
@@ -302,8 +436,15 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const [dangerFullAccess, setDangerFullAccess] = useState(HANDOFF_DANGER_FULL_ACCESS_DEFAULT)
   const [editedProbes, setEditedProbes] = useState(() => details.probes.map(probe => ({ ...probe })))
   const [checksStale, setChecksStale] = useState(false)
+  /** 决策记录（checks 非空）写入后，人是否又改过影响预检的控件（P2-1）。 */
+  const [editedSinceDecision, setEditedSinceDecision] = useState(false)
   const [prefsNotice, setPrefsNotice] = useState<string | null>(null)
-  const [busy, setBusy] = useState<string | null>(null)
+  /**
+   * 在途动词带「所属卡片内容 key」：内容变化提交后按 key 派生为 null，
+   * 不在渲染期 setBusy(null)（那会污染并发渲染队列的 eager state，导致
+   * 迟到回执 setBusy(null) 被跳过、busy 卡死，r6 P2-4）。
+   */
+  const [busyState, setBusyState] = useState<{ readonly verb: string; readonly cardKey: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
   /** 确认态的二选一（`docs/29` R1 / R2）：默认「立即执行」，与今天的请求同形。 */
   const [scheduleMode, setScheduleMode] = useState<'immediate' | 'once'>('immediate')
@@ -324,6 +465,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
    * 验收写成可机器判），不是探针或工作区。`docs/30`：客户端只读等级，不复制词表。
    */
   const [autoExamRed, setAutoExamRed] = useState(false)
+  /** 自动预检 RPC 状态与可观察错误（保留宿主 code/message，绝不静默吞掉）。 */
+  const [autoPreflightState, setAutoPreflightState] = useState<AutoPreflightState>('idle')
+  const [autoPreflightError, setAutoPreflightError] = useState<{ readonly code: string; readonly message: string } | null>(null)
+  /** 点「重试」时递增，驱动自动预检 effect 重新跑一次。 */
+  const [autoPreflightNonce, setAutoPreflightNonce] = useState(0)
   /**
    * 卡片上的人工成本量级（体检第 7 项）。
    *
@@ -340,11 +486,56 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
    */
   const [previousPlan, setPreviousPlan] = useState<HandoffComparablePlan | undefined>(undefined)
 
-  useEffect(() => {
-    setEditedProbes(details.probes.map(probe => ({ ...probe })))
-    setChecksStale(false)
-    setCostEstimate(details.costEstimate ?? '')
-  }, [details.costEstimate, details.probes, proposal.cardId])
+  /**
+   * 卡片内容指纹：cardId + 解析后 details 的稳定序列化。
+   *
+   * 父组件每次渲染都会重新 `safeParse` 出新的 `details.probes` / `details.costEstimate`
+   * 引用；旧 effect 依赖这些引用，导致同一张卡在决策写入或父级重渲染时把用户编辑的
+   * 探针与成本重置回卡片原值（审查 §2.2 第 4 条）。只在真正换卡/内容变化时初始化。
+   */
+  const cardContentKey = `${proposal.cardId}\n${JSON.stringify(details)}`
+  /** 当前内容的在途动词：旧内容的在途标记在新内容提交前后都不算数。 */
+  const busy = busyState !== null && busyState.cardKey === cardContentKey ? busyState.verb : null
+  const [syncedCardKey, setSyncedCardKey] = useState(cardContentKey)
+  /** 当前卡身份：cardId + sessionId。内容更新（同身份）不重取目录、不清模型选择。 */
+  const cardIdentityKey = cardIdentityKeyOf(proposal.cardId, sessionId)
+  /**
+   * 决策记录代次指纹（r5 P2-1）：phase / error / attempt / checks / exam / previousPlan。
+   * 宿主在自动预检绿之后写回 preflight-failed（空 checks）时，旧自动结果必须作废，
+   * 只有记录之后重新跑出的自动结果（记录代次一致）才允许覆盖记录。
+   */
+  const decisionRecordKey = JSON.stringify({
+    phase: decision?.phase ?? null,
+    error: decision?.data?.error ?? null,
+    attempt: decision?.data?.attempt ?? null,
+    checks: decision?.data?.checks ?? null,
+    exam: decision?.data?.exam ?? null,
+    previousPlan: decision?.data?.previousPlan ?? null,
+  })
+  /**
+   * 「上一次已提交的决策记录 key」放 state（官方 derived-state reset 模式）：
+   * 渲染期只做 state key 与当前 key 的比较，不再写 ref，渲染被 React 并发丢弃时
+   * 重置与抑制标记一并丢弃，不会污染已提交的卡（review-action-card-r6 P2-4）。
+   */
+  const [syncedDecisionKey, setSyncedDecisionKey] = useState(decisionRecordKey)
+  const decisionChanged = syncedDecisionKey !== decisionRecordKey
+  /** 记录写回后抑制自动预检，直到人再次编辑控件或点重试；记录之后的新结果才允许覆盖。 */
+  const [autoSuppressed, setAutoSuppressed] = useState(false)
+  /** 最近一次被接受的自动预检结果对应的决策记录代次。 */
+  const [autoResultDecisionKey, setAutoResultDecisionKey] = useState<string | null>(null)
+  /** 卡代次：只在提交阶段（layout effect 与卸载清理）递增，异步响应回来时比对（r6 P2-4）。 */
+  const cardGeneration = useRef(0)
+  /**
+   * 自动预检代次：与卡代次分开；只在提交阶段（layout effect / effect cleanup / 事件回调）
+   * 递增，绝不在可能被丢弃的渲染期递增，保证旧响应被丢弃且 busy 不会卡死（r6 P2-4）。
+   */
+  const autoPreflightGeneration = useRef(0)
+  /** 模型目录请求代次：提交阶段递增，旧卡迟到目录响应一律丢弃。 */
+  const catalogGeneration = useRef(0)
+  /** 最新已提交的决策记录 key（仅供异步回调比对；只由 layout effect 更新，不参与渲染判断）。 */
+  const decisionKeyRef = useRef(decisionRecordKey)
+  /** 目录读取失败后点「重试」递增，驱动目录 effect 重新请求。 */
+  const [catalogNonce, setCatalogNonce] = useState(0)
 
   /** 体检第 7 项真正吃到的值：人工填了就用人工的，否则回落到卡里的值。 */
   const effectiveCostEstimate = useMemo(
@@ -368,6 +559,70 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     return () => { clearTimeout(timer) }
   }, [effectiveCostEstimate, settledCostEstimate])
 
+  // 记录写回（同一张卡）：旧自动预检结果晚于它就会盖住新记录的错误，必须同步作废。
+  // 只调整 state（官方 derived-state reset 模式）：渲染被并发丢弃时这些重置与
+  // autoSuppressed 一并丢弃；换卡则由外层 key 重新挂载，新卡不会把既有决定当「刚写回」。
+  if (decisionChanged) {
+    setSyncedDecisionKey(decisionRecordKey)
+    setAutoChecks([])
+    setAutoExamRed(false)
+    setAutoPreflightError(null)
+    setAutoPreflightState('idle')
+    setAutoResultDecisionKey(null)
+    setPreviousPlan(comparablePlanOfWire(decision?.data?.previousPlan))
+    setAutoSuppressed(true)
+  }
+
+  // 同身份内容变化时用 state-derived reset 重置按卡派生状态（换卡已由 key 重新挂载）。
+  // 渲染被立即重来，提交到 DOM 的已是新卡的成本/探针/settledCostEstimate/自动预检状态，
+  // 不会出现「旧 editedProbes + 旧 settledCostEstimate 先发一次自动预检」的提交。
+  if (syncedCardKey !== cardContentKey) {
+    // 同一次更新里若还写回了决策记录，记录优先（保持作废旧自动结果的抑制）。
+    setAutoSuppressed(decisionChanged)
+    setSyncedCardKey(cardContentKey)
+    setEditedProbes(details.probes.map(probe => ({ ...probe })))
+    setChecksStale(false)
+    setEditedSinceDecision(false)
+    setWorktree(recommendations?.wantWorktree === true)
+    setVisualEnabled(false)
+    setDangerFullAccess(HANDOFF_DANGER_FULL_ACCESS_DEFAULT)
+    setScheduleMode('immediate')
+    setScheduleDate('')
+    setScheduleTime('')
+    // 按卡状态（开关、权限、定时模式与日期、错误/忙碌、自动预检结论）一并重置，
+    // 否则同一挂载实例收到新卡会把旧卡开关或定时日期带进新卡的发车请求（P2-2）。
+    setError(null)
+    setCostEstimate(details.costEstimate ?? '')
+    // 同步重置防抖后的成本：新卡首帧就是新卡有效成本，绝不沿用旧卡 settled 值。
+    setSettledCostEstimate(details.costEstimate?.trim() ?? '')
+    // 旧卡的自动预检结论/状态一并作废；新卡重新跑完之前保持 fail-closed（pending/idle）。
+    setAutoChecks([])
+    setAutoExamRed(false)
+    setAutoPreflightState('idle')
+    setAutoPreflightError(null)
+    setAutoPreflightNonce(0)
+    setAutoResultDecisionKey(null)
+    setPreviousPlan(comparablePlanOfWire(decision?.data?.previousPlan))
+  }
+  // 提交阶段推进代次与权威 key（r6 P2-4）：被丢弃的渲染不会执行 layout effect，
+  // 因此不会推进代次、也不会让旧卡的迟到响应误判失效或让 busy 卡死。
+  // layout effect 在 DOM 提交后同步执行，旧卡在途 Promise 的微任务不可能抢在它之前。
+  useLayoutEffect(() => {
+    autoPreflightGeneration.current += 1
+    decisionKeyRef.current = decisionRecordKey
+  }, [decisionRecordKey, cardContentKey])
+  useLayoutEffect(() => {
+    cardGeneration.current += 1
+    // 内容变化提交后在提交阶段清掉旧内容的在途标记（WIP 渲染绝不碰这里）。
+    setBusyState(null)
+  }, [cardContentKey])
+  // 卸载（包括换卡 key 重挂载）时让旧实例的全部在途响应作废。
+  useLayoutEffect(() => () => {
+    cardGeneration.current += 1
+    autoPreflightGeneration.current += 1
+    catalogGeneration.current += 1
+  }, [])
+
   const probesEdited = useMemo(() => (
     editedProbes.length !== details.probes.length
     || editedProbes.some((probe, index) => (
@@ -376,136 +631,95 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   ), [details.probes, editedProbes])
 
   const markDirty = useCallback(() => {
+    setEditedSinceDecision(true)
+    setAutoSuppressed(false)
     if (data.checks.length > 0 || autoChecks.length > 0) setChecksStale(true)
   }, [autoChecks.length, data.checks.length])
 
-  // A generation counter, not a `let alive`: the lint cannot see a closure
-  // assignment, so a boolean would be read as "always true" (the same idiom the
-  // panel's own hooks use).
-  const catalogGeneration = useRef(0)
+  // 目录只在卡身份变化或重试（catalogNonce）时重取；不随 cardContentKey / 推荐档变化。
+  // t 放 ref，避免父组件每次重渲染的新翻译函数触发无意义目录重取。
+  const tRef = useRef(t)
+  useLayoutEffect(() => { tRef.current = t })
+  /** 目录读取失败后的重试入口：回到 pending 并重新发起同一条只读目录请求。 */
+  const retryCatalog = useCallback(() => {
+    setCatalogFailed(false)
+    setCatalogStatus('pending')
+    setCatalogNonce(current => current + 1)
+  }, [])
   useEffect(() => {
     catalogGeneration.current += 1
     const mine = catalogGeneration.current
+    const cancelled = { value: false }
     void (async () => {
       // 带上发起会话的 id：宿主据此回答"这个会话此刻用哪个模型"，卡片才能默认跟随它
       // （`docs/26` §二十 E5）。不带就只是目录，形状与历史逐字相同（E6）。
       const answer = await readCarrierModels(typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined)
-      if (catalogGeneration.current !== mine) return
+      if (cancelled.value || catalogGeneration.current !== mine) return
       if (!answer.ok) {
         setCatalogFailed(true)
+        setCatalogStatus('failed')
         return
       }
       const list = carrierModelsOf((answer.value as { models?: unknown }).models)
       setModels(list)
       const answeredSessionModel = carrierSessionModelOf((answer.value as { sessionModel?: unknown }).sessionModel)
       setSessionModel(answeredSessionModel)
-      const resolved = resolvePrefsAgainstCatalog(readModelPrefs(browserStorageOf()), list)
-      // 执行模型只有四档优先级，判定全在 `preselectExecutorOf` 里（`docs/26` §二十 E1–E4）：
-      // 这里只把结果放进状态并渲染，不再写第二份 if/else。
-      const execPreselect = preselectExecutorOf({
-        models: list,
-        prefs: resolved,
-        sessionModel: answeredSessionModel,
-        ...(recommendations?.executorEffort === undefined ? {} : { suggestedEffort: recommendations.executorEffort }),
-      })
-      setExecIndex(execPreselect.index)
-      setExecEffort(execPreselect.effort)
-      setExecFollowing(execPreselect.following)
-      setExecSessionUnavailable(execPreselect.sessionModelUnavailable)
-      const nextEvalIndex = indexOfRoute(list, resolved.prefs.evaluator)
-      const nextEvalFallbackIndex = indexOfRoute(list, resolved.prefs.evaluatorFallback)
-      const nextExecFallbackIndex = indexOfRoute(list, resolved.prefs.executorFallback)
-      const nextVisualIndex = indexOfRoute(list, resolved.prefs.visual)
-      setEvalIndex(nextEvalIndex)
-      setEvalEffort(resolved.prefs.evaluatorEffort ?? recommendations?.evaluatorEffort ?? '')
-      setEvalFallbackIndex(nextEvalFallbackIndex)
-      setEvalFallbackEffort(resolveEffortForModel(list, nextEvalFallbackIndex, resolved.prefs.evaluatorFallbackEffort ?? '', ''))
-      setExecFallbackIndex(nextExecFallbackIndex)
-      setExecFallbackEffort(resolveEffortForModel(list, nextExecFallbackIndex, resolved.prefs.executorFallbackEffort ?? '', ''))
-      setVisualIndex(nextVisualIndex)
-      setVisualEffort(resolveEffortForModel(list, nextVisualIndex, resolved.prefs.visualEffort ?? '', ''))
-      if (resolved.stale.length > 0) {
-        setPrefsNotice(t('handoff.stalePref', { models: resolved.stale.join('、') }))
-      }
+      setCatalogFailed(false)
+      setCatalogStatus('ready')
+      const selections = modelSelectionsOf(list, answeredSessionModel, recommendations)
+      setExecIndex(selections.execIndex)
+      setExecEffort(selections.execEffort)
+      setExecFollowing(selections.execFollowing)
+      setExecSessionUnavailable(selections.execSessionUnavailable)
+      setEvalIndex(selections.evalIndex)
+      setEvalEffort(selections.evalEffort)
+      setEvalFallbackIndex(selections.evalFallbackIndex)
+      setEvalFallbackEffort(selections.evalFallbackEffort)
+      setExecFallbackIndex(selections.execFallbackIndex)
+      setExecFallbackEffort(selections.execFallbackEffort)
+      setVisualIndex(selections.visualIndex)
+      setVisualEffort(selections.visualEffort)
+      setPrefsNotice(selections.stale.length > 0
+        ? tRef.current('handoff.stalePref', { models: selections.stale.join('、') })
+        : null)
     })()
-  }, [recommendations?.evaluatorEffort, recommendations?.executorEffort, sessionId, t])
+    return () => {
+      cancelled.value = true
+      catalogGeneration.current += 1
+    }
+  // 目录属于会话本身，不随 cardContentKey / 推荐档变化额外读取（r5 P2-3）。
+  }, [cardIdentityKey, catalogNonce])
 
   // 本会话是否已经有「已完成并合并」的督导运行：有则把这张卡收成一行，
   // 免得和下方的督导运行状态卡同屏重复。读失败 = 当作没有（功能不被藏起来）。
   const supervisorGeneration = useRef(0)
+  /** 人已展开过卡片：晚到的已合并运行结论不得再把他收回去（区分自动收起与人手动展开）。 */
+  const collapseTouchedRef = useRef(false)
   useEffect(() => {
     supervisorGeneration.current += 1
     const mine = supervisorGeneration.current
     if (typeof sessionId !== 'string' || sessionId === '') return
+    const cancelled = { value: false }
     void (async () => {
       const answer = await readSupervisor(sessionId)
-      if (supervisorGeneration.current !== mine || !answer.ok) return
+      if (cancelled.value || supervisorGeneration.current !== mine || !answer.ok) return
       setPriorRun(answer.value)
-      if (handoffCollapsesForRun(answer.value)) setCollapsed(true)
+      // 新结论是非合并运行时不残留自动收起态；人手动展开过则不再自动改。
+      if (!collapseTouchedRef.current) setCollapsed(handoffCollapsesForRun(answer.value))
     })()
+    return () => {
+      cancelled.value = true
+      supervisorGeneration.current += 1
+    }
   }, [sessionId])
 
-  // 卡片展示时自动做一次纯静态预检（不传评估模型，零 token、纯本地只读），
-  // 让探针/scope/工作区问题在点击「预检并创建」前就能被看到并处理。
-  const autoPreflightGeneration = useRef(0)
-  // 排期中也跑静态预检没有意义：R6 已经说明这一状态下不会建任何东西。
-  const isTerminalOrBusy = phase === 'launched' || phase === DISMISSED_PHASE || phase === 'launching'
-    || phase === 'scheduled' || phase === 'cancelled'
-  useEffect(() => {
-    autoPreflightGeneration.current += 1
-    const mine = autoPreflightGeneration.current
-    if (isTerminalOrBusy || data.checks.length > 0 || typeof sessionId !== 'string' || sessionId === '') return
-    void (async () => {
-      const answer = await preflightGuard(sessionId, {
-        tasks: handoffPreflightTasksOf(details.tasks),
-        probes: handoffPreflightProbesOf(details.probes),
-        worktree: recommendations?.wantWorktree === true,
-        acceptance: details.acceptance,
-        guardTier: 'supervised',
-        // 告诉宿主"我在哪一张卡上"：它据此找到本会话里排在我之前的那一张同类卡
-        // （`docs/26` §二十一）。这个字段只影响那条只读对比，不参与任何判定。
-        cardId: proposal.cardId,
-        // 体检第 7 项（成本量级）的输入就是卡上的这个字段：不传它，一张写好了
-        // `costEstimate` 的卡会在这里被自己的预检判红（"卡里没有预估花费"）。
-        // 人工值优先：在卡上改完成本，输入停顿后这次预检按新值重算（防抖只作用于
-        // 成本输入；探针/worktree/权限勾选仍在依赖变化时立即重算）。
-        ...(settledCostEstimate === '' ? {} : { costEstimate: settledCostEstimate }),
-        // 这个勾选是真正的预检输入：不勾时台账就在工作区之外，那一行必须在
-        // 启动**之前**把这件事说清楚。
-        ...(dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
-      })
-      if (autoPreflightGeneration.current !== mine || !answer.ok) return
-      // 体检 8 项（`docs/30`）：只把红/黄并进同一份清单 —— 它们与预检行同形
-      // （id/level/title/detail/fix），所以卡片不必长第二套渲染；红灯随后由
-      // `autoHasRed` 生效，禁用「发车」与「定时」。灰 = 未启用/未配置，不展示。
-      const exam = answer.value.exam
-      const examIssues = exam === undefined
-        ? []
-        : exam.items
-          .filter(item => item.level === 'red' || item.level === 'yellow')
-          .map(item => ({
-            id: item.id,
-            level: item.level,
-            title: item.title,
-            detail: item.detail,
-            ...(item.fix === undefined ? {} : { fix: item.fix }),
-          }))
-      setAutoExamRed(exam !== undefined && exam.items.some(item => item.level === 'red'))
-      setAutoChecks([...answer.value.checks, ...examIssues])
-      // 每次预检都按当前卡重算，不跨卡缓存（K8）：`undefined` 也要写回去，否则一张
-      // 曾经有过对比的卡会一直挂着上一张的结论。
-      setPreviousPlan(answer.value.previousPlan)
-    })()
-  }, [
-    dangerFullAccess, data.checks.length, details.acceptance, settledCostEstimate, details.probes,
-    details.tasks, isTerminalOrBusy, proposal.cardId, recommendations?.wantWorktree, sessionId,
-  ])
-
-  const effortOptions = useCallback((index: number): readonly { id: string; name: string }[] => {
-    return index < 0 ? [] : models.at(index)?.efforts ?? []
-  }, [models])
-
-  const payloadOf = useCallback((): Record<string, unknown> => {
+  /**
+   * 点击载荷的唯一派生：发车、仅预检、定时与自动预检都从这一份函数取值。
+   *
+   * `costValue` 默认读输入框当前值（点击那一刻必须是最新输入）；自动预检传
+   * `settledCostEstimate`，只把「逐字变化」压成停顿后一次，不改变值本身。
+   */
+  const payloadOf = useCallback((costValue: string = costEstimate): Record<string, unknown> => {
     const executor = routeOf(models, execIndex, execEffort)
     const evaluator = routeOf(models, evalIndex, evalEffort)
     const executorFallback = routeOf(models, execFallbackIndex, execFallbackEffort)
@@ -524,13 +738,143 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       ...(visualEnabled && visual !== undefined ? { visual } : {}),
       ...(probesEdited ? { probes: editedProbes.map(probe => ({ taskId: probe.taskId, command: probe.command })) } : {}),
       // 空串 = 人把人工值清掉了，**不写空键**：宿主据此回落到卡里的值（老卡指纹不变）。
-      ...(costEstimate.trim() === '' ? {} : { costEstimate: costEstimate.trim() }),
+      ...(costValue.trim() === '' ? {} : { costEstimate: costValue.trim() }),
     }
   }, [
     costEstimate, editedProbes, evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex, execEffort, execFallbackEffort,
     dangerFullAccess, execFallbackIndex, execIndex, models, probesEdited, visualEffort, visualEnabled,
     visualIndex, worktree,
   ])
+
+  const effortOptions = useCallback((index: number): readonly { id: string; name: string }[] => {
+    return index < 0 ? [] : models.at(index)?.efforts ?? []
+  }, [models])
+
+  // 卡片展示时自动做一次只读预检，让探针/scope/工作区/模型探活问题在点击「预检并创建」
+  // 前就能被看到并处理。请求输入与点击共用 payloadOf → 共享 plan 派生，模型选择
+  // （evaluator / evaluatorFallback 及其 effort）变了，请求指纹随之变化并重算。
+  // 排期中也跑静态预检没有意义：R6 已经说明这一状态下不会建任何东西。
+  const isTerminalOrBusy = phase === 'launched' || phase === DISMISSED_PHASE || phase === 'launching'
+    || phase === 'scheduled' || phase === 'cancelled'
+  /** 成本输入已停顿到当前有效值（防抖窗口内不触发记录卡的首次重算）。 */
+  const costSettled = settledCostEstimate === effectiveCostEstimate
+  /**
+   * 需要自动预检的卡：未到终态/忙碌态、有会话 id，且满足以下之一：
+   * · 决策里 `checks` 为空（挂载/编辑后按当前 plan 自动预检，无需编辑也可运行，
+   *   有效非空结果可覆盖空 `checks` 的旧错误）；
+   * · `checks` 非空时仅 `editedSinceDecision && costSettled` 才按当前 plan 重跑。
+   */
+  const autoPreflightNeeded = !isTerminalOrBusy
+    && (data.checks.length === 0 || (editedSinceDecision && costSettled))
+    && typeof sessionId === 'string' && sessionId !== ''
+  /**
+   * 自动预检请求与点击/宿主同源：payloadOf（settled 成本）→ 共享 supervisedHandoffPlanOf
+   * → 与宿主 preflightOf 逐字段同形的 guard.preflight 输入。整个请求对象序列化后作
+   * 依赖指纹，任何影响 plan 的状态（含模型选择/effort）变化都会重算。
+   */
+  const autoPreflightRequest = autoPreflightInputOf(details, payloadOf(settledCostEstimate), proposal.cardId)
+  const autoPreflightRequestKey = autoPreflightRequest.ok
+    ? JSON.stringify(autoPreflightRequest.input)
+    : `invalid:${autoPreflightRequest.reason}`
+  const autoPreflightRequestRef = useRef(autoPreflightRequest)
+  // 不在渲染期写 ref：每次提交后同步到 ref，供 effect 回调按 key 变化读取（r6 P2-4）。
+  useLayoutEffect(() => { autoPreflightRequestRef.current = autoPreflightRequest })
+  useEffect(() => {
+    autoPreflightGeneration.current += 1
+    const mine = autoPreflightGeneration.current
+    if (!autoPreflightNeeded) {
+      // 不再需要自动预检时清空全部自动预检派生状态：终态/忙碌态（launched/dismissed/launching/cancelled）
+      // 或排期中（scheduled）、无会话 id，或记录已有 checks 且尚未满足 editedSinceDecision &&
+      // costSettled（未编辑，或成本仍在 400ms 防抖窗口内）。只回到 idle 会把旧卡的清单/对比/错误
+      // 留在新卡或终态卡上（P2-3 / P3-1）。
+      setAutoChecks([])
+      setAutoExamRed(false)
+      setAutoPreflightError(null)
+      // 但记录自己的 previousPlan 是当前决策的权威来源（手动「仅预检」也会由
+      // run() 写回它）；无条件 undefined 会把刚写回的新对比擦掉（r4 P2-2）。
+      // 缺失/畸形才回到 fresh；旧自动预检的对比在这里被当前记录覆盖。
+      setPreviousPlan(comparablePlanOfWire(decision?.data?.previousPlan))
+      setAutoPreflightState('idle')
+      return
+    }
+    // 宿主刚写回决策记录（或 run() 收到 settled decision）：旧自动结果已作废，
+    // 记录带 error 时优先展示失败/禁用；只有人再次编辑控件或重试后才重新发起自动预检。
+    if (autoSuppressed) {
+      setAutoChecks([])
+      setAutoExamRed(false)
+      setAutoPreflightError(null)
+      setAutoPreflightState('idle')
+      return
+    }
+    const request = autoPreflightRequestRef.current
+    if (!request.ok) {
+      // 当前控件合并不出合法 plan：与 RPC 失败同一条 fail-closed 路径。
+      setAutoChecks([])
+      setAutoExamRed(false)
+      setAutoPreflightError({ code: REDLINE_ERROR.internal, message: request.reason })
+      setAutoPreflightState('failed')
+      return
+    }
+    setAutoPreflightState('pending')
+    setAutoPreflightError(null)
+    const requestDecisionKey = decisionKeyRef.current
+    void (async () => {
+      try {
+        const answer = await preflightGuard(sessionId, request.input)
+        if (autoPreflightGeneration.current !== mine) return
+        // 记录在请求在途期间又被写回：这份自动结果晚于它的前一份，必须丢弃。
+        if (decisionKeyRef.current !== requestDecisionKey) return
+        if (!answer.ok) {
+          // RPC 失败/报告不可读：保留 code/message，清掉旧结论并按 fail-closed 禁用发车。
+          setAutoChecks([])
+          setAutoExamRed(false)
+          setAutoResultDecisionKey(null)
+          setAutoPreflightError({ code: answer.code, message: answer.message })
+          setAutoPreflightState('failed')
+          return
+        }
+        // 体检 8 项（`docs/30`）：只把红/黄并进同一份清单 —— 它们与预检行同形
+        // （id/level/title/detail/fix），所以卡片不必长第二套渲染；红灯随后由
+        // `autoHasRed` 生效，禁用「发车」与「定时」。灰 = 未启用/未配置，不展示。
+        const exam = answer.value.exam
+        const examIssues = exam === undefined
+          ? []
+          : exam.items
+            .filter(item => item.level === 'red' || item.level === 'yellow')
+            .map(item => ({
+              id: item.id,
+              level: item.level,
+              title: item.title,
+              detail: item.detail,
+              ...(item.fix === undefined ? {} : { fix: item.fix }),
+            }))
+        setAutoExamRed(exam !== undefined && exam.items.some(item => item.level === 'red'))
+        const nextAutoChecks = [...answer.value.checks, ...examIssues]
+        setAutoChecks(nextAutoChecks)
+        // 新结果真正能覆盖展示（有任一行：checks 或 exam 红黄项，红灯仍在也算当前结论）时才清掉过期提示；
+        // 空报告（无 checks 且无 exam 红黄项）既不覆盖记录，也不能让人误以为记录已刷新。
+        if (nextAutoChecks.length > 0) setChecksStale(false)
+        // 每次预检都按当前卡重算，不跨卡缓存（K8）：`undefined` 也要写回去，否则一张
+        // 曾经有过对比的卡会一直挂着上一张的结论。
+        setPreviousPlan(answer.value.previousPlan)
+        setAutoResultDecisionKey(requestDecisionKey)
+        setAutoPreflightError(null)
+        setAutoPreflightState('ok')
+      } catch (caught) {
+        if (autoPreflightGeneration.current !== mine) return
+        if (decisionKeyRef.current !== requestDecisionKey) return
+        setAutoChecks([])
+        setAutoExamRed(false)
+        setAutoResultDecisionKey(null)
+        setAutoPreflightError({
+          code: REDLINE_ERROR.internal,
+          message: caught instanceof Error ? caught.message : String(caught),
+        })
+        setAutoPreflightState('failed')
+      }
+    })()
+    return () => { autoPreflightGeneration.current += 1 }
+  }, [autoPreflightNeeded, autoPreflightNonce, autoPreflightRequestKey, autoSuppressed, cardContentKey, decisionRecordKey, sessionId])
 
   /**
    * 记住人**显式**选中的执行模型（`docs/26` §二十 E7）。
@@ -543,8 +887,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     const previous = readModelPrefs(storage) ?? {}
     const model = index < 0 ? undefined : models.at(index)
     if (model === undefined) return
+    // 无档位/回到默认档时必须把旧 executorEffort 从存储里剔除（不能靠 spread 保留）：
+    // 否则换回支持档位的模型或下一张卡会静默套用上次的 high（P2-2）。
+    const { executorEffort: _staleExecutorEffort, ...rest } = previous
     writeModelPrefs(storage, {
-      ...previous,
+      ...rest,
       executor: { provider: model.provider, model: model.model },
       ...(effort === '' ? {} : { executorEffort: effort }),
     })
@@ -576,6 +923,10 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
 
   /** Remember the human's model picks after the host accepted the click. */
   const remember = useCallback((): void => {
+    // 目录未就绪（挂起/失败）时控件是 -1 占位，绝不能用它重建并覆盖 localStorage 里
+    // 仍然合法的 evaluator/evaluatorEffort/fallback/visual 偏好（r6 P2-3）：
+    // 此时不写，等目录重试成功并按目录恢复后再由下一次点击写回。
+    if (catalogStatus !== 'ready') return
     const routeAt = (index: number): HandoffRoutePref | undefined => {
       const model = index < 0 ? undefined : models.at(index)
       return model === undefined ? undefined : { provider: model.provider, model: model.model }
@@ -587,9 +938,15 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     // 执行模型那一对偏好由控件自己拥有：这里原样带过，绝不用"当前控件值"覆盖它 ——
     // 一个自动跟随的会话模型不是人的选择（`docs/26` §二十 E9）。
     const owned = readModelPrefs(browserStorageOf())
+    // 但已失效的执行档不得透传：旧存储里的 executorEffort 必须仍然属于当前目录里的
+    // 执行模型（P2-2）；目录不在/模型不支持就丢弃，不把未选择的档位带回下一张卡。
+    const ownedExecutorIndex = owned?.executor === undefined ? -1 : indexOfRoute(models, owned.executor)
+    const ownedExecutorEffort = ownedExecutorIndex < 0 || owned?.executorEffort === undefined
+      ? undefined
+      : resolveEffortForModel(models, ownedExecutorIndex, owned.executorEffort, '')
     const prefs: HandoffModelPrefs = {
       ...(owned?.executor === undefined ? {} : { executor: owned.executor }),
-      ...(owned?.executorEffort === undefined ? {} : { executorEffort: owned.executorEffort }),
+      ...(ownedExecutorEffort === undefined || ownedExecutorEffort === '' ? {} : { executorEffort: ownedExecutorEffort }),
       ...(evaluator === undefined ? {} : { evaluator }),
       ...(evaluator === undefined || evalEffort === '' ? {} : { evaluatorEffort: evalEffort }),
       ...(evaluatorFallback === undefined ? {} : { evaluatorFallback }),
@@ -601,7 +958,7 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     }
     writeModelPrefs(browserStorageOf(), prefs)
   }, [
-    evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex,
+    catalogStatus, evalEffort, evalFallbackEffort, evalFallbackIndex, evalIndex,
     execFallbackEffort, execFallbackIndex, models, visualEffort, visualIndex,
   ])
 
@@ -656,11 +1013,15 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
    */
   const run = useCallback(async (verb: string, payload?: Record<string, unknown>): Promise<void> => {
     if (busy !== null || launching || verbsClosed) return
-    setBusy(verb)
+    const mine = cardGeneration.current
+    setBusyState({ verb, cardKey: cardContentKey })
     setError(null)
     setChecksStale(false)
     try {
       const result = await act(verb, payload)
+      // 等待期间父组件可能已换到另一张卡：旧卡响应不得写新卡的 previousPlan/error/busy，
+      // 也不得用旧闭包写模型偏好（P2-3）。
+      if (cardGeneration.current !== mine) return
       if (result === undefined) {
         setError(t('handoff.transport'))
         return
@@ -670,19 +1031,35 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       if (answer.decision?.data !== undefined) {
         setPreviousPlan(comparablePlanOfWire(answer.decision.data.previousPlan))
       }
+      // 收到 settled decision（宿主已写回记录）：立即作废之前的自动预检绿灯，
+      // 不让旧「已通过」压住随后写回的 preflight-failed 错误（r5 P2-1）。
+      if (answer.decision !== undefined) {
+        autoPreflightGeneration.current += 1
+        setAutoSuppressed(true)
+        setAutoChecks([])
+        setAutoExamRed(false)
+        setAutoPreflightError(null)
+        setAutoPreflightState('idle')
+        setAutoResultDecisionKey(null)
+      }
       if (answer.status === 'refused' || answer.status === 'unconfirmed') {
         setError(typeof answer.reason === 'string' && answer.reason !== ''
           ? answer.reason
           : t('handoff.unavailable'))
         return
       }
-      if (payload !== undefined) remember()
+      if (payload !== undefined) {
+        remember()
+        // 新的决策记录已落地：记录里若带 checks，应重新成为权威，直到人再次编辑。
+        setEditedSinceDecision(false)
+      }
     } catch (caught) {
+      if (cardGeneration.current !== mine) return
       setError(caught instanceof Error && caught.message !== '' ? caught.message : t('handoff.unavailable'))
     } finally {
-      setBusy(null)
+      if (cardGeneration.current === mine) setBusyState(null)
     }
-  }, [act, busy, launching, remember, t, verbsClosed])
+  }, [act, busy, cardContentKey, launching, remember, t, verbsClosed])
 
   /**
    * `launch` 的载荷：两种模式各自原样带上自己的字段（`docs/29` §三）。
@@ -715,6 +1092,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
     askedByHuman.current = true
     void run('preflight', payloadOf())
   }, [payloadOf, run])
+  /** 自动预检失败后的重试：不改任何用户编辑，只让 effect 按当前 plan 再跑一次。 */
+  const retryAutoPreflight = useCallback(() => {
+    setAutoSuppressed(false)
+    setAutoPreflightNonce(current => current + 1)
+  }, [])
   const dismiss = useCallback(() => { void run('dismiss') }, [run])
   /** 取消排期：动词拼写来自共享常量，界面与 Host 不会各写一份（`docs/29` R7）。 */
   const cancelSchedule = useCallback(() => { void run(CARD_SCHEDULE_CANCEL_VERB) }, [run])
@@ -734,28 +1116,63 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
   const checkList = data.checks
   const redBlocked = checkList.some(check => check.level === 'red')
   /**
-   * 决策记录里的体检项（红/黄）追加进清单：`checks` 非空时自动预检被跳过，那份
-   * 记录是**唯一**的红灯来源。按 id 去重 —— 同一项绝不画两遍。
+   * 记录是否已被当前 plan 的有效自动预检结果覆盖（P2-1）：
+   * · 记录 checks 为空（例如宿主预检 RPC 失败/超时/畸形 exam 只留下 error）时，
+   *   自动预检本来就会按当前 plan 在挂载/编辑后重跑；只要报告有效且非空就能覆盖；
+   * · 记录 checks 非空时只在人改过控件、重新跑出有效非空结果后覆盖；
+   * · 空报告（无 checks 且无 exam 红黄项）不算有效结论，绝不覆盖记录（继续 fail-closed）。
+   */
+  const recordOverridden = autoPreflightState === 'ok' && autoChecks.length > 0
+    && autoResultDecisionKey === decisionRecordKey
+    && (checkList.length === 0 || editedSinceDecision)
+  /**
+   * 决策记录里的体检项（红/黄）追加进清单：`checkList` 非空且未编辑时以记录为
+   * 权威、不重跑自动预检；`checkList` 为空时挂载/编辑后按当前 plan 自动预检（无需
+   * 编辑也可运行并覆盖空 `checks` 的旧错误）；`checkList` 非空时仅
+   * `editedSinceDecision && costSettled` 才重跑。仅 `autoPreflightState === 'ok'`、
+   * `autoChecks.length > 0`、`autoResultDecisionKey === decisionRecordKey`，且
+   * `checkList` 为空或 `editedSinceDecision` 时，才由 `recordOverridden` 覆盖记录，
+   * 空报告不覆盖；`recordExamIssues` 仅在 `checkList` 非空且 `!recordOverridden`
+   * 时追加/展示。按 id 去重 —— 同一项绝不画两遍。
    */
   const recordExamIssues = useMemo(() => {
-    if (checkList.length === 0) return [] as readonly HandoffCheckSummary[]
+    if (checkList.length === 0 || recordOverridden) return [] as readonly HandoffCheckSummary[]
     const seen = new Set(checkList.map(check => check.id))
     return data.examIssues.filter(check => !seen.has(check.id))
-  }, [checkList, data.examIssues])
+  }, [checkList, data.examIssues, recordOverridden])
   const autoIssues = useMemo(
-    () => (checkList.length === 0 ? autoChecks.filter(check => check.level === 'red' || check.level === 'yellow') : []),
-    [autoChecks, checkList.length],
+    () => ((checkList.length === 0 || recordOverridden)
+      ? autoChecks.filter(check => check.level === 'red' || check.level === 'yellow')
+      : []),
+    [autoChecks, checkList.length, recordOverridden],
   )
   const autoHasRed = autoIssues.some(check => check.level === 'red')
-  /** 两处来源合并的「体检红灯」：自动预检那份 + 决策记录里那份。 */
-  const examRed = autoExamRed || data.recordExamRed
-  const autoPassed = checkList.length === 0 && autoChecks.length > 0 && autoIssues.length === 0 && !data.recordExamRed
-  const shownChecks = checkList.length > 0 ? [...checkList, ...recordExamIssues] : autoIssues
-  const decisionError = (phase === 'failed' || (phase === 'preflight-failed' && checkList.length === 0))
+  const recordChecksRed = !recordOverridden && redBlocked
+  const recordExamRed = !recordOverridden && data.recordExamRed
+  /** 两处来源合并的「体检红灯」：自动预检那份 + 决策记录里那份（记录被覆盖后只算新的）。 */
+  const examRed = autoExamRed || recordExamRed
+  /** 宿主记了 preflight-failed 且带 error：未被新自动预检结果覆盖时展示并禁用发车。 */
+  const preflightFailedWithError = phase === 'preflight-failed' && data.error !== undefined && !recordOverridden
+  const recordExamUnreadable = data.examUnreadable && !recordOverridden
+  // 失败原因绝不因为 checks 非空而被隐藏：全绿 checks 但 exam 指纹不符/缺 exam 时，
+  // data.error 是唯一说明「为什么不能发车」的地方（fail-closed）。
+  const decisionError = (phase === 'failed' || phase === 'preflight-failed') && !recordOverridden
     ? (data.error ?? null)
     : null
   const displayError = error ?? decisionError
+  /** 自动预检未完成（pending/idle）或失败时都按 fail-closed 处理：不显示通过、不放行主按钮。 */
+  const autoPreflightNotReady = autoPreflightNeeded && autoPreflightState !== 'ok'
+  /** 自动通过提示必须与任何错误/不可读/失败记录互斥，绝不能同屏显示「已通过」。 */
+  const autoPassed = (checkList.length === 0 || recordOverridden) && autoPreflightState === 'ok'
+    && autoResultDecisionKey === decisionRecordKey
+    && autoChecks.length > 0 && autoIssues.length === 0 && !examRed
+    && !preflightFailedWithError && !recordExamUnreadable && displayError === null
+  const shownChecks = checkList.length > 0 && !recordOverridden
+    ? [...checkList, ...recordExamIssues]
+    : autoIssues
   const controlsLocked = busy !== null || launching
+  /** 目录未就绪（pending/failed）时模型选择器禁用：绝不在没有新目录时沿用旧卡选项。 */
+  const modelControlsDisabled = controlsLocked || catalogStatus !== 'ready'
   const execSuggested = recommendations?.executorEffort ?? ''
   const evalSuggested = recommendations?.evaluatorEffort ?? ''
   const execHint = execIndex < 0 && execSuggested !== ''
@@ -808,7 +1225,11 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       h('button', {
         type: 'button',
         className: 'redline-handoff-secondary',
-        onClick: () => { setCollapsed(false) },
+        onClick: () => {
+          // 人手动展开过：晚到的已合并运行结论不得再把他自动收回去。
+          collapseTouchedRef.current = true
+          setCollapsed(false)
+        },
       }, t('handoff.expandCard'))),
     collapsedLine === null
       ? null
@@ -824,6 +1245,37 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
    */
   const preflightResult = [
     displayError === null ? null : h('p', { className: 'redline-handoff-error', role: 'alert' }, displayError),
+
+    // 决策记录里的 exam 键存在但畸形：不是「旧记录没带体检」，而是不可读 = fail-closed。
+    recordExamUnreadable && !closed
+      ? h('p', {
+        className: 'redline-handoff-error',
+        role: 'alert',
+        'data-redline-handoff-exam-unreadable': '1',
+      }, t('handoff.examUnreadable'))
+      : null,
+
+    // 自动预检 RPC 失败/报告不可读：可观察状态 + 保留 code/message + 可重试；
+    // 与后端正常返回的 preflight 红灯（上面 checks/exam 清单）是两件事。
+    autoPreflightError !== null && autoPreflightNeeded && !closed
+      ? h('p', {
+        className: 'redline-handoff-error',
+        role: 'alert',
+        'data-redline-handoff-auto-preflight-error': autoPreflightError.code,
+      }, t('guard.preflight.error', {
+        reason: `${autoPreflightError.code}: ${autoPreflightError.message}`,
+      }))
+      : null,
+
+    autoPreflightError !== null && autoPreflightNeeded && !closed
+      ? h('button', {
+        type: 'button',
+        className: 'redline-handoff-secondary',
+        disabled: controlsLocked,
+        'data-redline-handoff-auto-retry': '1',
+        onClick: retryAutoPreflight,
+      }, t('error.retry'))
+      : null,
 
     checksStale && shownChecks.length > 0 && !closed
       ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.checksStale'))
@@ -849,9 +1301,9 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       h('span', { className: 'redline-handoff-check-detail' }, check.detail),
       check.fix === undefined ? null : h('span', { className: 'redline-handoff-check-fix' }, check.fix))))),
 
-    phase === 'preflight-failed' && redBlocked && !closed
+    recordChecksRed && !closed
       ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.blockedHint'))
-      : ((autoIssues.length > 0 || data.recordExamRed) && !closed
+      : ((autoIssues.length > 0 || recordExamRed) && !closed
         ? h('p', { className: 'redline-handoff-note', role: 'note' },
           // 三种说法对应三种改法：体检红灯改卡、预检红灯改探针/工作区、黄灯只提醒。
           t(examRed
@@ -986,11 +1438,17 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       // 定时输入不合法时禁用；「已错过 / 启动失败」的「立即执行」不看定时输入。
       // 体检/预检有红灯同样禁用：这一个按钮同时是「发车」与「定时执行」的入口，
       // 红灯卡两件事都不该发生（宿主还会在 guard.prepare / 定时创建处再拒一次）。
-      disabled: controlsLocked || autoHasRed || data.recordExamRed || (!resumable && scheduleBlocked),
+      disabled: controlsLocked || autoHasRed || recordChecksRed || recordExamRed || autoPreflightNotReady
+        || preflightFailedWithError || recordExamUnreadable
+        || (!resumable && scheduleBlocked),
       onClick: resumable ? launchNow : launch,
     }, busy === 'launch' || launching
-      ? t(resumable ? 'handoff.schedule.launchingNow' : 'handoff.launching')
-      : t(resumable ? 'handoff.schedule.launchNow' : 'handoff.launch')),
+      ? t(resumable
+        ? 'handoff.schedule.launchingNow'
+        : (scheduleMode === 'once' ? 'handoff.schedule.launching' : 'handoff.launching'))
+      : t(resumable
+        ? 'handoff.schedule.launchNow'
+        : (scheduleMode === 'once' ? 'handoff.schedule.launch' : 'handoff.launch'))),
     h('button', {
       type: 'button',
       className: 'redline-handoff-secondary',
@@ -1014,293 +1472,306 @@ function HandoffCardView(props: HandoffCardViewProps): ReactNode {
       }, busy === 'preflight' ? t('handoff.checking') : t('handoff.preflightOnly'))
       : null)
 
-  return h('div', { className: 'redline-handoff', 'data-redline-handoff-phase': phase ?? 'new' },
-    h('div', { className: 'redline-handoff-head' },
-      h('div', { className: 'redline-handoff-frame-summary' }, summary as never),
-      phaseLabel === null ? null : h('span', { className: 'redline-handoff-phase', role: 'status' }, phaseLabel)),
+  return h('div', {
+    className: 'redline-handoff',
+    'data-redline-handoff-phase': phase ?? 'new',
+    'data-redline-handoff-auto-preflight': autoPreflightState,
+  },
+  h('div', { className: 'redline-handoff-head' },
+    h('div', { className: 'redline-handoff-frame-summary' }, summary as never),
+    phaseLabel === null ? null : h('span', { className: 'redline-handoff-phase', role: 'status' }, phaseLabel)),
 
-    h('dl', { className: 'redline-handoff-facts' },
-      h('div', { className: 'redline-handoff-fact' },
-        h('dt', { className: 'redline-handoff-fact-label' }, t('handoff.goal')),
-        h('dd', { className: 'redline-handoff-fact-value' }, details.goal)),
-      h('div', { className: 'redline-handoff-fact' },
-        h('dt', { className: 'redline-handoff-fact-label' }, t('handoff.tasks')),
-        h('dd', { className: 'redline-handoff-fact-value' }, String(details.tasks.length))),
-      h('div', { className: 'redline-handoff-fact' },
-        h('dt', { className: 'redline-handoff-fact-label' }, t('handoff.probes')),
-        h('dd', { className: 'redline-handoff-fact-value' }, String(editedProbes.length)))),
+  h('dl', { className: 'redline-handoff-facts' },
+    h('div', { className: 'redline-handoff-fact' },
+      h('dt', { className: 'redline-handoff-fact-label' }, t('handoff.goal')),
+      h('dd', { className: 'redline-handoff-fact-value' }, details.goal)),
+    h('div', { className: 'redline-handoff-fact' },
+      h('dt', { className: 'redline-handoff-fact-label' }, t('handoff.tasks')),
+      h('dd', { className: 'redline-handoff-fact-value' }, String(details.tasks.length))),
+    h('div', { className: 'redline-handoff-fact' },
+      h('dt', { className: 'redline-handoff-fact-label' }, t('handoff.probes')),
+      h('dd', { className: 'redline-handoff-fact-value' }, String(editedProbes.length)))),
 
-    closed ? null : h('div', { className: 'redline-handoff-models' },
-      h(ModelPickerRow, {
-        t,
-        domPrefix,
-        idPrefix: 'eval',
-        label: t('handoff.evalModel'),
-        hint: evalHint,
-        models,
-        index: evalIndex,
-        disabled: controlsLocked,
-        onIndex: (next) => {
-          setEvalIndex(next)
-          setEvalEffort(resolveEffortForModel(models, next, evalEffort, evalSuggested))
-          markDirty()
-        },
-        effort: evalEffort,
-        efforts: effortOptions(evalIndex),
-        onEffort: (next) => { setEvalEffort(next); markDirty() },
-      }),
-      h(ModelPickerRow, {
-        t,
-        domPrefix,
-        idPrefix: 'exec',
-        label: t('handoff.execModel'),
-        hint: execHint,
-        models,
-        index: execIndex,
-        disabled: controlsLocked,
-        // 选菜单顶部的「跟随当前会话」= 清偏好并立刻回到会话模型（E8）；选一个具体模型
-        // = 显式意图，立刻记下来（E7）。
-        followLabel: t('handoff.followCurrentSession'),
-        onFollow: () => { followSessionModel() },
-        onIndex: (next) => {
-          const effort = resolveEffortForModel(models, next, execEffort, execSuggested)
-          setExecIndex(next)
-          setExecEffort(effort)
-          setExecFollowing(false)
-          setExecSessionUnavailable(false)
-          rememberExecutor(next, effort)
-          markDirty()
-        },
-        effort: execEffort,
-        efforts: effortOptions(execIndex),
-        onEffort: (next) => { setExecEffort(next); rememberExecutor(execIndex, next); markDirty() },
-      }),
-      // 跟随 / 不可用各是一句可见的事实：默认值不隐藏，失效也不静默。
-      execSessionUnavailable
+  closed ? null : h('div', { className: 'redline-handoff-models' },
+    h(ModelPickerRow, {
+      t,
+      domPrefix,
+      idPrefix: 'eval',
+      label: t('handoff.evalModel'),
+      hint: evalHint,
+      models,
+      index: evalIndex,
+      disabled: modelControlsDisabled,
+      onIndex: (next) => {
+        setEvalIndex(next)
+        setEvalEffort(resolveEffortForModel(models, next, evalEffort, evalSuggested))
+        markDirty()
+      },
+      effort: evalEffort,
+      efforts: effortOptions(evalIndex),
+      onEffort: (next) => { setEvalEffort(next); markDirty() },
+    }),
+    h(ModelPickerRow, {
+      t,
+      domPrefix,
+      idPrefix: 'exec',
+      label: t('handoff.execModel'),
+      hint: execHint,
+      models,
+      index: execIndex,
+      disabled: modelControlsDisabled,
+      // 选菜单顶部的「跟随当前会话」= 清偏好并立刻回到会话模型（E8）；选一个具体模型
+      // = 显式意图，立刻记下来（E7）。
+      followLabel: t('handoff.followCurrentSession'),
+      onFollow: () => { followSessionModel() },
+      onIndex: (next) => {
+        const effort = resolveEffortForModel(models, next, execEffort, execSuggested)
+        setExecIndex(next)
+        setExecEffort(effort)
+        setExecFollowing(false)
+        setExecSessionUnavailable(false)
+        rememberExecutor(next, effort)
+        markDirty()
+      },
+      effort: execEffort,
+      efforts: effortOptions(execIndex),
+      onEffort: (next) => { setExecEffort(next); rememberExecutor(execIndex, next); markDirty() },
+    }),
+    // 跟随 / 不可用各是一句可见的事实：默认值不隐藏，失效也不静默。
+    execSessionUnavailable
+      ? h('p', {
+        className: 'redline-handoff-note',
+        role: 'note',
+        'data-redline-exec-session-model': 'unavailable',
+      }, t('handoff.execSessionModelUnavailable'))
+      : (execFollowing && execIndex >= 0
         ? h('p', {
           className: 'redline-handoff-note',
           role: 'note',
-          'data-redline-exec-session-model': 'unavailable',
-        }, t('handoff.execSessionModelUnavailable'))
-        : (execFollowing && execIndex >= 0
-          ? h('p', {
-            className: 'redline-handoff-note',
-            role: 'note',
-            'data-redline-exec-session-model': 'following',
-          }, t('handoff.execFollowSession'))
-          : null),
-      h(ModelPickerRow, {
-        t,
-        domPrefix,
-        idPrefix: 'visual',
-        label: t('handoff.visualModel'),
-        hint: t('handoff.visualModelHint'),
-        models,
-        index: visualIndex,
-        disabled: controlsLocked || !visualEnabled,
-        onIndex: (next) => {
-          setVisualIndex(next)
-          setVisualEffort(resolveEffortForModel(models, next, visualEffort, ''))
-          markDirty()
-        },
-        effort: visualEffort,
-        efforts: effortOptions(visualIndex),
-        onEffort: (next) => { setVisualEffort(next); markDirty() },
-      }),
-      catalogFailed ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.catalogFailed')) : null,
-      prefsNotice === null ? null : h('p', { className: 'redline-handoff-note', role: 'note' }, prefsNotice)),
-
-    closed ? null : h('div', { className: 'redline-handoff-switches' },
-      switchRow({
-        domPrefix,
-        id: 'danger-full-access',
-        label: t('handoff.dangerFullAccess'),
-        hint: t('handoff.dangerFullAccessHint'),
-        checked: dangerFullAccess,
+          'data-redline-exec-session-model': 'following',
+        }, t('handoff.execFollowSession'))
+        : null),
+    h(ModelPickerRow, {
+      t,
+      domPrefix,
+      idPrefix: 'visual',
+      label: t('handoff.visualModel'),
+      hint: t('handoff.visualModelHint'),
+      models,
+      index: visualIndex,
+      disabled: modelControlsDisabled || !visualEnabled,
+      onIndex: (next) => {
+        setVisualIndex(next)
+        setVisualEffort(resolveEffortForModel(models, next, visualEffort, ''))
+        markDirty()
+      },
+      effort: visualEffort,
+      efforts: effortOptions(visualIndex),
+      onEffort: (next) => { setVisualEffort(next); markDirty() },
+    }),
+    catalogFailed ? h('p', { className: 'redline-handoff-note', role: 'note' }, t('handoff.catalogFailed')) : null,
+    catalogFailed
+      ? h('button', {
+        type: 'button',
+        className: 'redline-handoff-secondary',
         disabled: controlsLocked,
-        onChange: (next) => { setDangerFullAccess(next); markDirty() },
-      }),
-      // 严格模式不再是勾选框（`docs/26` §十七）：人判断不了什么时候该开，判定交给
-      // 宿主按卡片形状做。这里只把**结论**只读显示出来 —— 模式仍然不静默启动，
-      // 人看到的字与 `tasks.json` 里的 `enforcement` 出自同一个函数。
-      h('p', {
-        className: 'redline-handoff-note',
-        role: 'note',
-        id: `${domPrefix}-redline-handoff-strict-mode`,
-        'data-redline-strict-mode': strictMode.enforce ? 'enforce' : 'warn-only',
-      }, t(strictMode.enforce ? 'handoff.strictModeOn' : 'handoff.strictModeOff', {
-        why: t(`handoff.strictModeWhy.${strictMode.reason}`),
-      })),
-      switchRow({
-        domPrefix,
-        id: 'worktree',
-        label: t('handoff.worktree'),
-        hint: t('handoff.worktreeHint'),
-        checked: worktree,
-        disabled: controlsLocked,
-        onChange: (next) => { setWorktree(next); markDirty() },
-      }),
-      switchRow({
-        domPrefix,
-        id: 'visual',
-        label: t('handoff.visual'),
-        hint: t('handoff.visualHint'),
-        checked: visualEnabled,
-        disabled: controlsLocked,
-        onChange: (next) => { setVisualEnabled(next); markDirty() },
-      })),
-
-    // 成本量级的人工入口（体检第 7 项）：模型写的值作默认，人可以在卡上补/改；
-    // 输入框本身**立即**回显（受控 `costEstimate`），体检在停顿 400ms 后重算一次
-    // （effect 依赖 `settledCostEstimate`）；发车载荷直接读 `costEstimate` 当前值，
-    // 所以点下去的那一刻永远是最新输入，不是 timer 捕获的旧值。
-    // 输入沿用既有排期输入样式（不新增无样式类）。
-    closed ? null : h('div', { className: 'redline-handoff-schedule-row' },
-      h('label', {
-        className: 'redline-handoff-schedule-label',
-        htmlFor: `${domPrefix}-redline-handoff-cost`,
-      }, t('handoff.costEstimate')),
-      h('input', {
-        id: `${domPrefix}-redline-handoff-cost`,
-        type: 'text',
-        className: 'redline-handoff-schedule-input',
-        value: costEstimate,
-        maxLength: 200,
-        disabled: controlsLocked,
-        placeholder: t('handoff.costEstimatePlaceholder'),
-        'aria-label': t('handoff.costEstimate'),
-        'data-redline-handoff-cost': '1',
-        onChange: (event: { target: { value: string } }) => {
-          setCostEstimate(event.target.value)
-          markDirty()
-        },
-      })),
-
-    expanded ? h('div', { className: 'redline-handoff-detail' },
-      h('div', { className: 'redline-handoff-section-title' }, t('handoff.acceptance')),
-      h('div', { className: 'redline-handoff-frozen' },
-        h(Folded, { text: details.acceptance, expandLabel: t('handoff.expandText'), collapseLabel: t('handoff.collapseText') })),
-      h('div', { className: 'redline-handoff-section-title' }, t('handoff.discipline')),
-      h('div', { className: 'redline-handoff-frozen' },
-        h(Folded, { text: details.discipline, expandLabel: t('handoff.expandText'), collapseLabel: t('handoff.collapseText') })),
-      h('div', { className: 'redline-handoff-section-title' }, t('handoff.taskTable')),
-      h('div', { className: 'redline-handoff-tasks' },
-        h('div', { className: 'redline-handoff-task-row redline-handoff-task-head' },
-          h('span', { className: 'redline-handoff-cell redline-handoff-cell-id' }, t('handoff.colId')),
-          h('span', { className: 'redline-handoff-cell' }, t('handoff.colTitle')),
-          h('span', { className: 'redline-handoff-cell' }, t('handoff.colScope'))),
-        details.tasks.map(task => h('div', { key: task.id, className: 'redline-handoff-task-row' },
-          h('span', { className: 'redline-handoff-cell redline-handoff-cell-id' }, task.id),
-          h('span', { className: 'redline-handoff-cell' },
-            h('span', { className: 'redline-handoff-task-title' }, task.title),
-            h('span', { className: 'redline-handoff-task-acceptance' }, task.acceptance.join(t('handoff.listSep')))),
-          h('span', { className: 'redline-handoff-cell redline-handoff-cell-scope' }, task.scope.join(t('handoff.scopeSep')))))),
-      h('div', { className: 'redline-handoff-probe-head' },
-        h('div', { className: 'redline-handoff-section-title' }, t('handoff.probeTable')),
-        probesEdited && !closed
-          ? h('button', {
-            type: 'button',
-            className: 'redline-handoff-probe-reset',
-            disabled: controlsLocked,
-            onClick: () => { setEditedProbes(details.probes.map(probe => ({ ...probe }))); markDirty() },
-          }, t('handoff.probeReset'))
-          : null),
-      editedProbes.length === 0
-        ? h('p', { className: 'redline-handoff-note' }, t('handoff.noProbes'))
-        : h('ul', { className: 'redline-handoff-probes' },
-          editedProbes.map((probe, index) => h('li', { key: `${probe.taskId}-${index}`, className: 'redline-handoff-probe' },
-            h('span', { className: 'redline-handoff-probe-task' }, probe.taskId),
-            h('input', {
-              type: 'text',
-              className: 'redline-handoff-probe-input',
-              value: probe.command,
-              disabled: closed || controlsLocked,
-              'aria-label': t('handoff.probeCommandAria', { taskId: probe.taskId }),
-              onChange: (event: { target: { value: string } }) => {
-                const nextCommand = event.target.value
-                setEditedProbes(current => current.map((item, at) => (
-                  at === index ? { ...item, command: nextCommand } : item
-                )))
-                markDirty()
-              },
-            })))),
-      closed ? null : h('div', { className: 'redline-handoff-section-title' }, t('handoff.advanced')),
-      closed ? null : h(ModelPickerRow, {
-        t,
-        domPrefix,
-        idPrefix: 'eval-fallback',
-        label: t('handoff.evalFallback'),
-        hint: t('handoff.fallbackHint'),
-        models,
-        index: evalFallbackIndex,
-        disabled: controlsLocked,
-        onIndex: (next) => {
-          setEvalFallbackIndex(next)
-          setEvalFallbackEffort(resolveEffortForModel(models, next, evalFallbackEffort, ''))
-          markDirty()
-        },
-        effort: evalFallbackEffort,
-        efforts: effortOptions(evalFallbackIndex),
-        onEffort: (next) => { setEvalFallbackEffort(next); markDirty() },
-      }),
-      closed ? null : h(ModelPickerRow, {
-        t,
-        domPrefix,
-        idPrefix: 'exec-fallback',
-        label: t('handoff.execFallback'),
-        hint: t('handoff.fallbackHint'),
-        models,
-        index: execFallbackIndex,
-        disabled: controlsLocked,
-        onIndex: (next) => {
-          setExecFallbackIndex(next)
-          setExecFallbackEffort(resolveEffortForModel(models, next, execFallbackEffort, ''))
-          markDirty()
-        },
-        effort: execFallbackEffort,
-        efforts: effortOptions(execFallbackIndex),
-        onEffort: (next) => { setExecFallbackEffort(next); markDirty() },
-      }),
-      recommendations?.notes === undefined
-        ? null
-        : h('p', { className: 'redline-handoff-note' }, t('handoff.cardNotes', { notes: recommendations.notes }))) : null,
-
-    // 预检结果贴着操作按钮渲染：展开「展开细看」后，验收标准/任务表/高级模型会把
-    // 顶部推得很远，若结果留在顶部，人点完「仅预检」根本看不到——这里让它出现在
-    // 按钮正上方，并在拿到新结果时自动滚到可见位置（见 scrollChecksIntoView）。
-    preflightResult,
-
-    // 排期 / 终态先说话：这一刻卡片是什么、唯一还能做什么（R6 / R7 / R10 / R11）。
-    schedulePanel,
-    cancelledPanel,
-    resumablePanel,
-
-    // 与上一张卡的比对：只读信息，紧贴预检结果（两者都是"关于这张卡本身"的说明）。
-    closed ? null : comparisonViewOf(comparison, t),
-
-    launched
-      ? h('div', { className: 'redline-handoff-launched' },
-        launchedFromSchedule
-          ? h('p', { className: 'redline-handoff-launched-line', role: 'status', 'data-redline-handoff-launched': '1' },
-            t('handoff.schedule.launchedLine'))
-          : null,
-        h('p', { className: 'redline-handoff-launched-line' }, t('handoff.created')),
-        data.runId === undefined ? null : h('p', { className: 'redline-handoff-launched-line' }, t('handoff.runId', { runId: data.runId })),
-        data.branch === undefined ? null : h('p', { className: 'redline-handoff-launched-line' }, t('handoff.branch', { branch: data.branch })),
-        createdSessionId === undefined || ctx === undefined
-          ? null
-          : h('button', {
-            type: 'button',
-            className: 'redline-handoff-primary',
-            onClick: openSession,
-          }, t('handoff.openSession')))
+        'data-redline-handoff-catalog-retry': '1',
+        onClick: retryCatalog,
+      }, t('error.retry'))
       : null,
+    prefsNotice === null ? null : h('p', { className: 'redline-handoff-note', role: 'note' }, prefsNotice)),
 
-    // 二选一紧贴主按钮上方（R1 / R2）；排期中（已进 closed）、已忽略与两种终态都不给（R6 / R7）。
-    closed || resumable ? null : modeChooser,
-    closed ? null : actionsNode,
+  closed ? null : h('div', { className: 'redline-handoff-switches' },
+    switchRow({
+      domPrefix,
+      id: 'danger-full-access',
+      label: t('handoff.dangerFullAccess'),
+      hint: t('handoff.dangerFullAccessHint'),
+      checked: dangerFullAccess,
+      disabled: controlsLocked,
+      onChange: (next) => { setDangerFullAccess(next); markDirty() },
+    }),
+    // 严格模式不再是勾选框（`docs/26` §十七）：人判断不了什么时候该开，判定交给
+    // 宿主按卡片形状做。这里只把**结论**只读显示出来 —— 模式仍然不静默启动，
+    // 人看到的字与 `tasks.json` 里的 `enforcement` 出自同一个函数。
+    h('p', {
+      className: 'redline-handoff-note',
+      role: 'note',
+      id: `${domPrefix}-redline-handoff-strict-mode`,
+      'data-redline-strict-mode': strictMode.enforce ? 'enforce' : 'warn-only',
+    }, t(strictMode.enforce ? 'handoff.strictModeOn' : 'handoff.strictModeOff', {
+      why: t(`handoff.strictModeWhy.${strictMode.reason}`),
+    })),
+    switchRow({
+      domPrefix,
+      id: 'worktree',
+      label: t('handoff.worktree'),
+      hint: t('handoff.worktreeHint'),
+      checked: worktree,
+      disabled: controlsLocked,
+      onChange: (next) => { setWorktree(next); markDirty() },
+    }),
+    switchRow({
+      domPrefix,
+      id: 'visual',
+      label: t('handoff.visual'),
+      hint: t('handoff.visualHint'),
+      checked: visualEnabled,
+      disabled: controlsLocked,
+      onChange: (next) => { setVisualEnabled(next); markDirty() },
+    })),
 
-    h('p', { className: 'redline-handoff-footnote' }, t('handoff.footnote')))
+  // 成本量级的人工入口（体检第 7 项）：模型写的值作默认，人可以在卡上补/改；
+  // 输入框本身**立即**回显（受控 `costEstimate`），体检在停顿 400ms 后重算一次
+  // （effect 依赖 `settledCostEstimate`）；发车载荷直接读 `costEstimate` 当前值，
+  // 所以点下去的那一刻永远是最新输入，不是 timer 捕获的旧值。
+  // 输入沿用既有排期输入样式（不新增无样式类）。
+  closed ? null : h('div', { className: 'redline-handoff-schedule-row' },
+    h('label', {
+      className: 'redline-handoff-schedule-label',
+      htmlFor: `${domPrefix}-redline-handoff-cost`,
+    }, t('handoff.costEstimate')),
+    h('input', {
+      id: `${domPrefix}-redline-handoff-cost`,
+      type: 'text',
+      className: 'redline-handoff-schedule-input',
+      value: costEstimate,
+      maxLength: 200,
+      disabled: controlsLocked,
+      placeholder: t('handoff.costEstimatePlaceholder'),
+      'aria-label': t('handoff.costEstimate'),
+      'data-redline-handoff-cost': '1',
+      onChange: (event: { target: { value: string } }) => {
+        setCostEstimate(event.target.value)
+        markDirty()
+      },
+    })),
+
+  expanded ? h('div', { className: 'redline-handoff-detail' },
+    h('div', { className: 'redline-handoff-section-title' }, t('handoff.acceptance')),
+    h('div', { className: 'redline-handoff-frozen' },
+      h(Folded, { text: details.acceptance, expandLabel: t('handoff.expandText'), collapseLabel: t('handoff.collapseText') })),
+    h('div', { className: 'redline-handoff-section-title' }, t('handoff.discipline')),
+    h('div', { className: 'redline-handoff-frozen' },
+      h(Folded, { text: details.discipline, expandLabel: t('handoff.expandText'), collapseLabel: t('handoff.collapseText') })),
+    h('div', { className: 'redline-handoff-section-title' }, t('handoff.taskTable')),
+    h('div', { className: 'redline-handoff-tasks' },
+      h('div', { className: 'redline-handoff-task-row redline-handoff-task-head' },
+        h('span', { className: 'redline-handoff-cell redline-handoff-cell-id' }, t('handoff.colId')),
+        h('span', { className: 'redline-handoff-cell' }, t('handoff.colTitle')),
+        h('span', { className: 'redline-handoff-cell' }, t('handoff.colScope'))),
+      details.tasks.map(task => h('div', { key: task.id, className: 'redline-handoff-task-row' },
+        h('span', { className: 'redline-handoff-cell redline-handoff-cell-id' }, task.id),
+        h('span', { className: 'redline-handoff-cell' },
+          h('span', { className: 'redline-handoff-task-title' }, task.title),
+          h('span', { className: 'redline-handoff-task-acceptance' }, task.acceptance.join(t('handoff.listSep')))),
+        h('span', { className: 'redline-handoff-cell redline-handoff-cell-scope' }, task.scope.join(t('handoff.scopeSep')))))),
+    h('div', { className: 'redline-handoff-probe-head' },
+      h('div', { className: 'redline-handoff-section-title' }, t('handoff.probeTable')),
+      probesEdited && !closed
+        ? h('button', {
+          type: 'button',
+          className: 'redline-handoff-probe-reset',
+          disabled: controlsLocked,
+          onClick: () => { setEditedProbes(details.probes.map(probe => ({ ...probe }))); markDirty() },
+        }, t('handoff.probeReset'))
+        : null),
+    editedProbes.length === 0
+      ? h('p', { className: 'redline-handoff-note' }, t('handoff.noProbes'))
+      : h('ul', { className: 'redline-handoff-probes' },
+        editedProbes.map((probe, index) => h('li', { key: `${probe.taskId}-${index}`, className: 'redline-handoff-probe' },
+          h('span', { className: 'redline-handoff-probe-task' }, probe.taskId),
+          h('input', {
+            type: 'text',
+            className: 'redline-handoff-probe-input',
+            value: probe.command,
+            disabled: closed || controlsLocked,
+            'aria-label': t('handoff.probeCommandAria', { taskId: probe.taskId }),
+            onChange: (event: { target: { value: string } }) => {
+              const nextCommand = event.target.value
+              setEditedProbes(current => current.map((item, at) => (
+                at === index ? { ...item, command: nextCommand } : item
+              )))
+              markDirty()
+            },
+          })))),
+    closed ? null : h('div', { className: 'redline-handoff-section-title' }, t('handoff.advanced')),
+    closed ? null : h(ModelPickerRow, {
+      t,
+      domPrefix,
+      idPrefix: 'eval-fallback',
+      label: t('handoff.evalFallback'),
+      hint: t('handoff.fallbackHint'),
+      models,
+      index: evalFallbackIndex,
+      disabled: modelControlsDisabled,
+      onIndex: (next) => {
+        setEvalFallbackIndex(next)
+        setEvalFallbackEffort(resolveEffortForModel(models, next, evalFallbackEffort, ''))
+        markDirty()
+      },
+      effort: evalFallbackEffort,
+      efforts: effortOptions(evalFallbackIndex),
+      onEffort: (next) => { setEvalFallbackEffort(next); markDirty() },
+    }),
+    closed ? null : h(ModelPickerRow, {
+      t,
+      domPrefix,
+      idPrefix: 'exec-fallback',
+      label: t('handoff.execFallback'),
+      hint: t('handoff.fallbackHint'),
+      models,
+      index: execFallbackIndex,
+      disabled: modelControlsDisabled,
+      onIndex: (next) => {
+        setExecFallbackIndex(next)
+        setExecFallbackEffort(resolveEffortForModel(models, next, execFallbackEffort, ''))
+        markDirty()
+      },
+      effort: execFallbackEffort,
+      efforts: effortOptions(execFallbackIndex),
+      onEffort: (next) => { setExecFallbackEffort(next); markDirty() },
+    }),
+    recommendations?.notes === undefined
+      ? null
+      : h('p', { className: 'redline-handoff-note' }, t('handoff.cardNotes', { notes: recommendations.notes }))) : null,
+
+  // 预检结果贴着操作按钮渲染：展开「展开细看」后，验收标准/任务表/高级模型会把
+  // 顶部推得很远，若结果留在顶部，人点完「仅预检」根本看不到——这里让它出现在
+  // 按钮正上方，并在拿到新结果时自动滚到可见位置（见 scrollChecksIntoView）。
+  preflightResult,
+
+  // 排期 / 终态先说话：这一刻卡片是什么、唯一还能做什么（R6 / R7 / R10 / R11）。
+  schedulePanel,
+  cancelledPanel,
+  resumablePanel,
+
+  // 与上一张卡的比对：只读信息，紧贴预检结果（两者都是"关于这张卡本身"的说明）。
+  closed ? null : comparisonViewOf(comparison, t),
+
+  launched
+    ? h('div', { className: 'redline-handoff-launched' },
+      launchedFromSchedule
+        ? h('p', { className: 'redline-handoff-launched-line', role: 'status', 'data-redline-handoff-launched': '1' },
+          t('handoff.schedule.launchedLine'))
+        : null,
+      h('p', { className: 'redline-handoff-launched-line' }, t('handoff.created')),
+      data.runId === undefined ? null : h('p', { className: 'redline-handoff-launched-line' }, t('handoff.runId', { runId: data.runId })),
+      data.branch === undefined ? null : h('p', { className: 'redline-handoff-launched-line' }, t('handoff.branch', { branch: data.branch })),
+      createdSessionId === undefined || ctx === undefined
+        ? null
+        : h('button', {
+          type: 'button',
+          className: 'redline-handoff-primary',
+          onClick: openSession,
+        }, t('handoff.openSession')))
+    : null,
+
+  // 二选一紧贴主按钮上方（R1 / R2）；排期中（已进 closed）、已忽略与两种终态都不给（R6 / R7）。
+  closed || resumable ? null : modeChooser,
+  closed ? null : actionsNode,
+
+  h('p', { className: 'redline-handoff-footnote' }, t('handoff.footnote')))
 }
 
 /**

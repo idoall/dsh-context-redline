@@ -15,11 +15,17 @@
  * 退出码是契约：0 = 通过，1 = 有问题（每条带稳定 `code`），2 = 调用本身不对。
  * 零写入、零命令执行（探针只做名字/路径解析，不跑）。
  *
- * `--json-card` 在语法与 schema 之后还会跑一遍**发车前体检 8 项**，判据与
- * `guard.preflight` 同源（`host/preflight-exam` 的 `runExam` + `shared/redline-exam`
- * 的类型）。缺成本量级、验收没有可复核锚点这类红灯，因此在**贴卡之前**就会被点名并
- * 退出 1，而不是等到发车口（`guard.prepare`）才拒绝。黄灯逐条打印为 `⚠` 提醒但
- * 退出 0：与发车门（`examGateOf` 只拦红）对齐 —— 黄 = 无法确认，只提醒、不阻断。
+ * `--json-card` 在语法与 schema 之后还会跑两件与 `guard.preflight` **同源**的判定：
+ *   · **发车前体检 8 项**（`host/preflight-exam` 的 `runExam` + `shared/redline-exam`）；
+ *   · **计划一致性**（`host/redline-preflight-ops` 的 `preflightPlanAuditOf`：引入来源
+ *     可读性、落点在基线是否已存在且内容不同、本机大小写语义、写域/依赖/验收越界）。
+ * 缺成本量级、验收没有可复核锚点、carryIn 来源不存在或落点冲突这类红灯，因此在
+ * **贴卡之前**就会被点名并退出 1，而不是等到发车口（`guard.prepare`）才拒绝。黄灯
+ * 逐条打印为 `⚠` 提醒但退出 0：与发车门（`examGateOf` 只拦红）对齐 —— 黄 = 无法确认，
+ * 只提醒、不阻断。这一步**零模型调用**（不探活模型、不执行探针）。
+ *
+ * `--card` / `--tasks` / `--probes` 是**旧 Markdown 卡**的兼容路径：只验正文/预算/
+ * 探针/产品场景矩阵，不跑体检 8 项；Action Card 一律走 `--json-card`。
  */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -40,9 +46,16 @@ import {
 } from '../shared/redline-action-card'
 import { EXAM_LEVEL_LABEL, type ExamItem, type ExamReport } from '../shared/redline-exam'
 import { runExam } from '../host/preflight-exam'
+import { ZERO_PROBE_BOUNDARY_NOTE } from '../host/handoff-skill'
+import { preflightPlanAuditOf } from '../host/redline-preflight-ops'
 import { carryInLandingReportOf, carryInSourceProblemsOf, caseInsensitiveFileSystemAt, probeLintOf } from '../host/card-lint'
 import { isSafeBaseBranchRef } from '../host/dsh-worktree'
 import { shellishProbeArg } from '../host/goal-supervisor/probes'
+import {
+  actionCardFenceBlocksOf,
+  plainTextBlockOf,
+  type ActionCardFenceBlock,
+} from '../shared/redline-action-card-fence'
 
 /** 一条卡就成了一句没人能兑现的承诺。清单短而字面：长到有歧义的禁用词清单，人人都会绕。 */
 export const FORBIDDEN_PHRASES = Object.freeze([
@@ -177,28 +190,73 @@ function fencedAfter(text: string, marker: string): string | null {
 }
 
 /**
- * `action-card` 围栏里的 JSON（模型写卡时附的那一段），没有就是 `null`。
+ * 宿主 `cardFieldsSchema`（`@deepseek-ai/dsh-action-cards@0.3.0-rc.3` 的
+ * `src/projection.ts`）的镜像：action 非空字符串、title/brief trim 后非空、
+ * details 是纯 JSON 对象。宿主 `cardFieldsOf` 按围栏顺序逐块尝试，第一块通过
+ * 这一层的块被采用，后面的块不再看。
  *
- * 为什么必须按**行首围栏**匹配，而不是 `indexOf('action-card')`：卡正文里会出现
- * 这个字样（模型会照抄技能里「在末尾附 `action-card` JSON 块」那句），从正文那一
- * 处开始截取就会把后面的围栏当成开围栏，`JSON.parse` 失败 → 返回 `null` → CLI 退回
- * Markdown 表 → **丢掉全部 `carryIn`**，把一张合法的卡判红（已本地复现）。
- * 行首围栏是唯一不会与正文撞车的锚点。
+ * 为什么不能 `indexOf('action-card')`：卡正文里会出现这个字样（模型会照抄技能里
+ * 「在末尾附 `action-card` JSON 块」那句），从正文那一处开始截取就会把后面的真围栏
+ * 当成开围栏，`JSON.parse` 失败 → CLI 退回 Markdown 表（丢掉全部 `carryIn`）或把
+ * `--json-card` 截成空串。围栏识别统一走 `shared/redline-action-card-fence`，
+ * 与宿主 `actionCardFences` 同一套规则（列表项、波浪线、未闭合、缩进、引用块、
+ * 嵌套代码块），CLI 不再维护第二份正则。
+ */
+function hostCardFieldsOf(value: unknown): Record<string, unknown> | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  const bag = value as Record<string, unknown>
+  if (typeof bag.action !== 'string' || bag.action.length === 0) return null
+  if (typeof bag.title !== 'string' || bag.title.trim().length === 0) return null
+  if (typeof bag.brief !== 'string' || bag.brief.trim().length === 0) return null
+  const details = bag.details
+  if (details === null || typeof details !== 'object' || Array.isArray(details)) return null
+  return bag
+}
+
+/** 一段候选文本块里解析出来的结果（供 `--json-card` 报语法/schema 问题）。 */
+type ActionCardCandidate =
+  | { readonly kind: 'admitted'; readonly block: ActionCardFenceBlock; readonly value: Record<string, unknown> }
+  | { readonly kind: 'schema'; readonly block: ActionCardFenceBlock; readonly value: unknown }
+  | { readonly kind: 'syntax'; readonly block: ActionCardFenceBlock; readonly error: unknown }
+
+/**
+ * 宿主同款选取：扫描全部 `action-card` 围栏，按顺序取第一块「`JSON.parse` 成功且
+ * 过宿主 `cardFieldsSchema`」的块。没有围栏时把整段文本当作一块 JSON（兼容直接写
+ * JSON 的文件）。没有任何块被宿主接纳时，保留首个语法错误或首个已解析块，供 CLI
+ * 报出可操作的诊断；两者都没有返回 `null`。
+ */
+function actionCardCandidateOf(text: string, options: { readonly allowPlainText?: boolean } = {}): ActionCardCandidate | null {
+  const blocks = actionCardFenceBlocksOf(text)
+  // 旧 Markdown 卡路径（`--card`）只认真正的围栏，与宿主 `actionCardFences` 一致；
+  // `--json-card` 允许直接传一份纯 JSON 文件（没有围栏时整段就是 JSON）。
+  if (blocks.length === 0 && options.allowPlainText !== true) return null
+  const candidates = blocks.length === 0 ? [plainTextBlockOf(text)] : blocks
+  let firstSyntax: { readonly block: ActionCardFenceBlock; readonly error: unknown } | null = null
+  let firstParsed: { readonly block: ActionCardFenceBlock; readonly value: unknown } | null = null
+  for (const block of candidates) {
+    let value: unknown
+    try {
+      value = JSON.parse(block.text)
+    } catch (error) {
+      if (firstSyntax === null) firstSyntax = { block, error }
+      continue
+    }
+    const admitted = hostCardFieldsOf(value)
+    if (admitted !== null) return { kind: 'admitted', block, value: admitted }
+    if (firstParsed === null) firstParsed = { block, value }
+  }
+  if (firstSyntax !== null) return { kind: 'syntax', block: firstSyntax.block, error: firstSyntax.error }
+  if (firstParsed !== null) return { kind: 'schema', block: firstParsed.block, value: firstParsed.value }
+  return null
+}
+
+/**
+ * `action-card` 围栏里的 JSON（模型写卡时附的那一段），没有就是 `null`。
+ * 与 `--json-card` 共用 `actionCardCandidateOf`，不再各写一套扫描规则。
  */
 function actionCardJsonOf(text: string): Record<string, unknown> | null {
-  // 围栏本身是 ` ```action-card `：`action-card` 在开头那三个反引号**之后**，
-  // 所以不能复用 `fencedAfter`（它找的是 marker 之后的第一个围栏）。
-  const match = /^[ \t]*```action-card[^\n]*\n([\s\S]*?)\n```/m.exec(text)
-  if (match === null) return null
-  const body = match[1].trim()
-  try {
-    const parsed: unknown = JSON.parse(body)
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
+  const candidate = actionCardCandidateOf(text)
+  return candidate?.kind === 'admitted' ? candidate.value : null
 }
 
 interface Row {
@@ -221,33 +279,26 @@ function splitCells(line: string): string[] {
 }
 
 /**
- * 从一段文本里取出要验的 JSON：有 ```action-card 围栏就取围栏内，没有就当整段是 JSON。
- * 为什么要认围栏：模型贴的是整块，落盘的文件常常也带着围栏；两种写法都要能验。
- */
-function actionCardJsonTextOf(text: string): string {
-  const marker = '```action-card'
-  const at = text.indexOf(marker)
-  if (at < 0) return text.trim()
-  const bodyStart = text.indexOf('\n', at)
-  if (bodyStart < 0) return ''
-  const close = text.indexOf('```', bodyStart)
-  return (close < 0 ? text.slice(bodyStart + 1) : text.slice(bodyStart + 1, close)).trim()
-}
-
-/**
  * JSON 语法错误要报出**行列与附近内容**：模型改错需要知道差在哪一个字符。
  * `JSON.parse` 的报错里带 `position N`，换算成行列后再截一段上下文。
+ * 位置是相对围栏内容（已去缩进）的；这里按共享扫描器给出的原文行号/缩进量
+ * 映射回原文件，列表项或缩进围栏里的报错不会指错行。
  */
-function jsonSyntaxProblem(text: string, error: unknown): CliProblem {
+function jsonSyntaxProblem(block: ActionCardFenceBlock, error: unknown): CliProblem {
+  const text = block.text
   const message = error instanceof Error ? error.message : String(error)
   const match = /position (\d+)/.exec(message)
   if (match === null) return { code: 'card.json.syntax', message: `不是合法 JSON：${message}` }
   const position = Math.min(Number(match[1]), text.length)
   const before = text.slice(0, position)
-  const line = before.split('\n').length
-  const column = position - before.lastIndexOf('\n')
-  const lineText = text.split('\n')[line - 1] ?? ''
-  const from = Math.max(0, column - 60)
+  const lines = before.split('\n')
+  const lineIndex = lines.length - 1
+  const columnInBlock = position - before.lastIndexOf('\n')
+  const mappedIndex = Math.min(lineIndex, Math.max(block.lineNumbers.length - 1, 0))
+  const line = block.lineNumbers[mappedIndex] ?? 1
+  const column = columnInBlock + (block.outdents[mappedIndex] ?? 0)
+  const lineText = text.split('\n')[lineIndex] ?? ''
+  const from = Math.max(0, columnInBlock - 60)
   const excerpt = lineText.slice(from, from + 160)
   return {
     code: 'card.json.syntax',
@@ -332,27 +383,31 @@ async function examOfJsonCard(details: {
 }
 
 /**
- * `--json-card`：语法 + `supervisedHandoffCardSchema` + 体检 8 项一次验完。
+ * `--json-card`：语法 + `supervisedHandoffCardSchema` + 体检 8 项 + 计划一致性
+ * （carryIn 来源 / 落点 vs 基线 / 大小写语义 / --base）一次验完。
  *
  * 为什么是完整 schema 而不是 `JSON.parse` 就够了：宿主那边有两道门 —— `cardFieldsSchema`
  * （块形状）与插件 kind 的 `details` schema（计划本身）。任何一道不过，卡片都会被
  * 静默降级成文本，所以这里两道一起验，验过就等于「贴出去会渲染」。
  *
  * 第三道就是发车口的双绿门：schema 过了不等于这张卡能发车（缺成本量级、验收判不了、
- * 写域不可写都只在这里才看得见）。
+ * 写域不可写、carryIn 来源不可读、落点在基线已存在且内容不同、大小写冲突都只在
+ * 这里才看得见）。计划一致性复用宿主的 `preflightPlanAuditOf`，与 `guard.preflight`
+ * 同一份判定，CLI 不再只跑 `runExam`。
  */
-async function validateJsonCard(path: string, root: string): Promise<JsonCardOutcome> {
-  const text = actionCardJsonTextOf(readText(path))
-  if (text === '') {
+async function validateJsonCard(path: string, root: string, base: string | null): Promise<JsonCardOutcome> {
+  const source = readText(path)
+  if (source.trim() === '') {
     return { problems: [{ code: 'card.json.empty', message: `${path} 里没有可解析的 JSON` }], warnings: [], notes: [], tasks: 0, probes: 0 }
   }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch (error) {
-    return { problems: [jsonSyntaxProblem(text, error)], warnings: [], notes: [], tasks: 0, probes: 0 }
+  const candidate = actionCardCandidateOf(source, { allowPlainText: true })
+  if (candidate === null) {
+    return { problems: [{ code: 'card.json.empty', message: `${path} 里没有可解析的 JSON` }], warnings: [], notes: [], tasks: 0, probes: 0 }
   }
-  const result = supervisedHandoffCardSchema.safeParse(parsed)
+  if (candidate.kind === 'syntax') {
+    return { problems: [jsonSyntaxProblem(candidate.block, candidate.error)], warnings: [], notes: [], tasks: 0, probes: 0 }
+  }
+  const result = supervisedHandoffCardSchema.safeParse(candidate.value)
   if (!result.success) {
     // 最多报 12 条：一张卡错到第 13 条时，人需要的是先改前面的，不是一份更长的清单。
     const problems = result.error.issues.slice(0, 12).map(issue => ({
@@ -362,12 +417,16 @@ async function validateJsonCard(path: string, root: string): Promise<JsonCardOut
     return { problems, warnings: [], notes: [], tasks: 0, probes: 0 }
   }
   const details = result.data.details
-  const exam = await examOfJsonCard(details, root)
-  if (exam.problems.length > 0) {
+  const [exam, planAudit] = await Promise.all([
+    examOfJsonCard(details, root),
+    planAuditOfJsonCard(details, root, base),
+  ])
+  const problems = [...planAudit.problems, ...exam.problems]
+  if (problems.length > 0) {
     return {
-      problems: exam.problems,
+      problems,
       warnings: exam.warnings,
-      notes: [],
+      notes: planAudit.notes,
       tasks: details.tasks.length,
       probes: details.probes.length,
       ...(exam.exam === undefined ? {} : { exam: exam.exam }),
@@ -378,16 +437,57 @@ async function validateJsonCard(path: string, root: string): Promise<JsonCardOut
     problems: [],
     warnings: exam.warnings,
     notes: [
+      ...planAudit.notes,
       '语法与 schema 都通过：宿主会把它渲染成 Action Card。',
       (exam.warnings.length === 0 ? '体检 8 项通过' : '体检 8 项没有红灯')
         + (exam.warnings.length === 0
           ? ''
           : `（${String(exam.warnings.length)} 项黄灯只提醒，不阻断贴卡与发车）`)
         + (gray === 0 ? '' : `（${String(gray)} 项灰灯=未启用/未配置，不是通过，也不阻塞）`),
+      '本次自检零模型调用、不执行探针：' + ZERO_PROBE_BOUNDARY_NOTE + '。',
     ],
     tasks: details.tasks.length,
     probes: details.probes.length,
     ...(exam.exam === undefined ? {} : { exam: exam.exam }),
+  }
+}
+
+/**
+ * `--json-card` 的计划一致性判定：直接调宿主的 `preflightPlanAuditOf`。
+ *
+ * 这里只做形状适配（`handoffPreflightTasksOf` / `handoffPreflightProbesOf`，与 Action
+ * Card 的 `guard.preflight` 调用同一份）与错误收口，不复制任何 carryIn / landing /
+ * case 规则。`--base` 对应宿主的 `worktreeFrom`；不给按 HEAD。
+ */
+async function planAuditOfJsonCard(details: {
+  readonly tasks: Parameters<typeof handoffPreflightTasksOf>[0]
+  readonly probes: Parameters<typeof handoffPreflightProbesOf>[0]
+}, root: string, base: string | null): Promise<{
+  readonly problems: readonly CliProblem[]
+  readonly notes: readonly string[]
+}> {
+  try {
+    const audit = await preflightPlanAuditOf({
+      cwd: root,
+      tasks: handoffPreflightTasksOf(details.tasks),
+      // handoffPreflightProbesOf 每条都显式带任务 id（taskId）：与宿主卡片预检
+      // `preflightRequestOf` 把 idGiven 记为 true 是同一事实。
+      probes: handoffPreflightProbesOf(details.probes).map(probe => ({ ...probe, idGiven: true as const })),
+      ...(base === null ? {} : { baseRef: base }),
+    })
+    return {
+      problems: audit.problems.map(problem => ({ code: problem.code, message: problem.message })),
+      notes: [...audit.landing.notes],
+    }
+  } catch (error) {
+    // 计划检查没跑完 ≠ 没有问题：环境原因（读不到工作区、git 失败）必须显式报出来。
+    return {
+      problems: [{
+        code: 'plan.unknown',
+        message: `计划一致性检查没能完成（${error instanceof Error ? error.message : String(error)}）：未知不等于通过，修好环境后重新自检`,
+      }],
+      notes: [],
+    }
   }
 }
 
@@ -864,7 +964,7 @@ async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2))
   // `--json-card` 是一条独立的路径：只验一张已经写好的卡，不做正文/预算/探针那一套。
   if (options.jsonCard !== null) {
-    const outcome = await validateJsonCard(options.jsonCard, options.root)
+    const outcome = await validateJsonCard(options.jsonCard, options.root, options.base)
     const ok = outcome.problems.length === 0
     if (options.json) {
       process.stdout.write(`${JSON.stringify({
@@ -885,6 +985,7 @@ async function main(): Promise<void> {
         const where = problem.line === undefined ? '' : `（第 ${problem.line} 行）`
         console.log(`  · [${problem.code}]${where} ${problem.message}`)
       }
+      for (const warning of outcome.warnings) console.log(`  ⚠ ${warning}`)
     }
     process.exit(ok ? 0 : 1)
   }

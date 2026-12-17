@@ -1607,6 +1607,11 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       // 不调用 renderNavigation，避免输出「当前没有在途任务」的误导文案）。
       const reworkPassed = before.reviewRework !== undefined && next !== null
         && next.status === 'active' && next.reviewRework === undefined
+      // 普通恢复 insufficient 后待重审标记通过：before/next 的在途任务可能都是同一个
+      // T3（activeTaskKey 未变），也没有返工态可清，但主会话必须收到下一任务导航，
+      // 否则会继续按上一批 T1/T2 工作（review-execution-r4 P2-2）。
+      const gatePassed = before.reviewGate?.outcome === 'insufficient' && next !== null
+        && next.status === 'active' && next.reviewGate === undefined && next.reviewRework === undefined
       applyLiveState(next)
       // The only two moments a navigation message is appended: a task switch and
       // an acceptance rejection. Everything else stays quiet on purpose.
@@ -1615,7 +1620,7 @@ export async function attachSupervisor(deps: SupervisorDeps): Promise<AttachedSu
       // that woke a session whose work was already over (or stopped).
       if (next !== null && next.status === 'active') {
         if (reworkChanged) injectInstruction(renderReviewRework(next, anchorOptions), 'notice')
-        else if (reworkPassed) {
+        else if (reworkPassed || gatePassed) {
           if (runningTasks(next).length > 0) await navigate('switch')
         }
         else if (switched && runningTasks(next).length > 0) await navigate('switch')
@@ -2548,9 +2553,15 @@ export async function reviveRunFromConversation(deps: ArmGoalDeps): Promise<{ re
   if (state === null) return { code: 'missing' }
   if (state.status !== 'paused' && state.status !== 'blocked') return { code: 'not-paused' }
   if (state.status === 'blocked') {
+    // 审阅不可用（insufficient）只是「未证明」，不是审阅判了失败：一句人话
+    // 继续与面板普通继续同义，重试审阅而不永久放行（reviewGate 由
+    // resumeBlockedRun 保留为待重审标记并交给下一次 auditTurn/settle 先重审，
+    // 不写 milestoneOverride）；只有 fail 耗尽才必须显式人工放行，消息不能替代
+    // 这个决定（review-execution P2-2 / P1-1）。
+    const insufficientGate = state.reviewGate?.outcome === 'insufficient'
     const milestone = state.goalBlockKind === 'milestone'
       || MILESTONE_BLOCK_MARKERS.some(marker => state.goalBlocked?.includes(marker) === true)
-    if (milestone) {
+    if (milestone && !insufficientGate) {
       return { code: 'blocked', reason: '里程碑/最终验收阻塞需要显式放行，一条消息不能替代这个决定' }
     }
   }

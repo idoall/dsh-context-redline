@@ -432,6 +432,19 @@ function summaryOf(
         attribution: recordedAttributionFor(state, events),
       }),
     ...(goalBlockKind === undefined ? {} : { goalBlockKind }),
+    // 审阅闸门的机器可读结论（旧台账没有 reviewGate = 不出现这个键，摘要键集不变）。
+    // insufficient 是可重试的「未证明」，retryable=true 让界面/会话恢复走普通继续，
+    // 只有 fail（返工耗尽）才需要显式 overrideMilestone。
+    ...(state.reviewGate === undefined
+      ? {}
+      : {
+        reviewGate: {
+          outcome: state.reviewGate.outcome,
+          round: state.reviewGate.round,
+          final: state.reviewGate.final,
+          retryable: state.reviewGate.outcome === 'insufficient',
+        },
+      }),
     done,
     total: state.tasks.length,
     ...(active === undefined ? {} : { currentTaskId: active }),

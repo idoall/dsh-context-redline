@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { guardHashOf, markFirstMessageDelivered, prepareGuardRun, probeSeedOf, taskKindSeedOf } from '../../src/host/goal-supervisor/create'
@@ -123,6 +123,11 @@ interface LoopHooks {
   /** Verbatim reviewer output, used to exercise the unparseable path. */
   readonly reviewerPayload?: string
   /**
+   * 审阅模型响应前触发：测试在 reviewMilestone 执行期间注入并发写入
+   * （例如 pauseRunOf 只改 status 的暂停），验证审阅落盘冲突判定。
+   */
+  readonly onReviewerCall?: () => Promise<void> | void
+  /**
    * Serve the visual witness: an `attachments` service plus a vision answer for
    * the witness seat. Off by default, so every other case keeps exactly the two
    * model seats it asserts.
@@ -193,6 +198,9 @@ function deps(cwd: string, runId: string, hooks: LoopHooks | (() => void) = {}) 
                   reviewerCalls += 1
                   payload = resolved.reviewerPayload
                     ?? JSON.stringify({ verdict: verdicts[(reviewerCalls - 1) % verdicts.length], reasons: ['审阅理由'], defects: [] })
+                  // 先按同步顺序算好本轮 verdict 再等待注入钩子，避免并发审阅者
+                  // 在 await 之后读取共享计数导致每个座位拿到同一个 verdict。
+                  await resolved.onReviewerCall?.()
                 } else {
                   payload = JSON.stringify({ verdict: 'pass', pass: true, reason: 'other seat' })
                 }
@@ -931,6 +939,393 @@ describe('goal-supervisor loop', () => {
     assert.equal((await run('git', ['status', '--porcelain'], { cwd })).stdout.trim(), '')
     assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /a-fixed/)
   })
+  test('rework re-review pass re-runs probes and holds a repair that broke a probe', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1,
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['a.ts 的行为与验收不符'],
+        defects: [{ kind: 'functional', detail: 'a.ts 的行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const reworking = await store.readState()
+    assert.equal(reworking?.reviewRework?.attempt, 1)
+    const probeRunsBefore = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8'))
+      .trim().split('\n').map(line => JSON.parse(line) as { type: string; probeId?: string })
+      .filter(event => event.type === 'probe.run' && event.probeId === 'P1').length
+
+    // The reviewer now says pass, but the repair deleted the file the probe checks.
+    await rm(join(cwd, 'a.ts'), { force: true })
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await attached.handler()
+    const held = await store.readState()
+    assert.equal(held?.status, 'active', 'a broken repair must not complete the run')
+    assert.ok(held?.reviewRework !== undefined, 'the rework state is kept when deterministic acceptance fails')
+    assert.match(held?.reviewRework?.defects.join('\n') ?? '', /返工后确定性验收未通过/, 'the new defect names the failed check')
+    assert.match(held?.reviewRework?.defects.join('\n') ?? '', /探针未全部通过/, 'the probe failure detail is observable')
+    assert.equal(held?.reviewRework?.attempt, 2, 'the failed deterministic re-check counts as a rework round')
+    assert.equal((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, 'a',
+      'the broken deletion is not committed as a passing repair')
+    const probeRunsAfter = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8'))
+      .trim().split('\n').map(line => JSON.parse(line) as { type: string; probeId?: string })
+      .filter(event => event.type === 'probe.run' && event.probeId === 'P1').length
+    assert.ok(probeRunsAfter > probeRunsBefore, 'the plugin itself re-ran the probe during the rework re-check')
+
+    // Restoring the probe target lets the same re-review pass the re-check and commit.
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed')
+    assert.equal(done?.reviewRework, undefined)
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /a-fixed/)
+  })
+
+  test('rework re-review pass holds a repair that broke an acceptance evidence file', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | src/report.md 存在',
+      milestoneEvery: 1,
+      scopes: { T1: ['a.ts', 'src/**'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'src'), { recursive: true })
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'src', 'report.md'), '证据\n')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const attached = await attachRun(deps(cwd, runId, hooks), cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await store.readState())?.reviewRework?.attempt, 1)
+
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    await rm(join(cwd, 'src', 'report.md'), { force: true })
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await attached.handler()
+    const held = await store.readState()
+    assert.equal(held?.status, 'active')
+    assert.ok(held?.reviewRework !== undefined, 'missing evidence keeps the rework state')
+    assert.match(held?.reviewRework?.defects.join('\n') ?? '', /返工后确定性验收未通过/)
+    assert.match(held?.reviewRework?.defects.join('\n') ?? '', /证据文件缺失|证据文件/, 'the evidence failure is named')
+    assert.equal((await run('git', ['cat-file', '-e', 'HEAD:src/report.md'], { cwd }).then(() => 'present', () => 'missing')),
+      'present', 'the evidence deletion was not committed as a passing repair')
+
+    await writeFile(join(cwd, 'src', 'report.md'), '证据已恢复\n')
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed')
+    assert.equal(done?.reviewRework, undefined)
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /a-fixed/)
+  })
+
+  test('a continuously failing rework commit increments the attempt, stays bounded and blocks', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1,
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const blocks: { code: string; message: string }[] = []
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+      goal: { roundsStarted: 1800, maxGoalRounds: 2000 },
+      block: reason => blocks.push(reason),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await store.readState())?.reviewRework?.attempt, 1)
+    const callsAfterFirst = fake.views.reviewerCalls
+
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    // Every rework commit now fails (identity/hook/permission class of failure).
+    await writeFile(join(cwd, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    let state = await store.readState()
+    for (let i = 0; i < MILESTONE_REWORK_LIMIT + 2; i += 1) {
+      if (state?.status !== 'active' || state.reviewRework === undefined) break
+      await attached.handler()
+      state = await store.readState()
+    }
+    assert.equal(state?.status, 'blocked', 'a continuously failing commit must eventually block, not re-review forever')
+    assert.equal(state?.reviewRework, undefined)
+    assert.match(state?.goalBlocked ?? '', /已自动返工 5 轮/)
+    assert.equal(blocks.length, 1, 'the host goal is blocked once')
+    assert.ok(fake.views.reviewerCalls - callsAfterFirst <= MILESTONE_REWORK_LIMIT,
+      'the number of re-reviews is bounded by the rework limit')
+    assert.equal(fake.views.goalEdits.length, 0, 'a failing rework loop must not extend the goal round budget')
+  })
+
+  test('a passing rework commits the fix before clearing the rework state', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1,
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const api = deps(cwd, runId, hooks)
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let inRework = false
+    let headAtClear: string | undefined
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: (state: GuardState) => unknown, missing?: GuardState): Promise<GuardState | null> =>
+            await target.mutate((current) => {
+              const applied = apply(current) as GuardState | { readonly state: GuardState } | null
+              const next = applied === null ? null : ('state' in applied ? applied.state : applied)
+              if (next !== null) {
+                if (next.reviewRework !== undefined) inRework = true
+                else if (inRework && next.status !== 'blocked') {
+                  inRework = false
+                  headAtClear = execFileSync('git', ['show', 'HEAD:a.ts'], { cwd, encoding: 'utf8' })
+                }
+              }
+              return applied as never
+            }, missing)
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...api, cwd, runId, store: racing })
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await auditTurn({ ...api, cwd, runId, store: racing })
+    assert.equal((await real.readState())?.status, 'completed')
+    assert.match(headAtClear ?? '', /a-fixed/, 'when reviewRework is cleared, the fix is already committed in HEAD')
+  })
+
+  test('review conclusion preserves a concurrent human scope widening', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const api = deps(cwd, runId, hooks)
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current !== null
+                && current.reviewRework === undefined
+                && current.tasks.find(task => task.id === 'T1')?.status === 'DONE') {
+                injected = true
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T1'
+                    ? { ...task, scope: [...task.scope, 'extra.ts'], scopeApprovedCount: 1 }
+                    : task),
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    const outcome = await auditTurn({ ...api, cwd, runId, store: racing })
+    assert.equal(injected, true)
+    const after = await real.readState()
+    assert.equal(after?.reviewRework?.attempt, 1, 'the review conclusion is applied')
+    assert.equal(outcome?.reviewRework?.attempt, 1)
+    const t1 = after?.tasks.find(task => task.id === 'T1')
+    assert.ok(t1?.scope.includes('extra.ts'), 'the concurrent scope widening survives the review write')
+    assert.equal(t1?.scopeApprovedCount, 1)
+  })
+
+  test('review conclusion does not overwrite a concurrent human rollback', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const api = deps(cwd, runId, hooks)
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current !== null
+                && current.reviewRework === undefined
+                && current.tasks.find(task => task.id === 'T1')?.status === 'DONE') {
+                injected = true
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T1'
+                    ? { ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined }
+                    : task),
+                  doneOrder: (current.doneOrder ?? []).filter(id => id !== 'T1'),
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...api, cwd, runId, store: racing })
+    assert.equal(injected, true)
+    const after = await real.readState()
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', 'the rollback wins over the stale review snapshot')
+    assert.equal(after?.reviewRework, undefined, 'no stale rework state is written onto the rolled-back ledger')
+    assert.equal(after?.status, 'active')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(!events.some(event => event.type === 'review.rework'), 'a stale review verdict does not start rework')
+    assert.ok(!events.some(event => event.type === 'review.milestone'),
+      'a conflicted review write must not leave an unpersisted review.milestone verdict event')
+  })
+
+  test('P2-2 r6: reviewMilestone 期间仅改 status 的暂停 → 审阅结束后仍 paused、无返工与 review 事件', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let injected = false
+    let pausedAt = -1
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+      onReviewerCall: async () => {
+        if (injected) return
+        injected = true
+        const current = await real.readState()
+        assert.ok(current !== null)
+        pausedAt = current.updatedAt
+        // 与 pauseRunOf 同一形状：只改 status，不推进 updatedAt。
+        await real.update({ ...current, status: 'paused' }, [
+          { type: 'run.paused', at: Date.now(), reason: '并发暂停' },
+        ])
+        await real.updateMeta(meta => ({ ...meta, phase: 'paused', updatedAt: Date.now() }))
+      },
+    }
+    await auditTurn({ ...deps(cwd, runId, hooks), cwd, runId, store: real })
+    assert.equal(injected, true, 'reviewMilestone 执行期间注入了并发暂停')
+    const after = await real.readState()
+    assert.equal(after?.status, 'paused', '审阅结束后续用锁内 paused，不被旧 active 快照复活')
+    assert.equal(after?.updatedAt, pausedAt, '暂停未推进 updatedAt，冲突判据仍必须识别')
+    assert.equal(after?.reviewRework, undefined, '旧审阅快照的 fail/rework 不得写到暂停台账上')
+    assert.equal(after?.reviewGate, undefined, '旧审阅快照的闸门字段不得写到暂停台账上')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(events.some(event => event.type === 'run.paused'), 'pauseRunOf 的 run.paused 事件保留')
+    assert.ok(!events.some(event => event.type === 'review.milestone'), '冲突的审阅结论不得留下 review.milestone 事件')
+    assert.ok(!events.some(event => event.type === 'review.rework'), '冲突的审阅结论不得留下 review.rework 事件')
+  })
+
+  test('P2-2 r6: reviewMilestone 期间仅改 status 的暂停 → insufficient 冲突不 blockGoal、不写 blocked 事件', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let injected = false
+    let blockedCalls = 0
+    const hooks: LoopHooks = {
+      reviewers: ['insufficient'],
+      reviewerPayload: JSON.stringify({ verdict: 'insufficient', reasons: ['审阅模型超时'], defects: [] }),
+      block: () => { blockedCalls += 1 },
+      onReviewerCall: async () => {
+        if (injected) return
+        injected = true
+        const current = await real.readState()
+        assert.ok(current !== null)
+        await real.update({ ...current, status: 'paused' }, [
+          { type: 'run.paused', at: Date.now(), reason: '并发暂停' },
+        ])
+        await real.updateMeta(meta => ({ ...meta, phase: 'paused', updatedAt: Date.now() }))
+      },
+    }
+    await auditTurn({ ...deps(cwd, runId, hooks), cwd, runId, store: real })
+    assert.equal(injected, true, 'reviewMilestone 执行期间注入了并发暂停')
+    const after = await real.readState()
+    assert.equal(after?.status, 'paused', '冲突的 insufficient 结论不得把 paused 改成 blocked')
+    assert.equal(after?.goalBlocked, undefined, '冲突的审阅结论不得写入阻塞原因')
+    assert.equal(after?.reviewGate, undefined, '冲突的审阅结论不得写入 reviewGate')
+    assert.equal(blockedCalls, 0, '冲突的审阅结论不得调用 blockGoal 停掉宿主目标')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(events.some(event => event.type === 'run.paused'), 'pauseRunOf 的 run.paused 事件保留')
+    assert.ok(!events.some(event => event.type === 'review.milestone'), '冲突的审阅结论不得留下 review.milestone 事件')
+    assert.ok(!events.some(event => event.type === 'run.blocked'), '冲突的审阅结论不得留下 run.blocked 事件')
+  })
+
   test('P1-3: passing a periodic rework navigates the main session to the next task even with empty activeTaskIds', async () => {
     const cwd = await repo()
     const runId = (await prepareGuardRun(cwd, {
@@ -1036,7 +1431,137 @@ describe('goal-supervisor loop', () => {
     const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
     assert.match(report, /不可解析/)
     const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
-    assert.equal(state.status, 'active', 'insufficient never stops the run by itself')
+    assert.equal(state.status, 'blocked', 'an unproven review must block completion')
+    assert.equal(state.goalBlockKind, 'milestone')
+    assert.equal(state.reviewRework, undefined, 'insufficient is not a functional-defect rework')
+    assert.ok(!events.some(event => event.type === 'review.rework'), 'insufficient must not consume rework attempts')
+  })
+
+  test('an `insufficient` milestone blocks without rework attempts and can be retried to completion', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过', milestoneEvery: 1,
+      enforcement: 'enforce',
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    let completed = 0
+    const blocks: { code: string; message: string }[] = []
+    const hooks: LoopHooks = {
+      reviewers: ['insufficient'],
+      complete: () => { completed += 1 },
+      block: reason => blocks.push(reason),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const blocked = await store.readState()
+    assert.equal(blocked?.status, 'blocked', 'insufficient must not complete the run')
+    assert.equal(blocked?.goalBlockKind, 'milestone')
+    assert.equal(blocked?.reviewRework, undefined, 'insufficient must not enter functional rework')
+    assert.equal(completed, 0, 'the host goal must not be completed on insufficient')
+    assert.equal(blocks.length, 1, 'the host goal is blocked with a human-readable reason')
+    const eventsAfterBlock = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; verdict?: string; blocking?: boolean })
+    const review = eventsAfterBlock.find(event => event.type === 'review.milestone')
+    assert.equal(review?.verdict, 'insufficient')
+    assert.equal(review?.blocking, true, 'the insufficient review event is recorded as blocking')
+    assert.ok(!eventsAfterBlock.some(event => event.type === 'review.rework'), 'no rework attempt is consumed')
+
+    // Retry without waiving: resume clears the block, the next audit re-reviews,
+    // and only a real passing review completes the run.
+    const resumed = await resumeBlockedRun(store)
+    assert.equal(resumed.ok, true, 'an insufficient gate is retryable without overrideMilestone')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({ verdict: 'pass', reasons: ['已恢复'], defects: [] })
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed', 'a passing retry completes the run')
+    assert.equal(completed, 1)
+    assert.equal(done?.reviewRework, undefined)
+    const eventsAfterRetry = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(!eventsAfterRetry.some(event => event.type === 'review.rework'), 'retry never turned insufficient into rework')
+  })
+
+  test('an overridden insufficient gate records a persisted waiver and completes without re-review', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过', milestoneEvery: 1,
+      enforcement: 'enforce',
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const fake = deps(cwd, runId, { reviewers: ['insufficient'] })
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const blocked = await store.readState()
+    assert.equal(blocked?.status, 'blocked')
+    const callsBefore = fake.views.reviewerCalls
+    const overridden = await resumeBlockedRun(store, undefined, { overrideMilestone: true })
+    assert.equal(overridden.ok, true)
+    const waived = await store.readState()
+    assert.equal(waived?.milestoneOverride?.round, 1)
+    assert.equal(waived?.milestoneOverride?.final, false)
+    assert.equal(typeof waived?.milestoneOverride?.at, 'number')
+    // Keep the reviewer in `insufficient` mode: if the gate were re-run it would
+    // block again. The persisted waiver must let the next audit complete directly.
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed', 'a persisted override lets the next audit complete')
+    assert.equal(done?.reviewRework, undefined)
+    assert.equal(fake.views.reviewerCalls, callsBefore, 'the waived round is not re-reviewed')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; round?: number; final?: boolean })
+    assert.ok(events.some(event => event.type === 'review.overridden' && event.round === 1),
+      'the waived gate is recorded as an audit event')
+  })
+
+  test('an insufficient re-review blocks without incrementing the active rework attempt', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过', milestoneEvery: 1,
+      enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await store.readState())?.reviewRework?.attempt, 1)
+
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'insufficient', reasons: ['审阅模型超时'], defects: [],
+    })
+    await attached.handler()
+    const held = await store.readState()
+    assert.equal(held?.status, 'blocked')
+    assert.equal(held?.reviewGate?.outcome, 'insufficient')
+    assert.equal(held?.reviewRework?.attempt, 1, 'insufficient must not consume a rework attempt')
+    assert.equal(fake.views.goalEdits.length, 0)
+
+    // Normal continue retries the same rework attempt; a passing review completes.
+    const resumed = await resumeBlockedRun(store)
+    assert.equal(resumed.ok, true)
+    assert.equal((await store.readState())?.reviewRework?.attempt, 1, 'retry keeps the rework state and attempt')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed')
+    assert.equal(done?.reviewRework, undefined)
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /a-fixed/)
   })
 
   test('an approved scope expansion survives the rest of the audit and the commit', async () => {
@@ -3268,6 +3793,155 @@ describe('goal-supervisor milestone gate', () => {
     assert.equal(completed.ok, false)
     assert.equal(completed.ok === false ? completed.code : '', 'completed')
   })
+
+  test('final-acceptance override is persisted and the next audit completes without re-review or rework', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      // milestoneEvery=3 means the closing acceptance is the only gate for T1.
+      milestoneEvery: 3, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    let completed = 0
+    const blocks: { code: string; message: string }[] = []
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['主路径不通'], defects: [{ kind: 'functional', detail: '点击后不跳转' }],
+      }),
+      complete: () => { completed += 1 },
+      block: reason => blocks.push(reason),
+    }
+    const api = deps(cwd, runId, hooks)
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    let state = await auditTurn({ ...api, cwd, runId, store })
+    assert.equal(state?.reviewRework?.final, true)
+    assert.equal(state?.reviewRework?.attempt, 1)
+    for (let i = 0; i < MILESTONE_REWORK_LIMIT + 2 && state?.status === 'active'; i += 1) {
+      state = await auditTurn({ ...api, cwd, runId, store })
+    }
+    assert.equal(state?.status, 'blocked')
+    assert.equal(state?.goalBlockKind, 'milestone')
+    assert.equal(state?.reviewGate?.final, true)
+    assert.equal(state?.reviewGate?.outcome, 'fail')
+    const callsAtBlock = api.views.reviewerCalls
+    const blocksAtBlock = blocks.length
+    const reviewEventsAtBlock = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8'))
+      .trim().split('\n').map(line => JSON.parse(line) as { type: string }).filter(event => event.type === 'review.milestone').length
+
+    const overridden = await resumeBlockedRun(store, undefined, { overrideMilestone: true })
+    assert.equal(overridden.ok, true)
+    const waived = await store.readState()
+    assert.equal(waived?.status, 'active')
+    assert.equal(waived?.milestoneOverride?.round, 1)
+    assert.equal(waived?.milestoneOverride?.final, true)
+    assert.equal(typeof waived?.milestoneOverride?.at, 'number')
+    assert.equal(waived?.reviewRework, undefined)
+
+    // Next audit: reviewers are still configured to fail, so any re-review would
+    // block again. The persisted override must make this audit complete directly.
+    const finished = await auditTurn({ ...api, cwd, runId, store })
+    assert.equal(finished?.status, 'completed', 'the overridden final gate must not block the next audit again')
+    assert.equal(finished?.reviewRework, undefined)
+    assert.equal(api.views.reviewerCalls, callsAtBlock, 'the waived final round is not re-reviewed')
+    assert.equal(blocks.length, blocksAtBlock, 'no second block is raised for the waived round')
+    assert.equal(completed, 1, 'the host goal completes on the next audit')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; round?: number; final?: boolean })
+    assert.equal(events.filter(event => event.type === 'review.milestone').length, reviewEventsAtBlock,
+      'no duplicate review is recorded for the waived round')
+    assert.ok(events.some(event => event.type === 'review.overridden' && event.round === 1 && event.final === true),
+      'the override is written as an audit event')
+  })
+
+  test('a periodic milestone override only waives its own round', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const api = deps(cwd, runId, hooks)
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    let state = await auditTurn({ ...api, cwd, runId, store })
+    for (let i = 0; i < MILESTONE_REWORK_LIMIT + 2 && state?.status === 'active'; i += 1) {
+      state = await auditTurn({ ...api, cwd, runId, store })
+    }
+    assert.equal(state?.status, 'blocked')
+    assert.equal(state?.reviewGate?.round, 1)
+    assert.equal(state?.reviewGate?.final, false)
+    const callsAtBlock = api.views.reviewerCalls
+    const overridden = await resumeBlockedRun(store, undefined, { overrideMilestone: true })
+    assert.equal(overridden.ok, true)
+    const waived = await store.readState()
+    assert.equal(waived?.milestoneOverride?.round, 1)
+    assert.equal(waived?.milestoneOverride?.final, false)
+
+    // T2 completes and triggers round 2: the round-1 waiver must not cover it.
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'fail', reasons: ['第二轮的缺陷'], defects: [{ kind: 'functional', detail: 'T2 回归' }],
+    })
+    const afterT2 = await auditTurn({ ...api, cwd, runId, store })
+    assert.ok(api.views.reviewerCalls > callsAtBlock, 'round 2 is reviewed instead of inheriting round 1 override')
+    assert.equal(afterT2?.reviewRework?.round, 2, 'round 2 fail enters normal rework')
+    assert.equal(afterT2?.status, 'active')
+  })
+
+  test('a stale override does not waive a re-done task batch', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 3, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const api = deps(cwd, runId, hooks)
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    let state = await auditTurn({ ...api, cwd, runId, store })
+    for (let i = 0; i < MILESTONE_REWORK_LIMIT + 2 && state?.status === 'active'; i += 1) {
+      state = await auditTurn({ ...api, cwd, runId, store })
+    }
+    assert.equal(state?.status, 'blocked')
+    assert.equal((await resumeBlockedRun(store, undefined, { overrideMilestone: true })).ok, true)
+    const callsAfterResume = api.views.reviewerCalls
+    // Simulate a human rollback + redo that changes the batch identity while the
+    // old waiver snapshot is still on the ledger.
+    const current = await store.readState()
+    assert.ok(current !== null)
+    await store.update({
+      ...current,
+      tasks: current.tasks.map(task => task.id === 'T1'
+        ? { ...task, reopenedAt: Date.now(), checkpointRef: task.checkpointRef }
+        : task),
+      updatedAt: current.updatedAt + 1,
+    })
+    const after = await auditTurn({ ...api, cwd, runId, store })
+    assert.ok(api.views.reviewerCalls > callsAfterResume, 'the stale waiver must not skip the re-done batch review')
+    assert.equal(after?.status, 'active', 'the fresh failing review enters rework instead of completing')
+    assert.ok(after?.reviewRework !== undefined)
+  })
 })
 
 describe('goal-supervisor runtime config merge', () => {
@@ -3302,6 +3976,141 @@ describe('goal-supervisor runtime config merge', () => {
     // Everything else is what this audit computed.
     assert.equal(merged.status, 'blocked')
     assert.equal(merged.updatedAt, 20)
+  })
+
+  test('P2-3: 并发 pause 改变运行级 status 时，旧审计快照整体作废并返回锁内最新台账', () => {
+    const taskOf = (id: string, status: GuardTask['status'], over: Partial<GuardTask> = {}): GuardTask => ({
+      id, title: id, status, scope: [], dependsOn: [], acceptance: [], probes: [], requiredProbes: [],
+      probeResults: {}, evidence: [], attempts: [], scopeApprovedCount: 0, baselineDirty: {}, ...over,
+    })
+    const base = runtimeState({
+      status: 'active', updatedAt: 1,
+      tasks: [taskOf('T1', 'IN_PROGRESS')], activeTaskIds: ['T1'], doneOrder: [],
+    })
+    const next = runtimeState({
+      status: 'active', updatedAt: 5,
+      tasks: [taskOf('T1', 'DONE')], activeTaskIds: [], doneOrder: ['T1'],
+    })
+    const current = runtimeState({
+      ...base, status: 'paused', updatedAt: 6,
+    })
+    const merged = mergeRuntimeConfig(next, current, { base, auditedTaskId: 'T1' })
+    assert.equal(merged.status, 'paused', '并发写入的 paused 不得被旧审计的 active 覆盖')
+    assert.equal(merged.tasks.find(task => task.id === 'T1')?.status, 'IN_PROGRESS',
+      '强状态冲突时整份旧快照作废，不把任务写回 DONE')
+    assert.equal(merged, current, '冲突返回锁内最新台账本身，调用方据此停止后续副作用')
+  })
+
+  test('P2-3: 并发回退兄弟任务时 activeTaskIds/doneOrder 与回退残态一致', () => {
+    const taskOf = (id: string, status: GuardTask['status'], over: Partial<GuardTask> = {}): GuardTask => ({
+      id, title: id, status, scope: [], dependsOn: [], acceptance: [], probes: [], requiredProbes: [],
+      probeResults: {}, evidence: [], attempts: [], scopeApprovedCount: 0, baselineDirty: {}, ...over,
+    })
+    const base = runtimeState({
+      updatedAt: 1,
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T2', 'DONE')],
+      activeTaskIds: ['T1'], doneOrder: ['T2'],
+    })
+    const next = runtimeState({
+      updatedAt: 5,
+      tasks: [taskOf('T1', 'DONE'), taskOf('T2', 'DONE')],
+      activeTaskIds: [], doneOrder: ['T2', 'T1'],
+    })
+    const current = runtimeState({
+      updatedAt: 6,
+      tasks: [
+        taskOf('T1', 'IN_PROGRESS'),
+        taskOf('T2', 'TODO', {
+          reopenedAt: 7, checkpointRef: undefined,
+          rollbackResidue: { 'b.ts': { headBlob: 'absent', worktreeHash: 'deleted' } },
+        }),
+      ],
+      activeTaskIds: ['T1'], doneOrder: [],
+    })
+    const merged = mergeRuntimeConfig(next, current, { base, auditedTaskId: 'T1' })
+    const mergedT2 = merged.tasks.find(task => task.id === 'T2')
+    assert.equal(mergedT2?.status, 'TODO', '并发回退的兄弟任务保持 TODO')
+    assert.equal(mergedT2?.reopenedAt, 7, '兄弟任务的重开时间戳保留')
+    assert.ok(mergedT2?.rollbackResidue !== undefined, '兄弟任务回退残态保留')
+    assert.equal(merged.tasks.find(task => task.id === 'T1')?.status, 'DONE', '本次审计完成的任务仍记 DONE')
+    assert.deepEqual(merged.activeTaskIds, [], 'activeTaskIds 不留任何已不在进行中的任务')
+    assert.deepEqual(merged.doneOrder, ['T1'], 'doneOrder 移除被回退的兄弟任务并保留本次完成的 T1')
+  })
+
+  test('P2-3 r6: activeTaskIds 三路合并保留并发新增/仍在进行的兄弟 id，移除被审计移除与并发移除的 id', () => {
+    const taskOf = (id: string, status: GuardTask['status']): GuardTask => ({
+      id, title: id, status, scope: [], dependsOn: [], acceptance: [], probes: [], requiredProbes: [],
+      probeResults: {}, evidence: [], attempts: [], scopeApprovedCount: 0, baselineDirty: {},
+    })
+    // 用例一（复审原形）：base ['T1']，next []（审计完成/移除 T1），
+    // current ['T1','T3']（并发加入仍在进行的 T3，旧审计快照里没有 T3）。
+    const baseOne = runtimeState({
+      updatedAt: 1, status: 'active',
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS')],
+      activeTaskIds: ['T1'], doneOrder: [],
+    })
+    const nextOne = runtimeState({
+      updatedAt: 5, status: 'active',
+      tasks: [taskOf('T1', 'DONE'), taskOf('T3', 'IN_PROGRESS')],
+      activeTaskIds: [], doneOrder: ['T1'],
+    })
+    const currentOne = runtimeState({
+      updatedAt: 6, status: 'active',
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS')],
+      activeTaskIds: ['T1', 'T3'], doneOrder: [],
+    })
+    const mergedOne = mergeRuntimeConfig(nextOne, currentOne, { base: baseOne, auditedTaskId: 'T1' })
+    assert.deepEqual(mergedOne.activeTaskIds, ['T3'],
+      '保留并发加入的 T3，移除被审计完成的 T1；不能退回 next.activeTaskIds=[] 或原样 current')
+
+    // 用例二：current 已移除兄弟 T2（base 有、next 仍保留），三路合并不得把 T2 写回来。
+    const baseTwo = runtimeState({
+      updatedAt: 1, status: 'active',
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T2', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS')],
+      activeTaskIds: ['T1', 'T2'], doneOrder: [],
+    })
+    const nextTwo = runtimeState({
+      updatedAt: 5, status: 'active',
+      tasks: [taskOf('T1', 'DONE'), taskOf('T2', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS')],
+      activeTaskIds: ['T2'], doneOrder: ['T1'],
+    })
+    const currentTwo = runtimeState({
+      updatedAt: 6, status: 'active',
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T2', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS')],
+      activeTaskIds: ['T1', 'T3'], doneOrder: [],
+    })
+    const mergedTwo = mergeRuntimeConfig(nextTwo, currentTwo, { base: baseTwo, auditedTaskId: 'T1' })
+    assert.deepEqual(mergedTwo.activeTaskIds, ['T3'],
+      '并发从 activeTaskIds 移除的 T2 不得因 next 仍保留而被写回，T3 必须保留，T1 被审计移除')
+
+    // 用例三：本次审计新加入的 active id（next 相对 base 新增）也必须并入合并结果。
+    const baseThree = runtimeState({
+      updatedAt: 1, status: 'active',
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS'), taskOf('T4', 'IN_PROGRESS')],
+      activeTaskIds: ['T1'], doneOrder: [],
+    })
+    const nextThree = runtimeState({
+      updatedAt: 5, status: 'active',
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS'), taskOf('T4', 'IN_PROGRESS')],
+      activeTaskIds: ['T1', 'T4'], doneOrder: [],
+    })
+    const currentThree = runtimeState({
+      updatedAt: 6, status: 'active',
+      tasks: [taskOf('T1', 'IN_PROGRESS'), taskOf('T3', 'IN_PROGRESS'), taskOf('T4', 'IN_PROGRESS')],
+      activeTaskIds: ['T1', 'T3'], doneOrder: [],
+    })
+    const mergedThree = mergeRuntimeConfig(nextThree, currentThree, { base: baseThree, auditedTaskId: 'T1' })
+    assert.deepEqual(mergedThree.activeTaskIds, ['T1', 'T3', 'T4'],
+      '三路合并同时保留 current 的 T3 与审计新增的 T4')
+  })
+
+  test('P2-2 r6: mergeRuntimeConfig 在 updatedAt 相同、仅 status 变化时仍以锁内 paused 为胜', () => {
+    const base = runtimeState({ status: 'active', updatedAt: 1 })
+    const next = runtimeState({ status: 'active', updatedAt: 5 })
+    const current = runtimeState({ ...base, status: 'paused' })
+    const merged = mergeRuntimeConfig(next, current, { base, auditedTaskId: 'T1' })
+    assert.equal(merged.status, 'paused', 'updatedAt 相同也不能用旧 active 快照覆盖并发 paused')
+    assert.equal(merged, current, '强状态冲突返回锁内最新台账本身，调用方据此停止后续副作用')
   })
 
   test('a pass write merges the runtime fields of the ledger it found under the lock', async () => {
@@ -3523,15 +4332,20 @@ describe('goal-supervisor audit turn and null ledgers', () => {
     })).runId
     await writeFile(join(cwd, 'a.ts'), 'a')
     const real = new GuardStore(join(cwd, 'docs/guard', runId))
-    // `review.milestone` is appended immediately before the blocked ledger
-    // write. Dropping the ledger there makes that write answer null: the host
-    // goal must then stay untouched, because nothing records the block.
+    // 审阅结论随返工/阻塞状态同一次锁内提交：在审阅状态落盘前删掉台账，
+    // 让那次写入返回 null，宿主目标必须保持不动（没有落盘的结论不能停目标）。
     const vanishing = new Proxy(real, {
       get(target, prop, receiver) {
-        if (prop === 'appendEvents') {
-          return async (events: readonly { type?: string }[]) => {
-            await target.appendEvents(events as never)
-            if (events.some(event => event.type === 'review.milestone')) await rm(target.tasksPath)
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            const current = await target.readState()
+            if (current !== null
+              && current.reviewRework === undefined
+              && current.reviewGate === undefined
+              && current.tasks.find(task => task.id === 'T1')?.status === 'DONE') {
+              await rm(target.tasksPath)
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
           }
         }
         return Reflect.get(target, prop, receiver) as unknown
@@ -4059,6 +4873,31 @@ describe('goal-supervisor completion gate', () => {
     assert.equal(outcome?.reviewRework?.attempt, 1)
   })
 
+  test('P1-A-insufficient: an `insufficient` review event is never read back as a recorded pass', async () => {
+    const cwd = await repo()
+    const runId = await threeTaskRun(cwd)
+    await markAllDoneWithoutReview(cwd, runId)
+    // Old ledgers could record insufficient with blocking:false. On resume that
+    // must still be re-reviewed instead of treated as an already-reviewed pass.
+    await mkdir(join(cwd, 'docs', 'guard', runId, 'review'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'guard', runId, 'review', 'round-1.md'), '# round 1\n结论：insufficient\n', 'utf8')
+    await appendLedgerEvents(cwd, runId, [
+      ...taskDoneEvents(),
+      {
+        type: 'review.milestone', at: 1_700_000_001_000, round: 1, verdict: 'insufficient',
+        path: 'review/round-1.md', severity: 'insufficient', blocking: false,
+      },
+    ])
+    const api = deps(cwd, runId, { reviewers: ['insufficient'] })
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+
+    assert.ok(api.views.reviewerCalls > 0, 'an insufficient verdict is not a recorded pass: the review runs again')
+    assert.equal(outcome?.status, 'blocked', 'a re-run insufficient review blocks completion')
+    assert.equal(outcome?.reviewRework, undefined)
+  })
+
   test('P1-B: a pass recorded before a human rollback and repair is stale', async () => {
     const cwd = await repo()
     const runId = await threeTaskRun(cwd)
@@ -4230,5 +5069,1625 @@ describe('goal-supervisor completion gate', () => {
     const after = await store.readState()
     assert.equal(after?.status, 'blocked')
     assert.equal(blocks.length, 1)
+  })
+})
+
+// review-execution 复审（2026-12-17）成立项：返工重验 / 视觉缺失 / 回退清闸门 /
+// 并发合并按值比较 / 审计事件可追溯。每个正例都配一条会抓住旧实现的负例。
+describe('goal-supervisor review-execution fixes', () => {
+  test('P1-1: rework verifyOnly re-runs a sibling task heavy probe and refuses the broken build', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 构建 | 通过\nT2 | 收尾 | 通过',
+      enforcement: 'enforce',
+      milestoneEvery: 2,
+      scopes: { T1: ['a.ts'], T2: ['b.ts'] },
+      probes: [
+        {
+          id: 'H1', taskId: 'T1', weight: 'heavy',
+          spec: {
+            kind: 'command', cmd: process.execPath,
+            args: ['-e', "const fs=require('fs'); process.exit(fs.readFileSync('b.ts','utf8').includes('good')?0:1)"],
+          },
+          enabled: true,
+        },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'good')
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T1', 'T2'])
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['实现不符'], defects: [{ kind: 'functional', detail: '构建行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const reworking = await store.readState()
+    assert.equal(reworking?.reviewRework?.attempt, 1)
+    assert.deepEqual([...(reworking?.reviewRework?.taskIds ?? [])].sort(), ['T1', 'T2'])
+    const eventsBefore = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type?: string; probeId?: string })
+    const h1Before = eventsBefore.filter(event => event.type === 'probe.run' && event.probeId === 'H1').length
+    // 返工只改 T2 的写域（b.ts），把 T1 的 heavy 构建探针弄坏；T1 的 scope 指纹没动。
+    await writeFile(join(cwd, 'b.ts'), 'bad')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await attached.handler()
+    const held = await store.readState()
+    assert.equal(held?.status, 'active', 'a broken sibling build must not complete the run')
+    assert.ok(held?.reviewRework !== undefined, 'the rework state is kept for the failed deterministic re-check')
+    assert.equal(held?.reviewRework?.attempt, 2, 'the failed verifyOnly counts as a rework round')
+    assert.match(held?.reviewRework?.defects.join('\n') ?? '', /返工后确定性验收未通过/)
+    assert.match(held?.reviewRework?.defects.join('\n') ?? '', /探针未全部通过/)
+    assert.equal((await run('git', ['show', 'HEAD:b.ts'], { cwd })).stdout, 'good',
+      'the broken build was not committed as a passing repair')
+    const eventsAfter = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+    const h1After = eventsAfter.filter(event => event.type === 'probe.run' && event.probeId === 'H1').length
+    assert.ok(h1After > h1Before, 'verifyOnly re-ran the heavy probe even though T1 scope did not move')
+    const lastRework = eventsAfter.filter(event => event.type === 'review.rework').at(-1) as
+      | { defects?: string[] }
+      | undefined
+    assert.ok(Array.isArray(lastRework?.defects)
+      && lastRework.defects.some(detail => detail.includes('返工后确定性验收未通过')),
+    'review.rework event records the verifyOnly failure reason (P3-2)')
+    const rejected = eventsAfter.filter(event => event.type === 'acceptance.rejected').at(-1) as
+      | { taskId?: string; reason?: string; missing?: string[] }
+      | undefined
+    assert.equal(rejected?.taskId, 'T1')
+    assert.equal(rejected?.reason, '探针未全部通过')
+    assert.ok(rejected?.missing?.includes('H1'), 'acceptance.rejected carries the failed probe id')
+
+    // 正例：恢复共享构建产物后，返工重审通过并提交修复。
+    await writeFile(join(cwd, 'b.ts'), 'good-fixed')
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed')
+    assert.equal(done?.reviewRework, undefined)
+    assert.equal((await run('git', ['show', 'HEAD:b.ts'], { cwd })).stdout, 'good-fixed')
+  })
+
+  test('P1-2: fail + process-only defects + green probes still blocks when required visual evidence is missing', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '首页改版', acceptance: '页面截图无错位', discipline: '先验证再交付',
+      tasks: 'T1 | 首页改版 | 页面截图无错位',
+      milestoneEvery: 1,
+      visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+      scopes: { T1: ['docs/**'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'docs/note.md' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'docs'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'note.md'), 'note')
+    let completed = 0
+    const blocks: { code: string; message: string }[] = []
+    const fake = deps(cwd, runId, {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail',
+        reasons: ['任务记录不规范'],
+        defects: [{ kind: 'process', detail: '任务记录缺少小节标题' }],
+      }),
+      visual: true,
+      complete: () => { completed += 1 },
+      block: reason => blocks.push(reason),
+    })
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.status, 'blocked', 'missing visual evidence must block even when the text verdict is fail/process-only')
+    assert.equal(state.reviewGate?.outcome, 'insufficient')
+    assert.equal(state.goalBlockKind, 'milestone')
+    assert.equal(completed, 0)
+    assert.equal(blocks.length, 1)
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; verdict?: string; severity?: string; blocking?: boolean; reason?: string })
+    const review = events.find(event => event.type === 'review.milestone')
+    assert.equal(review?.verdict, 'insufficient')
+    assert.equal(review?.severity, 'insufficient')
+    assert.equal(review?.blocking, true)
+    assert.match(review?.reason ?? '', /视觉验收缺少可用取证/)
+    const report = await readFile(join(cwd, 'docs/guard', runId, 'review/round-1.md'), 'utf8')
+    assert.match(report, /结论：insufficient/)
+    assert.match(report, /不可用原因/)
+  })
+
+  test('P1-2 positive: fail + process-only defects + green probes stays advisory when visual evidence is available', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '首页改版', acceptance: '首页截图无错位', discipline: '先验证再交付',
+      tasks: 'T1 | 首页改版 | 首页截图无错位',
+      milestoneEvery: 1,
+      visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+      scopes: { T1: ['docs/**'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'docs/note.md' }, enabled: true }],
+    })).runId
+    await mkdir(join(cwd, 'docs', 'uat'), { recursive: true })
+    await writeFile(join(cwd, 'docs', 'note.md'), 'note')
+    await writeFile(join(cwd, 'docs', 'uat', 'home.png'), PNG)
+    let completed = 0
+    const blocks: { code: string; message: string }[] = []
+    const fake = deps(cwd, runId, {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail',
+        reasons: ['任务记录不规范'],
+        defects: [{ kind: 'process', detail: '任务记录缺少小节标题' }],
+      }),
+      visual: true,
+      complete: () => { completed += 1 },
+      block: reason => blocks.push(reason),
+    })
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const state = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(state.status, 'completed', 'with real visual evidence a process-only fail stays advisory')
+    assert.equal(completed, 1)
+    assert.equal(blocks.length, 0)
+    assert.ok(fake.views.witnessCalls >= 1, 'the witness really inspected the screenshot')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; verdict?: string; severity?: string; blocking?: boolean })
+    const review = events.find(event => event.type === 'review.milestone')
+    assert.equal(review?.verdict, 'fail')
+    assert.equal(review?.severity, 'advisory')
+    assert.equal(review?.blocking, false)
+  })
+
+  test('P1-3: final acceptance fail -> rollback reopens DONE task -> redo -> pass -> completed', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 文件存在',
+      milestoneEvery: 3,
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['主路径不通'], defects: [{ kind: 'functional', detail: '点击后不跳转' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    for (let i = 0; i < MILESTONE_REWORK_LIMIT + 2; i += 1) {
+      const current = await store.readState()
+      if (current?.status === 'blocked') break
+      await attached.handler()
+    }
+    const blocked = await store.readState()
+    assert.equal(blocked?.status, 'blocked')
+    assert.equal(blocked?.reviewGate?.outcome, 'fail')
+    assert.equal(blocked?.reviewGate?.final, true)
+    assert.equal(blocked?.goalBlockKind, 'milestone')
+    // 旧人工放行凭据也要在重开时失效。
+    await store.mutate(current => ({
+      state: {
+        ...current,
+        milestoneOverride: {
+          round: blocked?.reviewGate?.round ?? 1,
+          final: true,
+          at: Date.now(),
+          reason: '旧放行',
+          tasks: [],
+          taskCount: current.tasks.length,
+        },
+      },
+    }))
+    const rolled = await rollbackRun({ cwd, runId })
+    assert.equal(rolled.ok, true)
+    if (!rolled.ok) return
+    assert.equal(rolled.report.taskId, 'T1')
+    const afterRollback = await store.readState()
+    assert.equal(afterRollback?.status, 'active')
+    assert.equal(afterRollback?.reviewGate, undefined, 'rollback clears the stale review gate')
+    assert.equal(afterRollback?.milestoneOverride, undefined, 'rollback clears the stale override')
+    assert.equal(afterRollback?.tasks.find(task => task.id === 'T1')?.status, 'TODO')
+    // 重做并通过审阅：完成闸门不能再被旧 reviewGate 拦住。
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed', 'a reworked and re-reviewed run must be able to complete')
+    assert.equal(done?.reviewGate, undefined)
+    assert.equal(done?.reviewRework, undefined)
+    assert.equal(typeof done?.completedAt, 'number')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; verdict?: string })
+    assert.ok(events.some(event => event.type === 'review.milestone' && event.verdict === 'pass'))
+    assert.ok(!events.some(event => event.type === 'review.overridden'), 'the old override must not skip the new review')
+  })
+
+  test('P2-1: rework re-review preserves concurrent scope widening, model switch and subagent update', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                injected = true
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T1'
+                    ? { ...task, scope: [...task.scope, 'extra.ts'], scopeApprovedCount: 1 }
+                    : task),
+                  evaluator: { provider: 'p-live', model: 'm-live' },
+                  subagents: [{
+                    name: 'worker', purpose: '并行子任务', status: 'running', startedAt: Date.now(),
+                  }],
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fake, cwd, runId, store: racing })
+    assert.equal(injected, true)
+    const after = await real.readState()
+    assert.equal(after?.reviewRework, undefined, 'the review conclusion is applied despite concurrent writes')
+    assert.equal(after?.status, 'completed')
+    const t1 = after?.tasks.find(task => task.id === 'T1')
+    assert.ok(t1?.scope.includes('extra.ts'), 'the concurrent scope widening survives the review write')
+    assert.equal(t1?.scopeApprovedCount, 1)
+    assert.deepEqual(after?.evaluator, { provider: 'p-live', model: 'm-live' }, 'the model switch survives')
+    assert.equal(after?.subagents?.length, 1, 'the subagent ledger update survives')
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /a-fixed/)
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string })
+    assert.ok(events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      'the passing rework still records its commit')
+  })
+
+  test('P2-1 conflict: a concurrent human rollback during rework re-review wins and no commit.done is appended', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                injected = true
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T1'
+                    ? { ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined }
+                    : task),
+                  doneOrder: (current.doneOrder ?? []).filter(id => id !== 'T1'),
+                  reviewRework: undefined,
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fake, cwd, runId, store: racing })
+    assert.equal(injected, true)
+    const after = await real.readState()
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', 'the rollback wins over the stale review snapshot')
+    assert.equal(after?.reviewRework, undefined)
+    assert.equal(after?.status, 'active')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string })
+    assert.ok(!events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      'a conflicted review write must not append the rework commit.done side effect')
+  })
+
+  test('P1-1: periodic insufficient → ordinary resume keeps pending re-review and blocks later batches until it passes', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过\nT3 | 三 | 通过',
+      milestoneEvery: 2,
+      enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'], T3: ['c.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+        { id: 'P3', taskId: 'T3', weight: 'light', spec: { kind: 'file_exists', path: 'c.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    let completed = 0
+    const hooks: LoopHooks = {
+      reviewers: ['insufficient'],
+      reviewerPayload: JSON.stringify({ verdict: 'insufficient', reasons: ['审阅模型超时'], defects: [] }),
+      complete: () => { completed += 1 },
+    }
+    const fakeDeps = deps(cwd, runId, hooks)
+    const attached = await attachRun(fakeDeps, cwd, runId)
+    await attached.handler() // T1 DONE
+    await attached.handler() // T2 DONE → 第 1 轮周期审阅
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const blocked = await store.readState()
+    assert.equal(blocked?.tasks.find(task => task.id === 'T2')?.status, 'DONE')
+    assert.equal(blocked?.status, 'blocked')
+    assert.equal(blocked?.reviewGate?.outcome, 'insufficient')
+    assert.equal(blocked?.reviewGate?.round, 1)
+    assert.equal(blocked?.reviewGate?.final, false)
+    assert.equal(blocked?.tasks.find(task => task.id === 'T3')?.status, 'TODO')
+
+    // 普通继续（不带 override）：必须保留「这一轮还没重审」的标记。
+    const resumed = await resumeBlockedRun(store)
+    assert.equal(resumed.ok, true)
+    const pending = await store.readState()
+    assert.equal(pending?.status, 'active')
+    assert.equal(pending?.reviewGate?.outcome, 'insufficient', 'ordinary resume keeps the pending re-review marker')
+    assert.equal(pending?.reviewGate?.round, 1)
+    assert.equal(pending?.reviewGate?.final, false)
+    assert.equal(pending?.milestoneOverride, undefined, 'ordinary resume must not record an override')
+
+    // 审阅仍不可用：下一回合必须先重审原批次（第 1 轮），T3 不得被调度，运行不得 completed。
+    const callsBeforeResume = fakeDeps.views.reviewerCalls
+    await attached.handler()
+    const stillBlocked = await store.readState()
+    assert.equal(fakeDeps.views.reviewerCalls > callsBeforeResume, true, 'the original batch must be re-reviewed')
+    assert.equal(stillBlocked?.status, 'blocked', 'an unproven batch can never complete the run')
+    assert.equal(stillBlocked?.reviewGate?.outcome, 'insufficient')
+    assert.equal(stillBlocked?.tasks.find(task => task.id === 'T3')?.status, 'TODO',
+      'no later task is scheduled before the original batch passes')
+    assert.equal(completed, 0)
+
+    // 再次普通继续，审阅恢复：只有重审通过才清标记，剩余任务留给后续回合。
+    const resumedAgain = await resumeBlockedRun(store)
+    assert.equal(resumedAgain.ok, true)
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({ verdict: 'pass', reasons: ['已恢复'], defects: [] })
+    const callsBeforePass = fakeDeps.views.reviewerCalls
+    await attached.handler()
+    const passedBatch = await store.readState()
+    assert.equal(fakeDeps.views.reviewerCalls > callsBeforePass, true, 'passing re-review runs the same original batch')
+    assert.equal(passedBatch?.status, 'active')
+    assert.equal(passedBatch?.reviewGate, undefined, 'the pending marker clears only after the re-review passed')
+    assert.equal(passedBatch?.reviewRework, undefined)
+    assert.equal(passedBatch?.tasks.find(task => task.id === 'T3')?.status, 'TODO')
+
+    // 后续任务完成后，最终收口仍要真实过审才 completed。
+    await writeFile(join(cwd, 'c.ts'), 'c')
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T3'])
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed')
+    assert.equal(completed, 1)
+  })
+
+  test('P2-1: a human rollback that wins the lock before the rework commit never lands in HEAD', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fakeDeps = deps(cwd, runId, hooks)
+    const attached = await attachRun(fakeDeps, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            // 返工重审的 verifyOnly 阶段会把探针结果与 probe.run 事件一起落锁：
+            // 在通过审阅、即将 commitPaths 之前模拟人工回退已在锁内获胜。
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                injected = true
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T1'
+                    ? { ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined }
+                    : task),
+                  doneOrder: (current.doneOrder ?? []).filter(id => id !== 'T1'),
+                  reviewRework: undefined,
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fakeDeps, cwd, runId, store: racing })
+    assert.equal(injected, true, 'the rollback injection point was reached')
+    const after = await real.readState()
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', 'the human rollback wins')
+    assert.equal(after?.reviewRework, undefined)
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /^a\s*$/, 'the old rework must not overwrite HEAD')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string })
+    assert.ok(!events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      'no rework commit.done after the conflicting rollback')
+    const log = await run('git', ['log', '--oneline'], { cwd })
+    assert.doesNotMatch(log.stdout, /review round-1 rework/, 'no orphan rework commit in history')
+  })
+
+  test('P2-1: a rollback winning the lock after the rework commit is detected and the commit is undone', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fakeDeps = deps(cwd, runId, hooks)
+    const attached = await attachRun(fakeDeps, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    const hookFiles = await installPostCommitHook(cwd)
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            // 预检通过、提交落地之后、清态写锁之前，人工回退赢下台账锁。
+            if (!injected && existsSync(hookFiles.headAfter)) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                injected = true
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T1'
+                    ? { ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined }
+                    : task),
+                  doneOrder: (current.doneOrder ?? []).filter(id => id !== 'T1'),
+                  reviewRework: undefined,
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fakeDeps, cwd, runId, store: racing })
+    assert.equal(injected, true, 'the rollback injection point was reached')
+    const after = await real.readState()
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', 'the human rollback wins')
+    assert.equal(after?.reviewRework, undefined)
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /^a\s*$/, 'the post-commit conflict undoes the rework commit')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string })
+    assert.ok(!events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      'no rework commit.done after the conflicting rollback')
+    const log = await run('git', ['log', '--oneline'], { cwd })
+    assert.doesNotMatch(log.stdout, /review round-1 rework/, 'the orphan rework commit is not in history')
+  })
+
+  /**
+   * 装 post-commit hook 记下返工提交的 sha：测试据此在提交创建之后、
+   * 清态落锁之前注入并发人工回退（命中撤销分支，而不是提交前预检）。
+   */
+  async function installPostCommitHook(cwd: string): Promise<{ readonly headAfter: string }> {
+    const hookDir = join(cwd, '.git', 'hooks')
+    await mkdir(hookDir, { recursive: true })
+    const headAfter = join(cwd, '.rework-commit-head')
+    await writeFile(
+      join(hookDir, 'post-commit'),
+      `#!/bin/sh\nprintf '%s' "$(git rev-parse HEAD)" > "${headAfter}"\n`,
+      'utf8',
+    )
+    await chmod(join(hookDir, 'post-commit'), 0o755)
+    return { headAfter }
+  }
+
+  /**
+   * 用 PATH 上的 git shim 把「并发提交」精确插在 priorHead 读取之后、commitPaths
+   * 之前：第一次 git rev-parse HEAD 仍返回旧 HEAD，但同时把真实 HEAD 前进到并发提交。
+   */
+  async function withStaleHeadGit(
+    cwd: string,
+    runWith: () => Promise<void>,
+  ): Promise<{ readonly concurrentSha: string }> {
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    const shimRoot = await mkdtemp(join(tmpdir(), 'guard-git-shim-'))
+    roots.push(shimRoot)
+    const binDir = join(shimRoot, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const concurrentSha = join(shimRoot, 'concurrent.sha')
+    const triggered = join(shimRoot, 'triggered')
+    const script = [
+      '#!/bin/sh',
+      'set -e',
+      `if [ "$1" = "rev-parse" ] && [ "$2" = "HEAD" ] && [ ! -f "${triggered}" ]; then`,
+      `  old="$("${realGit}" rev-parse HEAD)"`,
+      `  tree="$("${realGit}" rev-parse "$old^{tree}")"`,
+      `  c="$(echo concurrent | "${realGit}" commit-tree "$tree" -p "$old")"`,
+      `  "${realGit}" update-ref HEAD "$c" "$old"`,
+      `  printf '%s' "$c" > "${concurrentSha}"`,
+      `  : > "${triggered}"`,
+      '  printf "%s\n" "$old"',
+      '  exit 0',
+      'fi',
+      `exec "${realGit}" "$@"`,
+      '',
+    ].join('\n')
+    const shim = join(binDir, 'git')
+    await writeFile(shim, script, 'utf8')
+    await chmod(shim, 0o755)
+    const oldPath = process.env.PATH ?? ''
+    process.env.PATH = `${binDir}:${oldPath}`
+    try {
+      await runWith()
+    } finally {
+      process.env.PATH = oldPath
+    }
+    return { concurrentSha }
+  }
+
+  /**
+   * 让提交创建之后紧跟的那次 `git rev-parse HEAD` 失败：commitPaths 因此返回
+   * { created: true, sha: null }，调用方把 sha 归一成空串。用来覆盖「返工提交已创建
+   * 但 SHA 缺失」时冲突撤销路径的可追溯事件（P3-2 r6）。
+   */
+  async function withHeadReadFailureAfterCommit(cwd: string, runWith: () => Promise<void>): Promise<void> {
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    const shimRoot = await mkdtemp(join(tmpdir(), 'guard-git-head-fail-'))
+    roots.push(shimRoot)
+    const binDir = join(shimRoot, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const flag = join(shimRoot, 'after-commit')
+    const script = [
+      '#!/bin/sh',
+      'if [ "$1" = "commit" ]; then',
+      '  "' + realGit + '" "$@"',
+      '  code=$?',
+      '  : > "' + flag + '"',
+      '  exit $code',
+      'fi',
+      'if [ "$1" = "rev-parse" ] && [ "$2" = "HEAD" ] && [ -f "' + flag + '" ]; then',
+      '  rm -f "' + flag + '"',
+      '  exit 128',
+      'fi',
+      'exec "' + realGit + '" "$@"',
+      '',
+    ].join('\n')
+    const shim = join(binDir, 'git')
+    await writeFile(shim, script, 'utf8')
+    await chmod(shim, 0o755)
+    const oldPath = process.env.PATH ?? ''
+    process.env.PATH = binDir + ':' + oldPath
+    try {
+      await runWith()
+    } finally {
+      process.env.PATH = oldPath
+    }
+  }
+
+  function conflictRollbackProxy(real: GuardStore, ready: () => boolean): {
+    readonly store: GuardStore
+    readonly state: { injected: boolean }
+  } {
+    const state = { injected: false }
+    const store = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!state.injected && ready()) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                state.injected = true
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T1'
+                    ? { ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined }
+                    : task),
+                  doneOrder: (current.doneOrder ?? []).filter(id => id !== 'T1'),
+                  reviewRework: undefined,
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    return { store, state }
+  }
+
+  test('P2-2: priorHead 读取后插入并发提交，冲突撤销不得丢弃并发提交', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{
+        id: 'H1', taskId: 'T1', weight: 'heavy',
+        spec: {
+          kind: 'command', cmd: process.execPath,
+          args: ['-e', "const fs=require('fs'); process.exit(fs.readFileSync('a.ts','utf8').includes('good')?0:1)"],
+        },
+        enabled: true,
+      }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'good')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    const baseHead = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    await writeFile(join(cwd, 'a.ts'), 'good-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    const hookFiles = await installPostCommitHook(cwd)
+    const racing = conflictRollbackProxy(real, () => existsSync(hookFiles.headAfter))
+    const { concurrentSha } = await withStaleHeadGit(cwd, async () => {
+      await auditTurn({ ...fake, cwd, runId, store: racing.store })
+    })
+    assert.equal(racing.state.injected, true, 'the conflict rollback injection point was reached')
+    const concurrent = (await readFile(concurrentSha, 'utf8')).trim()
+    const reworkHead = (await readFile(hookFiles.headAfter, 'utf8')).trim()
+    assert.equal(concurrent.length, 40, 'the concurrent commit really landed')
+    const head = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    const ancestor = await run('git', ['merge-base', '--is-ancestor', concurrent, 'HEAD'], { cwd })
+      .then(() => 0, () => 1)
+    assert.equal(ancestor, 0, 'the concurrent commit must remain in HEAD history, not be discarded')
+    const reworkReachable = await run('git', ['merge-base', '--is-ancestor', reworkHead, 'HEAD'], { cwd })
+      .then(() => 0, () => 1)
+    assert.equal(reworkReachable, 1, 'the conflicting rework commit must no longer be reachable from HEAD')
+    assert.equal(head, concurrent, 'undo moves HEAD back to the rework commit direct parent (the concurrent commit)')
+    assert.notEqual(head, baseHead, 'HEAD keeps the concurrent commit instead of resetting to priorHead')
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /^good\s*$/,
+      'the undone rework change is reverted while the concurrent tree stays')
+    const after = await real.readState()
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', 'the human rollback still wins the ledger')
+    assert.equal(after?.reviewRework, undefined)
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string; message?: string })
+    assert.ok(!events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      'the conflicting rework still records no commit.done')
+    assert.ok(!events.some(event => event.type === 'commit.failed' && event.message?.includes(reworkHead) === true),
+      'a successful atomic undo records no leftover-commit conflict event')
+  })
+
+  test('P2-2 negative: HEAD 已前进时无法安全撤销，必须落可追溯冲突事件并保留旧提交', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'good')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'good-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    const hookFiles = await installPostCommitHook(cwd)
+    let injected = false
+    let observedReworkHead = ''
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected && existsSync(hookFiles.headAfter)) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                injected = true
+                observedReworkHead = (await readFile(hookFiles.headAfter, 'utf8')).trim()
+                // 返工提交落盘之前，另一条并发提交接在它上面：HEAD 已前进，
+                // 撤销无法安全移动 HEAD，旧返工提交仍留在历史里。
+                await run('git', ['commit', '--allow-empty', '-m', 'concurrent after rework'], { cwd })
+                const latest = await target.readState()
+                assert.ok(latest !== null)
+                await target.update({
+                  ...latest,
+                  tasks: latest.tasks.map(task => task.id === 'T1'
+                    ? { ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined }
+                    : task),
+                  doneOrder: (latest.doneOrder ?? []).filter(id => id !== 'T1'),
+                  reviewRework: undefined,
+                  updatedAt: latest.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fake, cwd, runId, store: racing })
+    assert.equal(injected, true, 'the post-commit conflict injection point was reached')
+    const reworkHead = observedReworkHead
+    const head = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    assert.notEqual(head, reworkHead, 'HEAD advanced past the rework commit')
+    const reworkReachable = await run('git', ['merge-base', '--is-ancestor', reworkHead, 'HEAD'], { cwd })
+      .then(() => 0, () => 1)
+    assert.equal(reworkReachable, 0, 'the un-undone rework commit remains reachable from HEAD')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string; message?: string })
+    assert.ok(!events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      'the conflicting rework is never recorded as commit.done')
+    assert.ok(events.some(event => event.type === 'commit.failed' && event.message?.includes(reworkHead) === true),
+      'the failed undo must leave a traceable conflict event naming the leftover commit')
+  })
+
+  test('P2-2 positive: 父提交就是 priorHead 时，提交后冲突仍可安全撤销返工提交', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    const baseHead = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    const hookFiles = await installPostCommitHook(cwd)
+    const racing = conflictRollbackProxy(real, () => existsSync(hookFiles.headAfter))
+    await auditTurn({ ...fake, cwd, runId, store: racing.store })
+    assert.equal(racing.state.injected, true, 'the post-commit conflict injection point was reached')
+    const reworkHead = (await readFile(hookFiles.headAfter, 'utf8')).trim()
+    assert.notEqual(reworkHead, baseHead, 'the rework commit was really created')
+    const head = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    assert.equal(head, baseHead, 'with parent == priorHead the rework commit is safely undone')
+    const reachable = await run('git', ['merge-base', '--is-ancestor', reworkHead, 'HEAD'], { cwd })
+      .then(() => 0, () => 1)
+    assert.equal(reachable, 1, 'the undone rework commit is no longer in HEAD history')
+    const show = await run('git', ['show', 'HEAD:a.ts'], { cwd })
+    assert.match(show.stdout, /^a\s*$/, 'the reworked change was reverted')
+  })
+
+  test('P3-2 r6: 返工提交 created=true 但 sha 缺失 → 冲突时落 commit.failed(missing-sha)，不写 commit.done', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                const subject = await run('git', ['log', '-1', '--format=%s'], { cwd })
+                  .then(result => result.stdout.trim(), () => '')
+                if (subject.includes('review round-1 rework')) {
+                  injected = true
+                  await target.update({
+                    ...current,
+                    tasks: current.tasks.map(task => task.id === 'T1'
+                      ? { ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined }
+                      : task),
+                    doneOrder: (current.doneOrder ?? []).filter(id => id !== 'T1'),
+                    reviewRework: undefined,
+                    updatedAt: current.updatedAt + 1,
+                  })
+                }
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await withHeadReadFailureAfterCommit(cwd, async () => {
+      await auditTurn({ ...fake, cwd, runId, store: racing })
+    })
+    assert.equal(injected, true, '返工提交落地后、清态写锁前注入了人工回退冲突')
+    const after = await real.readState()
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', '人工回退获胜')
+    assert.equal(after?.reviewRework, undefined, '旧返工态不残留')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string; message?: string })
+    assert.ok(!events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      'sha 缺失的冲突返工提交不得写 commit.done')
+    assert.ok(events.some(event => event.type === 'commit.failed' && event.message?.includes('missing-sha') === true),
+      'created=true 且 sha 为空时必须落可追溯的 commit.failed（missing-sha），不能静默跳过')
+  })
+
+  test('P3-2: 返工成功清态后 tasks.json 的探针时间与证据引用和 probe.run 事件一致', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{
+        id: 'H1', taskId: 'T1', weight: 'heavy',
+        spec: {
+          kind: 'command', cmd: process.execPath,
+          args: ['-e', "const fs=require('fs'); process.exit(fs.readFileSync('a.ts','utf8').includes('good')?0:1)"],
+        },
+        enabled: true,
+      }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'good')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const reworking = await store.readState()
+    assert.equal(reworking?.reviewRework?.attempt, 1)
+    const beforeTask = reworking?.tasks.find(task => task.id === 'T1')
+    const beforeProbe = beforeTask?.probeResults.H1
+    assert.ok(beforeTask !== undefined && beforeProbe !== undefined, 'initial audit recorded H1')
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await writeFile(join(cwd, 'a.ts'), 'good-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await attached.handler()
+    const done = await store.readState()
+    assert.equal(done?.status, 'completed')
+    assert.equal(done?.reviewRework, undefined)
+    const task = done?.tasks.find(item => item.id === 'T1')
+    const probe = task?.probeResults.H1
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; probeId?: string; at?: number; taskId?: string })
+    const probeEvents = events.filter(event => event.type === 'probe.run' && event.taskId === 'T1' && event.probeId === 'H1')
+    const lastEvent = probeEvents.at(-1)
+    assert.ok(probe !== undefined && lastEvent?.at !== undefined, 'rework rerun recorded a new probe.run event and result')
+    assert.equal(probe.result, 'pass')
+    assert.ok(probe.at > (beforeProbe.at), 'probeResults timestamp is updated after rework verification')
+    assert.equal(probe.at, lastEvent.at, 'probeResults timestamp matches the persisted probe.run event')
+    assert.equal(probe.evidenceId, `probe-H1-${lastEvent.at}`, 'probeResults points at the fresh evidence ref')
+    const evidence = task?.evidence.find(ref => ref.id === probe.evidenceId)
+    assert.ok(evidence !== undefined, 'the new evidence ref is merged into the task evidence list')
+    assert.equal(evidence.at, lastEvent.at)
+    assert.equal(evidence.probeId, 'H1')
+    assert.ok(existsSync(join(cwd, 'docs/guard', runId, evidence.path)), 'the referenced evidence file exists on disk')
+    assert.ok((task?.lastEvalAt ?? 0) > (beforeTask.lastEvalAt ?? 0), 'lastEvalAt is updated after rework verification')
+    assert.notEqual(task?.lastEvalScopeHash, beforeTask.lastEvalScopeHash, 'lastEvalScopeHash reflects the reworked scope')
+    const commitDone = events.filter(event => event.type === 'commit.done').at(-1)
+    assert.ok((done?.updatedAt ?? 0) >= (lastEvent.at ?? 0),
+      'verifyOnly 完成后的清态 updatedAt 不得早于 probe.run.at')
+    assert.ok((commitDone?.at ?? 0) >= (lastEvent.at ?? 0),
+      'verifyOnly 完成后的 commit.done 时间不得早于 probe.run.at')
+  })
+
+  test('P3-2 failure: 返工确定性验收失败时 tasks.json 同样记录实际探针结果与证据引用', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{
+        id: 'H1', taskId: 'T1', weight: 'heavy',
+        spec: {
+          kind: 'command', cmd: process.execPath,
+          args: ['-e', "const fs=require('fs'); process.exit(fs.readFileSync('a.ts','utf8').includes('good')?0:1)"],
+        },
+        enabled: true,
+      }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'good')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const reworking = await store.readState()
+    const beforeTask = reworking?.tasks.find(task => task.id === 'T1')
+    const beforeProbe = beforeTask?.probeResults.H1
+    assert.ok(beforeTask !== undefined && beforeProbe !== undefined)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await writeFile(join(cwd, 'a.ts'), 'bad')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    await attached.handler()
+    const held = await store.readState()
+    assert.equal(held?.status, 'active', 'failed deterministic re-check keeps the run active')
+    assert.ok(held?.reviewRework !== undefined, 'rework state is kept after a failed re-check')
+    const task = held?.tasks.find(item => item.id === 'T1')
+    const probe = task?.probeResults.H1
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; probeId?: string; at?: number; taskId?: string })
+    const lastEvent = events.filter(event => event.type === 'probe.run' && event.taskId === 'T1' && event.probeId === 'H1').at(-1)
+    assert.ok(probe !== undefined && lastEvent?.at !== undefined)
+    assert.equal(probe.result, 'fail', 'the failed probe result is persisted in tasks.json')
+    assert.ok(probe.at > (beforeProbe.at), 'failed rework verification updates the probe timestamp')
+    assert.equal(probe.at, lastEvent.at, 'failed-path probeResults timestamp matches probe.run')
+    assert.equal(probe.evidenceId, `probe-H1-${lastEvent.at}`)
+    const evidence = task?.evidence.find(ref => ref.id === probe.evidenceId)
+    assert.ok(evidence !== undefined, 'the failed probe evidence ref is persisted too')
+    assert.ok(existsSync(join(cwd, 'docs/guard', runId, evidence.path)))
+    assert.ok((task?.lastEvalAt ?? 0) > (beforeTask.lastEvalAt ?? 0), 'lastEvalAt is updated on the failed path')
+    assert.notEqual(task?.lastEvalScopeHash, beforeTask.lastEvalScopeHash, 'lastEvalScopeHash reflects the failed re-evaluation')
+  })
+
+  test('P2-1: verifyOnly 期间人工回退清掉 reviewGate/milestoneOverride 后不得被旧快照写回复活，TODO 可继续调度', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      milestoneEvery: 1,
+      enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await noteProgress(cwd, runId, '本轮已复核产物。', ['T1', 'T2'])
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    const reworking = await real.readState()
+    assert.equal(reworking?.reviewRework?.attempt, 1)
+    // 预置一条不匹配本轮的人工放行凭据：回退会把它清掉，在途 verifyOnly 不得把它写回来。
+    await real.update({
+      ...reworking!,
+      milestoneOverride: {
+        round: 99,
+        final: false,
+        at: 1,
+        reason: '旧放行',
+        tasks: [],
+        taskCount: reworking!.tasks.length,
+      },
+      updatedAt: reworking!.updatedAt + 1,
+    })
+
+    // 返工中审阅不可用 → 普通恢复保留返工态 + 待重审标记。
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'insufficient', reasons: ['审阅模型超时'], defects: [],
+    })
+    await attached.handler()
+    const held = await real.readState()
+    assert.equal(held?.status, 'blocked')
+    assert.equal(held?.reviewGate?.outcome, 'insufficient')
+    assert.equal(held?.reviewRework?.attempt, 1, 'insufficient 不消耗返工次数')
+    const resumed = await resumeBlockedRun(real)
+    assert.equal(resumed.ok, true)
+    const pending = await real.readState()
+    assert.equal(pending?.status, 'active')
+    assert.equal(pending?.reviewGate?.outcome, 'insufficient')
+    assert.equal(pending?.reviewRework?.attempt, 1)
+    assert.equal(pending?.milestoneOverride?.round, 99, '普通恢复保留既有放行记录')
+
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            // verifyOnly 已读过台账并跑完探针，落盘前人工回退赢下锁（真实回退：
+            // 撤销检查点提交/tag、重开 T1，并清掉 reviewGate/milestoneOverride/reviewRework）。
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined && current.reviewGate?.outcome === 'insufficient') {
+                injected = true
+                const rolled = await rollbackRun({ cwd, runId })
+                assert.equal(rolled.ok, true, '注入的人工回退必须成功')
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fake, cwd, runId, store: racing })
+    assert.equal(injected, true, 'verifyOnly 落盘前注入的人工回退已执行')
+    const after = await real.readState()
+    assert.equal(after?.reviewGate, undefined, '回退清掉的 reviewGate 不得被在途审计写回复活')
+    assert.equal(after?.milestoneOverride, undefined, '回退清掉的 milestoneOverride 不得被旧快照写回')
+    assert.equal(after?.reviewRework, undefined, '回退清掉的 reviewRework 不得残留')
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', '人工重开 T1 获胜')
+    assert.equal(after?.status, 'active')
+
+    // 闸门确实已清：下一回合能调度被重开的 T1，而不是卡在待重审空转。
+    await writeFile(join(cwd, 'a.ts'), 'a-after-rollback')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['通过'], defects: [],
+    })
+    await attached.handler()
+    const scheduled = await real.readState()
+    assert.equal(scheduled?.tasks.find(task => task.id === 'T1')?.status, 'DONE',
+      'reviewGate 未被复活后，TODO/重开任务可以继续调度验收')
+  })
+
+  test('P2-1 正例：verifyOnly 期间并发切换模型与子代理台账被保留且返工正常收口', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'a-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.reviewRework !== undefined) {
+                injected = true
+                await target.update({
+                  ...current,
+                  evaluator: { provider: 'p-live', model: 'm-live' },
+                  subagents: [{
+                    name: 'worker', purpose: '并行子任务', status: 'running', startedAt: Date.now(),
+                  }],
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fake, cwd, runId, store: racing })
+    assert.equal(injected, true)
+    const after = await real.readState()
+    assert.equal(after?.status, 'completed')
+    assert.equal(after?.reviewRework, undefined)
+    assert.equal(after?.reviewGate, undefined)
+    assert.deepEqual(after?.evaluator, { provider: 'p-live', model: 'm-live' }, '并发模型切换被保留')
+    assert.equal(after?.subagents?.length, 1, '并发子代理台账被保留')
+    assert.match((await run('git', ['show', 'HEAD:a.ts'], { cwd })).stdout, /a-fixed/)
+  })
+
+  test('P2-3: 审计在途并发暂停运行，落盘后 status 仍 paused 且无 commit.done/调度', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'good')
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    const headBefore = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.status === 'active') {
+                injected = true
+                // 与 pauseRunOf 同一形状：锁内台账 paused + run.paused 事件 + run.json paused。
+                await target.update({ ...current, status: 'paused' }, [
+                  { type: 'run.paused', at: Date.now(), reason: '并发暂停' },
+                ])
+                await target.updateMeta(meta => ({ ...meta, phase: 'paused', updatedAt: Date.now() }))
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    let completed = 0
+    const outcome = await auditTurn({
+      ...deps(cwd, runId, { complete: () => { completed += 1 } }), cwd, runId, store: racing,
+    })
+    assert.equal(injected, true, 'pause injection point was reached')
+    const after = await real.readState()
+    assert.equal(after?.status, 'paused', '落盘后 status 仍是并发写入的 paused，不被旧 active 快照复活')
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'TODO', '旧审计快照不得把任务写成 DONE')
+    assert.equal(outcome?.status, 'paused')
+    assert.equal(completed, 0, '暂停后不再完成宿主目标/调度后续任务')
+    const meta = JSON.parse(await readFile(join(cwd, 'docs/guard', runId, 'run.json'), 'utf8')) as { phase?: string }
+    assert.equal(meta.phase, 'paused', 'run.json 的 phase 不被 syncRunPhase 改回 running')
+    const headAfter = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    assert.equal(headAfter, headBefore, '暂停后不得继续提交任务')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string })
+    assert.ok(events.some(event => event.type === 'run.paused'), 'pauseRunOf 的 run.paused 事件已落盘')
+    assert.ok(!events.some(event => event.type === 'commit.done'), '暂停后不再写 commit.done')
+  })
+
+  test('P2-3: verifyOnly/返工重验在途并发暂停，不得提交返工修复或写 commit.done', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd', tasks: 'T1 | 唯一 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce', scopes: { T1: ['a.ts'] },
+      probes: [{ id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true }],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'good')
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail', reasons: ['缺陷'], defects: [{ kind: 'functional', detail: '行为回归' }],
+      }),
+    }
+    const fake = deps(cwd, runId, hooks)
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    assert.equal((await real.readState())?.reviewRework?.attempt, 1)
+    await writeFile(join(cwd, 'a.ts'), 'good-fixed')
+    ;(hooks as { reviewerPayload?: string }).reviewerPayload = JSON.stringify({
+      verdict: 'pass', reasons: ['已修复'], defects: [],
+    })
+    const headBefore = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.status === 'active' && current.reviewRework !== undefined) {
+                injected = true
+                await target.update({ ...current, status: 'paused' }, [
+                  { type: 'run.paused', at: Date.now(), reason: '并发暂停' },
+                ])
+                await target.updateMeta(meta => ({ ...meta, phase: 'paused', updatedAt: Date.now() }))
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...fake, cwd, runId, store: racing })
+    assert.equal(injected, true, 'verifyOnly persist 期间的暂停注入已执行')
+    const after = await real.readState()
+    assert.equal(after?.status, 'paused', 'verifyOnly 冲突后 status 保持 paused')
+    assert.equal(after?.reviewRework?.attempt, 1, '旧返工态未被旧快照清掉')
+    const headAfter = (await run('git', ['rev-parse', 'HEAD'], { cwd })).stdout.trim()
+    assert.equal(headAfter, headBefore, '暂停后不得提交返工修复')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; checkpointRef?: string })
+    assert.ok(!events.some(event => event.type === 'commit.done' && event.checkpointRef === ''),
+      '暂停后的返工提交不得写 commit.done')
+  })
+
+  test('P2-3: 审计在途并发回退兄弟任务，合并后 activeTaskIds/doneOrder 与残态一致', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    // 兄弟任务 T2 的产物已提交，工作区里只有本任务 T1 的 a.ts 改动，避免把 b.ts 误算成越界。
+    await run('git', ['add', 'b.ts'], { cwd })
+    await run('git', ['commit', '-qm', 'sibling T2 work'], { cwd })
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    const initial = await real.readState()
+    assert.ok(initial !== null)
+    await real.update({
+      ...initial,
+      tasks: initial.tasks.map(task => task.id === 'T2'
+        ? { ...task, status: 'DONE' as const, checkpointRef: `guard/${runId}/T2` }
+        : task),
+      activeTaskIds: [],
+      doneOrder: ['T2'],
+      updatedAt: initial.updatedAt + 1,
+    })
+    let injected = false
+    const racing = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === 'mutate') {
+          return async (apply: unknown, missing?: unknown): Promise<unknown> => {
+            if (!injected) {
+              const current = await target.readState()
+              if (current?.tasks.find(task => task.id === 'T2')?.status === 'DONE') {
+                injected = true
+                // 人工回退兄弟任务 T2 的锁内结果：重开 TODO、带残态、从 doneOrder 移除。
+                await target.update({
+                  ...current,
+                  tasks: current.tasks.map(task => task.id === 'T2'
+                    ? {
+                      ...task, status: 'TODO' as const, reopenedAt: Date.now(), checkpointRef: undefined,
+                      // gone.ts 在 HEAD 与工作区都不存在（absent/deleted），残态在结算后仍保持匹配。
+                      rollbackResidue: { 'gone.ts': { headBlob: 'absent', worktreeHash: 'deleted' } },
+                    }
+                    : task),
+                  doneOrder: (current.doneOrder ?? []).filter(id => id !== 'T2'),
+                  updatedAt: current.updatedAt + 1,
+                })
+              }
+            }
+            return await (target.mutate as unknown as (a: unknown, m?: unknown) => Promise<unknown>)(apply, missing)
+          }
+        }
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    }) as unknown as GuardStore
+    await auditTurn({ ...deps(cwd, runId, {}), cwd, runId, store: racing })
+    assert.equal(injected, true, '并发回退注入已执行')
+    const after = await real.readState()
+    assert.equal(after?.tasks.find(task => task.id === 'T1')?.status, 'DONE', '本次审计的 T1 正常完成')
+    const t2 = after?.tasks.find(task => task.id === 'T2')
+    assert.equal(t2?.status, 'TODO', '并发回退的 T2 保持 TODO')
+    assert.ok(t2?.reopenedAt !== undefined, 'T2 重开时间保留')
+    assert.ok(t2?.rollbackResidue !== undefined, 'T2 回退残态保留')
+    assert.equal(after?.activeTaskIds.includes('T1'), false, 'activeTaskIds 不含已完成 T1')
+    assert.equal(after?.activeTaskIds.includes('T2'), false, 'activeTaskIds 不含已回退 T2')
+    assert.deepEqual(after?.doneOrder, ['T1'], 'doneOrder 移除回退的 T2，并记录本次完成的 T1')
+  })
+
+  test('Pending 闸门重审通过（仍有 TODO）后为低预算 goal 续回合', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过\nT3 | 三 | 通过',
+      milestoneEvery: 2,
+      enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'], T3: ['c.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+        { id: 'P3', taskId: 'T3', weight: 'light', spec: { kind: 'file_exists', path: 'c.ts' }, enabled: true },
+      ],
+    })).runId
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+    await store.update({
+      ...initial,
+      status: 'active',
+      tasks: initial.tasks.map(task => task.id === 'T1' || task.id === 'T2'
+        ? { ...task, status: 'DONE' as const }
+        : task),
+      doneOrder: ['T1', 'T2'],
+      activeTaskIds: [],
+      reviewGate: { round: 1, final: false, outcome: 'insufficient', at: 1 },
+      updatedAt: initial.updatedAt + 1,
+    })
+    const api = deps(cwd, runId, {
+      reviewers: ['pass'],
+      reviewerPayload: JSON.stringify({ verdict: 'pass', reasons: ['已恢复'], defects: [] }),
+      goal: { phase: 'active', activation: 'armed', roundsStarted: 1800, maxGoalRounds: 2000 },
+    })
+    const outcome = await auditTurn({ ...api, cwd, runId, store })
+    assert.equal(outcome?.reviewGate, undefined, 'pending 重审通过清除待重审标记')
+    assert.equal(outcome?.tasks.find(task => task.id === 'T3')?.status, 'TODO', '剩余任务留给后续回合')
+    assert.equal(api.views.goalEdits.length, 1, '重审通过但没有完成全部任务时也应延长 goal 预算')
+    assert.equal(api.views.goalEdits[0]?.maxGoalRounds, 3000)
+  })
+
+  test('P2-1 r7: advisory/pass 审阅期间仅改 status 的暂停 → 返回 paused、无 review 事件、不续预算不导航', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let pausedAt = -1
+    const injected: string[] = []
+    const hooks: LoopHooks = {
+      reviewers: ['pass'],
+      reviewerPayload: JSON.stringify({ verdict: 'pass', reasons: ['通过'], defects: [] }),
+      goal: { phase: 'active', activation: 'armed', roundsStarted: 1800, maxGoalRounds: 2000 },
+      onReviewerCall: async () => {
+        if (pausedAt !== -1) return
+        const current = await real.readState()
+        assert.ok(current !== null)
+        pausedAt = current.updatedAt
+        // 与 pauseRunOf 同一形状：只改 status，不推进 updatedAt。
+        await real.update({ ...current, status: 'paused' }, [
+          { type: 'run.paused', at: Date.now(), reason: '并发暂停' },
+        ])
+        await real.updateMeta(meta => ({ ...meta, phase: 'paused', updatedAt: Date.now() }))
+      },
+    }
+    const fake = deps(cwd, runId, hooks)
+    ;(fake.agent as { inject?: (message: { content?: readonly { text?: string }[] }) => void }).inject = (message) => {
+      injected.push((message.content ?? []).map(block => block.text ?? '').join(''))
+    }
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    assert.equal(pausedAt !== -1, true, 'reviewMilestone 执行期间注入了并发暂停')
+    const after = await real.readState()
+    assert.equal(after?.status, 'paused', '审阅结束后续用锁内 paused，不被旧 active 快照复活')
+    assert.equal(after?.updatedAt, pausedAt, '暂停未推进 updatedAt，冲突判据仍必须识别')
+    assert.equal(after?.reviewRework, undefined, '旧审阅快照不得写入 reviewRework')
+    assert.equal(after?.reviewGate, undefined, '旧审阅快照不得写入 reviewGate')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(events.some(event => event.type === 'run.paused'), '并发暂停事件保留')
+    assert.ok(!events.some(event => event.type === 'review.milestone'),
+      '冲突的 pass/advisory 审阅结论不得留下 review.milestone 事件')
+    assert.equal(fake.views.goalEdits.length, 0, '暂停后不得为旧 active 快照续 goal 预算')
+    assert.ok(!events.some(event => event.type === 'goal.extended'), '不得落 goal.extended 事件')
+    assert.equal(injected.length, 0, '暂停后不得注入导航/返工指令')
+  })
+
+  test('P2-1 r7: 非阻断 advisory fail 审阅期间仅改 status 的暂停 → 同样不追加事件不续预算不导航', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let pausedAt = -1
+    const injected: string[] = []
+    const hooks: LoopHooks = {
+      reviewers: ['fail'],
+      reviewerPayload: JSON.stringify({
+        verdict: 'fail',
+        reasons: ['任务记录不规范'],
+        defects: [{ kind: 'process', detail: '任务记录缺少小节标题' }],
+      }),
+      goal: { phase: 'active', activation: 'armed', roundsStarted: 1800, maxGoalRounds: 2000 },
+      onReviewerCall: async () => {
+        if (pausedAt !== -1) return
+        const current = await real.readState()
+        assert.ok(current !== null)
+        pausedAt = current.updatedAt
+        await real.update({ ...current, status: 'paused' }, [
+          { type: 'run.paused', at: Date.now(), reason: '并发暂停' },
+        ])
+        await real.updateMeta(meta => ({ ...meta, phase: 'paused', updatedAt: Date.now() }))
+      },
+    }
+    const fake = deps(cwd, runId, hooks)
+    ;(fake.agent as { inject?: (message: { content?: readonly { text?: string }[] }) => void }).inject = (message) => {
+      injected.push((message.content ?? []).map(block => block.text ?? '').join(''))
+    }
+    const attached = await attachRun(fake, cwd, runId)
+    await attached.handler()
+    assert.equal(pausedAt !== -1, true, 'reviewMilestone 执行期间注入了并发暂停')
+    const after = await real.readState()
+    assert.equal(after?.status, 'paused', '非阻断 advisory fail 冲突也保留 paused')
+    assert.equal(after?.updatedAt, pausedAt, '暂停未推进 updatedAt')
+    assert.equal(after?.reviewRework, undefined, 'advisory 不得写 reviewRework')
+    assert.equal(after?.reviewGate, undefined, 'advisory 不得写 reviewGate')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(events.some(event => event.type === 'run.paused'), '并发暂停事件保留')
+    assert.ok(!events.some(event => event.type === 'review.milestone'),
+      '冲突的 advisory 审阅结论不得留下 review.milestone 事件')
+    assert.equal(fake.views.goalEdits.length, 0, '暂停后不得为旧 active 快照续 goal 预算')
+    assert.ok(!events.some(event => event.type === 'goal.extended'), '不得落 goal.extended 事件')
+    assert.equal(injected.length, 0, '暂停后不得注入导航/返工指令')
+  })
+
+  test('P3 persist 审阅合并保留并发推进的 updatedAt：纯事件 pass 分支不回拨盘上时间戳', async () => {
+    const cwd = await repo()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: 'g', acceptance: 'a', discipline: 'd',
+      tasks: 'T1 | 一 | 通过\nT2 | 二 | 通过',
+      milestoneEvery: 1, enforcement: 'enforce',
+      scopes: { T1: ['a.ts'], T2: ['b.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    const real = new GuardStore(join(cwd, 'docs/guard', runId))
+    let injectedAt: number | null = null
+    const hooks: LoopHooks = {
+      reviewers: ['pass'],
+      reviewerPayload: JSON.stringify({ verdict: 'pass', reasons: ['通过'], defects: [] }),
+      onReviewerCall: async () => {
+        if (injectedAt !== null) return
+        const current = await real.readState()
+        assert.ok(current !== null)
+        injectedAt = current.updatedAt + 60_000
+        // 审阅期并发无冲突写入（子代理台账 + 切模型）把锁内 updatedAt 推进到 T2。
+        // 审阅合并必须取 max(current.updatedAt, next.updatedAt)，不能用旧快照回拨时间戳。
+        await real.update({
+          ...current,
+          evaluator: { provider: 'p-live', model: 'm-live' },
+          subagents: [{
+            name: 'worker', purpose: '并发子任务', status: 'running', startedAt: Date.now(),
+          }],
+          updatedAt: injectedAt,
+        })
+      },
+    }
+    const outcome = await auditTurn({ ...deps(cwd, runId, hooks), cwd, runId, store: real })
+    assert.equal(injectedAt !== null, true, '审阅期间已注入并发无冲突更新')
+    assert.ok(outcome !== null)
+    const after = await real.readState()
+    assert.ok(after !== null)
+    const expectedAt = Number(injectedAt)
+    assert.equal(after.updatedAt >= expectedAt, true,
+      `tasks.json.updatedAt 不得回拨：${after.updatedAt} < ${expectedAt}`)
+    assert.equal(after.evaluator?.model, 'm-live', '并发切模型被保留')
+    assert.equal(after.subagents?.length, 1, '并发子代理台账被保留')
+    const events = (await readFile(join(cwd, 'docs/guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; verdict?: string })
+    assert.ok(events.some(event => event.type === 'review.milestone' && event.verdict === 'pass'),
+      '无冲突的 pass 审阅事件仍要落盘')
   })
 })

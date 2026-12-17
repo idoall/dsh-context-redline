@@ -224,6 +224,28 @@ function mutationEventsOf(value: GuardState | GuardMutation): readonly GuardEven
   return isMutation(value) ? (value.events ?? []) : []
 }
 
+/**
+ * `state.jsonl` 文本里是否已有满足 `matches` 的已提交事件。
+ *
+ * 逐行 JSON.parse；无法解析的行（崩溃留下的半行/写入中间态）跳过而不是抛错：
+ * 它不可能是已提交事件，不能让它阻断缺失事件的补写，也不能让它冒充「已记录」。
+ */
+function eventsTextHas(text: string, matches: (event: GuardEvent) => boolean): boolean {
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      continue
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+    if (matches(parsed as GuardEvent)) return true
+  }
+  return false
+}
+
 /** Storage rooted at one run directory (see `run-location.ts` for the layouts). */
 export class GuardStore {
   private readonly lock: SerialLock
@@ -338,6 +360,40 @@ export class GuardStore {
     })
   }
 
+  /**
+   * 锁内幂等追加事件（review-cleanup-r3 P2；review-cleanup-r4 P2 复用唯一追加出口）。
+   *
+   * 在同一把 run 锁内读 `state.jsonl`、判断是否已有满足 `matches` 的事件，只有缺失才
+   * 追加 `events`。旧的「锁外 readFile 检查 → 再调 `appendEvents`」会让并发入口都读到
+   * 「缺失」而各追加一条重复事件，还可能读到对方写了一半的 JSON 行而误报解析失败。
+   * 锁内检查与追加不可分割，锁内也不会有另一个本进程写入的半行中间态。
+   *
+   * 崩溃残留下的半行（末尾无换行或 JSON 不完整）不是已提交事件：解析失败的行跳过。
+   * 真正的追加动作（包括末尾补换行边界）只在 `appendEventsUnlocked` 一处，保持
+   * `state.jsonl` 只追加不改写。返回是否实际追加。
+   */
+  async appendEventsOnce(
+    matches: (event: GuardEvent) => boolean,
+    events: readonly GuardEvent[],
+  ): Promise<{ readonly appended: boolean }> {
+    return await this.lock.run(async () => {
+      let text: string | null
+      try {
+        text = await readFile(this.eventsPath, 'utf8')
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+          text = null
+        } else {
+          throw error
+        }
+      }
+      if (text !== null && eventsTextHas(text, matches)) return { appended: false }
+      if (events.length === 0) return { appended: false }
+      await this.appendEventsUnlocked(events)
+      return { appended: true }
+    })
+  }
+
   async writeMeta(meta: RunMeta): Promise<void> {
     await this.lock.run(async () => {
       await writeFileAtomic(this.metaPath, serialize(meta))
@@ -382,10 +438,24 @@ export class GuardStore {
     })
   }
 
+  /**
+   * 唯一的 state.jsonl 追加出口（review-cleanup-r4 P2），调用方必须已持有 run 锁。
+   *
+   * `update`/`mutate`/`appendEvents` 与 `appendEventsOnce` 都走这里：先看文件是否已存在
+   * 且末尾不是换行（崩溃留下的半行），是则先补一个 `\n` 再追加事件，避免新事件粘在
+   * 半行后面成为非法 JSON 行。仍只追加不改写：既有字节原样保留，只在其后追加。
+   */
   private async appendEventsUnlocked(events: readonly GuardEvent[]): Promise<void> {
     if (events.length === 0) return
     await mkdir(dirname(this.eventsPath), { recursive: true })
-    const payload = events.map(event => `${JSON.stringify(event)}\n`).join('')
+    let boundary = ''
+    try {
+      const existing = await readFile(this.eventsPath, 'utf8')
+      if (existing !== '' && !existing.endsWith('\n')) boundary = '\n'
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT')) throw error
+    }
+    const payload = boundary + events.map(event => `${JSON.stringify(event)}\n`).join('')
     await appendFile(this.eventsPath, payload, 'utf8')
   }
 

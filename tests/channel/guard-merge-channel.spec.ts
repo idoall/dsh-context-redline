@@ -18,12 +18,12 @@
  */
 
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, cpSync, realpathSync, symlinkSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -34,7 +34,7 @@ import { REDLINE_ERROR } from '../../src/shared/redline-errors'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import { finalizeDshWorktreeRun, prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
-import type { GuardEvent, GuardState } from '../../src/host/goal-supervisor/schema'
+import type { CleanupIntent, GuardEvent, GuardState } from '../../src/host/goal-supervisor/schema'
 import type { PreflightCheck, PreflightReport } from '../../src/host/redline-channel'
 
 type GitExec = (file: string, args: readonly string[], options: { cwd: string }) => Promise<{ stdout: string }>
@@ -89,6 +89,8 @@ interface Ops {
    * `undefined` keeps the pre-move composition every other fixture expects.
    */
   readonly live: { cwd: string | undefined }
+  /** Live agent table: tests can delete the entry to simulate a cold start after a restart. */
+  readonly liveAgents: Map<string, unknown>
   call(body: Record<string, unknown>): Promise<Record<string, unknown>>
 }
 
@@ -174,15 +176,18 @@ async function boot(options: { readonly worktrees?: boolean, readonly home?: boo
     inbox: { nextTurn: [] as unknown[], nextStep: [] as unknown[] },
     followup() { /* this spec never opens a child session */ },
   }
+  const liveAgents = new Map<string, unknown>([[sessionId, sourceAgent]])
 
   ctx.provide('sessionQuery', {
     // A closed turn: every merge op requires a turn boundary (`anchorGate`).
     async listEvents() { return [{ type: 'turn/start' }, { type: 'turn/end' }] },
     async readSurface(id: string) {
       if (id !== sessionId) throw notFound()
-      return { session: { id }, inheritedEventCount: 0, capturedThroughSeq: 0, events: [] }
+      return { session: { id, cwd }, inheritedEventCount: 0, capturedThroughSeq: 0, events: [] }
     },
     async readSession(id: string) {
+      // 冷启动定位台账读的是会话 header 的 cwd；真实服务从 SessionLogSnapshot.session 返回它。
+      if (id === sessionId) return { session: { id, cwd }, events: [] }
       const events = carrierLogs.get(id)
       if (events === undefined) throw notFound()
       return { session: { id }, events: structuredClone(events) }
@@ -228,7 +233,7 @@ async function boot(options: { readonly worktrees?: boolean, readonly home?: boo
   ctx.provide('sessionTitle', { rename() { return undefined } })
   ctx.provide('systemPrompt', systemPrompt)
   ctx.provide('agents', {
-    get(id: string) { return id === sessionId ? sourceAgent : undefined },
+    get(id: string) { return liveAgents.get(id) },
     async create() { throw new Error('w09 spec does not create sessions') },
     async resume() { throw new Error('w09 spec does not resume sessions') },
   })
@@ -254,6 +259,7 @@ async function boot(options: { readonly worktrees?: boolean, readonly home?: boo
     sessionId,
     session: sourceSession as unknown as { readonly header: { readonly cwd: string } },
     live,
+    liveAgents,
     async call(body: Record<string, unknown>) {
       const response = await channel.fetch(new Request(`http://dsh.test${REDLINE_CHANNEL_ROUTE}`, {
         method: 'POST',
@@ -274,6 +280,19 @@ function value(reply: Record<string, unknown>): Record<string, unknown> {
 function failure(reply: Record<string, unknown>): { readonly code: string, readonly message: string } {
   assert.equal(reply.ok, false, JSON.stringify(reply))
   return reply.error as { readonly code: string, readonly message: string }
+}
+
+/**
+ * 真正模拟一次重启后的冷启动：既没有 live agent，`ctx.sessions.get(sessionId)` 也为 undefined。
+ * 只删 liveAgents 会让 turnStateOfSession 仍读到 known:true，`!turn.known` 分支就永远测不到。
+ */
+function simulateRestart(ops: Ops): void {
+  ops.liveAgents.delete(ops.sessionId)
+  const sessions = ops.ctx.sessions as unknown as { readonly store?: Map<string, unknown> }
+  assert.ok(sessions.store instanceof Map, 'the test session store exposes its live map')
+  sessions.store.delete(ops.sessionId)
+  assert.equal(ops.ctx.sessions.get(ops.sessionId as never), undefined, 'the session is really not live')
+  assert.equal(ops.liveAgents.has(ops.sessionId), false, 'no live agent remains')
 }
 
 // ── the run fixture ─────────────────────────────────────────────────────────
@@ -2293,5 +2312,436 @@ describe('guard.repo · 事实属于源项目，不属于运行时检出（N6.8�
 
     const facts = value(await ops.call({ op: 'guard.repo', sessionId: ops.sessionId }))
     assert.equal(facts.runCheckoutMissing, true, 'another repository is not this run’s checkout: ' + JSON.stringify(facts))
+  })
+})
+
+// ── 9. guard.cleanup · idempotency and cold start ───────────────────────────
+
+describe('guard.cleanup · idempotency and cold start (docs/26 §二十二 Q10 / R8-P0-1)', () => {
+  /** One merged run: preview + confirmed apply into `dev`. */
+  async function mergedRun(label: string): Promise<MergeFixture> {
+    const fixture = await mergeFixture(label)
+    const preview = value(await fixture.ops.call({
+      op: 'guard.merge.preview', sessionId: fixture.ops.sessionId, runId: fixture.runId, targetBranch: 'dev',
+    }))
+    assert.equal(preview.canMerge, true, JSON.stringify(preview))
+    const applied = value(await fixture.ops.call({
+      op: 'guard.merge.apply',
+      sessionId: fixture.ops.sessionId,
+      runId: fixture.runId,
+      targetBranch: 'dev',
+      mergeToken: preview.mergeToken,
+      confirm: 'merge',
+    }))
+    assert.match(String(applied.mergeSha), /^[0-9a-f]{40}$/)
+    // 真实督导运行在 attach 时把会话 id 写进 run.json；清理的归属校验读的就是它。
+    const store = new GuardStore(fixture.runRoot)
+    const meta = await store.readMeta()
+    assert.ok(meta !== null, 'the prepared run record is readable')
+    await store.writeMeta({ ...meta, sessionId: fixture.ops.sessionId })
+    return fixture
+  }
+
+  test('cleaning twice answers alreadyClean with the same record after the checkout is deleted', async () => {
+    const fixture = await mergedRun('cleanup-twice')
+    const first = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(first.alreadyClean, false)
+    const cleaned = first.cleaned as Record<string, unknown>
+    assert.equal(cleaned.worktreeRemoved, true)
+    assert.equal(existsSync(fixture.runCwd), false, 'the checkout really is gone')
+    assert.equal(existsSync(join(fixture.runRoot, 'tasks.json')), true, 'the ledger stays')
+
+    const second = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(second.alreadyClean, true)
+    assert.equal(second.runId, fixture.runId)
+    assert.deepEqual(second.cleaned, cleaned, 'the recorded cleanup is returned unchanged')
+  })
+
+  test('after a restart with no live agent an already-cleaned run still answers alreadyClean', async () => {
+    const fixture = await mergedRun('cleanup-cold')
+    const first = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(first.alreadyClean, false)
+    const cleaned = first.cleaned as Record<string, unknown>
+
+    // 重启后：没有 live agent，检出也已经在第一次清理时删除。
+    simulateRestart(fixture.ops)
+    assert.equal(existsSync(fixture.runCwd), false)
+
+    const second = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(second.alreadyClean, true)
+    assert.equal(second.runId, fixture.runId)
+    assert.deepEqual(second.cleaned, cleaned)
+  })
+
+  test('another session cannot read an already-cleaned run without a live agent', async () => {
+    const fixture = await mergedRun('cleanup-owner')
+    value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    simulateRestart(fixture.ops)
+    const other = await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: 'session-other', runId: fixture.runId,
+    })
+    assert.equal(other.ok, false, 'ownership is still enforced on the cold-start path')
+  })
+
+  test('a dirty run refuses without force and discards only when force=true', async () => {
+    const fixture = await mergedRun('cleanup-force')
+    writeFileSync(join(fixture.runCwd, 'dirty.txt'), 'uncommitted\n')
+    const refused = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.ok(refused.message.includes('dirty.txt'), refused.message)
+    assert.ok(refused.message.includes('dirty'), refused.message)
+    assert.equal(existsSync(fixture.runCwd), true, 'refusal deletes nothing')
+    assert.equal(existsSync(join(fixture.runCwd, 'dirty.txt')), true)
+
+    const forced = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId, force: true,
+    }))
+    assert.equal(forced.alreadyClean, false)
+    assert.equal(existsSync(fixture.runCwd), false, 'force=true discards the dirty checkout')
+  })
+
+  test('a failed git status refuses the cleanup, reports git stderr and deletes nothing', async () => {
+    const fixture = await mergedRun('cleanup-status')
+    const index = resolve(fixture.runCwd, await git(fixture.runCwd, 'rev-parse', '--git-path', 'index'))
+    writeFileSync(index, 'corrupt index')
+    const gitStatus = spawnSync('git', ['status', '--porcelain=v1', '-z'], { cwd: fixture.runCwd, encoding: 'utf8' })
+    assert.notEqual(gitStatus.status, 0, 'the fixture really makes git status fail')
+    const stderr = (gitStatus.stderr ?? '').trim()
+    assert.notEqual(stderr, '', 'git reports why it failed')
+
+    const refused = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId, force: true,
+    }))
+    assert.ok(refused.message.includes('status-failed'), refused.message)
+    assert.ok(refused.message.includes(stderr), refused.message)
+    assert.equal(existsSync(fixture.runCwd), true, 'status failure deletes nothing even with force')
+    assert.equal(readStateFile(fixture.runRoot).cleaned, undefined)
+    const branch = await git(fixture.ops.cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`)
+    assert.match(branch, /^[0-9a-f]{40}$/)
+  })
+
+  /** 把一条已合并运行的台账搬到工作区布局，模拟重启后插件数据里没有副本。 */
+  function relocateLedger(fixture: MergeFixture, mode: 'workspace-ignored' | 'legacy-docs'): string {
+    const targetRoot = mode === 'workspace-ignored'
+      ? join(fixture.ops.cwd, '.guard', 'runs', fixture.runId)
+      : join(fixture.ops.cwd, 'docs', 'guard', fixture.runId)
+    mkdirSync(dirname(targetRoot), { recursive: true })
+    cpSync(fixture.runRoot, targetRoot, { recursive: true })
+    const meta = JSON.parse(readFileSync(join(targetRoot, 'run.json'), 'utf8')) as Record<string, unknown>
+    writeFileSync(join(targetRoot, 'run.json'), JSON.stringify({ ...meta, storageMode: mode }, null, 2))
+    rmSync(fixture.runRoot, { recursive: true, force: true })
+    return targetRoot
+  }
+
+  /** 模拟「清理意图已落盘、检出已删除、cleaned 还没写」的中断残态。 */
+  async function persistCleanupIntent(
+    fixture: MergeFixture,
+    options: { readonly removeCheckout?: boolean } = {},
+  ): Promise<void> {
+    const store = new GuardStore(fixture.runRoot)
+    const state = await store.readState()
+    assert.ok(state !== null, 'the ledger is readable')
+    assert.ok(state.merged !== undefined, 'the fixture is merged')
+    const intent: CleanupIntent = {
+      version: 1,
+      runId: fixture.runId,
+      worktreePath: fixture.runCwd,
+      branch: fixture.sourceBranch,
+      fromSha: state.merged.fromSha,
+      to: state.merged.to,
+      startedAt: Date.now(),
+      tags: [`guard/${fixture.runId}/T1`],
+    }
+    await store.update({ ...state, cleanup: intent })
+    if (options.removeCheckout !== false) {
+      rmSync(fixture.runCwd, { recursive: true, force: true })
+      assert.equal(existsSync(fixture.runCwd), false)
+    }
+  }
+
+  test('a persisted cleanup intent lets a retry finish after the checkout is already gone', async () => {
+    const fixture = await mergedRun('cleanup-intent')
+    // 让源仓 HEAD（main）也包含这次合并，`git branch -d` 才会真的删分支（Q7 的安全删除）。
+    await git(fixture.ops.cwd, 'merge', '--ff-only', 'dev')
+    await git(fixture.ops.cwd, 'tag', `guard/${fixture.runId}/T1`, fixture.sourceBranch)
+    await persistCleanupIntent(fixture)
+
+    const retried = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(retried.alreadyClean, false)
+    const cleaned = retried.cleaned as Record<string, unknown>
+    assert.equal(cleaned.worktreeRemoved, true)
+    assert.equal(cleaned.branchDeleted, true)
+    assert.deepEqual(cleaned.deletedTags, [`guard/${fixture.runId}/T1`])
+    const branch = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.notEqual(branch.status, 0, 'the branch is deleted')
+    const tag = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/guard/${fixture.runId}/T1`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.notEqual(tag.status, 0, 'the tag is deleted')
+    const saved = readStateFile(fixture.runRoot) as GuardState & { cleanup?: unknown }
+    assert.equal(saved.cleaned?.worktreeRemoved, true)
+    assert.equal(saved.cleanup, undefined, 'the intent is cleared once cleaned is recorded')
+  })
+
+  test('another session cannot continue a cleanup from a persisted intent', async () => {
+    const fixture = await mergedRun('cleanup-intent-other')
+    await git(fixture.ops.cwd, 'tag', `guard/${fixture.runId}/T1`, fixture.sourceBranch)
+    await persistCleanupIntent(fixture)
+    const other = await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: 'session-other', runId: fixture.runId,
+    })
+    assert.equal(other.ok, false, 'ownership is still enforced for intent continuation')
+    const branch = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.equal(branch.status, 0, 'the branch survives')
+    const tag = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/guard/${fixture.runId}/T1`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.equal(tag.status, 0, 'the tag survives')
+    assert.equal(readStateFile(fixture.runRoot).cleaned, undefined)
+  })
+
+  test('a persisted intent cannot clean an unmerged run', async () => {
+    const fixture = await mergeFixture('cleanup-intent-unmerged')
+    const store = new GuardStore(fixture.runRoot)
+    const meta = await store.readMeta()
+    assert.ok(meta !== null)
+    await store.writeMeta({ ...meta, sessionId: fixture.ops.sessionId })
+    const state = await store.readState()
+    assert.ok(state !== null)
+    await store.update({
+      ...state,
+      cleanup: {
+        version: 1,
+        runId: fixture.runId,
+        worktreePath: fixture.runCwd,
+        branch: fixture.sourceBranch,
+        fromSha: 'a'.repeat(40),
+        to: 'dev',
+        startedAt: 1,
+        tags: [],
+      },
+    } as GuardState)
+    rmSync(fixture.runCwd, { recursive: true, force: true })
+    const refused = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.ok(refused.message.includes('not-merged'), refused.message)
+    const branch = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.equal(branch.status, 0, 'the branch survives an unmerged run')
+  })
+
+  for (const mode of ['workspace-ignored', 'legacy-docs'] as const) {
+    test(`after a restart an already-cleaned run in the ${mode} layout still answers alreadyClean`, async () => {
+      const fixture = await mergedRun(`cleanup-cold-${mode}`)
+      const first = value(await fixture.ops.call({
+        op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+      }))
+      assert.equal(first.alreadyClean, false)
+      const cleaned = first.cleaned as Record<string, unknown>
+      relocateLedger(fixture, mode)
+      simulateRestart(fixture.ops)
+
+      const second = value(await fixture.ops.call({
+        op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+      }))
+      assert.equal(second.alreadyClean, true)
+      assert.equal(second.runId, fixture.runId)
+      assert.deepEqual(second.cleaned, cleaned)
+    })
+
+    test(`another session is refused for a cold cleaned run in the ${mode} layout`, async () => {
+      const fixture = await mergedRun(`cleanup-cold-owner-${mode}`)
+      value(await fixture.ops.call({
+        op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+      }))
+      relocateLedger(fixture, mode)
+      simulateRestart(fixture.ops)
+      const other = await fixture.ops.call({
+        op: 'guard.cleanup', sessionId: 'session-other', runId: fixture.runId,
+      })
+      assert.equal(other.ok, false, 'ownership is still enforced on the cold-start path')
+    })
+  }
+
+  test('after a restart an uncleaned run in a workspace layout still requires a live agent', async () => {
+    const fixture = await mergedRun('cleanup-cold-uncleaned')
+    relocateLedger(fixture, 'legacy-docs')
+    simulateRestart(fixture.ops)
+    const refused = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.ok(refused.message.length > 0)
+    assert.equal(existsSync(fixture.runCwd), true, 'the checkout survives')
+    const branch = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.equal(branch.status, 0, 'the branch survives')
+  })
+
+  test('a live session whose probe fails falls back to the plugin-data ledger by sessionId', async () => {
+    const fixture = await mergedRun('cleanup-probe-fallback')
+    const first = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(first.alreadyClean, false)
+    const elsewhere = join(fixture.ops.root, 'elsewhere')
+    mkdirSync(elsewhere, { recursive: true })
+    fixture.ops.live.cwd = elsewhere
+    const second = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(second.alreadyClean, true)
+    assert.deepEqual(second.cleaned, first.cleaned)
+  })
+
+  test('after a restart a persisted intent with the checkout missing finishes and writes cleaned', async () => {
+    const fixture = await mergedRun('cleanup-cold-intent-missing')
+    // 让源仓 HEAD（main）也包含这次合并，`git branch -d` 才会真的删分支（Q7 的安全删除）。
+    await git(fixture.ops.cwd, 'merge', '--ff-only', 'dev')
+    await git(fixture.ops.cwd, 'tag', `guard/${fixture.runId}/T1`, fixture.sourceBranch)
+    await persistCleanupIntent(fixture)
+    simulateRestart(fixture.ops)
+    assert.equal(fixture.ops.ctx.sessions.get(fixture.ops.sessionId as never), undefined, 'the session is cold')
+    assert.equal(existsSync(fixture.runCwd), false)
+
+    const retried = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(retried.alreadyClean, false)
+    const cleaned = retried.cleaned as Record<string, unknown>
+    assert.equal(cleaned.worktreeRemoved, true)
+    assert.equal(cleaned.branchDeleted, true)
+    assert.deepEqual(cleaned.deletedTags, [`guard/${fixture.runId}/T1`])
+    const branch = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.notEqual(branch.status, 0, 'the branch is deleted')
+    const tag = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/guard/${fixture.runId}/T1`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.notEqual(tag.status, 0, 'the tag is deleted')
+    const saved = readStateFile(fixture.runRoot)
+    assert.equal(saved.cleaned?.worktreeRemoved, true)
+    assert.equal(saved.cleanup, undefined, 'the intent is cleared once cleaned is recorded')
+    assert.equal(eventsOf(fixture.runRoot).some(event => event.type === 'run.cleaned'), true, 'run.cleaned 事件已写入')
+  })
+
+  test('after a restart a persisted intent with the checkout still present is refused without deleting anything', async () => {
+    const fixture = await mergedRun('cleanup-cold-intent-present')
+    await persistCleanupIntent(fixture, { removeCheckout: false })
+    simulateRestart(fixture.ops)
+    assert.equal(existsSync(fixture.runCwd), true, 'the checkout is still there')
+
+    const refused = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.ok(refused.message.includes('回合状态'), refused.message)
+    assert.equal(existsSync(fixture.runCwd), true, 'refusal deletes nothing')
+    const branch = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.equal(branch.status, 0, 'the branch survives')
+    const saved = readStateFile(fixture.runRoot)
+    assert.equal(saved.cleaned, undefined)
+    assert.ok(saved.cleanup !== undefined, 'the intent stays on disk')
+    assert.equal(eventsOf(fixture.runRoot).some(event => event.type === 'run.cleaned'), false)
+  })
+
+  test('a cleaned ledger with a failed event append recovers the missing run.cleaned on retry, idempotently', async () => {
+    const fixture = await mergedRun('cleanup-event-recovery')
+    const eventsPath = join(fixture.runRoot, 'state.jsonl')
+    // 让 appendEvents 失败（目录占据 state.jsonl），但 tasks.json 仍会被先写入 cleaned。
+    rmSync(eventsPath, { force: true })
+    mkdirSync(eventsPath, { recursive: true })
+    const first = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.ok(first.message.includes('ledger-write-failed'), first.message)
+    const saved = readStateFile(fixture.runRoot)
+    assert.ok(saved.cleaned !== undefined, 'tasks.json 已写入 cleaned')
+    assert.equal(saved.cleanup, undefined)
+    assert.equal(existsSync(fixture.runCwd), false, 'the checkout is deleted')
+
+    rmSync(eventsPath, { recursive: true, force: true })
+    const retried = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(retried.alreadyClean, true)
+    assert.deepEqual(retried.cleaned, saved.cleaned)
+    const cleanedEvents = eventsOf(fixture.runRoot).filter(event => event.type === 'run.cleaned')
+    assert.equal(cleanedEvents.length, 1, '缺失的 run.cleaned 事件被补写且只补一次')
+    assert.equal((cleanedEvents[0] as { runId?: string }).runId, fixture.runId)
+    assert.equal((cleanedEvents[0] as { at?: number }).at, saved.cleaned?.at)
+    const again = value(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.equal(again.alreadyClean, true)
+    assert.equal(eventsOf(fixture.runRoot).filter(event => event.type === 'run.cleaned').length, 1, '幂等不重复追加')
+  })
+
+  test('concurrent guard.cleanup on a cleaned ledger with a missing run.cleaned appends it exactly once', async () => {
+    const fixture = await mergedRun('cleanup-event-concurrent')
+    const eventsPath = join(fixture.runRoot, 'state.jsonl')
+    rmSync(eventsPath, { force: true })
+    mkdirSync(eventsPath, { recursive: true })
+    const first = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.ok(first.message.includes('ledger-write-failed'), first.message)
+    const saved = readStateFile(fixture.runRoot)
+    assert.ok(saved.cleaned !== undefined, 'tasks.json 已写入 cleaned')
+    rmSync(eventsPath, { recursive: true, force: true })
+
+    // 两路并发走已清理/幂等入口：检查与追加必须同在一把锁内，最终恰好一条事件。
+    const [a, b] = await Promise.all([
+      fixture.ops.call({ op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId }),
+      fixture.ops.call({ op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId }),
+    ])
+    for (const result of [a, b]) {
+      const ok = value(result)
+      assert.equal(ok.alreadyClean, true)
+      assert.deepEqual(ok.cleaned, saved.cleaned)
+    }
+    const cleanedEvents = eventsOf(fixture.runRoot).filter(event => event.type === 'run.cleaned')
+    assert.equal(cleanedEvents.length, 1, '并发 guard.cleanup 最终恰好一条 run.cleaned')
+    assert.equal((cleanedEvents[0] as { runId?: string }).runId, fixture.runId)
+    assert.equal((cleanedEvents[0] as { at?: number }).at, saved.cleaned?.at)
+  })
+
+  test('a live cleanup without an intent reports missing-checkout instead of merge wording when the checkout is gone', async () => {
+    const fixture = await mergedRun('cleanup-missing-wording')
+    rmSync(fixture.runCwd, { recursive: true, force: true })
+    assert.equal(existsSync(fixture.runCwd), false)
+    const refused = failure(await fixture.ops.call({
+      op: 'guard.cleanup', sessionId: fixture.ops.sessionId, runId: fixture.runId,
+    }))
+    assert.ok(refused.message.includes('missing-checkout'), refused.message)
+    assert.equal(refused.message.includes('nothing can be merged'), false, refused.message)
+    const saved = readStateFile(fixture.runRoot)
+    assert.equal(saved.cleaned, undefined)
+    assert.equal(saved.cleanup, undefined)
+    const branch = spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${fixture.sourceBranch}`], {
+      cwd: fixture.ops.cwd, encoding: 'utf8',
+    })
+    assert.equal(branch.status, 0, 'the branch survives')
   })
 })

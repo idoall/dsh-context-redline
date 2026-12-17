@@ -109,7 +109,7 @@
 
 | 入口 | 读什么 | 结论 |
 | --- | --- | --- |
-| 自检 CLI（`cli/guard-card-lint`） | `cardPlanProblemsOf` / `acceptanceScopeProblemsOf`；`--json-card` 在 schema 之后还跑一次 `runExam`（输入按 `guard.preflight` 的同一份载荷行） | 与发车预检逐字相同；红退出 1；黄逐条 `⚠` 提醒、退出 0（黄 = 无法确认，只提醒不阻断，与发车门只拦红一致） |
+| 自检 CLI（`cli/guard-card-lint`） | `--json-card`：JSON 语法 + `supervisedHandoffCardSchema`，再跑 `runExam`（输入按 `guard.preflight` 的同一份载荷行）与 `preflightPlanAuditOf`（引入来源可读性、落点 vs 基线/`--base`、本机大小写语义、写域/依赖/验收越界）；`--card` 旧 Markdown 卡可选兼容路径只验正文/预算/探针/产品场景矩阵，不跑体检 8 项 | 与发车预检同源（同一组纯函数与 `runExam` / `preflightPlanAuditOf`，不是第二套规则）；红退出 1；黄逐条 `⚠` 提醒、退出 0（黄 = 无法确认，只提醒不阻断，与发车门只拦红一致）；零模型调用、不执行探针 |
 | 卡片预检（Action Card 的 preflight verb） | 同一个 `guard.preflight` 组合入口 | 回答里同样带 `exam` |
 | 发车预检（`guard.preflight`） | `runPreflight` + `runExam`（同一份解析结果） | `checks` + `exam` |
 | 体检 / 发车入口 | `runExam` + `examGateOf` | 双绿门 |
@@ -123,8 +123,16 @@
 - 第 2 项的词表是确定性白名单：新主观词需要加一行（会改变指纹，旧卡因此要求重新体检）。
 - 第 5 项只扫卡面文本，不扫探针命令本身；探针里写 `git push` 由运行期权限与写域处理。
 - 第 6 项真跑会执行卡上确认过的命令；默认关闭，开关由调用方显式给出。
-- 自检 CLI 的 `--json-card` 保持零模型调用：第 4 项只按探针解析判，不含
-  `guard.preflight` 里那些模型探活结论（那部分要真发请求，不是出卡自检该做的事）。
-  因此两处结论可能不同（例如模型此刻不可用：发车预检判红，CLI 看不到、仍是绿）。
-   CLI 能证明的是「不依赖模型的那几项」；它自己对黄只打印 `⚠` 提醒、退出 0
-   （未知不等于通过，但黄与发车门一样不阻断）；红仍退出 1。
+- 自检 CLI 的 `--json-card` 保持零模型调用、不执行探针：第 4 项只按探针解析判，第 6 项
+  真跑只按调用方显式给出的开关判；不含 `guard.preflight` 里那些模型探活结论（那部分要
+  真发请求，不是出卡自检该做的事）。因此两处结论可能不同（例如模型此刻不可用：发车
+  预检判红，CLI 看不到、仍是绿）。CLI 能证明的是「不依赖模型的那几项」；它自己对黄
+  只打印 `⚠` 提醒、退出 0（未知不等于通过，但黄与发车门一样不阻断）；红仍退出 1。
+- 计划一致性（`preflightPlanAuditOf`）与发车预检同源：carryIn 来源可读性、落点 vs 基线
+  （`--base <分支>` 对应发车时选定的基础分支 `worktreeFrom`，不传按 `HEAD`）、本机大小写
+  语义（仅大小写不同的落点按磁盘事实判）、写域/依赖/验收越界。CLI 不复制第二套规则。
+- 工作树权限、源仓是否脏、基础分支是否存在、宿主工作树服务等环境事实仍由宿主
+  `guard.preflight` 判；`--json-card` 只证明不依赖模型/环境执行的那部分，所以 CLI 可能绿
+  而宿主红（例如源仓有未提交改动、缺少工作树权限或模型此刻不可用）。
+- `--card` / `--tasks` / `--probes` 是旧 Markdown 卡的可选兼容路径：只验正文/预算/探针/
+  产品场景矩阵（以及 Markdown 计划规则），不跑体检 8 项；Action Card 一律走 `--json-card`。

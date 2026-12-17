@@ -148,8 +148,8 @@ export function reviewBlockedCopyOf(input: {
     ? `审阅人指出 ${String(functional.length)} 个必须修好的问题：${functional.map((text, index) => `${String(index + 1)}. ${text}`).join('；')}`
     : '审阅人没有给出可读的具体条目，完整记录在审阅报告里'
   const next = exhausted
-    ? '自动返工次数已用完：请人工处理上面的问题，或点「人工放行并继续」；完整审阅报告：' + input.path
-    : '在卡片上点「回退并重开任务」，按上面的问题修好后再重新验收；如果你判断这些问题可以留到后面的任务或属于误报，也可以点「人工放行并继续」。完整审阅报告：' + input.path
+    ? '自动返工次数已用完：请人工处理上面的问题，或点「人工放行本轮」；完整审阅报告：' + input.path
+    : '在卡片上点「回退并重开任务」，按上面的问题修好后再重新验收；如果你判断这些问题可以留到后面的任务或属于误报，也可以点「人工放行本轮」。完整审阅报告：' + input.path
   return compose(what, missing, next, stopAttributionOf({
     category: 'review-blocked',
     reason: what,

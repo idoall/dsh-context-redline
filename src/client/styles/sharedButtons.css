@@ -1,0 +1,13 @@
+/*
+ * 共享确认/主操作按钮类（evidence/review-2026-12-17 §6.4）：
+ * 原在 childCard.css 中定义，但 supervisorStop.tsx 等保留组件也在使用。
+ * 迁到独立共享样式表，并在 index.ts 中于 stats.css 之后导入 ——
+ * 与迁移前 childCard.css 的层叠位置一致（同优先级规则仍由本表覆盖 stats.css）。
+ */
+.redline-confirm-btn { min-height: var(--redline-dlg-btn-h); padding: 0 13px; font: inherit; font-size: var(--redline-dlg-btn-font); border: 1px solid var(--redline-dlg-edge); border-radius: 7px; cursor: pointer; }
+.redline-confirm-btn-cancel { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); }
+.redline-confirm-btn-cancel:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.redline-confirm-btn-ok { color: var(--redline-dlg-accent-ink); background: var(--redline-dlg-accent); border-color: transparent; font-weight: 600; box-shadow: 0 1px 2px color-mix(in srgb, var(--redline-dlg-accent) 40%, transparent); }
+.redline-confirm-btn-ok:hover:not(:disabled) { background: var(--redline-dlg-accent-hover); filter: none; }
+.redline-confirm-btn-ok:disabled { cursor: not-allowed; opacity: 0.56; }
+.redline-confirm-btn:focus-visible { outline: 3px solid var(--dsw-alias-interactive-bg-hover-accent); outline-offset: 2px; }

@@ -91,7 +91,8 @@ describe('里程碑停机的可读文案', () => {
     assert.equal(copy.reason.includes('命书页同屏出现两次'), false, '非 blocking 的 process 项不是停下原因')
     assert.equal(copy.reason.includes('审阅报告点名的功能缺陷还没修完'), false, '不再用看不懂的空话')
     assert.ok(copy.next.includes('回退并重开任务'), '给出回退重开的选择')
-    assert.ok(copy.next.includes('人工放行并继续'), '给出人工放行的选择')
+    assert.ok(copy.next.includes('人工放行本轮'), '给出人工放行的选择（按钮名为「人工放行本轮」）')
+    assert.equal(copy.next.includes('人工放行并继续'), false, '不再残留旧按钮名')
     assert.deepEqual(stopCopyProblemsOf(copy.reason), [])
   })
 

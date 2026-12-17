@@ -48,7 +48,7 @@ afterEach(() => {
 })
 
 function userMessage(seq: number, text: string): unknown {
-  return { type: 'user/message', seq, data: { content: [{ type: 'text', text }] } }
+  return { type: 'user/message', seq, surfaceOp: 'append', data: { content: [{ type: 'text', text }] } }
 }
 
 interface BootOptions {
@@ -59,6 +59,8 @@ interface BootOptions {
   /** Omit `listEvents` entirely: a hosted session whose turn boundary cannot be read. */
   readonly noBoundary?: boolean
   readonly drafts?: readonly { seq: number, text: string, reasoning: string, isError: boolean, deleted?: boolean }[]
+  /** Provide a readSurface that always rejects (surface read failure path). */
+  readonly readSurfaceThrows?: boolean
 }
 
 interface Ops {
@@ -80,8 +82,8 @@ function treeOf(root: string): string[] {
 function boot(options: BootOptions = {}): Ops {
   const home = mkdtempSync(join(tmpdir(), 'redline-diagnostic-ops-'))
   homes.push(home)
-  const events = options.events ?? [userMessage(1, '普通正文'), userMessage(2, BIG)]
-  const cursor = options.cursor === undefined ? 2 : options.cursor
+  const events = options.events ?? [userMessage(0, '普通正文'), userMessage(1, BIG)]
+  const cursor = options.cursor === undefined ? 1 : options.cursor
   const live = options.live ?? true
   const state = { sessionWrites: 0, agentCalls: 0, llmCalls: 0, compactionCalls: 0 }
 
@@ -107,6 +109,9 @@ function boot(options: BootOptions = {}): Ops {
         [Symbol.dispose]() {},
       }
     },
+    ...(options.readSurfaceThrows === true ? {
+      async readSurface() { throw new Error('the current surface is unavailable') },
+    } : {}),
     ...(options.noBoundary === true ? {} : {
       async listEvents() { return options.boundary ?? [{ type: 'turn/start' }, { type: 'turn/end' }] },
     }),
@@ -171,7 +176,7 @@ function code(reply: RedlineEnvelope<unknown>): string {
 const readValue = (reply: RedlineEnvelope<unknown>): DiagnosticReadValue => value<DiagnosticReadValue>(reply)
 const mutation = (reply: RedlineEnvelope<unknown>): DiagnosticMutationValue => value<DiagnosticMutationValue>(reply)
 
-const bigKey = diagnosticSourceKeyOf({ kind: 'event', sourceSessionId: SESSION, seq: 2, type: 'user/message' })
+const bigKey = diagnosticSourceKeyOf({ kind: 'event', sourceSessionId: SESSION, seq: 1, type: 'user/message' })
 
 /** The D02 finding the host must mint for a >8192-codepoint row. */
 async function bigFinding(ops: Ops): Promise<{ readonly reportRevision: string, readonly findingId: string, readonly sourceKey: DiagnosticSourceKey, readonly decisionRevision: number }> {
@@ -181,7 +186,7 @@ async function bigFinding(ops: Ops): Promise<{ readonly reportRevision: string, 
   return {
     reportRevision: read.report.reportRevision,
     findingId: finding.id,
-    sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 2, type: 'user/message' },
+    sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 1, type: 'user/message' },
     decisionRevision: read.decisions.revision,
   }
 }
@@ -202,8 +207,15 @@ describe('C07 — diagnostic.read is strictly side-effect free', () => {
     assert.deepEqual(ops.audit(), { sessionWrites: 0, agentCalls: 0, llmCalls: 0, compactionCalls: 0 })
   })
 
+  test('a contradictory lease (cursor -1 with a non-empty raw log) is diagnostic-changed and writes nothing', async () => {
+    const ops = boot({ events: [userMessage(0, '正文')], cursor: -1 })
+    assert.equal(code(await callRead(ops)), REDLINE_ERROR.diagnosticChanged)
+    assert.deepEqual(ops.tree(), [], 'no file, no directory')
+    assert.deepEqual(ops.audit(), { sessionWrites: 0, agentCalls: 0, llmCalls: 0, compactionCalls: 0 })
+  })
+
   test('reading an existing session touches neither the draft nor the decision file', async () => {
-    const ops = boot({ drafts: [{ seq: 1, text: '本地改稿', reasoning: '', isError: false }] })
+    const ops = boot({ drafts: [{ seq: 0, text: '本地改稿', reasoning: '', isError: false }] })
     ops.seeded(emptyDiagnosticDecisions(SESSION, {
       rulesVersion: REDLINE_DIAGNOSTIC_RULES_VERSION,
       reportRevision: 'other',
@@ -216,7 +228,7 @@ describe('C07 — diagnostic.read is strictly side-effect free', () => {
     const read = readValue(await callRead(ops))
     // The Lead's C12 plan path compares this exact value.
     assert.equal(read.report.draftRevision, draftRevisionOf(SESSION, {
-      '1': { seq: 1, text: '本地改稿', reasoning: '', isError: false, updatedAt: '2026-10-17T00:00:00.000Z' },
+      '0': { seq: 0, text: '本地改稿', reasoning: '', isError: false, updatedAt: '2026-10-17T00:00:00.000Z' },
     }))
     assert.equal(readFileSync(ops.draftFile, 'utf8'), draftBefore)
     assert.equal(readFileSync(ops.decisionFile, 'utf8'), decisionBefore)
@@ -277,11 +289,46 @@ describe('C07 — diagnostic.read is strictly side-effect free', () => {
     bare.provide('dshHomePath', (...segments: string[]) => join(ops.home, ...segments))
     assert.equal(code(await diagnosticRead({ ctx: bare, call: { op: 'diagnostic.read', sessionId: SESSION } })), REDLINE_ERROR.diagnosticUnavailable)
   })
+
+  test('when readSurface fails, read/decide/clear return diagnostic-unavailable and write no decision file', async () => {
+    const decideCall = {
+      reportRevision: 'report-1',
+      expectedDecisionRevision: 0,
+      action: 'trim' as const,
+      findingId: 'finding-1',
+      sourceKey: bigKey,
+    }
+    // 冷启动：失败路径不得创建数据目录或决定文件。
+    const cold = boot({ readSurfaceThrows: true })
+    assert.equal(code(await callRead(cold)), REDLINE_ERROR.diagnosticUnavailable)
+    assert.equal(code(await callDecide(cold, decideCall)), REDLINE_ERROR.diagnosticUnavailable)
+    assert.equal(code(await callClear(cold, { expectedDecisionRevision: 0 })), REDLINE_ERROR.diagnosticUnavailable)
+    assert.equal(existsSync(cold.dataDir), false, 'no data directory created')
+    assert.deepEqual(cold.tree(), [])
+    assert.equal(cold.audit().sessionWrites, 0)
+
+    // 已有决定文件：失败路径不得改动其字节或目录形状。
+    const seeded = boot({ readSurfaceThrows: true })
+    seeded.seeded(emptyDiagnosticDecisions(SESSION, {
+      rulesVersion: REDLINE_DIAGNOSTIC_RULES_VERSION,
+      reportRevision: 'old',
+      surfaceFingerprint: 'old',
+      draftRevision: 'old',
+    }))
+    const decisionBefore = readFileSync(seeded.decisionFile, 'utf8')
+    const treeBefore = seeded.tree()
+    assert.equal(code(await callRead(seeded)), REDLINE_ERROR.diagnosticUnavailable)
+    assert.equal(code(await callDecide(seeded, decideCall)), REDLINE_ERROR.diagnosticUnavailable)
+    assert.equal(code(await callClear(seeded, { expectedDecisionRevision: 0 })), REDLINE_ERROR.diagnosticUnavailable)
+    assert.equal(readFileSync(seeded.decisionFile, 'utf8'), decisionBefore)
+    assert.deepEqual(seeded.tree(), treeBefore)
+    assert.equal(seeded.audit().sessionWrites, 0)
+  })
 })
 
 describe('C10 — decide: the local write is re-validated server-side', () => {
   test('a valid trim lands in the plugin decision file and nowhere else', async () => {
-    const ops = boot({ drafts: [{ seq: 1, text: '本地改稿', reasoning: '', isError: false }] })
+    const ops = boot({ drafts: [{ seq: 0, text: '本地改稿', reasoning: '', isError: false }] })
     const draftBefore = readFileSync(ops.draftFile, 'utf8')
     const finding = await bigFinding(ops)
     const result = mutation(await callDecide(ops, {
@@ -368,7 +415,7 @@ describe('C10 — decide: the local write is re-validated server-side', () => {
       expectedDecisionRevision: 0,
       action: 'trim',
       findingId: finding.findingId,
-      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 1, type: 'user/message' },
+      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 0, type: 'user/message' },
     })
     assert.equal(code(reply), REDLINE_ERROR.invalidTarget)
   })
@@ -402,8 +449,8 @@ describe('C10 — decide: the local write is re-validated server-side', () => {
     // big row itself is still fully checked — exactly the "we saw a candidate but
     // could not check everything" case that must refuse a new trim.
     const events = [
-      userMessage(1, BIG),
-      { type: 'user/message', seq: 'not-a-seq', data: { content: [{ type: 'text', text: '坏了的一行' }] } },
+      userMessage(0, BIG),
+      { type: 'user/message', seq: 'not-a-seq', surfaceOp: 'append', data: { content: [{ type: 'text', text: '坏了的一行' }] } },
     ]
     const ops = boot({ events, cursor: 2 })
     const read = readValue(await callRead(ops))
@@ -415,7 +462,7 @@ describe('C10 — decide: the local write is re-validated server-side', () => {
       expectedDecisionRevision: read.decisions.revision,
       action: 'trim',
       findingId: d02.id,
-      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 1, type: 'user/message' },
+      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 0, type: 'user/message' },
     })
     assert.equal(code(reply), REDLINE_ERROR.diagnosticIncomplete)
     assert.equal(existsSync(ops.decisionFile), false, 'an incomplete report accepts no new trim')
@@ -427,10 +474,41 @@ describe('C10 — decide: the local write is re-validated server-side', () => {
       expectedDecisionRevision: read.decisions.revision,
       action: 'keep',
       findingId: d02.id,
-      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 1, type: 'user/message' },
+      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 0, type: 'user/message' },
     }))
     assert.equal(kept.changed, true)
     assert.deepEqual(kept.decisions.counts, { trim: 0, keep: 1, dismiss: 0 })
+  })
+
+  // review fix2：DSH foldSurface 会拒绝的替换（sourceEventSeqs 漏掉被替换节点）在回退折叠里
+  // 也必须 identityOk=false → incomplete/readOnly；即使大行本身完整可见，也不得接受新裁剪。
+  test('a malformed replacement log is incomplete/readOnly and refuses a new trim', async () => {
+    const events = [
+      userMessage(0, '普通正文'),
+      userMessage(1, BIG),
+      {
+        type: 'user/message',
+        seq: 2,
+        surfaceOp: { op: 'replace', startSeq: 0, endSeq: 1 },
+        sourceEventSeqs: [0],
+        data: { content: [{ type: 'text', text: '摘要' }] },
+      },
+    ]
+    const ops = boot({ events, cursor: 2 })
+    const read = readValue(await callRead(ops))
+    assert.equal(read.report.incomplete, true)
+    assert.equal(read.report.readOnly, true)
+    const d02 = read.report.findings.find(candidate => candidate.ruleId === 'D02' && candidate.sourceKeys.includes(bigKey))
+    assert.ok(d02 !== undefined, JSON.stringify(read.report.findings.map(f => f.id)))
+    const reply = await callDecide(ops, {
+      reportRevision: read.report.reportRevision,
+      expectedDecisionRevision: read.decisions.revision,
+      action: 'trim',
+      findingId: d02.id,
+      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 1, type: 'user/message' },
+    })
+    assert.equal(code(reply), REDLINE_ERROR.diagnosticIncomplete)
+    assert.equal(existsSync(ops.decisionFile), false, 'an incomplete report accepts no new trim')
   })
 
   test('dismiss and clear (undo) stay allowed on an incomplete report; keep is asserted just above', async () => {
@@ -496,8 +574,8 @@ describe('C10 — decide: the local write is re-validated server-side', () => {
 
   test('an action the finding does not offer (keep on a report-only finding) is invalid-target', async () => {
     const ops = boot({
-      events: [userMessage(1, '正文')],
-      cursor: 1,
+      events: [userMessage(0, '正文')],
+      cursor: 0,
       drafts: undefined,
     })
     const read = readValue(await callRead(ops))
@@ -508,7 +586,7 @@ describe('C10 — decide: the local write is re-validated server-side', () => {
       expectedDecisionRevision: read.decisions.revision,
       action: 'keep',
       findingId: reportOnly.id,
-      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 1, type: 'user/message' },
+      sourceKey: { kind: 'event', sourceSessionId: SESSION, seq: 0, type: 'user/message' },
     })
     assert.equal(code(reply), REDLINE_ERROR.invalidTarget)
   })
@@ -618,7 +696,7 @@ describe('C10 — diagnostic.clear', () => {
   })
 
   test('clear never touches the draft v1 file or the session log', async () => {
-    const ops = boot({ drafts: [{ seq: 1, text: '本地改稿', reasoning: '', isError: false }] })
+    const ops = boot({ drafts: [{ seq: 0, text: '本地改稿', reasoning: '', isError: false }] })
     const finding = await bigFinding(ops)
     mutation(await callDecide(ops, {
       reportRevision: finding.reportRevision, expectedDecisionRevision: 0, action: 'trim', findingId: finding.findingId, sourceKey: finding.sourceKey,

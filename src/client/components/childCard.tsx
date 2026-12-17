@@ -45,6 +45,99 @@ export interface ChildWorktreeIntent {
   readonly worktreeFrom?: string
 }
 
+/**
+ * L0/L2 迁移弹窗发车前预检的输入快照（P2-1）：
+ * 与 `runChildPreflight` 实际发送的字段一一对应，并带上预览/台账/任务表等会影响发车的事实。
+ * 点击确认/重试时拍一份；await 后若它与当前输入不再相等，旧报告必须作废，不能放行新输入。
+ * 注意：最终发送全文（finalText）故意不在快照里 —— 手改全文就应带着最新文本发车（既有约定）。
+ */
+interface ChildPreflightSnapshot {
+  readonly tier: GuardTier
+  readonly task: string
+  readonly anchor: string
+  readonly anchorMode: CarrierAnchorMode
+  readonly goal: string
+  readonly acceptance: string
+  readonly discipline: string
+  readonly costEstimate: string
+  readonly tasks: string
+  readonly taskRows: readonly { readonly id: string; readonly scope: readonly string[] }[]
+  readonly evaluator: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string } | null
+  readonly worktreeIntent: ChildWorktreeIntent | null
+  readonly worktreeChecked: boolean
+  readonly worktreeBase: string
+  readonly worktreeFrom: string | null
+  readonly worktreeMode: 'dsh' | 'plugin'
+  readonly runId: string
+  readonly planRevision: string | null
+}
+
+/**
+ * L2 台账冻结的输入事实（P2-5）：prepareGuard 实际发送的规则/任务表、工作树事实与执行模型/推理档。
+ * 台账成功时记下这份 key；当前派生 facts 与它不等，就说明台账描述的不是本轮确认内容。
+ * 不带 runId/planRevision（准备成功与重预览天然会换这两项，不能因此误清台账）。
+ */
+type ChildLedgerFacts = Pick<ChildPreflightSnapshot,
+  'tier' | 'task' | 'goal' | 'acceptance' | 'discipline' | 'costEstimate' | 'tasks'
+  | 'worktreeChecked' | 'worktreeMode' | 'worktreeFrom' | 'evaluator'>
+
+/**
+ * 台账真正冻结的输入事实（复审 r5 P2-1）：
+ * 未勾选工作树时 prepareGuard 载荷里根本没有 worktreeMode/worktreeFrom，
+ * 所以它们不能参与台账 key 的比较；否则 readRepo 迟到等只改变这两个派生值
+ * 会让两次载荷逐字节相同的准备被误判为 stale。勾选时才按真实事实比较。
+ */
+function childLedgerFactsOf(facts: ChildLedgerFacts): ChildLedgerFacts {
+  return facts.worktreeChecked
+    ? facts
+    : { ...facts, worktreeMode: 'plugin', worktreeFrom: null }
+}
+
+function childLedgerKeyOf(facts: ChildLedgerFacts): string {
+  const normalized = childLedgerFactsOf(facts)
+  return JSON.stringify({
+    tier: normalized.tier,
+    task: normalized.task,
+    goal: normalized.goal,
+    acceptance: normalized.acceptance,
+    discipline: normalized.discipline,
+    costEstimate: normalized.costEstimate,
+    tasks: normalized.tasks,
+    worktreeChecked: normalized.worktreeChecked,
+    worktreeMode: normalized.worktreeMode,
+    worktreeFrom: normalized.worktreeFrom,
+    evaluator: normalized.evaluator,
+  })
+}
+
+/**
+ * 合成模型目录条目：宿主默认 config / 已冻结 evaluator 不在实时目录时，用它保留同一路由，
+ * 避免 picker 与 evaluator 因目录缺项而变成 null。只填路由与展示名，不发明 efforts。
+ */
+function carrierModelEntryOf(config: { readonly provider: string; readonly model: string }): CarrierModelOption {
+  return {
+    provider: config.provider,
+    providerName: config.provider,
+    model: config.model,
+    modelName: config.model,
+    efforts: [],
+  }
+}
+
+interface ChildLaunchGate {
+  readonly open: boolean
+  readonly plan: ChildPlan | null
+  readonly refused: boolean
+  readonly busy: boolean
+  readonly error: { readonly code: string; readonly message: string } | null
+  readonly guardReason: string | null
+  readonly snapshot: ChildPreflightSnapshot
+  readonly key: string
+  /** 与 prepareGuard 载荷同源的规范化台账 key：未勾选工作树时忽略 worktreeMode/From。 */
+  readonly ledgerKey: string
+  readonly preflightFn: ChildCardProps['preflight']
+}
+
 export interface ChildCardProps {
   /** The parent session the panel is showing. */
   readonly sessionId?: string
@@ -1890,8 +1983,24 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const childPreflightError = useRef<string | null>(null)
     const [plan, setPlan] = useState<ChildPlan | null>(null)
     const [finalText, setFinalText] = useState('')
+    // ── 最终发送全文的权威（docs/19 §6.4）────────────────────────────────────
+    // 用户一旦手改最终全文，它就是这个确认框唯一权威的发送正文：任何重预览
+    // （改任务/规则/档位/工作树、准备台账、宿主重新给 plan）都不得静默覆盖它。
+    // 只有用户显式「重置为默认」、关闭确认框或切会话才放弃手改。
+    const finalEditedRef = useRef(false)
+    // 同一份手改事实的渲染态：提示与重置入口不依赖 plan 非空（重预览/失败窗口也要在）。
+    const [handEdited, setHandEdited] = useState(false)
+    // 最近一次宿主给出的默认全文：用来判断重预览是否真的换了默认。
+    const lastDefaultRef = useRef<string | null>(null)
+    // 手改期间宿主默认全文变过：给出可观察提示（只有真变过才提示，不谎报）。
+    const [finalDefaultChanged, setFinalDefaultChanged] = useState(false)
     const [selectedRoute, setSelectedRoute] = useState('')
     const [selectedEffort, setSelectedEffort] = useState('')
+    /**
+     * 宿主最近一次预览给出的默认模型 config（复审 r5 P1）：跨 plan 清空/换档保留，
+     * 这样 prepare 成功后的重预览、plan=null 窗口都不会让默认选择与 evaluator 瞬态抖动。
+     */
+    const [childDefaultConfig, setChildDefaultConfig] = useState<{ provider: string; model: string } | undefined>(undefined)
     const childModelTouched = useRef(false)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState<{ code: string; message: string } | null>(null)
@@ -1899,16 +2008,65 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const generation = useRef(0)
     const startGeneration = useRef(0)
     const preflightGen = useRef(0)
+    /** 当前已显示预检报告对应的输入快照 key：旧输入的绿灯不能给新输入放行。 */
+    const preflightReportKeyRef = useRef<string | null>(null)
+    /** prepare 成功时冻结的台账事实 key（P2-5）：当前事实不等就视为未准备。 */
+    const childPreparedLedgerKeyRef = useRef<string | null>(null)
+    /** 与冻结 key 同源的台账事实（P1 自动默认重绑 / P2-2 手改 runId 重绑用）。 */
+    const childPreparedFactsRef = useRef<ChildLedgerFacts | null>(null)
+    /** 每次渲染更新：异步循环（确认/重试/等待预览）只从这里读最新的门禁事实与输入快照。 */
+    const launchGateRef = useRef<ChildLaunchGate | null>(null)
+    // ── 卸载/单飞/同步防重入（P2-4 / P2-5）─────────────────────────────────
+    /** 组件是否仍挂载：所有 await 回来后的 setState / 发车都要先看它。 */
+    const mountedRef = useRef(true)
+    /** 读取当前挂载态：跨 await 的控制流不能沿用先前的窄化结论。 */
+    const isMounted = (): boolean => mountedRef.current
+    /** 发车同步单飞锁：同一 tick 的重复确认不能靠尚未重渲染的 React busy 挡住。 */
+    const startingRef = useRef(false)
+    /** 预检循环单飞：同一时刻只允许一个循环在跑；重复确认/重试复用已在跑的那个。 */
+    const preflightLoopActiveRef = useRef(false)
+    /** 循环/准备的单调 token：close/unmount 递增后，旧循环的迟到回包直接退出。 */
+    const preflightLoopToken = useRef(0)
+    const prepareActiveRef = useRef(false)
+    const prepareToken = useRef(0)
+    /** waitForChildPlan 的 20ms 轮询句柄：卸载时要清掉，不能留下永久轮询。 */
+    const planPollRef = useRef<{ timer: ReturnType<typeof setTimeout>; resolve: (ok: boolean) => void } | null>(null)
+    const cancelPlanPoll = useCallback((): void => {
+      const pending = planPollRef.current
+      if (pending === null) return
+      planPollRef.current = null
+      clearTimeout(pending.timer)
+      pending.resolve(false)
+    }, [])
 
     const blockedKey = !props.live
       ? 'redline.blocked.notLive'
       : props.turnOpen ? 'redline.blocked.turnOpen' : null
 
     const close = useCallback(() => {
+      generation.current += 1
       preflightGen.current += 1
       startGeneration.current += 1
+      // 关闭即取消在途预检循环/准备/等待预览；旧的迟到回包不得再碰新会话状态。
+      preflightLoopToken.current += 1
+      preflightLoopActiveRef.current = false
+      prepareToken.current += 1
+      prepareActiveRef.current = false
+      startingRef.current = false
+      cancelPlanPoll()
       setOpen(false)
+      // 发车在途时 close() 的防御性复位：关闭即放弃本次迟到回包（startGeneration 已递增），
+      // 不允许 busy 残留到下一次打开把确认按钮永久禁用（P2-2）。
+      setBusy(false)
+      preflightReportKeyRef.current = null
+      childPreparedLedgerKeyRef.current = null
+      childPreparedFactsRef.current = null
       setPlan(null)
+      setFinalText('')
+      finalEditedRef.current = false
+      setHandEdited(false)
+      lastDefaultRef.current = null
+      setFinalDefaultChanged(false)
       setError(null)
       // 取消 = 什么都不发生：档位与规则字段也不留在界面上。
       setChildTier('none')
@@ -1923,15 +2081,28 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setChildRepo(null)
       childWorktreeTouched.current = false
       childWorktreeBaseTouched.current = false
+      // P2（复审 r7）：关闭与切会话 effect 对齐清掉模型默认/选择/推理档/手选标记。
+      // 否则关闭期间目录移除旧默认 A 后重开立刻切 L2（runId 为空无预览）会用陈旧
+      // childDefaultConfig 合成目录里已不存在的 A，并作为 evaluator 冻结进台账。
+      setSelectedRoute('')
+      setSelectedEffort('')
+      setChildDefaultConfig(undefined)
+      childModelTouched.current = false
       setChildPrepare({ status: 'idle' })
       setChildPreflight({ status: 'idle' })
       childPreflightAck.current = false
-    }, [])
+    }, [cancelPlanPoll])
 
     useEffect(() => {
       generation.current += 1
       startGeneration.current += 1
       preflightGen.current += 1
+      preflightLoopToken.current += 1
+      preflightLoopActiveRef.current = false
+      prepareToken.current += 1
+      prepareActiveRef.current = false
+      startingRef.current = false
+      cancelPlanPoll()
       setOpen(false)
       setAnchorOpen(false)
       setTask('')
@@ -1952,14 +2123,42 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       setChildPrepare({ status: 'idle' })
       setChildPreflight({ status: 'idle' })
       childPreflightAck.current = false
+      preflightReportKeyRef.current = null
+      childPreparedLedgerKeyRef.current = null
+      childPreparedFactsRef.current = null
       setPlan(null)
       setFinalText('')
+      finalEditedRef.current = false
+      setHandEdited(false)
+      lastDefaultRef.current = null
+      setFinalDefaultChanged(false)
       setSelectedRoute('')
       setSelectedEffort('')
+      setChildDefaultConfig(undefined)
       childModelTouched.current = false
       setBusy(false)
       setError(null)
-    }, [props.sessionId])
+    }, [props.sessionId, cancelPlanPoll])
+
+    // P2-4：卸载清理。递增各代号并关闭门禁/等待定时器，保证：
+    //   ① waitForChildPlan 不会在卸载后继续 20ms 轮询；
+    //   ② 在途预检的迟到绿灯回包不会调用 props.start 发车。
+    useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+        generation.current += 1
+        startGeneration.current += 1
+        preflightGen.current += 1
+        preflightLoopToken.current += 1
+        preflightLoopActiveRef.current = false
+        prepareToken.current += 1
+        prepareActiveRef.current = false
+        startingRef.current = false
+        cancelPlanPoll()
+        launchGateRef.current = null
+      }
+    }, [cancelPlanPoll])
 
     // The migration dialog's worktree option is the SAME control as the creation
     // dialog's, so it needs the same read-only repository facts (service
@@ -1992,8 +2191,6 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const childRuleMode: CarrierAnchorMode = childAnchored ? 'runtime' : anchorMode
     // 缺省即旧形状：L0 不往宿主多送 guardTier/guardRunId。
     const planTier = childTier === 'none' ? undefined : childTier
-    const childRunReady = childTier !== 'supervised' || childRunId.trim() !== ''
-    const planRunId = childTier === 'supervised' && childRunId.trim() !== '' ? childRunId.trim() : undefined
     /**
      * 迁移路径的工作树意图（T4）：
      *   · L2 从台账解析检出（`worktreePending`），这里的同值意图只为让确认指纹一致；
@@ -2017,6 +2214,77 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       const scope = (cells[3] ?? '').split(/[,，、]\s*/).map(item => item.trim().replace(/^`+|`+$/g, '').trim()).filter(item => item !== '')
       return { id, scope }
     }).filter(row => row.id !== '')
+    // 执行模型/推理档来自宿主模型目录或当前 plan.config；台账冻结的 evaluator 必须与这里同源。
+    const catalog = props.models ?? []
+    // P1（复审 r5）：L2 在拿到 runId 之前宿主不会给预览（也没有 config），若用户从空任务预览
+    // 切到 L2 后直接填表准备，evaluator 会是 null，准备成功后重预览回填默认模型 A 就会让
+    // 台账 key 从 null 变 A 而误清刚建好的 runId。这里从稳定的模型目录 seed 自动默认选择
+    // （只在该档位还没有任何宿主默认 config、用户也未手选时触发，childModelTouched 保持
+    // false，仍与用户手选区分）；宿主 config 一旦已知（childDefaultConfig 已种下）就不覆盖。
+    useEffect(() => {
+      if (!open || childTier !== 'supervised') return
+      if (childModelTouched.current || selectedRoute !== '') return
+      if (childDefaultConfig !== undefined || plan?.config !== undefined) return
+      // P2-1（复审 r6）：已有冻结台账时 seed 不得自动改选模型——台账成功时冻结的 evaluator
+      // 不会因模型目录迟到而变（evaluator:null 的基线由预览默认 config 到达时重绑）；
+      // 否则 models 从 [] 变为 [A] 会让 evaluator null→A，触发 stale 误清 runId/prepare。
+      if (childPreparedFactsRef.current !== null) return
+      const first = catalog.at(0)
+      if (first === undefined) return
+      setSelectedRoute(JSON.stringify([first.provider, first.model]))
+    }, [open, childTier, selectedRoute, childDefaultConfig, plan?.config, catalog])
+    // 默认模型用「上一次预览给的 config」兜底：prepare 成功会清空 plan 并触发重预览，
+    // 若只读 plan?.config，models 为空/缺少该模型时 evaluator 会在 null 与 A 之间来回跳。
+    const currentConfig = plan?.config ?? childDefaultConfig
+    const hasCurrent = currentConfig !== undefined && catalog.some(model =>
+      model.provider === currentConfig.provider && model.model === currentConfig.model)
+    const baseModels = currentConfig !== undefined && !hasCurrent
+      ? [carrierModelEntryOf(currentConfig), ...catalog]
+      : catalog
+    // P2-2（复审 r6）：冻结了具体 evaluator 后，重预览改写的只是宿主默认 config B；
+    // 新默认不得把已冻结的 A 从可用列表里挤掉（否则 selectedModel/evaluator 瞬态变 null，
+    // 触发 stale 误清刚建好的 runId）。
+    // 仅自动冻结（用户未手选模型）时合成保留；用户显式改选后目录移除该模型仍按 P2-6d 失效。
+    const frozenEvaluator = childPreparedFactsRef.current?.evaluator ?? null
+    const keepFrozenRoute = frozenEvaluator !== null
+      && !childModelTouched.current
+      && !baseModels.some(model => model.provider === frozenEvaluator.provider && model.model === frozenEvaluator.model)
+    const availableModels = keepFrozenRoute
+      ? [...baseModels, carrierModelEntryOf(frozenEvaluator)]
+      : baseModels
+    const selectedModel = availableModels.find(model => JSON.stringify([model.provider, model.model]) === selectedRoute)
+    const childEvaluator = selectedModel === undefined
+      ? null
+      : {
+        provider: selectedModel.provider,
+        model: selectedModel.model,
+        ...(selectedEffort === '' ? {} : { reasoningEffort: selectedEffort }),
+      }
+    // P2-5：当前台账事实 key。与 prepare 成功时冻结的 key 不等 → 旧台账描述的不是本轮确认内容。
+    const childLedgerFacts = childLedgerFactsOf({
+      tier: childTier,
+      task,
+      goal: childGoal,
+      acceptance: childAcceptance,
+      discipline: childDiscipline,
+      costEstimate: childCostEstimate,
+      tasks: childTasks,
+      worktreeChecked: childWorktree,
+      worktreeMode: childWorktreeMode,
+      worktreeFrom: childWorktreeFrom ?? null,
+      evaluator: childEvaluator,
+    })
+    const childLedgerKey = childLedgerKeyOf(childLedgerFacts)
+    // P2-2：任何非空 supervised runId 都必须有匹配的冻结 key（包括手填/手改的 runId）；
+    // 没有 key 视为未验证，按 stale 处理，绝不 fail-open 放行发车。
+    const childLedgerStale = childTier === 'supervised'
+      && childRunId.trim() !== ''
+      && (childPreparedLedgerKeyRef.current === null
+        || childPreparedLedgerKeyRef.current !== childLedgerKey)
+    // 旧台账在同一轮渲染里就视为不存在：不再进入预览/确认/发车，等 effect 清掉状态后显示既有 runMissing。
+    const effectiveChildRunId = childLedgerStale ? '' : childRunId.trim()
+    const childRunReady = childTier !== 'supervised' || effectiveChildRunId !== ''
+    const planRunId = childTier === 'supervised' && effectiveChildRunId !== '' ? effectiveChildRunId : undefined
     const childTierMissing: string[] = []
     if (childAnchored) {
       if (childGoal.trim() === '') childTierMissing.push(t('guard.field.goal'))
@@ -2037,16 +2305,47 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
      */
     const invalidateChildRun = (): void => {
       if (childTier !== 'supervised') return
+      childPreparedLedgerKeyRef.current = null
+      childPreparedFactsRef.current = null
       if (childRunId === '' && childPrepare.status === 'idle') return
       setChildRunId('')
       setChildPrepare({ status: 'idle' })
     }
 
+    /**
+     * 任一会影响预检输入的变化都要走这里（P2-1）：
+     * 递增 preflightGen 让在途旧报告直接作废，并清掉人工放行记录/当前报告。
+     */
+    const invalidateChildPreflight = (): void => {
+      preflightGen.current += 1
+      childPreflightAck.current = false
+      childPreflightError.current = null
+      preflightReportKeyRef.current = null
+      setChildPreflight({ status: 'idle' })
+    }
+
+    // P2-5：覆盖所有派生变化（props.models 更新让 selectedModel 变化、readRepo 仓库事实迟到让
+    // worktreeMode/worktreeFrom 变化等，它们不经过输入处理器）。一旦当前事实与旧台账冻结的
+    // key 不等：清 runId/prepare/preflight/plan，回到既有 runMissing 提示，迫使重新准备。
+    useEffect(() => {
+      if (!childLedgerStale) return
+      childPreparedLedgerKeyRef.current = null
+      childPreparedFactsRef.current = null
+      preflightGen.current += 1
+      childPreflightAck.current = false
+      childPreflightError.current = null
+      preflightReportKeyRef.current = null
+      setChildPreflight({ status: 'idle' })
+      setChildRunId('')
+      setChildPrepare({ status: 'idle' })
+      generation.current += 1
+      setPlan(null)
+    }, [childLedgerStale])
+
     const changeChildTier = (next: GuardTier): void => {
       // 换档 = 换确认指纹：旧预览与旧体检结果都不能继续用。
       generation.current += 1
-      childPreflightAck.current = false
-      setChildPreflight({ status: 'idle' })
+      invalidateChildPreflight()
       // 换档清掉勾选与基础分支，避免残留；L0 在服务可用时可重新勾选
       // （T4 之后 L0 也支持可选 DSH 工作树，所以"清掉"只是不替人做决定，
       // 不是"这一档没有这个能力"）。
@@ -2058,7 +2357,7 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       }
       setChildTier(next)
       setPlan(null)
-      setFinalText('')
+      // 手改全文跨档位保留：切档只作废旧预览，不是用户放弃手改的表示。
       setError(null)
     }
 
@@ -2079,17 +2378,74 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
             ? await props.plan(task, childRuleText, childRuleMode, planTier, planRunId)
             : await props.plan(task, childRuleText, childRuleMode, planTier, planRunId, childWorktreeIntent)
           if (generation.current !== mine) return
-          if (!answer.ok) { setError({ code: answer.code, message: answer.message }); setPlan(null); return }
+          if (!answer.ok) {
+            // 预览失败同样让旧的预检报告/放行失效（界面已有可读错误）。
+            invalidateChildPreflight()
+            setError({ code: answer.code, message: answer.message })
+            setPlan(null)
+            return
+          }
           setError(null)
           setPlan(answer.value)
-          // 同上：任何重新预览都清掉"我已放行"。
-          childPreflightAck.current = false
-          setFinalText(answer.value.prompt ?? '')
+          // P3-1：只有预览真的换了快照 key（含 planRevision）才作废旧预检/人工放行。
+          // 同输入的预览回包（例如 props 刷新触发的重预览）不得递增 preflightGen，
+          // 否则会中止正在等待的 L2 准备台账，丢掉本可成功的 prepareGuard 结果。
+          const gateBefore = launchGateRef.current
+          const previousKey = gateBefore?.key ?? null
+          const nextKey = gateBefore === null
+            ? null
+            : JSON.stringify({
+              ...gateBefore.snapshot,
+              planRevision: (answer.value.draftRevision as string | undefined) ?? null,
+            })
+          if (nextKey !== previousKey) invalidateChildPreflight()
+          // 只有字符串才是合法默认全文：缺字段（undefined）与被拒绝（null）都归一为 null，
+          // 不能把 undefined 当默认文本或写进重置结果。
+          const nextDefault = typeof answer.value.prompt === 'string' ? answer.value.prompt : null
+          if (!finalEditedRef.current) {
+            // 没手改：继续跟随宿主最新默认全文（原行为不变）。
+            setFinalText(nextDefault ?? '')
+            setFinalDefaultChanged(false)
+            if (nextDefault !== null) lastDefaultRef.current = nextDefault
+          } else if (nextDefault !== null) {
+            // 手改过：保留用户文本，只记录「默认变了」供界面提示与重置。
+            // 真实宿主空任务首包是 prompt:null；用户可能在首个非空默认到达前就手改了，
+            // 所以无论此前 lastDefaultRef 是否为 null 都要播种/更新：首次非空默认只播种、不谎报。
+            if (lastDefaultRef.current !== null && nextDefault !== lastDefaultRef.current) {
+              setFinalDefaultChanged(true)
+            }
+            lastDefaultRef.current = nextDefault
+          }
+          const config = answer.value.config
+          if (config !== undefined) {
+            setChildDefaultConfig(current =>
+              current !== undefined && current.provider === config.provider && current.model === config.model
+                ? current
+                : { provider: config.provider, model: config.model })
+          }
           if (!childModelTouched.current) {
-            const config = answer.value.config
-            setSelectedRoute(config === undefined ? '' : JSON.stringify([config.provider, config.model]))
-            // Start from the selected model's own default; never carry an explicit source effort by accident.
-            setSelectedEffort('')
+            // P1：config 缺失（空任务拒绝/瞬态 plan）不再清空已有默认选择，选择保持稳定。
+            if (config !== undefined) {
+              const frozen = childPreparedFactsRef.current
+              // 已冻结具体 evaluator（例如 prepare 前从模型目录 seed 的自动默认）时，
+              // 重预览不得再自动改写选择：台账已按该 evaluator 冻结，改了只会制造假 stale。
+              if (frozen === null || frozen.evaluator === null) {
+                setSelectedRoute(JSON.stringify([config.provider, config.model]))
+                // Start from the selected model's own default; never carry an explicit source effort by accident.
+                setSelectedEffort('')
+                // 若准备台账时还没有宿主默认模型（prepareGuard 未带 evaluator，宿主按发起会话默认执行），
+                // 现在第一次拿到宿主默认 config：把冻结基线重绑到这个同一生效值；
+                // 这不改变其他事实，也不清 runId/plan/preparedKey。
+                if (frozen !== null && frozen.evaluator === null) {
+                  const rebased: ChildLedgerFacts = {
+                    ...frozen,
+                    evaluator: { provider: config.provider, model: config.model },
+                  }
+                  childPreparedFactsRef.current = rebased
+                  childPreparedLedgerKeyRef.current = childLedgerKeyOf(rebased)
+                }
+              }
+            }
           }
         })()
       }, 220)
@@ -2101,17 +2457,6 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
       childWorktree, childWorktreeFrom, childDshWorktree,
     ])
 
-    const catalog = props.models ?? []
-    const currentConfig = plan?.config
-    const hasCurrent = currentConfig !== undefined && catalog.some(model =>
-      model.provider === currentConfig.provider && model.model === currentConfig.model)
-    const availableModels = currentConfig !== undefined && !hasCurrent
-      ? [{
-        provider: currentConfig.provider, providerName: currentConfig.provider,
-        model: currentConfig.model, modelName: currentConfig.model, efforts: [],
-      }, ...catalog]
-      : catalog
-    const selectedModel = availableModels.find(model => JSON.stringify([model.provider, model.model]) === selectedRoute)
     const legacyPlan = plan !== null && plan.config === undefined
     const finalBytes = new TextEncoder().encode(finalText).byteLength
     // 默认方案的条目统计（`docs/19` §6.4）：**宿主**算的那一份（`buildManifest().counts`）。
@@ -2125,8 +2470,20 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const excludedEntries = snapshot === null
       ? null
       : snapshot.filter(entry => entry.action === 'deleted' || entry.action === 'trimmed')
+    // 当前宿主默认全文：只有字符串才是合法默认；缺字段（undefined）与 null 都不能当默认。
+    const currentPrompt = typeof plan?.prompt === 'string' ? plan.prompt : null
     // 最终全文被人手改过之后：条目统计降级为"仅默认方案参考"（§4.1 第三层）。
-    const finalEdited = plan !== null && plan.prompt !== null && finalText !== plan.prompt
+    // 按真实分歧判定（且默认必须是合法字符串）：重预览保留手改文本后仍为 true；重置为默认后立即回到 false。
+    const finalEdited = currentPrompt !== null && finalText !== currentPrompt
+    /** 用户显式放弃手改：回到当前最新的宿主默认全文。 */
+    const resetFinalToDefault = (): void => {
+      if (currentPrompt === null) return
+      finalEditedRef.current = false
+      setHandEdited(false)
+      setFinalDefaultChanged(false)
+      lastDefaultRef.current = currentPrompt
+      setFinalText(currentPrompt)
+    }
     // 体检挡板（docs/30）：报告缺失/红灯/预检失败都不许发车；8 项硬判没有人工旁路。
     const childExamBlock = examBlockOf(childPreflight.report)
     const childExamLocked = childExamBlock !== null
@@ -2134,32 +2491,82 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const refused = plan !== null && (plan.refusal !== null || finalText.trim() === ''
       || (!legacyPlan && selectedModel === undefined) || !childGuardReady
       || childExamLocked || childPreflightFailed)
-    /** 真正发车（体检通过、或人明确放行之后才走到这里）。 */
-    const launchChild = useCallback(() => {
-      if (busy || plan === null || refused) return
+    // P2-1：点击确认/重试/准备时拍下全部预检输入；与 runChildPreflight 实际发送的字段一一对应。
+    // 模型/推理档来自 selectedModel + selectedEffort，与 runChildPreflight 保持一致。
+    const childPreflightSnapshot: ChildPreflightSnapshot = {
+      tier: childTier,
+      task,
+      anchor,
+      anchorMode,
+      goal: childGoal,
+      acceptance: childAcceptance,
+      discipline: childDiscipline,
+      costEstimate: childCostEstimate,
+      tasks: childTasks,
+      taskRows: childTaskRows,
+      evaluator: childEvaluator,
+      worktreeIntent: childWorktreeIntent ?? null,
+      worktreeChecked: childWorktree,
+      worktreeBase: childWorktreeBase,
+      worktreeFrom: childWorktreeFrom ?? null,
+      worktreeMode: childWorktreeMode,
+      runId: childRunId.trim(),
+      planRevision: plan?.draftRevision ?? null,
+    }
+    const childPreflightKey = JSON.stringify(childPreflightSnapshot)
+    // 同一份门禁事实的渲染态快照：异步循环 await 之后从这里读「当前」输入与方案，
+    // 不依赖点击那一刻的闭包旧值。
+    launchGateRef.current = {
+      open,
+      plan,
+      refused,
+      busy,
+      error,
+      guardReason: childGuardReason,
+      snapshot: childPreflightSnapshot,
+      key: childPreflightKey,
+      ledgerKey: childLedgerKey,
+      preflightFn: props.preflight,
+    }
+    /** 真正发车（体检通过、或人明确放行之后才走到这里）。返回是否真的启动了这次发车。 */
+    const launchChild = useCallback((): boolean => {
+      // P2-5：同步单飞锁。同一 tick 的重复确认/重试看到的是同一次渲染的旧 busy=false，
+      // 必须用 ref 在调用 props.start 之前同步占位，否则 props.start 会被调用两次。
+      if (startingRef.current || busy || plan === null || refused) return false
+      // P2-5：发车前再校验一次台账 key；旧台账（或空 runId）绝不带进 props.start。
+      if (childTier === 'supervised' && (childRunId.trim() === ''
+        || childPreparedLedgerKeyRef.current === null
+        || childPreparedLedgerKeyRef.current !== childLedgerKey)) return false
+      startingRef.current = true
       setBusy(true)
       setError(null)
       startGeneration.current += 1
       const mine = startGeneration.current
       void (async () => {
-        if (!legacyPlan && selectedModel === undefined) return
-        const selectedConfig = selectedModel === undefined ? undefined : {
-          provider: selectedModel.provider,
-          model: selectedModel.model,
-          ...(selectedEffort === '' ? {} : { reasoningEffort: selectedEffort }),
-        }
-        // The four leading positional arguments, named once: every branch below
-        // appends only what its own tier/ladder needs, so the legacy call shapes
-        // stay byte-identical (no stray `undefined` arguments).
-        const head = [task, plan.draftRevision, finalText, selectedConfig] as const
-        const answer = legacyPlan
-          ? await props.start(task, plan.draftRevision)
-          : childTier === 'supervised'
+        try {
+          if (!legacyPlan && selectedModel === undefined) {
+            if (startGeneration.current !== mine) return
+            startingRef.current = false
+            setBusy(false)
+            return
+          }
+          const selectedConfig = selectedModel === undefined ? undefined : {
+            provider: selectedModel.provider,
+            model: selectedModel.model,
+            ...(selectedEffort === '' ? {} : { reasoningEffort: selectedEffort }),
+          }
+          // The four leading positional arguments, named once: every branch below
+          // appends only what its own tier/ladder needs, so the legacy call shapes
+          // stay byte-identical (no stray `undefined` arguments).
+          const head = [task, plan.draftRevision, finalText, selectedConfig] as const
+          const answer = legacyPlan
+            ? await props.start(task, plan.draftRevision)
+            : childTier === 'supervised'
             // L2：台账 id 与档位一起交给宿主（确认令牌里已经冻结了同一对值）；
             // 工作树意图只在人真的勾了时追加，老形状的参数个数保持逐字不变。
-            ? await (childWorktreeIntent === undefined
-              ? props.start(...head, childRuleText, 'runtime', 'supervised', childRunId)
-              : props.start(...head, childRuleText, 'runtime', 'supervised', childRunId, childWorktreeIntent))
+              ? await (childWorktreeIntent === undefined
+                ? props.start(...head, childRuleText, 'runtime', 'supervised', childRunId)
+                : props.start(...head, childRuleText, 'runtime', 'supervised', childRunId, childWorktreeIntent))
             // L1 不在这条创建路径上：`childTier` 初值是 `none`，唯一写入口是上面那个
             // 两档选择器（`MIGRATION_GUARD_TIERS`），所以它永远到不了 `'side-eval'`。
             // 保留而不删是 **fail-closed**：万一将来有人把它重新接上，宿主会用
@@ -2167,68 +2574,87 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
             // 回落成 L0 好。**恢复路径不经过这里** —— 老卡的档位由宿主 `l1SummaryOf`
             // 合成 summary（`runId: 'l1:…'`, `guardTier: 'side-eval'`），再由状态卡渲染
             // （`contextView` / `supervisorDock`）。所以这一档的标题必须留着。
-            : childTier === 'side-eval'
-              ? await (childWorktreeIntent === undefined
-                ? props.start(...head, childRuleText, 'runtime', 'side-eval')
-                : props.start(...head, childRuleText, 'runtime', 'side-eval', undefined, childWorktreeIntent))
-              : anchor.trim() === ''
+              : childTier === 'side-eval'
+                ? await (childWorktreeIntent === undefined
+                  ? props.start(...head, childRuleText, 'runtime', 'side-eval')
+                  : props.start(...head, childRuleText, 'runtime', 'side-eval', undefined, childWorktreeIntent))
+                : anchor.trim() === ''
                 // L0：纯净迁移也能可选工作树（T4-A1/A3）。没有意图时保持老形状
                 // （4 个参数，一个 `undefined` 都不多发）；有意图时只把最后一个
                 // 位置参数补上，中间的档位/runId 明确是 `undefined`。
-                ? await (childWorktreeIntent === undefined
-                  ? props.start(...head)
-                  : props.start(...head, undefined, undefined, undefined, undefined, childWorktreeIntent))
-                : await (childWorktreeIntent === undefined
-                  ? props.start(...head, anchor, anchorMode)
-                  : props.start(...head, anchor, anchorMode, undefined, undefined, childWorktreeIntent))
-        if (startGeneration.current !== mine) return
-        setBusy(false)
-        if (!answer.ok) { setError({ code: answer.code, message: answer.message }); return }
-        // The child is visible in the card's live index; do not replace the
-        // confirmation with a second success screen that hides that outcome.
-        close()
+                  ? await (childWorktreeIntent === undefined
+                    ? props.start(...head)
+                    : props.start(...head, undefined, undefined, undefined, undefined, childWorktreeIntent))
+                  : await (childWorktreeIntent === undefined
+                    ? props.start(...head, anchor, anchorMode)
+                    : props.start(...head, anchor, anchorMode, undefined, undefined, childWorktreeIntent))
+          if (startGeneration.current !== mine) return
+          startingRef.current = false
+          setBusy(false)
+          if (!answer.ok) { setError({ code: answer.code, message: answer.message }); return }
+          // The child is visible in the card's live index; do not replace the
+          // confirmation with a second success screen that hides that outcome.
+          close()
+        } catch (cause) {
+          // 宿主调用抛错也必须复位 busy，不能把确认按钮永久禁用（P2-2）。
+          if (startGeneration.current !== mine) return
+          startingRef.current = false
+          setBusy(false)
+          setError({ code: 'redline/internal', message: cause instanceof Error ? cause.message : String(cause) })
+        }
       })()
+      return true
     }, [
       anchor, anchorMode, busy, childAnchored, childRuleText, childTier, close, finalText,
       legacyPlan, plan, refused, selectedEffort, selectedModel, props.start, task, childRunId,
-      childWorktreeIntent,
+      childWorktreeIntent, childLedgerKey,
     ])
+    // 异步分支（确认时先跑体检）在 await 之后才发车：用 ref 指向最新一次渲染的
+    // launchChild，避免预检期间用户手改最终全文/首条任务后仍用点击时的旧值发车。
+    const launchChildRef = useRef(launchChild)
+    launchChildRef.current = launchChild
+
+    /** 预检快照 → 宿主体检输入：只从快照取值，保证「拍下的就是发送的」（P2-1）。 */
+    const preflightPayloadOf = (snapshot: ChildPreflightSnapshot): GuardPreflightInput => ({
+      // L2 的任务表就是督导参数：scope 的顶层路径检查靠它（L1 没有任务表，如实传空）。
+      tasks: snapshot.tier === 'supervised' ? snapshot.taskRows : [],
+      probes: [],
+      ...(snapshot.evaluator === null ? {} : { evaluator: snapshot.evaluator }),
+      visualEnabled: false,
+      acceptance: snapshot.acceptance,
+      // 体检第 1 项要判「目标有完成的样子」：对话框里有原文就传原文。
+      ...(snapshot.goal.trim() === '' ? {} : { goal: snapshot.goal }),
+      // 第 7 项只认卡上的成本量级；空串不发送（宿主按缺失判红，不在这里补假值）。
+      ...(snapshot.costEstimate.trim() === '' ? {} : { costEstimate: snapshot.costEstimate }),
+      // 第 7 行 `worktree.service`（T4-C6）：只要这一轮确实带着工作树意图就体检它 —— 同一个
+      // 事实喂给预览、体检与发车，三处不会分叉。
+      ...(snapshot.worktreeIntent === null ? {} : { worktree: true }),
+      ...(snapshot.worktreeIntent?.worktreeFrom === undefined ? {} : { worktreeFrom: snapshot.worktreeIntent.worktreeFrom }),
+      ...(snapshot.runId === '' ? {} : { runId: snapshot.runId }),
+    })
 
     /**
-     * L1 迁移的体检输入：没有任务表/探针，只有验收标准与执行模型；
-     * 空表会被宿主标灰（跳过 ≠ 通过），这正是迁移路径该有的读数。
+     * L1/L2 迁移的体检：显式接收点击时拍下的快照，只发这份输入。
+     * await 之后若 preflightGen 已变（输入/档位/预览/台账/模型任一变化）返回 null，
+     * 旧报告不写回界面、更不能给新输入放行。
      */
-    const runChildPreflight = async (): Promise<PreflightReport | null> => {
-      const check = props.preflight
+    const runChildPreflight = async (snapshot: ChildPreflightSnapshot): Promise<PreflightReport | null> => {
+      const check = launchGateRef.current?.preflightFn ?? props.preflight
       if (check === undefined) return null
       const mine = preflightGen.current
       childPreflightError.current = null
+      preflightReportKeyRef.current = null
       setChildPreflight({ status: 'running' })
-      const evaluator = selectedModel === undefined
-        ? undefined
-        : {
-          provider: selectedModel.provider,
-          model: selectedModel.model,
-          ...(selectedEffort === '' ? {} : { reasoningEffort: selectedEffort }),
-        }
-      const answer = await check({
-        // L2 的任务表就是督导参数：scope 的顶层路径检查靠它（L1 没有任务表，如实传空）。
-        tasks: childTier === 'supervised' ? childTaskRows : [],
-        probes: [],
-        ...(evaluator === undefined ? {} : { evaluator }),
-        visualEnabled: false,
-        acceptance: childAcceptance,
-        // 体检第 1 项要判「目标有完成的样子」：对话框里有原文就传原文。
-        ...(childGoal.trim() === '' ? {} : { goal: childGoal }),
-        // 第 7 项只认卡上的成本量级；空串不发送（宿主按缺失判红，不在这里补假值）。
-        ...(childCostEstimate.trim() === '' ? {} : { costEstimate: childCostEstimate }),
-        // 第 7 行 `worktree.service`（T4-C6）：L0 现在也能真的建检出，所以只要
-        // 这一轮确实带着工作树意图（`childWorktreeIntent`）就体检它 —— 同一个
-        // 事实喂给预览、体检与发车，三处不会分叉。
-        ...(childWorktreeIntent === undefined ? {} : { worktree: true }),
-        ...(childWorktreeIntent?.worktreeFrom === undefined ? {} : { worktreeFrom: childWorktreeIntent.worktreeFrom }),
-        ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
-      })
+      let answer: Awaited<ReturnType<NonNullable<ChildCardProps['preflight']>>>
+      try {
+        answer = await check(preflightPayloadOf(snapshot))
+      } catch (cause) {
+        if (preflightGen.current !== mine) return null
+        const reason = cause instanceof Error ? cause.message : String(cause)
+        childPreflightError.current = reason
+        setChildPreflight({ status: 'failed', error: reason })
+        return null
+      }
       if (preflightGen.current !== mine) return null
       if (!answer.ok) {
         const reason = answer.message.trim() === '' ? answer.code : answer.message
@@ -2236,8 +2662,85 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         setChildPreflight({ status: 'failed', error: reason })
         return null
       }
+      preflightReportKeyRef.current = JSON.stringify(snapshot)
       setChildPreflight({ status: 'done', report: answer.value })
       return answer.value
+    }
+
+    /**
+     * 等待当前预览就绪（plan=null 的重预览窗口，含 220ms 防抖）。
+     * 对话框关闭、预览失败（已有错误提示）或档位/台账缺字段（已有可见原因）时返回 false，不空转。
+     */
+    const waitForChildPlan = async (token: number): Promise<boolean> => {
+      for (;;) {
+        if (!mountedRef.current || preflightLoopToken.current !== token) return false
+        const gate = launchGateRef.current
+        if (gate === null || !gate.open) return false
+        if (gate.plan !== null) return true
+        if (gate.error !== null || gate.guardReason !== null) return false
+        // 定时器句柄可取消：卸载/关闭时要清掉并在清理里 resolve(false)，不留永久轮询。
+        const ok = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => {
+            if (planPollRef.current?.timer === timer) planPollRef.current = null
+            resolve(true)
+          }, 20)
+          planPollRef.current = { timer, resolve }
+        })
+        if (!ok) return false
+      }
+    }
+
+    /**
+     * 确认/重试的统一异步流程（P2-1）：
+     *   拍快照 → 预检（只发快照）→ await 后核对 preflightGen 与当前快照 key；
+     *   输入/预览变过就丢弃旧报告，等新预览就绪后用新输入重新预检；旧绿灯不得放行新输入。
+     *   全绿才真正发车；红/黄灯交给界面等人决定；失败原因留在体检面板（不静默 return）。
+     */
+    const startChildPreflightThenLaunch = (ackOnGreen: boolean): void => {
+      // P2-5：同步单飞。重复确认/重试（同一 tick 或旧循环仍在途）复用当前循环，
+      // 不允许两个循环同时对同一/新旧快照预检并各自调用 launchChild。
+      if (preflightLoopActiveRef.current) return
+      preflightLoopActiveRef.current = true
+      const token = ++preflightLoopToken.current
+      void (async () => {
+        try {
+          for (;;) {
+            if (!mountedRef.current || preflightLoopToken.current !== token) return
+            const gate = launchGateRef.current
+            if (gate === null || !gate.open) return
+            if (gate.plan === null) {
+              if (!await waitForChildPlan(token)) return
+              continue
+            }
+            // P2-1：预检失败态（childPreflightFailed）本身不是拒绝重试的理由；
+            // 这里只看真正不可继续的条件：发车在途 / 方案本身拒绝。
+            if (gate.busy || gate.plan.refusal !== null) return
+            const snapshot = gate.snapshot
+            const key = gate.key
+            const mine = preflightGen.current
+            const report = await runChildPreflight(snapshot)
+            if (!isMounted() || preflightLoopToken.current !== token) return
+            const after = launchGateRef.current
+            if (after === null || !after.open) return
+            // 预检在途输入/预览/档位/台账/档位变了：旧报告作废，重新等预览并按新输入重新预检。
+            if (preflightGen.current !== mine || after.key !== key) continue
+            if (report === null) return
+            if (after.plan === null) continue
+            if (after.refused || after.busy) return
+            // 体检红灯是硬门；checks 红/黄仍按旧规则等人看见。
+            if (examBlockOf(report) !== null) return
+            if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
+            if (ackOnGreen) childPreflightAck.current = true
+            if (!launchChildRef.current()) {
+              if (launchGateRef.current?.plan === null) continue
+              return
+            }
+            return
+          }
+        } finally {
+          if (preflightLoopToken.current === token) preflightLoopActiveRef.current = false
+        }
+      })()
     }
 
     /**
@@ -2247,65 +2750,110 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
      * 不会在磁盘上留下一串没人挂载的孤儿运行目录。
      */
     const prepareChildRun = useCallback(() => {
-      if (childTier !== 'supervised' || childPrepare.status === 'preparing') return
+      if (childTier !== 'supervised' || childPrepare.status === 'preparing' || prepareActiveRef.current) return
       if (childGoal.trim() === '' || childAcceptance.trim() === '' || childDiscipline.trim() === ''
         || childTasks.trim() === '') return
+      const gate = launchGateRef.current
+      if (gate === null) return
+      const snapshot = gate.snapshot
+      // P2-3（复审 r6）：准备在途校验用与实际 prepareGuard 载荷同源的规范化 key。
+      // 未勾选工作树时载荷根本没有 worktreeMode/From/Base，readRepo 迟到只改派生值，
+      // 不能因此把已成功拿到的 runId 作废；勾选时 mode/from 变化才使 key 改变。
+      const key = gate.ledgerKey
       const mine = preflightGen.current
+      prepareActiveRef.current = true
+      const token = ++prepareToken.current
       setChildPrepare({ status: 'preparing' })
       setError(null)
+      /** 准备途中快照 key 真变了：作废本次准备，复位可操作状态并要求重新准备。 */
+      const abandon = (): void => {
+        if (!mountedRef.current || prepareToken.current !== token) return
+        childPreparedLedgerKeyRef.current = null
+        childPreparedFactsRef.current = null
+        invalidateChildPreflight()
+        // 清掉旧 runId 让「还没有督导台账……先点准备」的既有提示可见，迫使重新准备。
+        setChildRunId('')
+        setChildPrepare({ status: 'idle' })
+      }
       void (async () => {
+        try {
         // 顺序是「先体检、再建台账」（docs/30）：体检只读，红灯或体检失败都不留任何
         // 运行目录。没有 preflight 能力的组合（独立渲染/demo）才走历史路径。
-        let exam: ExamReport | undefined
-        if (props.preflight !== undefined) {
-          const report = await runChildPreflight()
-          if (preflightGen.current !== mine) return
-          if (report === null) {
-            setChildPrepare({
-              status: 'failed',
-              error: childPreflightError.current ?? t('guard.child.prepareExamFailed'),
-            })
-            return
-          }
-          const block = examBlockOf(report)
-          if (block !== null) {
-            setChildPrepare({
-              status: 'failed',
-              error: block.kind === 'missing' ? t('guard.exam.missing') : t('guard.exam.redsTitle', { count: block.items.length }),
-            })
-            return
-          }
-          exam = report.exam
-        }
-        const answer = await props.prepareGuard({
-          task, goal: childGoal, acceptance: childAcceptance, discipline: childDiscipline,
-          tasks: childTasks,
-          // 工作树开关与基础分支就是这份台账的一部分（`docs/23` §4.6-1）：人改了
-          // 模式或基础分支，`invalidateChildRun` 会把 runId 清掉，这里重新冻结。
-          ...(childWorktree
-            ? {
-              worktree: true,
-              worktreeMode: childWorktreeMode,
-              ...(childWorktreeFrom === undefined ? {} : { worktreeFrom: childWorktreeFrom }),
+          let exam: ExamReport | undefined
+          if (props.preflight !== undefined) {
+            const report = await runChildPreflight(snapshot)
+            if (!mountedRef.current || prepareToken.current !== token) return
+            // 输入在准备途中变了：本次准备作废，复位可操作状态（不把 preparing 留在界面上）。
+            if (preflightGen.current !== mine || launchGateRef.current?.ledgerKey !== key) { abandon(); return }
+            if (report === null) {
+              setChildPrepare({
+                status: 'failed',
+                error: childPreflightError.current ?? t('guard.child.prepareExamFailed'),
+              })
+              return
             }
-            : {}),
-          ...(childRunId.trim() === '' ? {} : { runId: childRunId.trim() }),
-          // 双绿门：台账与体检报告一起冻结，宿主先核对指纹与 8 项无红再建目录。
-          ...(exam === undefined ? {} : { exam }),
-        })
-        if (preflightGen.current !== mine) return
-        if (!answer.ok) {
-          setChildPrepare({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
-          return
+            const block = examBlockOf(report)
+            if (block !== null) {
+              setChildPrepare({
+                status: 'failed',
+                error: block.kind === 'missing' ? t('guard.exam.missing') : t('guard.exam.redsTitle', { count: block.items.length }),
+              })
+              return
+            }
+            exam = report.exam
+          }
+          // P2-3：台账载荷全部来自点击时拍下的快照，不用闭包里可能已过期的状态；
+          // 模型/工作树模式/基础分支必须与界面快照冻结成同一份事实。
+          const answer = await props.prepareGuard({
+            task: snapshot.task, goal: snapshot.goal, acceptance: snapshot.acceptance, discipline: snapshot.discipline,
+            tasks: snapshot.tasks,
+            // 工作树开关与基础分支就是这份台账的一部分（`docs/23` §4.6-1）：人改了
+            // 模式或基础分支，`invalidateChildRun` 会把 runId 清掉，这里重新冻结。
+            ...(snapshot.worktreeChecked
+              ? {
+                worktree: true,
+                worktreeMode: snapshot.worktreeMode,
+                ...(snapshot.worktreeFrom === null ? {} : { worktreeFrom: snapshot.worktreeFrom }),
+              }
+              : {}),
+            ...(snapshot.runId === '' ? {} : { runId: snapshot.runId }),
+            ...(snapshot.evaluator === null ? {} : { evaluator: snapshot.evaluator }),
+            // 双绿门：台账与体检报告一起冻结，宿主先核对指纹与 8 项无红再建目录。
+            ...(exam === undefined ? {} : { exam }),
+          })
+          if (!mountedRef.current || prepareToken.current !== token) return
+          // P2-3：await 途中事实变化会改变规范化台账 key（不经过 preflightGen）；
+          // 未勾选工作树时 readRepo 迟到不改台账载荷，不得误废成功结果。
+          if (preflightGen.current !== mine || launchGateRef.current?.ledgerKey !== key) { abandon(); return }
+          if (!answer.ok) {
+            setChildPrepare({ status: 'failed', error: answer.message.trim() === '' ? answer.code : answer.message })
+            return
+          }
+          // P2-5：台账成功即记录它冻结的事实 key；此后当前事实与它不等（换模型/推理档、
+          // 仓库事实迟到、models 更新改变 selectedModel）就视为未准备，必须重新 prepare。
+          const frozenFacts = childLedgerFactsOf(snapshot)
+          childPreparedFactsRef.current = frozenFacts
+          childPreparedLedgerKeyRef.current = childLedgerKeyOf(frozenFacts)
+          setChildRunId(answer.value.runId)
+          setChildPrepare({ status: 'ready' })
+          // runId 进确认指纹：旧的预览与旧体检结果都不能继续用。
+          generation.current += 1
+          invalidateChildPreflight()
+          setPlan(null)
+        // prepareGuard / 体检阶段 reject 也必须复位准备态：既不能把按钮永久卡在
+        // preparing，也不能留下未处理的 Promise rejection，且保留具体报错文本。
+        } catch (caught) {
+          if (!mountedRef.current || prepareToken.current !== token) return
+          if (preflightGen.current !== mine || launchGateRef.current?.ledgerKey !== key) { abandon(); return }
+          const message = caught instanceof Error ? caught.message : String(caught)
+          setChildPrepare({
+            status: 'failed',
+            error: message === '' ? t('guard.child.prepareExamFailed') : message,
+          })
+        // 台账就绪会触发重预览；手改全文同样不能被清掉。
+        } finally {
+          if (prepareToken.current === token) prepareActiveRef.current = false
         }
-        setChildRunId(answer.value.runId)
-        setChildPrepare({ status: 'ready' })
-        // runId 进确认指纹：旧的预览与旧体检结果都不能继续用。
-        generation.current += 1
-        childPreflightAck.current = false
-        setChildPreflight({ status: 'idle' })
-        setPlan(null)
-        setFinalText('')
       })()
     }, [
       childAcceptance, childCostEstimate, childDiscipline, childGoal, childPrepare.status, childRunId,
@@ -2317,40 +2865,51 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
     const proceedAfterChildPreflight = (): void => {
       const report = childPreflight.report
       if (report === undefined || examBlockOf(report) !== null) return
+      const gateKey = launchGateRef.current?.key ?? null
+      if (preflightReportKeyRef.current !== gateKey) {
+        // 报告不属于当前输入：绝不拿旧报告放行；清掉并让界面重新体检。
+        invalidateChildPreflight()
+        return
+      }
       childPreflightAck.current = true
       launchChild()
     }
     const retryChildPreflight = (): void => {
-      const mine = preflightGen.current
-      void (async () => {
-        const report = await runChildPreflight()
-        if (preflightGen.current !== mine || report === null) return
-        if (examBlockOf(report) !== null) return
-        if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
-        childPreflightAck.current = true
-        launchChild()
-      })()
+      // P2-1：只被发车在途、不可重试的方案拒绝挡住；预检失败态（refused 里的
+      // childPreflightFailed）不是拒绝理由，否则失败面板的「重新体检」恒为空操作。
+      if (busy || (plan !== null && plan.refusal !== null)) return
+      if (plan === null) {
+        // L2 初始准备失败时还没有台账，preview 因缺 runId 为 null：重试整个准备流程
+        //（它先体检再建台账），否则重试按钮在 plan===null 下永远发不出第二次体检。
+        if (childTier === 'supervised' && childRunId.trim() === '' && childPrepare.status === 'failed') {
+          prepareChildRun()
+          return
+        }
+        startChildPreflightThenLaunch(true)
+        return
+      }
+      startChildPreflightThenLaunch(true)
     }
     const confirm = useCallback(() => {
       if (busy || plan === null || refused || childPreflight.status === 'running') return
       // L0 勾了工作树也要体检（T4-C6）：`worktree.service` 是这次发车唯一会
       // 真的在磁盘上建东西的动作，跳过它等于把红/黄灯留给发车之后。
       const wantsPreflight = childAnchored || childWorktreeIntent !== undefined
-      if (!wantsPreflight || props.preflight === undefined || childPreflightAck.current) {
-        // 人工放行也得有一份全绿报告：拿不到就重新体检，绝不凭 ack 直接放行。
-        if (childPreflightAck.current && examBlockOf(childPreflight.report) !== null) return
+      if (!wantsPreflight || props.preflight === undefined) {
         launchChild()
         return
       }
-      const mine = preflightGen.current
-      void (async () => {
-        const report = await runChildPreflight()
-        if (preflightGen.current !== mine || report === null) return
-        // 体检红灯是硬门；checks 红/黄仍按旧规则等人看见。
-        if (examBlockOf(report) !== null) return
-        if (report.checks.some(check => check.level === 'red' || check.level === 'yellow')) return
-        launchChild()
-      })()
+      if (childPreflightAck.current) {
+        // 人工放行必须对应当前输入下的全绿报告；输入变了就不认这份 ack，重新体检。
+        const report = childPreflight.report
+        const gateKey = launchGateRef.current?.key ?? null
+        if (report !== undefined && examBlockOf(report) === null && preflightReportKeyRef.current === gateKey) {
+          launchChild()
+          return
+        }
+        invalidateChildPreflight()
+      }
+      startChildPreflightThenLaunch(false)
     }, [busy, childAnchored, childPreflight.status, childWorktreeIntent, launchChild, plan, props.preflight, refused])
 
     // ⚠️ 口径跟 demo（`renderOrch()` 的 `state === 'running' || state === 'idle'`）：
@@ -2466,13 +3025,14 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
         ? h('div', {
           className: 'redline-modal-backdrop',
           onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
-            if (event.target === event.currentTarget) close()
+            // 发车在途（busy）禁止点遮罩关闭：迟到回包会被丢弃，提前关掉只会留下未确认的发车（P2-2）。
+            if (event.target === event.currentTarget && !busy) close()
           },
         }, h('div', { className: 'redline-modal-card', role: 'dialog', 'aria-modal': 'true', 'data-redline-confirm': '1' },
           // 结构照抄 v0 定稿：固定标题栏 → 只有中间可滚 → 固定底栏。
           h('div', { className: 'redline-modal-head' },
             h('h2', { className: 'redline-modal-title' }, t('child.confirm.title')),
-            h('button', { type: 'button', className: 'redline-modal-close', onClick: close }, '×'),
+            h('button', { type: 'button', className: 'redline-modal-close', disabled: busy, onClick: close }, '×'),
           ),
           h('div', { className: 'redline-confirm-body' },
             h('p', { className: 'redline-confirm-intro' }, t('child.confirm.intro')),
@@ -2547,13 +3107,12 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
               value: task,
               onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
                 generation.current += 1
+                invalidateChildPreflight()
                 setTask(event.target.value)
                 setPlan(null)
-                setFinalText('')
-                if (!childModelTouched.current) {
-                  setSelectedRoute('')
-                  setSelectedEffort('')
-                }
+                // 手改全文不在改字段时清空：重预览会按手改状态决定是否覆盖。
+                // P1：不再在未手选模型时清空 selectedRoute/Effort（旧代码让 L2 准备前 evaluator 为 null，
+                // 准备成功后预览回填默认模型又把 evaluator 变异，误清刚建好的 runId）。
                 setError(null)
               },
             })),
@@ -2567,9 +3126,9 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                   'data-redline-anchor-mode': 'message',
                   onClick: () => {
                     generation.current += 1
+                    invalidateChildPreflight()
                     setAnchorMode('message')
                     setPlan(null)
-                    setFinalText('')
                     setError(null)
                   },
                 }, t('child.confirm.anchorModeMessage')),
@@ -2582,9 +3141,9 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                   onClick: () => {
                     if (anchor.trim() === '') return
                     generation.current += 1
+                    invalidateChildPreflight()
                     setAnchorMode('runtime')
                     setPlan(null)
-                    setFinalText('')
                     setError(null)
                   },
                 }, t('child.confirm.anchorModeRuntime'))),
@@ -2598,9 +3157,9 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                 value: anchor,
                 onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
                   generation.current += 1
+                  invalidateChildPreflight()
                   setAnchor(event.target.value)
                   setPlan(null)
-                  setFinalText('')
                   setError(null)
                 },
               })),
@@ -2622,10 +3181,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     rows: 2, 'data-redline-child-goal': '1', value: childGoal,
                     onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
                       generation.current += 1
+                      invalidateChildPreflight()
                       setChildGoal(event.target.value)
                       invalidateChildRun()
                       setPlan(null)
-                      setFinalText('')
                     },
                   })),
                 h('label', { key: 'acceptance', className: 'redline-guard-field' },
@@ -2634,10 +3193,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     rows: 3, 'data-redline-child-acceptance': '1', value: childAcceptance,
                     onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
                       generation.current += 1
+                      invalidateChildPreflight()
                       setChildAcceptance(event.target.value)
                       invalidateChildRun()
                       setPlan(null)
-                      setFinalText('')
                     },
                   })),
                 // 体检第 7 项（成本量级）：缺它就不建台账；与目标/验收一起作废旧 run。
@@ -2649,10 +3208,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     placeholder: t('anchor.costPlaceholder'),
                     onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
                       generation.current += 1
+                      invalidateChildPreflight()
                       setChildCostEstimate(event.target.value)
                       invalidateChildRun()
                       setPlan(null)
-                      setFinalText('')
                     },
                   })),
                 h('label', { key: 'discipline', className: 'redline-guard-field' },
@@ -2661,10 +3220,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     rows: 4, 'data-redline-child-discipline': '1', value: childDiscipline,
                     onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
                       generation.current += 1
+                      invalidateChildPreflight()
                       setChildDiscipline(event.target.value)
                       invalidateChildRun()
                       setPlan(null)
-                      setFinalText('')
                     },
                   })),
               ]
@@ -2684,20 +3243,20 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                 onChecked: (next: boolean) => {
                   childWorktreeTouched.current = true
                   generation.current += 1
+                  invalidateChildPreflight()
                   setChildWorktree(next)
                   // 换模式 = 换台账：旧 runId 不能继续描述这一轮。
                   invalidateChildRun()
                   setPlan(null)
-                  setFinalText('')
                 },
                 base: childWorktreeBase,
                 onBase: (next: string) => {
                   childWorktreeBaseTouched.current = true
                   generation.current += 1
+                  invalidateChildPreflight()
                   setChildWorktreeBase(next)
                   invalidateChildRun()
                   setPlan(null)
-                  setFinalText('')
                 },
                 name: 'child',
               })
@@ -2712,17 +3271,17 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                   onChecked: (next: boolean) => {
                     childWorktreeTouched.current = true
                     generation.current += 1
+                    invalidateChildPreflight()
                     setChildWorktree(next)
                     setPlan(null)
-                    setFinalText('')
                   },
                   base: childWorktreeBase,
                   onBase: (next: string) => {
                     childWorktreeBaseTouched.current = true
                     generation.current += 1
+                    invalidateChildPreflight()
                     setChildWorktreeBase(next)
                     setPlan(null)
-                    setFinalText('')
                   },
                   disabled: !childDshWorktree,
                   ...(childDshWorktree ? {} : { reason: t('worktree.l0NeedsService') }),
@@ -2739,12 +3298,10 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     placeholder: t('anchor.supervisorTasksPlaceholder'),
                     onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
                       generation.current += 1
-                      childPreflightAck.current = false
-                      setChildPreflight({ status: 'idle' })
+                      invalidateChildPreflight()
                       setChildTasks(event.target.value)
                       invalidateChildRun()
                       setPlan(null)
-                      setFinalText('')
                     },
                   })),
                 // 第二步：先建台账拿到 runId，再预览/发车（U16 的 carrier 接受 guardRunId）。
@@ -2770,14 +3327,24 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                   'aria-label': t('guard.child.runLabel'),
                   placeholder: t('guard.child.runPlaceholder'),
                   value: childRunId,
+                  // P2-2：发车在途禁用 runId 输入；否则清空它会让切换出口出现并 close() 丢掉回包。
+                  disabled: busy,
                   onChange: (event: ChangeEvent<HTMLInputElement>) => {
+                    if (busy) return
                     generation.current += 1
-                    childPreflightAck.current = false
-                    setChildPreflight({ status: 'idle' })
+                    invalidateChildPreflight()
+                    // P2-2：手改 runId 仍保留，但必须重新绑定到当前台账事实（而不是把 key 清成 null
+                    // 后失去 stale 保护）；清空成空串时则解除绑定。
+                    if (event.target.value.trim() === '') {
+                      childPreparedLedgerKeyRef.current = null
+                      childPreparedFactsRef.current = null
+                    } else {
+                      childPreparedFactsRef.current = childLedgerFacts
+                      childPreparedLedgerKeyRef.current = childLedgerKeyOf(childLedgerFacts)
+                    }
                     setChildRunId(event.target.value)
                     setChildPrepare({ status: 'idle' })
                     setPlan(null)
-                    setFinalText('')
                   },
                 }),
                 childPrepare.status === 'failed'
@@ -2804,7 +3371,13 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                     key: 'switch', type: 'button',
                     className: 'redline-confirm-btn redline-confirm-btn-ok',
                     'data-redline-guard-switch-anchor': '1',
-                    onClick: () => { close(); setAnchorOpen(true) },
+                    // P2-2：发车在途禁止走这条会 close() 的出口；迟到回包必须留在本确认框处理。
+                    disabled: busy,
+                    onClick: () => {
+                      if (busy) return
+                      close()
+                      setAnchorOpen(true)
+                    },
                   }, t('guard.child.switchAnchor'))
                   : null,
               ]
@@ -2828,11 +3401,18 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
               t,
               onRoute: (route: string) => {
                 childModelTouched.current = true
+                // 换执行模型 = 换预检输入：旧模型/旧档位的绿灯与人工放行一律作废。
+                invalidateChildPreflight()
+                // P2-5：台账冻结了 evaluator，换执行模型同样作废旧台账（清 runId/prepare）。
+                invalidateChildRun()
                 setSelectedRoute(route)
                 setSelectedEffort('')
               },
               onEffort: (effort: string) => {
                 childModelTouched.current = true
+                invalidateChildPreflight()
+                // P2-5：推理档也是 evaluator 的一部分，换档同样作废旧台账。
+                invalidateChildRun()
                 setSelectedEffort(effort)
               },
             }),
@@ -2843,14 +3423,41 @@ export function makeChildCard(kit: ViewKit): (props: ChildCardProps) => ReactEle
                 rows: 6,
                 'data-redline-final': '1',
                 value: finalText,
-                onChange: (event: ChangeEvent<HTMLTextAreaElement>) => { setFinalText(event.target.value) },
+                onChange: (event: ChangeEvent<HTMLTextAreaElement>) => {
+                  // 用户输入即宣布权威：后续重预览保留这份文本，直到显式重置/关闭。
+                  finalEditedRef.current = true
+                  setHandEdited(true)
+                  setFinalText(event.target.value)
+                },
               })),
+            // 手改后的可观察状态：由独立的手改状态驱动，重预览中/失败（plan=null）也仍在；
+            // 重置按钮只在当前宿主默认是合法字符串时可用，没有默认可回退时禁用而不是消失或写 undefined。
+            handEdited
+              ? h('div', {
+                className: 'redline-cap',
+                'data-redline-final-edited': '1',
+              },
+              finalDefaultChanged
+                ? h('span', {
+                  'data-redline-final-default-changed': '1',
+                  role: 'status',
+                }, t('child.confirm.finalDefaultChanged'))
+                : h('span', null, t('child.confirm.finalEdited')),
+              ' ',
+              h('button', {
+                type: 'button',
+                className: 'redline-confirm-btn',
+                'data-redline-final-reset': '1',
+                disabled: currentPrompt === null,
+                onClick: resetFinalToDefault,
+              }, t('child.confirm.finalReset')))
+              : null,
             errText !== null ? h('div', { className: 'redline-editor-err', role: 'alert' }, errText) : null,
           ),
           // 红灯逐条列在「发车」按钮上方：标题 + 一句怎么改（docs/30）。
           h(ExamRedPanel, { block: childExamBlock, t }),
           h('div', { className: 'redline-modal-foot' },
-            h('button', { type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', onClick: close }, t('child.confirm.cancel')),
+            h('button', { type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', disabled: busy, onClick: close }, t('child.confirm.cancel')),
             h('button', {
               type: 'button',
               className: 'redline-confirm-btn redline-confirm-btn-ok',

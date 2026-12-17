@@ -18,16 +18,203 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { constants, existsSync } from 'node:fs'
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, beforeAll, describe, test } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
 import { isBroadScopePath, isSafeScopePath } from '../../src/host/goal-supervisor/scope'
 import { guardCardLintPath } from '../../src/host/handoff-skill'
+import { guardPreflightWithExam } from '../../src/host/preflight-exam'
+import { preflightPlanAuditOf } from '../../src/host/redline-preflight-ops'
 import { CARD_FIELD_BUDGET } from '../../src/shared/redline-card-budget'
+import {
+  handoffPreflightProbesOf,
+  handoffPreflightTasksOf,
+  supervisedHandoffDetailsSchema,
+} from '../../src/shared/redline-action-card'
+import type { RedlineCall } from '../../src/shared/redline-route'
 import { caseInsensitiveFactsAt } from '../helpers/case-sensitivity-facts'
+import { actionCardFencesOf } from '../../src/shared/redline-action-card-fence'
+
+/**
+ * 宿主 `@deepseek-ai/dsh-action-cards@0.3.0-rc.3` 的 `actionCardFences` 对固定 corpus 的
+ * 期望输出（本地 fixture，不再依赖机器上恰好装着全局 DSH 才能守住镜像）。
+ *
+ * 来源：`@deepseek-ai/dsh-action-cards@0.3.0-rc.3` 的 `lib/types/fence.js`（`actionCardFences`）。
+ * 核对方式：在装有该版本包的机器上对每条 `text` 调用真实函数记录 `expected`；有真实包时
+ * 测试会再动态对照一次，包缺失时可见跳过真实包对照，但下面的镜像 ↔ fixture 守卫始终运行。
+ */
+const HOST_ACTION_CARD_FENCE_FIXTURE = {
+  "source": {
+    "package": "@deepseek-ai/dsh-action-cards",
+    "version": "0.3.0-rc.3",
+    "module": "lib/types/fence.js",
+    "function": "actionCardFences",
+    "capturedAt": "2026-12-17",
+    "method": "在安装 DSH 0.3.0-rc.3 的机器上，对每条 text 调用宿主 @deepseek-ai/dsh-action-cards lib/types/fence.js 的 actionCardFences(text) 记录 expected；核对方式：node --input-type=module 导入该文件逐条重算并与本 fixture 的 expected 比对。无全局 DSH 的裸 CI 只比对本地镜像与 fixture，有真实包时再额外与真实函数对照。"
+  },
+  "cases": [
+    {
+      "kind": "accepted",
+      "name": "列表项围栏（- 标记，正文与闭合行按列表内容列缩进）",
+      "text": "- ```action-card\n  {\"action\":\"card\",\"n\":1}\n  ```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "accepted",
+      "name": "编号列表项围栏（1. 标记）",
+      "text": "1. ```action-card\n   {\"action\":\"card\",\"n\":1}\n   ```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "accepted",
+      "name": "波浪线围栏",
+      "text": "~~~action-card\n{\"action\":\"card\",\"n\":1}\n~~~\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "accepted",
+      "name": "未闭合围栏读到 EOF",
+      "text": "```action-card\n{\"action\":\"card\",\"n\":1}",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "accepted",
+      "name": "1–3 空格缩进围栏",
+      "text": "   ```action-card\n   {\"action\":\"card\",\"n\":1}\n   ```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "accepted",
+      "name": "info 首词大小写与尾随文本（Action-Card）",
+      "text": "```Action-Card extra\n{\"action\":\"card\",\"n\":1}\n```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "ignored",
+      "name": "4 空格缩进",
+      "text": "    ```action-card\n    {\"action\":\"card\",\"n\":1}\n    ```\n",
+      "expected": []
+    },
+    {
+      "kind": "ignored",
+      "name": "制表符缩进",
+      "text": "\t```action-card\n\t{\"action\":\"card\",\"n\":1}\n\t```\n",
+      "expected": []
+    },
+    {
+      "kind": "ignored",
+      "name": "引用块内围栏",
+      "text": "> ```action-card\n> {\"action\":\"card\",\"n\":1}\n> ```\n",
+      "expected": []
+    },
+    {
+      "kind": "ignored",
+      "name": "嵌在 markdown 代码块里",
+      "text": "```markdown\n```action-card\n{\"action\":\"card\",\"n\":1}\n```\n```\n",
+      "expected": []
+    },
+    {
+      "kind": "ignored",
+      "name": "嵌在 4 反引号外层代码块里",
+      "text": "````markdown\n```action-card\n{\"action\":\"card\",\"n\":1}\n```\n````\n",
+      "expected": []
+    },
+    {
+      "kind": "edge",
+      "name": "同文先反引号后波浪线两种围栏",
+      "text": "```action-card\n{\"action\":\"card\",\"n\":1}\n```\n\n~~~action-card\n{\"a\":1}\n~~~\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}",
+        "{\"a\":1}"
+      ]
+    },
+    {
+      "kind": "edge",
+      "name": "两个 action-card 围栏按文本顺序返回",
+      "text": "```action-card\n{\"action\":\"card\",\"n\":1}\n```\n\n```action-card\n{\"action\":\"card\",\"n\":1}\n```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}",
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "edge",
+      "name": "列表项后空行再接缩进围栏",
+      "text": "- item\n\n  ```action-card\n  {\"action\":\"card\",\"n\":1}\n  ```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "edge",
+      "name": "内容行缩进按开围栏宽度剥离",
+      "text": "```action-card\n  {\"action\":\"card\",\"n\":1}\n  ```\n",
+      "expected": [
+        "  {\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "edge",
+      "name": "闭合行尾随空格",
+      "text": "```action-card\n{\"action\":\"card\",\"n\":1}\n```   \n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "edge",
+      "name": "闭合行尾随制表符与 CRLF",
+      "text": "```action-card\r\n{\"action\":\"card\",\"n\":1}\r\n```\t\r\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    },
+    {
+      "kind": "edge",
+      "name": "普通围栏照常跟踪",
+      "text": "```not-card\n```action-card\n{\"action\":\"card\",\"n\":1}\n```\n```\n",
+      "expected": []
+    },
+    {
+      "kind": "edge",
+      "name": "反引号围栏 info 含反引号不打开",
+      "text": "```action-card`x\n{\"action\":\"card\",\"n\":1}\n```\n",
+      "expected": []
+    },
+    {
+      "kind": "edge",
+      "name": "闭合线短于开围栏不闭合",
+      "text": "```action-card\n{\"action\":\"card\",\"n\":1}\n``\nmore\n```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}\n``\nmore"
+      ]
+    },
+    {
+      "kind": "edge",
+      "name": "加号列表项围栏",
+      "text": "+ ```action-card\n  {\"action\":\"card\",\"n\":1}\n  ```\n",
+      "expected": [
+        "{\"action\":\"card\",\"n\":1}"
+      ]
+    }
+  ]
+} as const
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 /**
@@ -1399,5 +1586,655 @@ describe('guard-card-lint --json-card · 贴卡前体检 8 项（R2）', () => {
     assert.equal(result.code, 0, result.stdout)
     assert.deepEqual(report(result).problems, [])
     assert.equal(report(result).exam, undefined, '--card 不跑体检，回答形状不变')
+  })
+})
+
+/**
+ * `--json-card` 的计划一致性必须与宿主 `guard.preflight` 同源：
+ *   · carryIn 来源可读性（不存在 / 符号链接 / 目录 / 不可读）；
+ *   · 引入落点在基线里已存在且内容不同（`--base` 对应宿主的 `worktreeFrom`）；
+ *   · 落点只差大小写（跟随磁盘语义，macOS 不敏感卷判红、敏感卷放行）；
+ *   · 正文先提到 ```action-card 围栏时仍解析行首真围栏。
+ *
+ * 期望值来自需求（同一张卡两处同结论），不是来自被测实现的返回值：宿主走真实
+ * `guardPreflightWithExam`，CLI 走真实构建产物子进程。
+ */
+describe('guard-card-lint --json-card · 与宿主 guard.preflight 同源（计划 / carryIn / 落点 / 大小写 / --base）', () => {
+  async function gitFixture(): Promise<string> {
+    const root = await mkdtemp(join(tmpdir(), 'guard-card-lint-git-'))
+    roots.push(root)
+    await mkdir(join(root, 'scripts'), { recursive: true })
+    await mkdir(join(root, 'evidence'), { recursive: true })
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'scripts', 'ok.mjs'), 'console.log("ok")\n', 'utf8')
+    await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }), 'utf8')
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root })
+    execFileSync('git', ['config', 'user.email', 'lint@example.invalid'], { cwd: root })
+    execFileSync('git', ['config', 'user.name', 'lint'], { cwd: root })
+    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: root })
+    execFileSync('git', ['add', '.'], { cwd: root })
+    execFileSync('git', ['commit', '-qm', 'base'], { cwd: root })
+    return root
+  }
+
+  async function addBranchFile(root: string, branch: string, path: string, content: string): Promise<void> {
+    execFileSync('git', ['checkout', '-q', '-b', branch], { cwd: root })
+    await mkdir(dirname(join(root, path)), { recursive: true })
+    await writeFile(join(root, path), content, 'utf8')
+    execFileSync('git', ['add', path], { cwd: root })
+    execFileSync('git', ['commit', '-qm', `add ${path} on ${branch}`], { cwd: root })
+    execFileSync('git', ['checkout', '-q', 'main'], { cwd: root })
+  }
+
+  const CARRIED_PATH = 'scripts/from-other.mjs'
+
+  function baseDetails(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '把上一轮的脚本接进本仓并跑通：`node scripts/ok.mjs` 退出码 0',
+      acceptance: '`node scripts/ok.mjs` 退出码 0',
+      discipline: '证据真实；不扩范围',
+      costEstimate: '约 2 万 tokens / 半天',
+      ...overrides,
+    }
+  }
+
+  function detailsFor(from: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return baseDetails({
+      tasks: [{
+        id: 'T1',
+        title: '接管脚本',
+        acceptance: ['evidence/T1/done.txt 存在'],
+        scope: ['evidence/T1/'],
+        carryIn: [{ from, path: CARRIED_PATH }],
+      }],
+      probes: [{ taskId: 'T1', command: `node ${CARRIED_PATH}` }],
+      ...overrides,
+    })
+  }
+
+  async function writeCard(root: string, details: Record<string, unknown>): Promise<string> {
+    const file = join(root, 'card.json')
+    await writeFile(file, JSON.stringify({
+      action: 'dsh-context-redline:supervised-handoff',
+      title: '接管脚本',
+      brief: '引入上一轮的脚本并跑通',
+      details,
+    }), 'utf8')
+    return file
+  }
+
+  async function hostPreflightOf(
+    root: string,
+    details: Record<string, unknown>,
+    options: { readonly base?: string } = {},
+  ): Promise<{
+    readonly red: boolean
+    readonly reds: readonly string[]
+    readonly planDetail: string
+    readonly redExamIds: readonly string[]
+  }> {
+    const parsed = supervisedHandoffDetailsSchema.safeParse(details)
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues))
+    const normalized = parsed.success ? parsed.data : (undefined as never)
+    const ctx = { get: () => undefined } as unknown as Context
+    const call: RedlineCall = {
+      op: 'guard.preflight',
+      cwd: root,
+      tasks: handoffPreflightTasksOf(normalized.tasks),
+      probes: handoffPreflightProbesOf(normalized.probes),
+      acceptance: normalized.acceptance,
+      goal: normalized.goal,
+      ...(normalized.costEstimate === undefined ? {} : { costEstimate: normalized.costEstimate }),
+      worktree: false,
+      guardTier: 'supervised',
+      ...(options.base === undefined ? {} : { worktreeFrom: options.base }),
+    }
+    const answer = await guardPreflightWithExam({ ctx, call })
+    assert.equal(answer.ok, true, JSON.stringify(answer))
+    const report = (answer as {
+      value: {
+        checks: { id: string; level: string; detail: string }[]
+        exam: { items: { id: string; level: string }[] }
+      }
+    }).value
+    const redChecks = report.checks.filter(check => check.level === 'red')
+    const redExam = report.exam.items.filter(item => item.level === 'red')
+    return {
+      red: redChecks.length > 0 || redExam.length > 0,
+      reds: redChecks.map(check => check.id),
+      planDetail: report.checks.find(check => check.id === 'tasks.plan')?.detail ?? '',
+      redExamIds: redExam.map(item => item.id),
+    }
+  }
+
+  async function cliOn(
+    root: string,
+    details: Record<string, unknown>,
+    options: { readonly base?: string } = {},
+  ): Promise<{ readonly result: RunResult; readonly parsed: Report }> {
+    const file = await writeCard(root, details)
+    const args = ['--json-card', file, '--root', root, '--json', ...(options.base === undefined ? [] : ['--base', options.base])]
+    const result = await run(args)
+    return { result, parsed: JSON.parse(result.stdout) as Report }
+  }
+
+  test('来源可读且落点未冲突 → CLI 与宿主同绿，CLI 说明零模型调用边界', async () => {
+    const root = await gitFixture()
+    const prev = join(root, 'prev')
+    await mkdir(prev, { recursive: true })
+    const source = join(prev, 'from-other.mjs')
+    await writeFile(source, 'console.log("new")\n', 'utf8')
+    const details = detailsFor(source)
+    const cli = await cliOn(root, details)
+    const host = await hostPreflightOf(root, details)
+    assert.equal(cli.result.code, 0, cli.result.stdout + cli.result.stderr)
+    assert.deepEqual(cli.parsed.problems, [])
+    assert.equal(host.red, false, JSON.stringify(host))
+    const notes = JSON.stringify(cli.parsed.notes ?? [])
+    assert.ok(
+      (cli.parsed.notes ?? []).some(note => note.includes('零模型调用') && note.includes('不执行探针')),
+      notes,
+    )
+    const boundary = '模型探活发生在发车预检；第 6 项真跑需调用方显式传 dryRun:true（默认灰、不执行）'
+    assert.ok((cli.parsed.notes ?? []).some(note => note.includes(boundary)), notes)
+    for (const retired of [
+      '模型探活与真实探针结果以发车预检为准',
+      '第 6 项真跑与模型探活以发车预检为准',
+    ]) {
+      assert.ok(!notes.includes(retired), `第 6 项/模型探活的旧误导文案必须消失：${retired}；实际：${notes}`)
+    }
+  })
+
+  test('来源不存在 / 符号链接 / 目录 / 不可读 → CLI 与宿主同红，点名任务、来源与问题码', async () => {
+    const root = await gitFixture()
+    const prev = join(root, 'prev')
+    await mkdir(prev, { recursive: true })
+    const missing = join(prev, 'missing.mjs')
+    const real = join(prev, 'real.mjs')
+    await writeFile(real, 'console.log("real")\n', 'utf8')
+    const link = join(prev, 'link.mjs')
+    await symlink(real, link)
+    const dir = join(prev, 'dir.mjs')
+    await mkdir(dir, { recursive: true })
+    const unreadable = join(prev, 'unreadable.mjs')
+    await writeFile(unreadable, 'console.log("secret")\n', 'utf8')
+    await chmod(unreadable, 0o000)
+    try {
+      const cases: { label: string; from: string; code: string; needle: string }[] = [
+        { label: 'missing', from: missing, code: 'carryIn.from.missing', needle: '不存在或不可读' },
+        { label: 'symlink', from: link, code: 'carryIn.from.symlink', needle: '符号链接' },
+        { label: 'directory', from: dir, code: 'carryIn.from.notFile', needle: '不是常规文件' },
+      ]
+      const readable = await access(unreadable, constants.R_OK).then(() => true, () => false)
+      if (!readable) {
+        cases.push({ label: 'unreadable', from: unreadable, code: 'carryIn.from.unreadable', needle: '读不出来' })
+      }
+      for (const item of cases) {
+        const details = detailsFor(item.from)
+        const cli = await cliOn(root, details)
+        const host = await hostPreflightOf(root, details)
+        assert.equal(cli.result.code, 1, `${item.label}: ${cli.result.stdout}`)
+        const problem = cli.parsed.problems.find(entry => entry.code === item.code)
+        assert.ok(problem !== undefined, `${item.label}: ${JSON.stringify(cli.parsed.problems)}`)
+        assert.ok(problem.message.includes('T1') && problem.message.includes(item.from), problem.message)
+        assert.ok(problem.message.includes(item.needle), problem.message)
+        assert.equal(host.red, true, `${item.label}: ${JSON.stringify(host)}`)
+        assert.ok(host.reds.includes('tasks.plan'), `${item.label}: ${JSON.stringify(host.reds)}`)
+        assert.ok(host.planDetail.includes(problem.message), `${item.label}: ${host.planDetail}`)
+      }
+    } finally {
+      await chmod(unreadable, 0o644)
+    }
+  })
+
+  test('--base 指向落点已存在且内容不同的分支 → CLI 与宿主同红；不带 --base 按 HEAD 判绿', async () => {
+    const root = await gitFixture()
+    await addBranchFile(root, 'feature', CARRIED_PATH, 'console.log("branch")\n')
+    const prev = join(root, 'prev')
+    await mkdir(prev, { recursive: true })
+    const source = join(prev, 'from-other.mjs')
+    await writeFile(source, 'console.log("new")\n', 'utf8')
+    const details = detailsFor(source)
+
+    const greenCli = await cliOn(root, details)
+    const greenHost = await hostPreflightOf(root, details)
+    assert.equal(greenCli.result.code, 0, greenCli.result.stdout + greenCli.result.stderr)
+    assert.equal(greenHost.red, false, JSON.stringify(greenHost))
+
+    const redCli = await cliOn(root, details, { base: 'feature' })
+    const redHost = await hostPreflightOf(root, details, { base: 'feature' })
+    assert.equal(redCli.result.code, 1, redCli.result.stdout + redCli.result.stderr)
+    assert.equal(redHost.red, true, JSON.stringify(redHost))
+    assert.ok(redHost.reds.includes('tasks.plan'), JSON.stringify(redHost.reds))
+    const conflict = redCli.parsed.problems.find(problem => problem.code === 'carryIn.landing.conflict')
+    assert.ok(conflict !== undefined, JSON.stringify(redCli.parsed.problems))
+    assert.ok(conflict.message.includes('T1') && conflict.message.includes(CARRIED_PATH), conflict.message)
+    assert.ok(redHost.planDetail.includes(conflict.message), redHost.planDetail)
+  })
+
+  test('落点只差大小写（同任务重复 / 跨任务冲突）→ CLI 与宿主跟随磁盘大小写语义给出同一结论', async () => {
+    const root = await gitFixture()
+    const caseInsensitive = await caseInsensitiveFactsAt(root)
+    const prev = join(root, 'prev')
+    await mkdir(prev, { recursive: true })
+    const first = join(prev, 'a.mjs')
+    const second = join(prev, 'b.mjs')
+    await writeFile(first, 'console.log("a")\n', 'utf8')
+    await writeFile(second, 'console.log("b")\n', 'utf8')
+
+    const cases: { label: string; details: Record<string, unknown>; code: string; needle: string }[] = [
+      {
+        label: 'same-task-duplicate',
+        details: baseDetails({
+          tasks: [{
+            id: 'T1',
+            title: '接管两个落点',
+            acceptance: ['evidence/T1/done.txt 存在'],
+            scope: ['evidence/T1/'],
+            carryIn: [{ from: first, path: 'scripts/A.mjs' }, { from: second, path: 'scripts/a.mjs' }],
+          }],
+          probes: [{ taskId: 'T1', command: 'node --version' }],
+        }),
+        code: 'carryIn.path.duplicate',
+        needle: '引入两次',
+      },
+      {
+        label: 'cross-task-conflict',
+        details: baseDetails({
+          tasks: [
+            {
+              id: 'T1',
+              title: '接管 A',
+              acceptance: ['evidence/T1/done.txt 存在'],
+              scope: ['evidence/T1/'],
+              carryIn: [{ from: first, path: 'scripts/A.mjs' }],
+            },
+            {
+              id: 'T2',
+              title: '接管 B',
+              acceptance: ['evidence/T2/done.txt 存在'],
+              scope: ['evidence/T2/'],
+              dependsOn: ['T1'],
+              carryIn: [{ from: second, path: 'scripts/a.mjs' }],
+            },
+          ],
+          probes: [{ taskId: 'T1', command: 'node --version' }, { taskId: 'T2', command: 'node --version' }],
+        }),
+        code: 'carryIn.path.conflict',
+        needle: 'scripts/A.mjs',
+      },
+    ]
+    for (const item of cases) {
+      const cli = await cliOn(root, item.details)
+      const host = await hostPreflightOf(root, item.details)
+      assert.equal(cli.result.code, caseInsensitive ? 1 : 0, `${item.label}: ${cli.result.stdout}`)
+      assert.equal(host.red, caseInsensitive, `${item.label}: ${JSON.stringify(host)}`)
+      assert.equal(cli.result.code !== 0, host.red, `${item.label}: CLI 与宿主必须同结论`)
+      if (caseInsensitive) {
+        const problem = cli.parsed.problems.find(entry => entry.code === item.code)
+        assert.ok(problem !== undefined, `${item.label}: ${JSON.stringify(cli.parsed.problems)}`)
+        assert.ok(problem.message.includes(item.needle), problem.message)
+        assert.ok(host.planDetail.includes(problem.message), `${item.label}: ${host.planDetail}`)
+      } else {
+        assert.deepEqual(cli.parsed.problems, [], `${item.label}: ${JSON.stringify(cli.parsed.problems)}`)
+      }
+    }
+  })
+
+  test('--json-card 正文先提到 ```action-card 围栏时仍解析行首真围栏，不退化成空块', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const valid = JSON.stringify({
+      action: 'dsh-context-redline:supervised-handoff',
+      title: '导出切片',
+      brief: '一条可观察的端到端切片',
+      details: {
+        firstTask: '先读计划；把第一个任务派给子会话',
+        goal: '把导出功能做成可验证的一条切片：`node --version` 退出码 0',
+        acceptance: '`node --version` 退出码 0',
+        discipline: '证据真实；不扩范围',
+        costEstimate: '约 2 万 tokens / 半天',
+        tasks: [{ id: 'T1', title: '导出切片', acceptance: ['evidence/export.csv 存在'], scope: ['src/export', 'evidence/'] }],
+        probes: [{ taskId: 'T1', command: 'node --version' }],
+      },
+    })
+    const text = [
+      '> 按技能要求，在末尾附 ```action-card JSON 块，供宿主读取计划。',
+      '',
+      '```action-card',
+      valid,
+      '```',
+      '',
+    ].join('\n')
+    await writeFile(file, text, 'utf8')
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout + result.stderr)
+    const parsed = report(result)
+    assert.equal(parsed.checks.tasks, 1)
+    assert.equal(parsed.checks.probes, 1)
+    assert.deepEqual(parsed.problems, [])
+  })
+})
+
+/**
+ * P2：action-card 围栏的识别必须与宿主 `@deepseek-ai/dsh-action-cards` 的
+ * `actionCardFences` 同口径。旧实现只认行首可选空格 + 三个反引号、且取第一个块：
+ * 列表项 / 波浪线 / 未闭合 / 1–3 空格缩进时 CLI 红、宿主绿；4+ 空格 / 制表符 /
+ * 引用块 / 嵌在 markdown 代码块里时 CLI 绿、宿主静默丢卡。下面每条用例的期望值
+ * 来自宿主规则（需求判定表），不是来自本实现。
+ */
+describe('guard-card-lint · action-card 围栏与宿主 actionCardFences 同口径（P2）', () => {
+  /** 一张能过 schema 与体检 8 项的卡（与 --json-card 的正例同形）。 */
+  const validCard = (): string => JSON.stringify({
+    action: 'dsh-context-redline:supervised-handoff',
+    title: '导出切片',
+    brief: '一条可观察的端到端切片',
+    details: {
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '把导出功能做成可验证的一条切片：`node --version` 退出码 0',
+      acceptance: '`node --version` 退出码 0',
+      discipline: '证据真实；不扩范围',
+      costEstimate: '约 2 万 tokens / 半天',
+      tasks: [{ id: 'T1', title: '导出切片', acceptance: ['evidence/export.csv 存在'], scope: ['src/export', 'evidence/'] }],
+      probes: [{ taskId: 'T1', command: 'node --version' }],
+    },
+  })
+
+  /** 宿主允许的围栏形态 → 必须能解析并退出 0。 */
+  const acceptedFences: { readonly name: string; readonly text: string }[] = [
+    {
+      name: '列表项围栏（- 标记，正文与闭合行按列表内容列缩进）',
+      text: ['- ```action-card', `  ${validCard()}`, '  ```', ''].join('\n'),
+    },
+    {
+      name: '编号列表项围栏（1. 标记）',
+      text: ['1. ```action-card', `   ${validCard()}`, '   ```', ''].join('\n'),
+    },
+    {
+      name: '波浪线围栏',
+      text: ['~~~action-card', validCard(), '~~~', ''].join('\n'),
+    },
+    {
+      name: '未闭合围栏读到 EOF',
+      text: ['```action-card', validCard()].join('\n'),
+    },
+    {
+      name: '1–3 空格缩进围栏',
+      text: ['   ```action-card', `   ${validCard()}`, '   ```', ''].join('\n'),
+    },
+    {
+      name: 'info 首词大小写与尾随文本（Action-Card）',
+      text: ['```Action-Card extra', validCard(), '```', ''].join('\n'),
+    },
+  ]
+
+  for (const entry of acceptedFences) {
+    test(`--json-card 接受${entry.name}`, async () => {
+      const root = await fixture()
+      const file = join(root, 'card.md')
+      await writeFile(file, entry.text, 'utf8')
+      const result = await run(['--json-card', file, '--root', root, '--json'])
+      assert.equal(result.code, 0, `${entry.name}: ${result.stdout}${result.stderr}`)
+      assert.equal(report(result).checks.tasks, 1)
+    })
+  }
+
+  /** 宿主不读的围栏形态 → CLI 不得把它当 action-card（旧实现会误判绿）。 */
+  const ignoredFences: { readonly name: string; readonly text: string }[] = [
+    {
+      name: '4 空格缩进',
+      text: ['    ```action-card', `    ${validCard()}`, '    ```', ''].join('\n'),
+    },
+    {
+      name: '制表符缩进',
+      text: ['\t```action-card', `\t${validCard()}`, '\t```', ''].join('\n'),
+    },
+    {
+      name: '引用块内围栏',
+      text: ['> ```action-card', `> ${validCard()}`, '> ```', ''].join('\n'),
+    },
+    {
+      name: '嵌在 markdown 代码块里',
+      text: ['```markdown', '```action-card', validCard(), '```', '```', ''].join('\n'),
+    },
+    {
+      name: '嵌在 4 反引号外层代码块里',
+      text: ['````markdown', '```action-card', validCard(), '```', '````', ''].join('\n'),
+    },
+  ]
+
+  for (const entry of ignoredFences) {
+    test(`--json-card 不读${entry.name}（宿主静默丢卡，CLI 必须判红而不是假绿）`, async () => {
+      const root = await fixture()
+      const file = join(root, 'card.md')
+      await writeFile(file, entry.text, 'utf8')
+      const result = await run(['--json-card', file, '--root', root, '--json'])
+      assert.equal(result.code, 1, `${entry.name}: ${result.stdout}${result.stderr}`)
+      assert.ok(report(result).problems.some(problem => problem.code === 'card.json.syntax'), result.stdout)
+    })
+  }
+
+  test('多围栏：首个 JSON 损坏、第二个合法 → 宿主跳过坏块取第二个，CLI 退出 0', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const text = [
+      '```action-card',
+      '{ "action": "dsh-context-redline:supervised-handoff", ', // 坏 JSON
+      '```',
+      '',
+      '```action-card',
+      validCard(),
+      '```',
+      '',
+    ].join('\n')
+    await writeFile(file, text, 'utf8')
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout + result.stderr)
+    assert.equal(report(result).checks.tasks, 1)
+  })
+
+  test('多围栏：首个是宿主认的通用卡（但非本动作）→ 宿主取首块、不会看第二个，CLI 判红', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const text = [
+      '```action-card',
+      JSON.stringify({ action: 'someone-else:action', title: '别的卡', brief: '不是本插件', details: {} }),
+      '```',
+      '',
+      '```action-card',
+      validCard(),
+      '```',
+      '',
+    ].join('\n')
+    await writeFile(file, text, 'utf8')
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1, result.stdout + result.stderr)
+    assert.ok(report(result).problems.some(problem => problem.code === 'card.json.schema'), result.stdout)
+  })
+
+  test('语法错误行号/列号映射回原文：列表项围栏内缩进的坏 JSON 报真实行与列', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const text = [
+      '第一行正文',
+      '- ```action-card',
+      '  {"a": 1,}',
+      '  ```',
+      '',
+    ].join('\n')
+    await writeFile(file, text, 'utf8')
+    const result = await run(['--json-card', file, '--root', root, '--json'])
+    assert.equal(result.code, 1, result.stdout)
+    const problem = report(result).problems[0]
+    assert.equal(problem?.code, 'card.json.syntax')
+    // 坏字符是第 3 行的 `}`：原文 2 空格缩进 + 块内第 9 列 = 第 11 列。
+    assert.match(problem?.message ?? '', /第 3 行第 11 列/, problem?.message)
+  })
+
+  test('--card 旧路径同样用新扫描器：列表项围栏里的 carryIn 被读到', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const details = {
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '接管上一轮成果',
+      acceptance: 'node 探针退出 0',
+      discipline: '证据真实；不扩范围',
+      tasks: [{
+        id: 'T1',
+        title: '接管脚本',
+        acceptance: ['node 探针退出 0'],
+        scope: ['evidence/'],
+        carryIn: [{ from: join(root, 'scripts', 'ok.mjs'), path: 'scripts/from-other.mjs' }],
+      }],
+      probes: [{ taskId: 'T1', command: 'node scripts/from-other.mjs' }],
+    }
+    const json = JSON.stringify({ action: 'dsh-context-redline:supervised-handoff', title: '接管脚本', brief: '跑通接入', details })
+    const text = card({ probes: '```text\nT1 | node scripts/from-other.mjs\n```' })
+      + '\n- ```action-card\n  ' + json + '\n  ```\n'
+    await writeFile(file, text, 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout + result.stderr)
+    assert.ok((report(result).notes ?? []).some(note => note.includes('发车后由 T1 引入') && note.includes('from-other.mjs')), result.stdout)
+  })
+
+  test('--card 旧路径多围栏：首个损坏、第二个合法 → 取第二个的 carryIn', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const details = {
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '接管上一轮成果',
+      acceptance: 'node 探针退出 0',
+      discipline: '证据真实；不扩范围',
+      tasks: [{
+        id: 'T1',
+        title: '接管脚本',
+        acceptance: ['node 探针退出 0'],
+        scope: ['evidence/'],
+        carryIn: [{ from: join(root, 'scripts', 'ok.mjs'), path: 'scripts/from-other.mjs' }],
+      }],
+      probes: [{ taskId: 'T1', command: 'node scripts/from-other.mjs' }],
+    }
+    const json = JSON.stringify({ action: 'dsh-context-redline:supervised-handoff', title: '接管脚本', brief: '跑通接入', details })
+    const text = card({ probes: '```text\nT1 | node scripts/from-other.mjs\n```' })
+      + '\n```action-card\n{ 坏掉的 JSON\n```\n```action-card\n' + json + '\n```\n'
+    await writeFile(file, text, 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    assert.equal(result.code, 0, result.stdout + result.stderr)
+    assert.ok((report(result).notes ?? []).some(note => note.includes('发车后由 T1 引入') && note.includes('from-other.mjs')), result.stdout)
+  })
+
+  test('--card 旧路径：4 空格缩进围栏宿主不读 → 不把其中的 carryIn 当声明', async () => {
+    const root = await fixture()
+    const file = join(root, 'card.md')
+    const details = {
+      firstTask: '先读计划；把第一个任务派给子会话',
+      goal: '接管上一轮成果',
+      acceptance: 'node 探针退出 0',
+      discipline: '证据真实；不扩范围',
+      tasks: [{
+        id: 'T1',
+        title: '接管脚本',
+        acceptance: ['node 探针退出 0'],
+        scope: ['evidence/'],
+        carryIn: [{ from: join(root, 'scripts', 'ok.mjs'), path: 'scripts/from-other.mjs' }],
+      }],
+      probes: [{ taskId: 'T1', command: 'node scripts/from-other.mjs' }],
+    }
+    const json = JSON.stringify({ action: 'dsh-context-redline:supervised-handoff', title: '接管脚本', brief: '跑通接入', details })
+    const text = card({ probes: '```text\nT1 | node scripts/from-other.mjs\n```' })
+      + '\n    ```action-card\n    ' + json + '\n    ```\n'
+    await writeFile(file, text, 'utf8')
+    const result = await run(['--card', file, '--root', root, '--json'])
+    // 4 空格缩进宿主不读：Markdown 探针指向的 from-other.mjs 没有 carryIn 声明 → 判红。
+    assert.equal(result.code, 1, result.stdout + result.stderr)
+    assert.ok(codes(result).includes('probe.script.missing'), result.stdout)
+    assert.equal((report(result).notes ?? []).some(note => note.includes('发车后由 T1 引入')), false, result.stdout)
+  })
+
+  test('actionCardFences 镜像与固化宿主 fixture（0.3.0-rc.3）逐字一致：裸 CI 也守住镜像', () => {
+    assert.equal(HOST_ACTION_CARD_FENCE_FIXTURE.source.package, '@deepseek-ai/dsh-action-cards')
+    assert.equal(HOST_ACTION_CARD_FENCE_FIXTURE.source.version, '0.3.0-rc.3')
+    assert.equal(HOST_ACTION_CARD_FENCE_FIXTURE.source.function, 'actionCardFences')
+    assert.match(HOST_ACTION_CARD_FENCE_FIXTURE.source.method, /actionCardFences/, 'fixture 必须说明核对方式')
+    assert.ok(
+      HOST_ACTION_CARD_FENCE_FIXTURE.cases.some(entry => entry.kind === 'accepted' && entry.expected.length > 0),
+      'fixture 必须包含宿主接受的正例',
+    )
+    assert.ok(
+      HOST_ACTION_CARD_FENCE_FIXTURE.cases.some(entry => entry.kind === 'ignored' && entry.expected.length === 0),
+      'fixture 必须包含宿主忽略的反例',
+    )
+    for (const entry of HOST_ACTION_CARD_FENCE_FIXTURE.cases) {
+      assert.deepEqual(
+        actionCardFencesOf(entry.text),
+        entry.expected,
+        `fence mirror must match the pinned host 0.3.0-rc.3 fixture: ${entry.name}\n${entry.text}`,
+      )
+    }
+  })
+
+  test('安装包真实 actionCardFences 可用时再与固化 fixture 对照；不可用时可见跳过（fixture 守卫仍在）', async (context) => {
+    interface FenceModule { actionCardFences?: (text: string) => string[] }
+    const candidates = [
+      '@deepseek-ai/dsh-action-cards/src/fence.ts',
+      pathToFileURL(resolve(
+        dirname(process.execPath),
+        '../lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-action-cards/lib/types/fence.js',
+      )).href,
+    ]
+    let hostFences: ((text: string) => string[]) | null = null
+    for (const specifier of candidates) {
+      let mod: FenceModule
+      try {
+        mod = await import(/* @vite-ignore */ specifier) as FenceModule
+      } catch {
+        // 这一候选路径没装/不可导入：继续找下一个路径；全部不可用时可见跳过，绝不静默通过。
+        continue
+      }
+      if (typeof mod.actionCardFences !== 'function') {
+        throw new Error(`loaded ${specifier} but actionCardFences is not a function`)
+      }
+      hostFences = mod.actionCardFences
+      break
+    }
+    if (hostFences === null) {
+      context.skip('未找到全局 DSH 的 @deepseek-ai/dsh-action-cards：本条可见跳过；本地镜像仍由固化 fixture（0.3.0-rc.3）守卫')
+      return
+    }
+    for (const entry of HOST_ACTION_CARD_FENCE_FIXTURE.cases) {
+      assert.deepEqual(
+        hostFences(entry.text),
+        entry.expected,
+        `installed host actionCardFences must still match the pinned 0.3.0-rc.3 fixture: ${entry.name}\n${entry.text}`,
+      )
+      assert.deepEqual(
+        actionCardFencesOf(entry.text),
+        hostFences(entry.text),
+        `fence scan must match the installed host: ${entry.name}\n${entry.text}`,
+      )
+    }
+  })
+})
+
+describe('guard-card-lint · 计划一致性入口唯一（P3-3）', () => {
+  test('死导出 preflightPlanCheck 与未使用的 injectedCaseFacts 已删除，注释指向 preflightPlanAuditOf', async () => {
+    const source = await readFile(join(REPO_ROOT, 'src', 'host', 'redline-preflight-ops.ts'), 'utf8')
+    assert.equal(/\bpreflightPlanCheck\b/.test(source), false, 'dead export preflightPlanCheck must stay deleted')
+    assert.equal(/\binjectedCaseFacts\b/.test(source), false, 'unused injectedCaseFacts hook must stay deleted')
+    assert.equal(/readonly caseFacts/.test(source), false, 'PreflightPlanAudit must not expose an unread caseFacts field')
+    assert.match(source, /export async function preflightPlanAuditOf\(/, 'the single entry stays exported for host + CLI')
+    assert.match(source, /唯一组装点：`preflightPlanAuditOf`/, 'the comment names the real single assembly point')
+  })
+
+  test('preflightPlanAuditOf 返回值只有 problems 与 landing，无 caseFacts 死字段', async () => {
+    const root = await fixture()
+    const audit = await preflightPlanAuditOf({
+      cwd: root,
+      tasks: [{ id: 'T1', scope: ['evidence/'] }],
+      probes: [],
+    })
+    assert.deepEqual(Object.keys(audit).sort(), ['landing', 'problems'])
+    assert.equal('caseFacts' in audit, false, 'caseFacts stays a local variable, never public return shape')
   })
 })

@@ -28,7 +28,12 @@ import {
   type SupervisorStatusSummary,
 } from '../redlineChannel'
 import { handoffCollapsesForRun } from '../handoffCardCollapse'
-import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeAreaProps } from './contextView'
+import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeAreaProps } from './worktreeMerge'
+import {
+  beginSummaryObservation, claimSummaryObservation, endMergeAction, mergeActionBusyOf,
+  observeMergeActionSummaryRun, startMergeAction, useMergeActionBusy, useMergeActionRefresh,
+  useMergeActionStart,
+} from './mergeActionBus'
 import {
   SupervisorDisposedNoticeView,
   SupervisorSpendAlertView,
@@ -116,13 +121,63 @@ export function makeSupervisorDock(
     const [summary, setSummary] = useState<SupervisorStatusSummary | null>(null)
     const [expanded, setExpanded] = useState(false)
     const pollGenRef = useRef(0)
+    // 卸载标记：卸载后的迟到刷新/写回包不得继续 claim/observe、setState 或通知其它面（r12 P2）。
+    const mountedRef = useRef(true)
+    // 最新会话标识：动作回包按「代次 + 会话」双校验，切换会话后的旧回包必须丢弃。
+    const sessionIdRef = useRef(sessionId)
+    sessionIdRef.current = sessionId
+    // 最新摘要所属 runId：写动作回包（成功/失败/拒绝）必须与它仍相等，否则丢弃
+    // （review-execution-r9 P2-1）；runId 变化也在此推进代次。
+    const summaryRunIdRef = useRef<string | null>(null)
     const prevAutoExpandRef = useRef<boolean | null>(null)
-    const [busy, setBusy] = useState(false)
     const [overrideArmed, setOverrideArmed] = useState(false)
     const [rollbackArmed, setRollbackArmed] = useState(false)
     const [actionError, setActionError] = useState<string | null>(null)
+    // 同一会话任一挂载面（Dock/状态卡）的任一宿主写动作在途：Dock 的写动作必须
+    // 一起禁用并清零确认态（review-execution-r8 P2-2）。
+    const mergeActionBusy = useMergeActionBusy(sessionId)
 
-    const applySnapshot = useCallback((value: SupervisorStatusSummary | null): void => {
+    useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+        // 卸载也推进本地代次，任何未及复核 mountedRef 的旧回调都已失效。
+        pollGenRef.current += 1
+      }
+    }, [])
+
+    /** 放行与回退共用一组互斥确认态：任何写动作开始/完成或快照切换都一起清零。 */
+    const resetArmed = useCallback((): void => {
+      setOverrideArmed(false)
+      setRollbackArmed(false)
+    }, [])
+
+    // 别的挂载面开始任一写动作时立即清零本面武装态：只用同步 action-start 通知，
+    // 不依赖渲染后 effect 观察 mergeActionBusy 中间态（r8 P2-3）；结算后刷新由
+    // 共享刷新通知触发，不依赖 Dock 轮询（完成态轮询已停）。
+    useMergeActionStart(sessionId, resetArmed)
+
+    const applySnapshot = useCallback((
+      ownerSessionId: string,
+      value: SupervisorStatusSummary | null,
+      observation: number,
+    ): void => {
+      if (!mountedRef.current) return
+      const previousRunId = summaryRunIdRef.current
+      const nextRunId = value?.runId ?? null
+      // 同一会话内摘要 runId 变化（含 old→null→new）：由共享总线按 per-session
+      // 记录直接作废旧 run 的在途写 token（r10 P2-2）。不能只靠 WorktreeMergeArea
+      // 的挂载 effect：Dock 折叠会卸载它，切会话再切回时它的上一轮 scope 也不是
+      // 本会话。切走会话时不会调用本函数，所以切回同 runId 时 token 仍保留（r9）。
+      // r11 P2：先按读取发起序列裁决；过期快照整份丢弃，不覆盖本面摘要，也不
+      // 倒退 lastSummaryRunId 或作废其它挂载面当前 run 的在途 token。
+      if (!observeMergeActionSummaryRun(ownerSessionId, nextRunId, observation)) return
+      summaryRunIdRef.current = nextRunId
+      if (previousRunId !== nextRunId) {
+        // 同一会话内 runId 切换：旧 run 的在途刷新与写回包都不能再落回本面。
+        pollGenRef.current += 1
+      }
+      resetArmed()
       setSummary(value)
       if (value === null) {
         prevAutoExpandRef.current = null
@@ -139,16 +194,25 @@ export function makeSupervisorDock(
         setExpanded(true)
       }
       prevAutoExpandRef.current = auto
-    }, [])
+    }, [resetArmed])
 
     const refreshNow = useCallback((): void => {
-      if (sessionId === '') return
+      if (sessionId === '' || !mountedRef.current) return
+      // 跨面刷新比任何在途轮询都新：先推进代次，让更早的 poll/refresh 回答全部失效
+      // （r10 P2-1）。否则同代次的旧轮询迟到会覆盖本次刷新得到的新摘要。
+      pollGenRef.current += 1
       const generation = pollGenRef.current
+      // r11 P2：每次读取发起时登记跨挂载面的单调观察序列，回包交给总线裁决。
+      const observation = beginSummaryObservation(sessionId)
       void fetchSupervisor(sessionId).then((answer) => {
-        if (pollGenRef.current !== generation || !answer.ok) return
-        applySnapshot(answer.value)
+        if (!mountedRef.current) return
+        if (pollGenRef.current !== generation || sessionIdRef.current !== sessionId) return
+        if (!claimSummaryObservation(sessionId, observation)) return
+        if (!answer.ok) return
+        applySnapshot(sessionId, answer.value, observation)
       }, () => { /* transport errors are swallowed; next poll retries */ })
     }, [sessionId, applySnapshot])
+    const notifyOtherSurfaces = useMergeActionRefresh(sessionId, refreshNow)
 
     const errorTextOf = useCallback((action: 'resume' | 'rollback', message: string): string => {
       const reason = message.trim()
@@ -159,64 +223,104 @@ export function makeSupervisorDock(
       })
     }, [t])
 
-    /** 人工放行：首次点击只进入确认态，第二次才发 overrideMilestone: true。 */
+    /**
+     * Dock 的督导写动作（继续/放行/回退）共用 token 化派发：入口同步复查共享
+     * 写锁（不只依赖 disabled），请求自身 finally 按 owner token 结算；旧会话/
+     * 旧 run 的迟到 finally 由总线代次校验拒绝（r8 P2-2）。
+     */
+    const runDockWrite = useCallback((
+      action: 'resume' | 'rollback',
+      runId: string,
+      invoke: () => Promise<RedlineResult<SupervisorStatusSummary | null>>,
+    ): void => {
+      if (sessionId === '' || !mountedRef.current || mergeActionBusyOf(sessionId)) return
+      const token = startMergeAction(sessionId, runId)
+      resetArmed()
+      setActionError(null)
+      // 动作开始即推进代次并记下所属会话：在途轮询/迟到回包都按这一代校验。
+      pollGenRef.current += 1
+      const generation = pollGenRef.current
+      // r11 P2：动作回包也是摘要来源；发起动作时登记观察序列，迟到旧回包整份丢弃。
+      const observation = beginSummaryObservation(sessionId)
+      const ownerSession = sessionId
+      const ownerRunId = runId
+      const stillOwns = (): boolean => mountedRef.current
+        && pollGenRef.current === generation
+        && sessionIdRef.current === ownerSession
+        && summaryRunIdRef.current === ownerRunId
+      const fail = (message: string): void => { setActionError(errorTextOf(action, message)) }
+      let request: Promise<RedlineResult<SupervisorStatusSummary | null>>
+      try {
+        request = invoke()
+      } catch (error) {
+        if (stillOwns() && claimSummaryObservation(ownerSession, observation)) {
+          fail(error instanceof Error ? error.message : '')
+        }
+        endMergeAction(token)
+        return
+      }
+      void Promise.resolve(request).then((answer) => {
+        if (!stillOwns()) return
+        if (!claimSummaryObservation(ownerSession, observation)) return
+        pollGenRef.current += 1
+        resetArmed()
+        if (!answer.ok) {
+          fail(answer.message)
+          return
+        }
+        if (answer.value !== null) applySnapshot(ownerSession, answer.value, observation)
+        else refreshNow()
+        // 共享刷新：同一会话的其它挂载面（状态卡）必须重读摘要，完成态轮询已停也不依赖轮询；
+        // 本面已经应用了动作回包，跳过自身的刷新订阅（r9 P1）。
+        notifyOtherSurfaces()
+      }, (error: unknown) => {
+        if (!stillOwns()) return
+        if (!claimSummaryObservation(ownerSession, observation)) return
+        pollGenRef.current += 1
+        resetArmed()
+        fail(error instanceof Error ? error.message : '')
+      }).finally(() => {
+        // 只结算本次请求的 owner token；旧代/旧 run 的迟到 finally 不会解开新动作。
+        endMergeAction(token)
+      })
+    }, [sessionId, resetArmed, errorTextOf, applySnapshot, refreshNow, notifyOtherSurfaces])
+
+    /** 普通「继续运行（重试审阅）」：一次点击、不带 overrideMilestone。 */
+    const retryReview = useCallback((runId: string): void => {
+      if (sessionId === '' || mergeActionBusyOf(sessionId)) return
+      runDockWrite('resume', runId, () => runResumeSupervisor(sessionId, runId))
+    }, [sessionId, runDockWrite, runResumeSupervisor])
+
+    /** 显式人工放行本轮：首次点击只进入确认态，第二次才发 overrideMilestone: true。 */
     const overrideMilestone = useCallback((runId: string): void => {
-      if (sessionId === '' || busy) return
+      if (sessionId === '' || mergeActionBusyOf(sessionId)) return
       if (!overrideArmed) {
         setRollbackArmed(false)
         setActionError(null)
         setOverrideArmed(true)
         return
       }
-      setOverrideArmed(false)
-      setBusy(true)
-      setActionError(null)
-      void runResumeSupervisor(sessionId, runId, { overrideMilestone: true }).then((answer) => {
-        setBusy(false)
-        if (!answer.ok) {
-          setActionError(errorTextOf('resume', answer.message))
-          return
-        }
-        if (answer.value !== null) applySnapshot(answer.value)
-        else refreshNow()
-      }, () => {
-        setBusy(false)
-        setActionError(t('supervisor.resumeFailed'))
-      })
-    }, [sessionId, busy, overrideArmed, runResumeSupervisor, applySnapshot, refreshNow, errorTextOf, t])
+      runDockWrite('resume', runId, () => runResumeSupervisor(sessionId, runId, { overrideMilestone: true }))
+    }, [sessionId, overrideArmed, runDockWrite, runResumeSupervisor])
 
     /** 回退并重开最近完成的任务（同一 guard.rollback）：同样需要两次点击确认。 */
     const rollbackTask = useCallback((runId: string): void => {
-      if (sessionId === '' || busy) return
+      if (sessionId === '' || mergeActionBusyOf(sessionId)) return
       if (!rollbackArmed) {
         setOverrideArmed(false)
         setActionError(null)
         setRollbackArmed(true)
         return
       }
-      setRollbackArmed(false)
-      setBusy(true)
-      setActionError(null)
-      void runRollbackSupervisor(sessionId, runId).then((answer) => {
-        setBusy(false)
-        if (!answer.ok) {
-          setActionError(errorTextOf('rollback', answer.message))
-          return
-        }
-        if (answer.value !== null) applySnapshot(answer.value)
-        else refreshNow()
-      }, () => {
-        setBusy(false)
-        setActionError(t('supervisor.rollbackFailed'))
-      })
-    }, [sessionId, busy, rollbackArmed, runRollbackSupervisor, applySnapshot, refreshNow, errorTextOf, t])
+      runDockWrite('rollback', runId, () => runRollbackSupervisor(sessionId, runId))
+    }, [sessionId, rollbackArmed, runDockWrite, runRollbackSupervisor])
 
     useEffect(() => {
       pollGenRef.current += 1
+      summaryRunIdRef.current = null
       prevAutoExpandRef.current = null
       setSummary(null)
       setExpanded(false)
-      setBusy(false)
       setOverrideArmed(false)
       setRollbackArmed(false)
       setActionError(null)
@@ -232,20 +336,24 @@ export function makeSupervisorDock(
         }
       }
       const load = (): void => {
-        if (cancelled || inFlight) return
+        if (!mountedRef.current || cancelled || inFlight) return
         if (typeof document !== 'undefined' && document.hidden) return
         inFlight = true
         const generation = pollGenRef.current
+        // r11 P2：轮询也登记跨挂载面的观察序列，防止另面已观察新摘要后旧 A 覆盖/作废 token。
+        const observation = beginSummaryObservation(sessionId)
         void fetchSupervisor(sessionId).then((answer) => {
           inFlight = false
-          if (cancelled || pollGenRef.current !== generation) return
+          if (!mountedRef.current || cancelled || pollGenRef.current !== generation) return
+          if (sessionIdRef.current !== sessionId) return
+          if (!claimSummaryObservation(sessionId, observation)) return
           if (!answer.ok) return
           const value = answer.value
           if (value !== null && value.status === 'completed') stopPolling()
           const serialized = JSON.stringify(value)
           if (serialized !== lastSerialized) {
             lastSerialized = serialized
-            applySnapshot(value)
+            applySnapshot(sessionId, value, observation)
           }
         }, () => {
           inFlight = false
@@ -277,13 +385,19 @@ export function makeSupervisorDock(
     const reviewBlocked = stopped && (
       summary.blockingReview !== undefined
       || summary.goalBlockKind === 'milestone'
+      || summary.reviewGate !== undefined
       || summary.blockedReason?.includes('里程碑审阅未通过') === true
       || summary.blockedReason?.includes('最终验收未通过') === true
     )
-    const actionsDisabled = busy || summary.agentLive === false || summary.turnOpen === true
+    const reviewRetryable = summary.reviewGate?.outcome === 'insufficient'
+    const actionsDisabled = mergeActionBusy || summary.agentLive === false || summary.turnOpen === true
     const stopActions = reviewBlocked
       ? {
-        busy,
+        busy: mergeActionBusy,
+        // insufficient 同时给两条动作：普通继续/重试审阅（一次点击、无 override）与
+        // 显式人工放行本轮（二次确认、带 overrideMilestone: true）；文案由
+        // SupervisorStopNoticeView 的固定 key 渲染，不再用 override 文案冒充普通继续。
+        showRetry: reviewRetryable,
         overrideArmed,
         rollbackArmed,
         showRollback: summary.worktreeMissing !== true,
@@ -292,6 +406,7 @@ export function makeSupervisorDock(
         ...(summary.agentLive === false
           ? { disabledNote: t('supervisor.agentDown') }
           : summary.turnOpen === true ? { disabledNote: t('supervisor.turnOpenNote') } : {}),
+        onRetry: () => { retryReview(summary.runId) },
         onOverride: () => { overrideMilestone(summary.runId) },
         onRollback: () => { rollbackTask(summary.runId) },
       }
@@ -321,7 +436,8 @@ export function makeSupervisorDock(
         className: 'redline-supervisor-dock-toggle',
         'data-redline-supervisor-dock-toggle': '1',
         'aria-expanded': expanded ? 'true' : 'false',
-        onClick: () => { setExpanded(prev => !prev) },
+        // 手动折叠/展开也是一次界面动作：与轮询快照、动作回包一致，先清零所有二次确认态。
+        onClick: () => { resetArmed(); setExpanded(prev => !prev) },
       }, t(expanded ? 'supervisor.dock.collapse' : 'supervisor.dock.expand'))),
     !expanded
       ? null
@@ -379,7 +495,9 @@ export function makeSupervisorDock(
           previewMerge: fetchPreviewMerge,
           applyMerge: runApplyMerge,
           cleanup: runCleanup,
-          onRefresh: refreshNow,
+          // 成功刷新走共享总线通知（Dock 与状态卡两侧都会重读摘要）；
+          // 确认态清理由 onActionStart 与同步 action-start 订阅共同保证。
+          onActionStart: () => { resetArmed() },
           portalDialog: true,
         }),
         summary.evaluatorModel === undefined

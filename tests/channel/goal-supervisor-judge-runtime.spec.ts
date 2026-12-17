@@ -875,7 +875,7 @@ describe('goal-supervisor milestone severity (阶段1 M1–M5)', () => {
     const { review, report } = await reviewWith(payload, state(), [task()])
     assert.equal(review.verdict, 'insufficient')
     assert.equal(review.severity, 'insufficient')
-    assert.equal(review.blocking, false)
+    assert.equal(review.blocking, true, 'an unproven batch blocks completion instead of passing')
     assert.match(report, /严重级别：insufficient/)
     assert.ok(!report.includes('非阻断告警'), 'an unproven batch must not be described as a process-only warning')
   })

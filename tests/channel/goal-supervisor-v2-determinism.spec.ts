@@ -9,7 +9,7 @@ import { afterEach, describe, test } from 'vitest'
 import { frozenCardText } from '../../src/host/goal-supervisor/anchor'
 import { armSupervisorGoal, attachSupervisor, forgetSessionAttachments } from '../../src/host/goal-supervisor/attach'
 import { guardHashOf, prepareGuardRun } from '../../src/host/goal-supervisor/create'
-import { PROGRESS_FUSE_LIMIT, acceptancePathsOf, auditTask, auditTurn } from '../../src/host/goal-supervisor/loop'
+import { PROGRESS_FUSE_LIMIT, acceptancePathsOf, auditTask, auditTurn, resumeBlockedRun } from '../../src/host/goal-supervisor/loop'
 import { stopCopyProblemsOf } from '../../src/host/goal-supervisor/runtime-copy'
 import { GuardStore } from '../../src/host/goal-supervisor/store'
 import type { GuardState } from '../../src/host/goal-supervisor/schema'
@@ -127,9 +127,14 @@ describe('v2 · task acceptance is deterministic (no model judge)', () => {
     assert.equal(task?.status, 'DONE')
     assert.equal(task?.lastAcceptance?.passed, true)
     assert.equal(task?.lastAcceptance?.reason, '确定性检查全部通过')
-    // No evaluator route is configured, so the closing review must record itself
-    // as `insufficient` — and that must NOT block the completion.
-    assert.equal(after?.status, 'completed')
+    // No evaluator route is configured, so the closing review records itself as
+    // `insufficient` — an unproven delivery must NOT be written as completed.
+    assert.equal(after?.status, 'blocked', 'missing evaluator model is insufficient, never a pass')
+    assert.equal(after?.reviewRework, undefined, 'insufficient is not a functional-defect rework')
+    assert.equal(after?.goalBlockKind, 'milestone')
+    const events = await eventsOf(store)
+    assert.ok(events.some(event => event.type === 'review.milestone' && (event as { verdict?: string }).verdict === 'insufficient'))
+    assert.ok(!events.some(event => event.type === 'review.rework'), 'insufficient must not consume the 5-round rework budget')
   })
 
   test('negative: a change outside the declared scope is not DONE and names the scope check', async () => {
@@ -529,7 +534,7 @@ describe('v2 · closing acceptance gates the final delivery', () => {
     assert.ok(!reviews.includes('round-1.md'), 'a partial batch is not a milestone round')
   })
 
-  test('an `insufficient` closing review is recorded and does NOT block completion', async () => {
+  test('an `insufficient` closing review blocks completion, consumes no rework attempt, and can be retried', async () => {
     const cwd = await repo()
     const { runId, store } = await prepared(cwd, {
       milestoneEvery: 3,
@@ -541,10 +546,23 @@ describe('v2 · closing acceptance gates the final delivery', () => {
     await writeFile(join(cwd, 'src', 'report.md'), '落盘证据\n')
 
     const after = await auditTask(depsOf(ctxWith({ llm: llmSaying('insufficient') }), cwd, runId, store), 'T1')
-    assert.equal(after?.status, 'completed')
+    assert.equal(after?.status, 'blocked', 'an insufficient closing review must never write completed')
+    assert.equal(after?.tasks.find(item => item.id === 'T1')?.status, 'DONE', 'the task itself passed its deterministic checks')
+    assert.equal(after?.goalBlockKind, 'milestone')
+    assert.equal(after?.reviewRework, undefined, 'insufficient is not a functional-defect rework')
+    assert.equal(after?.goalBlocked?.includes('已自动返工'), false, 'insufficient must not claim automatic rework rounds')
     const events = await eventsOf(store)
-    const review = events.find(event => event.type === 'review.milestone') as { verdict?: string } | undefined
+    const review = events.find(event => event.type === 'review.milestone') as { verdict?: string; blocking?: boolean } | undefined
     assert.equal(review?.verdict, 'insufficient')
+    assert.equal(review?.blocking, true, 'insufficient is blocking: merge preview only accepts completed')
+    assert.ok(!events.some(event => event.type === 'review.rework'), 'no rework attempt is consumed by insufficient')
+
+    // Retry: an insufficient gate is resumable without waiving it; the next audit
+    // re-runs the same closing review and only a real pass may complete the run.
+    const resumed = await resumeBlockedRun(store)
+    assert.equal(resumed.ok, true, 'an insufficient gate can be retried without overrideMilestone')
+    const retried = await auditTask(depsOf(ctxWith({ llm: llmSaying('pass') }), cwd, runId, store))
+    assert.equal(retried?.status, 'completed', 'a passing retry of the closing review completes the run')
   })
 
   test('while the closing review is running, tasks.json is still active on disk', async () => {

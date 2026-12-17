@@ -77,6 +77,9 @@ interface MilestoneFakeOptions {
   readonly verdict?: 'pass' | 'fail' | 'insufficient'
   /** A witness reply that does not decode into findings (a text-only model). */
   readonly witnessPayload?: string
+  /** Reviewer reasons/defects; default is an empty defect list. */
+  readonly reasons?: readonly string[]
+  readonly defects?: readonly { readonly kind: 'functional' | 'process'; readonly detail: string }[]
 }
 
 /**
@@ -124,7 +127,11 @@ function milestoneFake(options: MilestoneFakeOptions = {}) {
               calls.reviewer += 1
               reviewerPrompts.push(promptTextOf(messages))
               reviewerSystems.push(system)
-              payload = JSON.stringify({ verdict: options.verdict ?? 'pass', reasons: ['已核对真实产物'], defects: [] })
+              payload = JSON.stringify({
+                verdict: options.verdict ?? 'pass',
+                reasons: options.reasons ?? ['已核对真实产物'],
+                defects: options.defects ?? [],
+              })
             }
             yield { type: 'text-delta', index: 0, text: payload }
             yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
@@ -595,7 +602,7 @@ describe('visual witness', () => {
       assert.equal(review?.visualWitnesses?.length, 1, 'a visual acceptance criterion is audited even with no screenshot')
       assert.equal(review?.verdict, 'insufficient', 'the plugin flips the panel pass itself')
       assert.equal(review?.severity, 'insufficient')
-      assert.equal(review?.blocking, false, 'insufficient keeps the run going, it never dead-ends it')
+      assert.equal(review?.blocking, true, 'missing visual evidence is insufficient and blocks completion')
       assert.match(review?.reason ?? '', /视觉验收缺少可用取证/)
       assert.match(review?.reason ?? '', /T1/)
       const entry = review?.visualWitnesses?.[0]
@@ -604,6 +611,64 @@ describe('visual witness', () => {
       const report = await readFile(join(root, review?.path ?? ''), 'utf8')
       assert.match(report, /结论：insufficient/)
       assert.match(report, /不可用原因/)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('P1-2: fail + process-only defects + green probes is still insufficient when required visual evidence is missing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'visual-milestone-fail-process-'))
+    try {
+      const store = new GuardStore(root)
+      const fake = milestoneFake({
+        verdict: 'fail',
+        reasons: ['任务记录不规范'],
+        defects: [{ kind: 'process', detail: '任务记录缺少小节标题' }],
+      })
+      const ledger = state({
+        visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+        tasks: [task({
+          scope: ['docs/**'],
+          acceptance: ['页面截图无错位'],
+          requiredProbes: ['P1'],
+          probeResults: { P1: { result: 'pass', at: 1 } },
+        })],
+      })
+      const review = await reviewMilestone(fake.ctx, agent, ledger, ledger.tasks, 1, store, { cwd: root })
+      assert.equal(review?.verdict, 'insufficient', 'missing visual evidence overrides a process-only fail')
+      assert.equal(review?.severity, 'insufficient')
+      assert.equal(review?.blocking, true, 'an unproven visual batch blocks completion')
+      assert.match(review?.reason ?? '', /视觉验收缺少可用取证/)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('P1-2 regression: fail + process-only defects + green probes stays advisory when visual evidence is available', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'visual-milestone-fail-process-ok-'))
+    try {
+      await mkdir(join(root, 'docs', 'uat'), { recursive: true })
+      await writeFile(join(root, 'docs', 'uat', 'home.png'), PNG)
+      const store = new GuardStore(root)
+      const fake = milestoneFake({
+        verdict: 'fail',
+        reasons: ['任务记录不规范'],
+        defects: [{ kind: 'process', detail: '任务记录缺少小节标题' }],
+      })
+      const ledger = state({
+        visual: { enabled: true, route: { provider: 'vision', model: 'eyes' } },
+        tasks: [task({
+          scope: ['docs/**'],
+          acceptance: ['页面截图无错位'],
+          requiredProbes: ['P1'],
+          probeResults: { P1: { result: 'pass', at: 1 } },
+        })],
+      })
+      const review = await reviewMilestone(fake.ctx, agent, ledger, ledger.tasks, 1, store, { cwd: root })
+      assert.equal(fake.calls.witness, 1)
+      assert.equal(review?.verdict, 'fail')
+      assert.equal(review?.severity, 'advisory')
+      assert.equal(review?.blocking, false)
     } finally {
       await rm(root, { recursive: true, force: true })
     }
