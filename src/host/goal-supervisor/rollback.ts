@@ -480,6 +480,13 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
     goalBlockKind: undefined,
     attribution: undefined,
     reviewRework: undefined,
+    // 重开 DONE 任务就是重做被审阅打回/未证明的那批产物：旧的审阅闸门结论
+    // （reviewGate）和人工放行凭据（milestoneOverride）都必须一起失效，否则
+    // 重做完成、审阅 pass 后 finalizeCompletion 仍被 reviewGate!==undefined
+    // 拦住，永远无法写 completed（review-execution P1-3）。只在确实重开任务
+    // 的路径清；仅回退 BLOCKED 兄弟时保留下面 keepMilestoneGate 的语义。
+    reviewGate: undefined,
+    milestoneOverride: undefined,
     status: 'active',
     updatedAt: at,
   }
@@ -512,6 +519,11 @@ export async function rollbackRun(request: RollbackRequest): Promise<RollbackOut
       executorFallback: current.executorFallback,
       activeExecutor: current.activeExecutor,
       visual: current.visual,
+      // 未重开任务的回退（如仅回退 BLOCKED 兄弟）不触碰审阅闸门字段：
+      // 从锁内最新台账取，既保留人工放行凭据也不丢并发恢复写入。
+      ...(reopeningDone
+        ? {}
+        : { reviewGate: current.reviewGate, milestoneOverride: current.milestoneOverride }),
       ...(keepMilestoneGate(current)
         ? {
           goalBlocked: current.goalBlocked,

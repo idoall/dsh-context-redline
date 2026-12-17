@@ -8,8 +8,8 @@
  * `review/`. The written report lands in `review/round-<n>.md`.
  *
  * Verdict rule (design §11): unanimous pass → `pass`; any `insufficient` →
- * `insufficient` (the run keeps going, nothing is marked done); anything else →
- * the adjudicator decides, and `fail` stops the run for a human.
+ * `insufficient` (unproven: blocking, never a pass, never auto-rework); anything
+ * else → the adjudicator decides, and `fail` stops the run for a human.
  *
  * The call itself goes through `judge-runtime.ts`, so a truncated reviewer now
  * drops to the adapter's lowest effort instead of reporting `MAX_TOKENS`, and a
@@ -425,17 +425,19 @@ function probesClosed(tasks: readonly GuardTask[]): boolean {
 /**
  * Decide whether a non-pass milestone may stop the run (docs/17 §23.3).
  *
- * `pass` and `insufficient` never block (they already behave that way). A `fail`
- * is advisory only when the deterministic probe gate is fully green AND every
- * defect it cited is the reviewer's own `process` label, with no red-line word
- * that a process label must not be able to whitewash. Everything else blocks.
+ * `pass` never blocks. `insufficient` always blocks: an unproven batch must not
+ * be written as completed or unlocked for merge. A `fail` is advisory only when
+ * the deterministic probe gate is fully green AND every defect it cited is the
+ * reviewer's own `process` label, with no red-line word that a process label must
+ * not be able to whitewash. Everything else blocks.
  */
 function blockingOf(
   verdict: Verdict,
   tasks: readonly GuardTask[],
   defects: readonly MilestoneDefect[],
 ): boolean {
-  if (verdict !== 'fail') return false
+  if (verdict === 'pass') return false
+  if (verdict === 'insufficient') return true
   if (!probesClosed(tasks)) return true
   if (defects.length === 0) return true
   return defects.some(defect => defect.kind !== 'process' || REDLINE_DEFECT.test(defect.detail))
@@ -876,7 +878,12 @@ export async function reviewMilestone(
     // a `pass`. Only a `required` task may veto — a backend task that merely
     // produced no screenshot is not a visual claim.
     const missingVisual = missingVisualEvidenceOf(visualWitnesses)
-    const visualReason = state.visual?.enabled === true && verdict === 'pass' && missingVisual !== undefined
+    // 视觉取证是冻结卡要求的独立证据：只要启用了视觉验收且必需取证不可用，
+    // 无论文字审阅给的是 pass 还是 fail（哪怕 fail 只点名 process 瑕疵、探针
+    // 全绿），本批都处于「未证明」状态，必须判 insufficient 并阻断完成/解锁合并。
+    // 否则 fail + 仅 process 缺陷 + 探针全绿会被 blockingOf 降级成 advisory，
+    // 缺少视觉证据的运行仍可 completed（review-execution P1-2）。
+    const visualReason = state.visual?.enabled === true && missingVisual !== undefined
       ? `视觉验收缺少可用取证（${missingVisual.taskId}：${missingVisual.reason}），不能判通过`
       : undefined
     if (visualReason !== undefined) verdict = 'insufficient'

@@ -6,7 +6,6 @@
  */
 
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactElement } from 'react'
-import { createPortal } from 'react-dom'
 import type { ContextEventRecord, RequestRecord, SurfaceNode } from '../../shared/types'
 import type { DiagnosticSourceKey } from '../../shared/redline-diagnostics'
 import { briefNodes, briefOf } from '../brief'
@@ -26,10 +25,9 @@ import {
   resumeSupervisor, rollbackSupervisor, startChild, switchSupervisor, preflight as runPreflight,
 } from '../redlineChannel'
 import type {
-  CarrierAnchorMode, ChildPlan, ChildStarted, GuardPreflightInput, MergeAppliedSnapshot, MergePreviewSnapshot,
-  MergeReasonCode, RedlineResult, SupervisorBlockCategory, SupervisorStatusSummary,
+  CarrierAnchorMode, ChildPlan, ChildStarted, GuardPreflightInput, RedlineResult, SupervisorBlockCategory,
+  SupervisorStatusSummary,
 } from '../redlineChannel'
-import { mergeAppliedFor, mergePreviewFor } from '../redlineChannel'
 import type { GuardTier } from '../../shared/redline-guard-tier'
 import type { SupervisorSummary } from '../../shared/redline-supervisor'
 import { REDLINE_ERROR } from '../../shared/redline-errors'
@@ -37,7 +35,15 @@ import { useChildSessions } from '../childSessions'
 import { makeChildCard } from './childCard'
 import { SupervisorDisposedNoticeView, SupervisorSpendAlertView, SupervisorStopNoticeView, supervisorStopNoticeOf } from './supervisorStop'
 import { SupervisorCompletionSummaryView } from './supervisorCompletion'
-import { useEscapeClose } from './escapeClose'
+import { WorktreeMergeArea, WorktreeMissingNotice } from './worktreeMerge'
+import {
+  beginSummaryObservation, claimSummaryObservation, endMergeAction, mergeActionBusyOf,
+  observeMergeActionSummaryRun, startMergeAction, useMergeActionBusy, useMergeActionRefresh,
+  useMergeActionStart, type MergeActionToken,
+} from './mergeActionBus'
+// 过渡期保留 re-export：现有测试与调用方仍可从 contextView 导入工作树合并件。
+export { WorktreeMergeArea, WorktreeMissingNotice, mergeSectionOf } from './worktreeMerge'
+export type { WorktreeMergeAreaProps, WorktreeMergeSummary } from './worktreeMerge'
 import { makeEventList } from './events'
 import { makeUpgradeGate } from './upgradeGate'
 import { makeRequestDetail } from './requestDetail'
@@ -126,6 +132,42 @@ export function canBreatheSupervisor(
     && !l1Card
 }
 
+/** 上一动作提示所依赖的运行进度基线（status + 已完成数）。 */
+export interface ActionNoticeBaseline {
+  readonly status: SupervisorSummary['status']
+  readonly done: number
+}
+
+/** 一次宿主摘要回答是否让上一动作的提示过期/解除阻塞。 */
+export interface ActionNoticeExpiry {
+  readonly stale: boolean
+  readonly unblocked: boolean
+}
+
+/**
+ * 旧动作提示是否过期：轮询与显式刷新共用同一份纯判据（review-execution-r6 P3-1）。
+ *
+ * stale：运行消失、已完成，或 done 前进（或阻塞被解除）都会让上一动作的提示过期；
+ * unblocked：上一次基线是 blocked，而这次回答既非 blocked 又没有 blockedReason/
+ * BLOCKED 任务，说明阻塞被别的标签页或在位动作解除，拒绝提示必须清掉。
+ * stale 与 unblocked 是两个互相独立的判定维度（正交），可以同时为真；调用方
+ * 分别决定清哪个提示，不互为前提，也不因一个为真而否决另一个。
+ * 读取失败（answer 被丢弃）不会走到这里，因此不会误清提示。
+ */
+export function expireActionNoticesOf(
+  previous: ActionNoticeBaseline | null,
+  value: SupervisorStatusSummary | null,
+): ActionNoticeExpiry {
+  const stale = value === null || value.status === 'completed'
+    || (previous !== null && value.done > previous.done)
+  const unblocked = value !== null
+    && value.status !== 'blocked'
+    && value.blockedReason === undefined
+    && !value.tasks.some(task => task.status === 'BLOCKED')
+    && previous?.status === 'blocked'
+  return { stale, unblocked }
+}
+
 export interface SupervisorBlockRowProps {
   readonly category?: SupervisorBlockCategory
   readonly suggestedAction?: string
@@ -164,674 +206,6 @@ export function SupervisorBlockRow(props: SupervisorBlockRowProps): ReactElement
     }, t('supervisor.block.action.' + actionId))
     : h('span', { className: 'redline-guard-block-readonly', 'data-redline-supervisor-block-readonly': '1' },
       actionId === undefined ? t('supervisor.block.noAction') : t('supervisor.block.unknownAction')))
-}
-
-/**
- * W11 · 完工合并确认（`docs/23` §4.6-2）。
- *
- * 只读预览 + 需显式二次确认的本地合并入口。卡片只把**摘要里真实存在**的字段
- * 交给它，组件自己不会按状态猜一个可合并的结论。
- */
-const MERGE_SHORT_SHA = 7
-
-/** 短 SHA：人眼核对的唯一长度（完整 SHA 留在宿主的审计里）。 */
-function mergeShortShaOf(sha: string): string {
-  return sha.length > MERGE_SHORT_SHA ? sha.slice(0, MERGE_SHORT_SHA) : sha
-}
-
-type MergeTone = 'ok' | 'warn' | 'bad' | 'muted'
-
-interface MergeStatusView {
-  readonly key: string
-  readonly tone: MergeTone
-}
-
-/**
- * 每个 `reasonCode` 一句固定话 + 一个色标：绿 = 可以合并、红 = 冲突、
- * 黄 = 脏树、灰 = 已包含/不可合并（`docs/23` §4.6-2 第 2 条）。
- */
-const MERGE_STATUS_OF: Record<MergeReasonCode, MergeStatusView> = {
-  ready: { key: 'merge.status.ready', tone: 'ok' },
-  conflict: { key: 'merge.status.conflict', tone: 'bad' },
-  'source-dirty': { key: 'merge.status.sourceDirty', tone: 'warn' },
-  'target-dirty': { key: 'merge.status.targetDirty', tone: 'warn' },
-  'already-merged': { key: 'merge.status.alreadyMerged', tone: 'muted' },
-  'invalid-target': { key: 'merge.status.invalidTarget', tone: 'muted' },
-  'not-completed': { key: 'merge.status.notCompleted', tone: 'muted' },
-  'no-worktree': { key: 'merge.status.noWorktree', tone: 'bad' },
-  'token-mismatch': { key: 'merge.status.tokenMismatch', tone: 'warn' },
-}
-
-function mergeStatusOf(code: MergeReasonCode): MergeStatusView {
-  return MERGE_STATUS_OF[code]
-}
-
-/**
- * 这张卡片此刻能不能给合并入口。
- *
- * L1（`side-eval`）只有规则状态与工作树分支徽标：合并是 L2 完工后的人工动作
- * （`docs/23` §4.6-2 第 7 条）。工作树目录被移除时一律不给入口 —— 合并/回滚
- * 会作用在一个已经不存在的目录上。
- *
- * 准入条件就是 `docs/23` §4.6-2 第 2 条列出的这四个，**没有第五个**：
- * `completed` + `worktreeBranch` + 非 L1 + 非 `worktreeMissing`。
- *
- * 这里曾额外要求 `worktreeMode === 'dsh' | 'plugin'`，于是「有 `worktreeBranch`、
- * 没有 `worktreeMode`」的老台账永远拿不到合并入口 —— 而没有这个字段并不说明
- * 这条 run 不能合并（§4.2：历史行为解释为 `plugin`）。用「少一个可选字段」
- * 悄悄藏掉入口，等于让一条真实可合并的检出无路可走。
- *
- * 「有 `worktreeBranch`」必须按**内容**判，不能按 `undefined` 判：宿主把这个字段
- * 原样透传（`redlineChannel` 的 `supervisorSummaryOf` 不对它做 `nonEmptyString`），
- * 所以 `''` 也能来到这里，而一个空分支名既不是分支也不是可合并的目标。
- *
- * L1 同理要两条判据：档位是权威（`side-eval` / `none`），但 `l1:` 前缀的伪 runId
- * 是宿主自己的标记（`l1SummaryOf`），一条漏掉档位的 L1 摘要也必须被挡住 —— 宿主
- * 与客户端各挡一次，谁也挡不住的时候才轮到这个字段。
- */
-export function mergeSectionOf(summary: WorktreeMergeSummary): boolean {
-  if (summary.status !== 'completed') return false
-  if (summary.worktreeMissing === true) return false
-  // Absent, empty AND whitespace-only are all "no branch to merge".
-  if (typeof summary.worktreeBranch !== 'string' || summary.worktreeBranch.trim() === '') return false
-  if (summary.guardTier === 'side-eval' || summary.guardTier === 'none') return false
-  // The host marks an L1 rule-only sub-run with an `l1:` pseudo run id; a summary
-  // that lost its `guardTier` on the way here still must not get a merge entry.
-  if (typeof summary.runId === 'string' && summary.runId.startsWith('l1:')) return false
-  return true
-}
-
-/**
- * 写剪贴板；平台没有剪贴板（或拒绝）时 `done(false)`，调用方降级成可选中的文本块。
- * 这里刻意不依赖 `navigator.clipboard` 一定存在：jsdom、无权限的页面都走降级。
- */
-function writeClipboard(text: string, done: (ok: boolean) => void): void {
-  const clip = typeof navigator === 'undefined'
-    ? undefined
-    : (navigator as { readonly clipboard?: { writeText?: (value: string) => Promise<void> } }).clipboard
-  const write = clip?.writeText
-  if (write === undefined) { done(false); return }
-  try {
-    void Promise.resolve(write.call(clip, text)).then(() => { done(true) }).catch(() => { done(false) })
-  } catch {
-    done(false)
-  }
-}
-
-/**
- * The reason a rejected transport reports.
- *
- * The host's own `Error.message` is kept whenever it says anything: replacing it
- * with one fixed token threw away the only text that identifies WHICH transport
- * failure happened. Only an EMPTY (or whitespace-only) message falls back to a
- * localized sentence, so a Chinese card never shows an English token and an
- * English card never shows a Chinese one.
- */
-function transportReasonOf(t: ViewKit['t'], error: unknown): string {
-  const message = error instanceof Error ? error.message.trim() : ''
-  return message === '' ? t('merge.transportError') : message
-}
-
-export type WorktreeMergeSummary = Pick<
-  SupervisorStatusSummary,
-  'runId' | 'status' | 'guardTier' | 'worktreeBranch' | 'worktreeMode' | 'worktreeMissing' | 'merged' | 'mergeTargets'
-  | 'originBranch' | 'cleaned'
->
-
-export interface WorktreeMergeAreaProps {
-  readonly sessionId: string
-  readonly summary: WorktreeMergeSummary
-  readonly t: ViewKit['t']
-  readonly previewMerge: (
-    sessionId: string,
-    input: { readonly runId: string; readonly targetBranch: string },
-  ) => Promise<RedlineResult<MergePreviewSnapshot>>
-  readonly applyMerge: (
-    sessionId: string,
-    input: { readonly runId: string; readonly targetBranch: string; readonly mergeToken: string },
-  ) => Promise<RedlineResult<MergeAppliedSnapshot>>
-  /**
-   * 合并之后的显式清理（`docs/26` §二十二）。
-   *
-   * 必填：这个区域在"已合并 + 未清理 + 有工作树"时**必须**能提供那个按钮 —— 一个
-   * 悄悄消失的入口会让人以为工作树还在，从而永远不敢删。
-   */
-  readonly cleanup: (
-    sessionId: string,
-    input: { readonly runId: string; readonly force?: boolean },
-  ) => Promise<RedlineResult<{ readonly alreadyClean: boolean }>>
-  readonly onRefresh?: () => void
-  /** Portal the fixed modal backdrop to `document.body` (required inside `conversation.input.dock`). */
-  readonly portalDialog?: boolean
-}
-
-export function WorktreeMergeArea(props: WorktreeMergeAreaProps): ReactElement | null {
-  const { t, sessionId, summary } = props
-  const targets = summary.mergeTargets ?? []
-  /**
-   * 这次运行是从哪个分支开出来的（宿主在 prepare 时冻结）。缺席 = 旧台账 /
-   * 没有工作树 / detached HEAD ⟹ 合并卡保持历史文案（T4-D2）。
-   */
-  const originBranch = typeof summary.originBranch === 'string' && summary.originBranch !== ''
-    ? summary.originBranch
-    : undefined
-  const [openBranch, setOpenBranch] = useState<string | null>(null)
-  const [snapshot, setSnapshot] = useState<MergePreviewSnapshot | null>(null)
-  const [previewing, setPreviewing] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [sectionError, setSectionError] = useState<string | null>(null)
-  /** 清理：进行中 / 上一次的拒绝文案 / 是否已经出现过"脏"（那时才多给一个强制按钮）。 */
-  const [cleanupBusy, setCleanupBusy] = useState(false)
-  const [cleanupError, setCleanupError] = useState<string | null>(null)
-  const [cleanupDirty, setCleanupDirty] = useState(false)
-  const [sectionNote, setSectionNote] = useState<string | null>(null)
-  const [applyError, setApplyError] = useState<string | null>(null)
-  const [applied, setApplied] = useState<MergeAppliedSnapshot | null>(null)
-  const [copied, setCopied] = useState<{ readonly command: string; readonly ok: boolean } | null>(null)
-
-  // 迟到的回答只有一个判据：`mergePreviewFor` / `mergeAppliedFor`。会话 id 变了就丢掉，
-  // 绝不让上一个会话的预览长到新会话的卡片上（`docs/23` §4.6-2 第 6 条）。
-  const preview = mergePreviewFor(sessionId, snapshot)
-  const shownApplied = mergeAppliedFor(sessionId, applied)
-  const dialogOpen = openBranch !== null && preview !== null
-
-  // 换会话或换 run = 换一张卡，也是一代新的请求。
-  //
-  // 只把回调里的会话常量改个名（`const asked = sessionId`）挡不住任何东西：
-  // `.then()` 里比较的仍是发起时的闭包常量，而它和它自己恒等。真正的判据是
-  // **代次**：任何在途回答都要先问「现在还是我发船的那一代吗」，不是就整份丢弃
-  // —— 报错、弹窗、预览、剪贴板、busy 和「已合并」一个都不许落到新会话的卡上。
-  const requestGenRef = useRef(0)
-
-  const closeDialog = useCallback((): void => {
-    // `busy` is part of the close contract everywhere else (backdrop, ×, cancel):
-    // Escape must not be the one way around it. The early return lives HERE, not
-    // in `useEscapeClose(dialogOpen && !busy, …)`: deactivating the hook mid-merge
-    // would run its cleanup and yank focus back to whatever was focused before the
-    // dialog opened, while the dialog is still on screen.
-    if (busy) return
-    // Closing is ALSO a generation boundary: a clipboard write (or a preview) that
-    // is still in flight belongs to the dialog the human just dismissed, so its
-    // answer must not paint a "copied" receipt — or a fallback textarea — on the
-    // card behind it. A new preview takes a fresh generation, so the next attempt
-    // in this same session is unaffected.
-    requestGenRef.current += 1
-    setOpenBranch(null)
-    setSnapshot(null)
-    setApplyError(null)
-    setBusy(false)
-    // 取消 = 什么都不发生：连上一轮复制的临时文本也不留在界面上。
-    setCopied(null)
-    // 卡片级的诊断同样属于这一次弹窗：一条「无法写入剪贴板…」的降级提示（它是在
-    // 对话框里那次复制失败时写下的）或一条 sectionError，都不该在被取消的卡片上
-    // 变成永久留疤。**只在这里清**：`visible` 那个 effect 不能清，那是卡片自行隐藏
-    // （run 完工、工作树消失）时的路径，`openTarget` 失败刚写下的错误必须留在上面。
-    setSectionNote(null)
-    setSectionError(null)
-  }, [busy])
-
-  /**
-   * Whether this card actually owns a dialog right now.
-   *
-   * `mergeSectionOf` is not a render-time decoration: when it flips false the
-   * whole area returns `null`, so a dialog that was open is gone from the screen
-   * while `openBranch`/`preview` still say "open". Everything below keys on this
-   * — the Escape subscription and the generation, not just the JSX.
-   */
-  const mergeable = mergeSectionOf(summary)
-  const visible = mergeable && openBranch !== null
-  useEscapeClose(dialogOpen && visible, closeDialog)
-
-  useEffect(() => {
-    // Nothing here is on screen: either the area hid itself (`mergeable` false —
-    // the run finished, the worktree disappeared) or the dialog was dismissed
-    // without going through `closeDialog`. Both are ways out of this card, so both
-    // invalidate in-flight work, exactly like a cancel — a `copyOnly` preview that
-    // answers after the card vanished must not write the clipboard — and reset the
-    // dialog's own state, or the next summary to show this area would inherit a
-    // stale snapshot. The card being GONE counts even with no dialog open, which
-    // is why `mergeable` is a dependency of its own.
-    if (visible) return
-    requestGenRef.current += 1
-    setOpenBranch(null)
-    setSnapshot(null)
-    setPreviewing(false)
-    setBusy(false)
-    setApplyError(null)
-    setCopied(null)
-  }, [mergeable, visible])
-
-  useEffect(() => {
-    requestGenRef.current += 1
-    setOpenBranch(null)
-    setPreviewing(false)
-    setSnapshot(null)
-    // `busy` / `applied` 也必须跟着会话走：否则 A 的在途 apply 会把 B 的合并
-    // 按钮锁死，而 A 的成功回包会把「已合并」挂到 B 上。
-    setBusy(false)
-    setApplied(null)
-    setApplyError(null)
-    setSectionError(null)
-    setSectionNote(null)
-    setCopied(null)
-    // Unmount (and every re-run of this effect) invalidates what is in flight:
-    // without this bump, an answer that arrives after the card is gone still
-    // writes the clipboard and calls `setState` on a dead tree.
-    return () => { requestGenRef.current += 1 }
-  }, [sessionId, summary.runId])
-
-  if (!mergeable) return null
-
-  const mergedBadge = summary.merged !== undefined
-    ? { branch: summary.merged.to, sha: summary.merged.mergeSha }
-    : shownApplied === null
-      ? null
-      : { branch: shownApplied.targetBranch, sha: shownApplied.mergeSha }
-  // A successful merge only moves SOURCE. When the project ships a tsdown-built
-  // `lib/`, the running production bundle is now stale; say so next to the
-  // receipt (docs/17 §23.4). The card never runs the build or restarts the host.
-  const libRebuildRequired = summary.merged?.libRebuildRequired === true
-    || shownApplied?.libRebuildRequired === true
-
-  /**
-   * 多目标时的「仅复制」必须点名分支：这条路径只复制**第一个**目标的命令，
-   * 不写明就等于让人对着两个按钮猜自己复制了哪一个。单项时保持原文案。
-   */
-  const copyOnlyTarget = targets.length > 1 ? targets[0] : undefined
-
-  /**
-   * 这次运行要不要显示"清理"入口（`docs/26` §二十二 Q12）。
-   *
-   * 三个条件同时成立：台账说它合并过、还没清理、并且真的用过隔离工作树。没有工作树的
-   * 运行没有可清理的对象；已清理的运行只显示状态，不再给按钮。
-   */
-  const cleanupOffered = mergedBadge !== null
-    && summary.cleaned === undefined
-    && (summary.worktreeBranch !== undefined || summary.worktreeMode !== undefined)
-
-  /**
-   * 点一次清理。`force` 只由**第二个**按钮传 true（人看过脏路径清单之后的二次确认）；
-   * 第一次点击永远是安全的那个版本。
-   */
-  const runCleanupClick = (force: boolean): void => {
-    if (cleanupBusy) return
-    setCleanupBusy(true)
-    setCleanupError(null)
-    void props.cleanup(sessionId, { runId: summary.runId, ...(force ? { force: true } : {}) }).then((answer) => {
-      setCleanupBusy(false)
-      if (!answer.ok) {
-        setCleanupError(answer.message.trim() === '' ? answer.code : answer.message)
-        // 脏是唯一一个"人多半愿意再确认一次"的拒绝：其它拒绝（未合并、目标被 reset、
-        // 回合开着）都不该用一句"仍然清理"糊过去。
-        setCleanupDirty(/（dirty）|\bdirty\b/.test(`${answer.code} ${answer.message}`))
-        return
-      }
-      setCleanupDirty(false)
-      props.onRefresh?.()
-    })
-  }
-
-  /**
-   * 写剪贴板。`gen` 是发起那一代的号：`writeText` 是异步的，回包时这张卡可能已经
-   * 换到另一个会话（或已经卸载），此时 A 的命令、A 的降级提示、A 的「已复制」都必须
-   * 原样丢弃 —— 否则 B 的卡上会出现一份不属于它的 `git merge` 文本。
-   */
-  const copyCommand = (command: string, gen: number): void => {
-    const text = command.trim()
-    if (text === '') return
-    writeClipboard(text, (ok) => {
-      if (requestGenRef.current !== gen) return
-      setCopied({ command: text, ok })
-      if (!ok) setSectionNote(t('merge.copyFallback'))
-    })
-  }
-
-  /**
-   * 「仅复制合并命令」：仍然先要一份只读预览（命令只对当前 SHA 有意义），
-   * 然后只写剪贴板 —— 这条路径**永不**调用 apply，也不打开确认框。
-   */
-  const copyOnly = (): void => {
-    const first = targets.length === 0 ? undefined : targets[0]
-    if (first === undefined || previewing || busy) return
-    const asked = sessionId
-    const gen = requestGenRef.current
-    setSectionError(null)
-    setSectionNote(null)
-    setPreviewing(true)
-    void props.previewMerge(asked, { runId: summary.runId, targetBranch: first.branch }).then((answer) => {
-      // Stale generation = another session/run owns the card now: the answer is
-      // not ours to render, to report, or to copy to the clipboard.
-      if (requestGenRef.current !== gen) return
-      setPreviewing(false)
-      if (!answer.ok) {
-        setSectionError(t('merge.previewFailed', { reason: answer.message.trim() === '' ? answer.code : answer.message }))
-        return
-      }
-      const value = mergePreviewFor(asked, answer.value)
-      if (value === null) { setSectionError(t('merge.stale')); return }
-      if (value.commandPreview.trim() === '') {
-        // 没有命令 = 前置条件没满足：说明原因，绝不拿一份空命令冒充可合并。
-        setSectionNote(t(mergeStatusOf(value.reasonCode).key))
-        return
-      }
-      copyCommand(value.commandPreview, gen)
-    }).catch((error: unknown) => {
-      // A rejected transport is NOT `{ok:false}`: without this branch the card
-      // stayed on "previewing" forever with no explanation.
-      if (requestGenRef.current !== gen) return
-      setPreviewing(false)
-      setSectionError(t('merge.previewFailed', { reason: transportReasonOf(t, error) }))
-    })
-  }
-
-  const openTarget = (branch: string): void => {
-    if (previewing || busy) return
-    setSectionError(null)
-    setSectionNote(null)
-    setApplyError(null)
-    setSnapshot(null)
-    setOpenBranch(branch)
-    setPreviewing(true)
-    const asked = sessionId
-    const gen = requestGenRef.current
-    void props.previewMerge(asked, { runId: summary.runId, targetBranch: branch }).then((answer) => {
-      if (requestGenRef.current !== gen) return
-      setPreviewing(false)
-      if (!answer.ok) {
-        setOpenBranch(null)
-        setSectionError(t('merge.previewFailed', { reason: answer.message.trim() === '' ? answer.code : answer.message }))
-        return
-      }
-      if (mergePreviewFor(asked, answer.value) === null) {
-        // 回答属于另一个会话：丢弃，并让「丢弃」这件事可观测。
-        setOpenBranch(null)
-        setSectionError(t('merge.stale'))
-        return
-      }
-      setSnapshot(answer.value)
-    }).catch((error: unknown) => {
-      if (requestGenRef.current !== gen) return
-      setPreviewing(false)
-      setOpenBranch(null)
-      setSectionError(t('merge.previewFailed', { reason: transportReasonOf(t, error) }))
-    })
-  }
-
-  /** 唯一的写入入口：只由「确认本地合并」按钮调用一次。 */
-  const confirmMerge = (): void => {
-    const value = preview
-    if (value === null || busy || !value.canMerge) return
-    const asked = sessionId
-    const gen = requestGenRef.current
-    setBusy(true)
-    setApplyError(null)
-    void props.applyMerge(asked, {
-      runId: summary.runId,
-      targetBranch: value.targetBranch,
-      mergeToken: value.mergeToken,
-    }).then((answer) => {
-      // The session/run changed while the merge was running: this card no longer
-      // owns the answer, so it must not unlock, badge or close anything here.
-      if (requestGenRef.current !== gen) return
-      setBusy(false)
-      if (!answer.ok) {
-        // 宿主拼好的冲突/脏文件细节是唯一能修的东西：原样显示，弹窗保持打开。
-        setApplyError(answer.message.trim() === '' ? answer.code : answer.message)
-        return
-      }
-      if (mergeAppliedFor(asked, answer.value) === null) {
-        setApplyError(t('merge.stale'))
-        return
-      }
-      setApplied(answer.value)
-      setOpenBranch(null)
-      setSnapshot(null)
-      setApplyError(null)
-      // 状态只来自宿主的刷新，本地不伪造 `merged`（`docs/23` §4.6-2 第 3 条）。
-      props.onRefresh?.()
-    }).catch((error: unknown) => {
-      if (requestGenRef.current !== gen) return
-      setBusy(false)
-      setApplyError(transportReasonOf(t, error))
-    })
-  }
-
-  const status = preview === null ? null : mergeStatusOf(preview.reasonCode)
-  const section = h('div', {
-    className: 'redline-merge-section',
-    'data-testid': 'merge-section',
-    'data-redline-merge-section': '1',
-  },
-  h('div', { className: 'redline-merge-head' },
-    h('span', { className: 'redline-merge-title' }, t('merge.title'))),
-  mergedBadge === null
-    ? h('div', { className: 'redline-merge-actions' },
-      targets.map((target, index) => {
-        // 「合并回原分支」（T4-D1）：只有**首位**目标且真的等于台账里冻结的
-        // `originBranch` 时才算"回原分支"。宿主已经把它排在首位（`docs/23`
-        // §4.6-2），但客户端仍逐条再验一次 —— 一个空串、一个不同分支、或者
-        // 被人重排过的列表都不许把普通目标美化成"回原处"。
-        const isOrigin = index === 0 && originBranch !== undefined
-          && originBranch !== '' && target.branch === originBranch
-        return h('button', {
-          key: target.branch,
-          type: 'button',
-          className: 'redline-confirm-btn redline-confirm-btn-ok redline-merge-target'
-            + (isOrigin ? ' redline-merge-target-origin' : ''),
-          'data-testid': 'merge-target-' + target.branch,
-          'data-redline-merge-target': target.branch,
-          ...(isOrigin ? { 'data-redline-merge-origin': '1' } : {}),
-          disabled: previewing || busy,
-          onClick: () => { openTarget(target.branch) },
-        }, t(isOrigin ? 'merge.targetOrigin' : 'merge.target', { branch: target.branch }))
-      }),
-      h('button', {
-        type: 'button',
-        className: 'redline-confirm-btn redline-confirm-btn-cancel',
-        'data-testid': 'merge-copy-command-only',
-        'data-redline-merge-copy-only': '1',
-        disabled: targets.length === 0 || previewing || busy,
-        onClick: copyOnly,
-      }, t(copyOnlyTarget === undefined ? 'merge.copyOnly' : 'merge.copyOnlyNamed',
-        copyOnlyTarget === undefined ? undefined : { branch: copyOnlyTarget.branch })))
-    : h('div', {
-      className: 'redline-merge-applied',
-      'data-testid': 'merge-applied-badge',
-      'data-redline-merge-applied': mergedBadge.sha,
-    }, t('merge.applied', { branch: mergedBadge.branch, sha: mergeShortShaOf(mergedBadge.sha) })),
-  // 清理：状态 / 按钮 / 拒绝文案。位置紧贴"已合并"徽标 —— 清理只在合并之后才有意义。
-  summary.cleaned === undefined
-    ? null
-    : h('div', {
-      className: 'redline-merge-note',
-      role: 'status',
-      'data-testid': 'cleanup-done',
-      'data-redline-cleanup': 'done',
-    }, t('merge.cleaned', {
-      branch: summary.cleaned.branchDeleted ? t('merge.cleanedBranchGone') : t('merge.cleanedBranchKept'),
-    })),
-  cleanupOffered
-    ? h('div', { className: 'redline-merge-actions', 'data-redline-cleanup': 'offered' },
-      h('button', {
-        type: 'button',
-        className: 'redline-confirm-btn redline-confirm-btn-cancel',
-        'data-testid': 'cleanup-run',
-        disabled: cleanupBusy,
-        onClick: () => { runCleanupClick(false) },
-      }, cleanupBusy ? t('merge.cleaning') : t('merge.cleanup')),
-      cleanupDirty
-        ? h('button', {
-          type: 'button',
-          className: 'redline-confirm-btn redline-confirm-btn-cancel',
-          'data-testid': 'cleanup-run-force',
-          disabled: cleanupBusy,
-          onClick: () => { runCleanupClick(true) },
-        }, t('merge.cleanupForce'))
-        : null)
-    : null,
-  cleanupError === null
-    ? null
-    : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'cleanup-error' }, cleanupError),
-  libRebuildRequired
-    ? h('div', {
-      className: 'redline-merge-note redline-merge-lib',
-      role: 'status',
-      'data-testid': 'merge-lib-rebuild',
-    }, t('merge.libRebuildHint'))
-    : null,
-  targets.length > 0 || mergedBadge !== null
-    ? null
-    : h('div', { className: 'redline-merge-note', 'data-testid': 'merge-no-targets' }, t('merge.noTargets')),
-  previewing
-    ? h('div', { className: 'redline-merge-note', 'data-testid': 'merge-previewing' }, t('merge.previewing'))
-    : null,
-  sectionError === null
-    ? null
-    : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'merge-section-error' }, sectionError),
-  sectionNote === null
-    ? null
-    : h('div', { className: 'redline-merge-note', 'data-testid': 'merge-section-note' }, sectionNote),
-  copied !== null && copied.ok
-    ? h('div', { className: 'redline-merge-note', 'data-testid': 'merge-copied' }, t('merge.copied'))
-    : null,
-  // 剪贴板不可用时的降级：命令本身仍然可选可复制（「仅复制命令」这条路径不开弹窗）。
-  copied !== null && !copied.ok && copied.command !== '' && openBranch === null
-    ? h('textarea', {
-      className: 'redline-merge-copy-fallback-text',
-      readOnly: true,
-      rows: 3,
-      'data-testid': 'merge-command-selectable',
-      'aria-label': t('merge.command'),
-      value: copied.command,
-    })
-    : null)
-
-  // 对话框只从「有预览、且预览属于当前会话」派生：迟到回答连弹窗都开不出来。
-  if (openBranch === null || preview === null) return section
-  const tone = status === null ? 'muted' : status.tone
-  // 不要复用 `.redline-merge-section`：那等于把同一块区域套两层，样式叠加、
-  // 选择器也不再唯一。弹窗外壳有自己的标记类。
-  const backdrop = h('div', {
-    className: 'redline-modal-backdrop',
-    onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
-      if (event.target === event.currentTarget && !busy) closeDialog()
-    },
-  }, h('div', {
-    className: 'redline-modal-card redline-merge-dialog',
-    role: 'dialog',
-    'aria-modal': 'true',
-    'aria-label': t('merge.dialogTitle'),
-    'data-testid': 'merge-confirm-dialog',
-  },
-  h('div', { className: 'redline-modal-head' },
-    h('h2', { className: 'redline-modal-title' }, t('merge.dialogTitle')),
-    h('button', {
-      type: 'button', className: 'redline-modal-close', 'data-testid': 'merge-close', disabled: busy,
-      onClick: closeDialog,
-    }, '×')),
-  h('div', { className: 'redline-confirm-body' },
-    h('div', { className: 'redline-merge-line', 'data-testid': 'merge-source' },
-      t('merge.source', {
-        branch: preview.sourceBranch,
-        sha: mergeShortShaOf(preview.sourceHeadSha),
-        ahead: preview.aheadCount,
-      })),
-    h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-line' },
-      t('merge.targetLine', {
-        branch: preview.targetBranch,
-        sha: mergeShortShaOf(preview.targetHeadSha),
-      })),
-    h('div', { className: 'redline-merge-line', 'data-testid': 'merge-target-checkout' },
-      preview.targetWorktreePath === undefined
-        ? t('merge.targetNoCheckout')
-        : t('merge.targetWorktree', { path: preview.targetWorktreePath })),
-    h('div', {
-      className: 'redline-merge-status redline-merge-status-' + tone,
-      'data-testid': 'merge-status',
-      'data-merge-reason': preview.reasonCode,
-      'data-merge-tone': tone,
-    },
-    t(status === null ? 'merge.status.invalidTarget' : status.key),
-    preview.reason === undefined
-      ? null
-      : h('span', { className: 'redline-merge-reason', 'data-testid': 'merge-reason' },
-        ' · ' + t('merge.reasonDetail', { reason: preview.reason }))),
-    // 空列表不渲染：一个"冲突文件"标题下面挂空 <ul>，读起来像是渲染坏了。
-    preview.conflictFiles.length === 0
-      ? null
-      : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-conflict-files' },
-        h('div', { className: 'redline-merge-files-title' }, t('merge.conflictFiles')),
-        h('ul', null, preview.conflictFiles.map(file => h('li', { key: file, 'data-redline-merge-conflict': file }, file)))),
-    preview.dirtyFiles.length === 0
-      ? null
-      : h('div', { className: 'redline-merge-files', 'data-testid': 'merge-dirty-files' },
-        h('div', { className: 'redline-merge-files-title' }, t('merge.dirtyFiles')),
-        h('ul', null, preview.dirtyFiles.map(file => h('li', { key: file, 'data-redline-merge-dirty': file }, file)))),
-    h('div', { className: 'redline-merge-command-row' },
-      h('span', { className: 'redline-merge-command-label' }, t('merge.command')),
-      h('code', { className: 'redline-merge-command', 'data-testid': 'merge-command' },
-        preview.commandPreview.trim() === '' ? t('merge.commandEmpty') : preview.commandPreview),
-      h('button', {
-        type: 'button',
-        className: 'redline-confirm-btn redline-confirm-btn-cancel',
-        'data-testid': 'merge-copy-command',
-        disabled: preview.commandPreview.trim() === '',
-        onClick: () => { copyCommand(preview.commandPreview, requestGenRef.current) },
-      }, t(copied !== null && copied.ok ? 'merge.copied' : 'merge.copy'))),
-    copied !== null && !copied.ok && copied.command !== ''
-      ? h('textarea', {
-        className: 'redline-merge-copy-fallback-text',
-        readOnly: true,
-        rows: 3,
-        'data-testid': 'merge-dialog-command-selectable',
-        'aria-label': t('merge.command'),
-        value: copied.command,
-      })
-      : null,
-    h('div', { className: 'redline-merge-declare', 'data-testid': 'merge-declaration' }, t('merge.declaration')),
-    applyError === null
-      ? null
-      : h('div', { className: 'redline-merge-error', role: 'alert', 'data-testid': 'merge-apply-error' },
-        t('merge.failed', { reason: applyError }))),
-  h('div', { className: 'redline-modal-foot' },
-    h('button', {
-      type: 'button',
-      className: 'redline-confirm-btn redline-confirm-btn-cancel',
-      'data-testid': 'merge-cancel',
-      disabled: busy,
-      onClick: closeDialog,
-    }, t('merge.cancel')),
-    h('button', {
-      type: 'button',
-      className: 'redline-confirm-btn redline-confirm-btn-ok',
-      'data-testid': 'merge-confirm',
-      'data-redline-merge-confirm': '1',
-      // 唯一判据是 `canMerge`：`mergeToken`/`commandPreview` 为空只是“拒绝时没东西可冻结”，
-      // 反过来也绝不能因为字段非空就以为可以合并。
-      disabled: busy || !preview.canMerge,
-      onClick: confirmMerge,
-    }, t('merge.confirm')))))
-  const mountedBackdrop = props.portalDialog === true && typeof document !== 'undefined'
-    ? createPortal(backdrop, document.body)
-    : backdrop
-  return h('div', { className: 'redline-merge-section-dialog-shell' }, section, mountedBackdrop)
-}
-
-/**
- * 「工作树已被移除」的只读提示（`docs/23` §4.6-2）：卡片顶部一条醒目告警，
- * 不是脚注 —— 这块区域缺席正是合并/回滚按钮消失的原因。
- */
-export function WorktreeMissingNotice(props: {
-  readonly summary: Pick<WorktreeMergeSummary, 'worktreeMissing'>
-  readonly t: ViewKit['t']
-}): ReactElement | null {
-  if (props.summary.worktreeMissing !== true) return null
-  return h('div', {
-    className: 'redline-guard-alert redline-guard-alert-warn redline-merge-missing',
-    role: 'alert',
-    'data-testid': 'worktree-missing',
-    'data-redline-supervisor-worktree-missing': '1',
-  }, props.t('merge.missing'))
 }
 
 export function makeContextView(
@@ -895,7 +269,11 @@ export function makeContextView(
     // U17/U18 的协议字段（guardTier/blockCategory/suggestedActionId）
     // 由客户端严格解析后随摘要一起到达；状态用扩展类型，旧摘要仍然结构兼容。
     const [supervisor, setSupervisor] = useState<SupervisorStatusSummary | null>(null)
-    const [supervisorBusy, setSupervisorBusy] = useState(false)
+    // 任一督导宿主写动作在途（跨挂载面共享，按会话）：任一挂载面开始回退/放行/
+    // 继续/换气/切模型/合并/清理，本卡立即禁用所有写动作并清零确认态
+    // （review-execution-r8 P2-2；合并/清理与督导写动作共用同一个共享写锁）。
+    const mergeActionSessionId = typeof sessionId === 'string' ? sessionId : ''
+    const mergeActionBusy = useMergeActionBusy(mergeActionSessionId)
     // Only needed when a blocked run has no configured fallback: the ledger still
     // accepts an explicit route, so the card can offer one.
     const [switchModels, setSwitchModels] = useState<{
@@ -911,6 +289,16 @@ export function makeContextView(
     const [rollbackArmed, setRollbackArmed] = useState(false)
     const [overrideArmed, setOverrideArmed] = useState(false)
     const [breatheArmed, setBreatheArmed] = useState(false)
+    /** 回退、人工放行与换气共用互斥确认态：任一写动作开始、完成或快照切换都一起清零。 */
+    const resetConfirmArmed = useCallback((): void => {
+      setRollbackArmed(false)
+      setOverrideArmed(false)
+      setBreatheArmed(false)
+    }, [])
+    // 另一挂载面（Dock/状态卡）发起任一写动作时，本卡挂载的确认态必须立刻清零；
+    // 不能等快照刷新（完成态轮询已停），也不依赖动作最终成功与否。这里只用
+    // 同步 action-start 通知，不依赖渲染后 effect 观察布尔中间态（r8 P2-3）。
+    useMergeActionStart(mergeActionSessionId, resetConfirmArmed)
     // Which action failed, so the card never labels a failed "continue" as a
     // failed rollback.
     const [supervisorError, setSupervisorError] = useState<{
@@ -937,12 +325,52 @@ export function makeContextView(
      * overwriting the action result and clearing its warning.
      */
     const supervisorPollGen = useRef(0)
+    // 最新会话标识：显式刷新回包也要复核当前会话，防止切会话 effect 前旧回包落到新会话。
+    const supervisorSessionIdRef = useRef(sessionId)
+    supervisorSessionIdRef.current = sessionId
+    // 卸载标记：卸载后的迟到刷新/写回包不得继续 claim/observe、setState 或通知其它面（r12 P2）。
+    const mountedRef = useRef(true)
     /**
      * Last observed run progress. The goal-resume warning and the resume
      * refusal are ACTION results, not ledger facts; a poll that shows the run
      * completed (or further along) proves them stale.
      */
     const lastProgress = useRef<{ readonly status: SupervisorSummary['status']; readonly done: number } | null>(null)
+    // 最新摘要所属 runId：同一会话内 runId 变化即换了一代，写动作回包必须与它
+    // 仍相等，否则丢弃（review-execution-r9 P2-1）。
+    const currentSummaryRunIdRef = useRef<string | null>(null)
+    useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+        // 卸载也推进本地代次，任何未及复核 mountedRef 的旧回调都已失效。
+        supervisorPollGen.current += 1
+      }
+    }, [])
+    const applySupervisorSnapshot = useCallback((
+      ownerSessionId: string,
+      value: SupervisorStatusSummary | null,
+      observation: number,
+    ): boolean => {
+      if (!mountedRef.current) return false
+      const previousRunId = currentSummaryRunIdRef.current
+      const nextRunId = value?.runId ?? null
+      // 同一会话内摘要 runId 变化（含 old→null→new）：共享总线按 per-session 记录
+      // 直接作废旧 run 的在途写 token（r10 P2-2）。不能只靠 WorktreeMergeArea 的
+      // 挂载 effect：摘要为 null 时状态卡卸载它，重挂后 scopeRef 为空；切会话再
+      // 切回时它的上一轮 scope 也属于别的会话。切走会话不会调用本函数，所以
+      // 切回同 runId 时在途 token 仍保留到请求自身 finally（r9 P2-2）。
+      // r11 P2：先按读取发起序列裁决；过期快照整份丢弃，不覆盖本卡摘要，也不
+      // 倒退 lastSummaryRunId 或作废其它挂载面当前 run 的在途 token。
+      if (!observeMergeActionSummaryRun(ownerSessionId, nextRunId, observation)) return false
+      currentSummaryRunIdRef.current = nextRunId
+      if (previousRunId !== nextRunId) {
+        // 同一会话内 runId 切换：旧 run 的在途刷新与写回包都不能再落回本卡。
+        supervisorPollGen.current += 1
+      }
+      setSupervisor(value)
+      return true
+    }, [])
     // One handler for both DNA switches: opening DNA from the browser must also
     // park the trend's Total/Delta switch at Total, or the chart plots total
     // while the Delta segment still looks selected.
@@ -1079,8 +507,8 @@ export function makeContextView(
       setBreatheArmed(false)
       setOverrideArmed(false)
       setSupervisorError(null)
+      currentSummaryRunIdRef.current = null
       setSupervisor(null)
-      setSupervisorBusy(false)
       // The explicit judge pick belongs to the session it was made in.
       setSwitchTarget('')
       setSwitchEffort('')
@@ -1105,13 +533,17 @@ export function makeContextView(
         }
       }
       const load = (): void => {
-        if (cancelled || inFlight) return
+        if (!mountedRef.current || cancelled || inFlight) return
         if (typeof document !== 'undefined' && document.hidden) return
         inFlight = true
         const generation = supervisorPollGen.current
+        // r11 P2：轮询登记跨挂载面的观察序列，迟到旧轮询不得覆盖新摘要或作废新 run token。
+        const observation = beginSummaryObservation(sessionId)
         void readSupervisor(sessionId).then((answer) => {
           inFlight = false
-          if (cancelled || supervisorPollGen.current !== generation) return
+          if (!mountedRef.current || cancelled || supervisorPollGen.current !== generation) return
+          if (supervisorSessionIdRef.current !== sessionId) return
+          if (!claimSummaryObservation(sessionId, observation)) return
           // On a transient transport error, keep the currently rendered card
           // (and any open merge dialog) intact instead of unmounting it.
           if (!answer.ok) return
@@ -1121,9 +553,8 @@ export function makeContextView(
           // advanced to another task has already been driven again: both make
           // the previous action's notice stale. A FAILED poll proves neither, so
           // it leaves the notice alone.
-          const stale = value === null || value.status === 'completed'
-            || (previous !== null && value.done > previous.done)
-          if (stale) {
+          const expiry = expireActionNoticesOf(previous, value)
+          if (expiry.stale) {
             setGoalResumeHint(false)
             setResumeRefused(null)
           }
@@ -1133,12 +564,7 @@ export function makeContextView(
           // multi-tab rollback can even lower `done` — neither is visible to the
           // progress comparison above. The baseline's status is what makes this
           // a real transition: without one there is no notice to clear.
-          const unblocked = value !== null
-            && value.status !== 'blocked'
-            && value.blockedReason === undefined
-            && !value.tasks.some(task => task.status === 'BLOCKED')
-            && previous?.status === 'blocked'
-          if (unblocked) setResumeRefused(null)
+          if (expiry.unblocked) setResumeRefused(null)
           lastProgress.current = value === null ? null : { status: value.status, done: value.done }
           // Once a supervised run has completed, stop 3-second polling so the
           // host is not repeatedly spawning git probes while the tab sits idle.
@@ -1146,7 +572,8 @@ export function makeContextView(
           const serialized = JSON.stringify(value)
           if (serialized !== lastSerialized) {
             lastSerialized = serialized
-            setSupervisor(value)
+            resetConfirmArmed()
+            applySupervisorSnapshot(sessionId, value, observation)
           }
         }, () => {
           inFlight = false
@@ -1167,7 +594,7 @@ export function makeContextView(
           document.removeEventListener('visibilitychange', onVisibility)
         }
       }
-    }, [sessionId])
+    }, [sessionId, resetConfirmArmed])
 
     // A blocked run without a configured fallback is the zenspace case: the card
     // must still be able to name a judge, so load the catalog on demand. The
@@ -1218,7 +645,7 @@ export function makeContextView(
     // is NOT `false`: an older host keeps the historical enabled buttons.
     const turnOpen = supervisor !== null && supervisor.turnOpen === true
     /** Busy, unloaded, or mid-turn: one reason set for every write action. */
-    const writeBlocked = supervisorBusy
+    const writeBlocked = mergeActionBusy
       || supervisor === null
       || supervisor.agentLive === false
       || turnOpen
@@ -1240,10 +667,16 @@ export function makeContextView(
     // One place for every action answer: the summary replaces the polled one and
     // the two action-only notices are re-derived from THIS reply, so a later
     // poll cannot silently drop the warning.
-    const applySupervisorAnswer = (value: SupervisorStatusSummary | null): void => {
+    const applySupervisorAnswer = (
+      ownerSessionId: string,
+      value: SupervisorStatusSummary | null,
+      observation: number,
+    ): void => {
+      if (!mountedRef.current) return
+      resetConfirmArmed()
+      if (!applySupervisorSnapshot(ownerSessionId, value, observation)) return
       // Any poll still in flight read a ledger older than this reply.
       supervisorPollGen.current += 1
-      setSupervisor(value)
       setGoalResumeHint(value?.goalResumed === false)
       setResumeRefused(value?.resumeRefused ?? null)
       // The reply's progress is the baseline the next poll compares against;
@@ -1257,11 +690,97 @@ export function makeContextView(
      * （`docs/23` §4.6-2 第 3 条）。迟到的回答按既有轮询代次丢弃。
      */
     const refreshSupervisorNow = (): void => {
-      if (typeof sessionId !== 'string' || sessionId === '') return
+      if (typeof sessionId !== 'string' || sessionId === '' || !mountedRef.current) return
+      // 动作已启动：先清零确认态，不依赖随后的读回成功与否（失败/传输异常同样
+      // 不能把已武装的不可逆按钮留给下一次单击）——review-execution-r6 P2-1。
+      resetConfirmArmed()
+      // 合并/清理成功后的显式刷新比任何在途轮询都新：推进代次，让旧轮询回答作废。
+      supervisorPollGen.current += 1
       const generation = supervisorPollGen.current
+      // r11 P2：显式刷新同样登记观察序列；另面已观察更新摘要时旧刷新回包整份丢弃。
+      const observation = beginSummaryObservation(sessionId)
       void readSupervisor(sessionId).then((answer) => {
-        if (supervisorPollGen.current !== generation) return
-        if (answer.ok) setSupervisor(answer.value)
+        if (!mountedRef.current) return
+        if (supervisorPollGen.current !== generation || supervisorSessionIdRef.current !== sessionId) return
+        if (!claimSummaryObservation(sessionId, observation)) return
+        if (!answer.ok) return
+        const value = answer.value
+        const previous = lastProgress.current
+        // 与轮询路径共用同一份「旧动作提示过期」纯判据（expireActionNoticesOf）。
+        const expiry = expireActionNoticesOf(previous, value)
+        // 合并/清理成功也是快照切换。完成的运行早已停止轮询（见上面的 completed
+        // 分支），这里不清零的话残留的 rollbackArmed/overrideArmed/breatheArmed
+        // 会让用户再点一次就直接执行不可逆动作。
+        resetConfirmArmed()
+        if (!applySupervisorSnapshot(sessionId, value, observation)) return
+        if (expiry.stale) {
+          setGoalResumeHint(false)
+          setResumeRefused(null)
+        }
+        if (expiry.unblocked) setResumeRefused(null)
+        lastProgress.current = value === null ? null : { status: value.status, done: value.done }
+      }, () => {
+        // 传输拒绝不能让刷新变成未处理拒绝：保留当前卡片，下一次轮询/刷新重试。
+      })
+    }
+    // 其它挂载面写动作成功后（合并/清理/督导写动作）的摘要刷新通知：本卡重读一次；
+    // 自己发起的动作已直接应用回包，由 hook 返回的通知函数自动跳过自身订阅（r9 P1）。
+    const notifyOtherSurfaces = useMergeActionRefresh(mergeActionSessionId, refreshSupervisorNow)
+
+    /**
+     * 所有督导宿主写动作（回退/放行/继续/换气/切模型）共用的 token 化派发：
+     * 入口先同步复查共享写锁（不只依赖上一帧 disabled），拿到 token 后无论成功、
+     * 失败、transport reject 还是同步 throw，都在请求自身 finally 里按 owner token 结算；
+     * 旧会话/旧 run 的迟到 finally 由总线代次校验拒绝，不会解开新动作的禁用（r8 P2-2）。
+     */
+    const runSupervisorWrite = <T,>(
+      action: 'rollback' | 'resume' | 'switch' | 'breathe',
+      runId: string,
+      invoke: () => Promise<RedlineResult<T>>,
+      onAnswer: (answer: RedlineResult<T>, observation: number) => void,
+    ): void => {
+      if (typeof sessionId !== 'string' || sessionId === '' || !mountedRef.current) return
+      if (mergeActionBusyOf(sessionId)) return
+      const token: MergeActionToken = startMergeAction(sessionId, runId)
+      const ownerRunId = runId
+      supervisorPollGen.current += 1
+      // r11 P2：动作回包也是摘要来源；动作发起时登记观察序列，迟到旧回包整份丢弃。
+      const observation = beginSummaryObservation(sessionId)
+      setSupervisorError(null)
+      setGoalResumeHint(false)
+      setResumeRefused(null)
+      const generation = rollbackGeneration.current
+      // 回包落到卡片前必须同时仍是同一会话、且当前摘要的 runId 仍是发起时的 runId
+      // （review-execution-r9 P2-1）；不匹配则成功/失败/拒绝整份丢弃。
+      const stillOwns = (): boolean => mountedRef.current
+        && rollbackGeneration.current === generation
+        && supervisorSessionIdRef.current === sessionId
+        && currentSummaryRunIdRef.current === ownerRunId
+      let request: Promise<RedlineResult<T>>
+      try {
+        request = invoke()
+      } catch (error) {
+        if (stillOwns() && claimSummaryObservation(sessionId, observation)) {
+          setSupervisorError({ action, message: error instanceof Error ? error.message : String(error) })
+        }
+        endMergeAction(token)
+        return
+      }
+      void Promise.resolve(request).then((answer) => {
+        if (!stillOwns()) return
+        if (!claimSummaryObservation(sessionId, observation)) return
+        onAnswer(answer, observation)
+        if (answer.ok) notifyOtherSurfaces()
+        // 共享刷新：任一写动作（回退/放行/继续/换气/切模型）成功后，同一会话的
+        // 其它挂载面（Dock）必须重读摘要，完成态轮询已停也不依赖轮询；本卡已经
+        // 应用了动作回包，跳过自身的刷新订阅（r9 P1）。
+      }).catch((error: unknown) => {
+        if (!stillOwns()) return
+        if (!claimSummaryObservation(sessionId, observation)) return
+        setSupervisorError({ action, message: error instanceof Error ? error.message : String(error) })
+      }).finally(() => {
+        // 只结算本次请求的 owner token；旧代/旧 run 的迟到 finally 由总线拒绝。
+        endMergeAction(token)
       })
     }
 
@@ -1269,26 +788,14 @@ export function makeContextView(
     // task's scope to the checkpoint): arm on the first click, execute on the
     // second, so a stray click never rewrites history.
     const rollbackSupervisorRun = (): void => {
-      if (supervisor === null || supervisorBusy || typeof sessionId !== 'string' || sessionId === '') return
-      if (!rollbackArmed) { setRollbackArmed(true); return }
-      setRollbackArmed(false)
-      setOverrideArmed(false)
-      // A poll in flight read the pre-rollback ledger; this action's reply is
-      // newer than anything that request can return.
-      supervisorPollGen.current += 1
-      setSupervisorBusy(true)
-      setSupervisorError(null)
-      // The previous action's notice describes a different request; keeping it
-      // beside this one would report two outcomes at once.
-      setGoalResumeHint(false)
-      setResumeRefused(null)
-      // A response that lands after the user switched sessions must not paint
-      // this session's result onto the next one.
-      const generation = rollbackGeneration.current
-      void rollbackSupervisor(sessionId, supervisor.runId).then((answer) => {
-        if (rollbackGeneration.current !== generation) return
-        setSupervisorBusy(false)
-        if (answer.ok) { applySupervisorAnswer(answer.value); return }
+      if (supervisor === null || typeof sessionId !== 'string' || sessionId === '') return
+      if (mergeActionBusyOf(sessionId)) return
+      if (!rollbackArmed) { resetConfirmArmed(); setRollbackArmed(true); return }
+      resetConfirmArmed()
+      const runId = supervisor.runId
+      const ownerSession = sessionId
+      runSupervisorWrite('rollback', runId, () => rollbackSupervisor(ownerSession, runId), (answer, observation) => {
+        if (answer.ok) { applySupervisorAnswer(ownerSession, answer.value, observation); return }
         // A failed rollback is actionable: the host says which checkpoint or
         // file is in the way, so surface it instead of going silent. Keep the raw
         // message (an empty one must render the title alone, not the title twice);
@@ -1300,46 +807,69 @@ export function makeContextView(
     // A blocked run is one click away from continuing: the block exists to stop
     // an unusable judge from passing anything, not to make the human roll the
     // task back (which would reopen it and lose its base commit).
-    // A milestone block is a safety gate: require a two-click confirmation
-    // before sending `overrideMilestone: true`, so a stray click never bypasses
-    // a failed milestone review while a human can still override a false positive.
-    const milestoneBlocked = supervisor !== null
-      && (supervisor.goalBlockKind === 'milestone' || supervisor.blockedReason?.includes('里程碑审阅未通过') === true)
+    // 审阅闸门分两种：fail（返工耗尽）是安全闸门，需要二次确认才发
+    // `overrideMilestone: true` 人工放行；insufficient 只是「未证明」（模型不可用/
+    // 证据不足），普通继续即可重试审阅，绝不能发 override 永久跳过重审
+    // （review-execution P2-2）。旧台账没有 reviewGate 时保持原安全语义。
+    const reviewRetryable = supervisor?.reviewGate?.outcome === 'insufficient'
+    const milestoneBlocked = supervisor !== null && !reviewRetryable
+      && (supervisor.goalBlockKind === 'milestone'
+        || supervisor.blockedReason?.includes('里程碑审阅未通过') === true
+        || supervisor.blockedReason?.includes('最终验收未通过') === true)
 
     const resumeSupervisorRun = (): void => {
-      if (supervisor === null || supervisorBusy || typeof sessionId !== 'string' || sessionId === '') return
-      if (milestoneBlocked && !overrideArmed) { setOverrideArmed(true); return }
-      setOverrideArmed(false)
-      supervisorPollGen.current += 1
-      setSupervisorBusy(true)
-      setSupervisorError(null)
-      setGoalResumeHint(false)
-      setResumeRefused(null)
-      const generation = rollbackGeneration.current
-      void resumeSupervisor(sessionId, supervisor.runId, milestoneBlocked ? { overrideMilestone: true } : undefined).then((answer) => {
-        if (rollbackGeneration.current !== generation) return
-        setSupervisorBusy(false)
-        if (answer.ok) { applySupervisorAnswer(answer.value); return }
-        setSupervisorError({ action: 'resume', message: answer.message, code: answer.code })
-      })
+      if (supervisor === null || typeof sessionId !== 'string' || sessionId === '') return
+      if (mergeActionBusyOf(sessionId)) return
+      if (milestoneBlocked && !overrideArmed) { resetConfirmArmed(); setOverrideArmed(true); return }
+      resetConfirmArmed()
+      const runId = supervisor.runId
+      const ownerSession = sessionId
+      runSupervisorWrite('resume', runId,
+        () => resumeSupervisor(ownerSession, runId, milestoneBlocked ? { overrideMilestone: true } : undefined),
+        (answer, observation) => {
+          if (answer.ok) { applySupervisorAnswer(ownerSession, answer.value, observation); return }
+          setSupervisorError({ action: 'resume', message: answer.message, code: answer.code })
+        })
+    }
+
+    /**
+     * 显式人工放行本轮（insufficient 的第二条动作）：与 fail 一样需要二次确认，
+     * 第二次点击才发送 overrideMilestone: true；首次点击只进入确认态。
+     */
+    const overrideSupervisorRun = (): void => {
+      if (supervisor === null || typeof sessionId !== 'string' || sessionId === '') return
+      if (mergeActionBusyOf(sessionId)) return
+      if (!overrideArmed) {
+        resetConfirmArmed()
+        setOverrideArmed(true)
+        setSupervisorError(null)
+        return
+      }
+      resetConfirmArmed()
+      const runId = supervisor.runId
+      const ownerSession = sessionId
+      runSupervisorWrite('resume', runId,
+        () => resumeSupervisor(ownerSession, runId, { overrideMilestone: true }),
+        (answer, observation) => {
+          if (answer.ok) { applySupervisorAnswer(ownerSession, answer.value, observation); return }
+          setSupervisorError({ action: 'resume', message: answer.message, code: answer.code })
+        })
     }
 
     // A blocked run may be blocked BECAUSE the judge is unusable: switching to the
     // configured fallback is the recovery, and it resumes in the same action.
     const switchSupervisorModel = (role: 'executor' | 'evaluator'): void => {
-      if (supervisor === null || supervisorBusy || typeof sessionId !== 'string' || sessionId === '') return
-      supervisorPollGen.current += 1
-      setSupervisorBusy(true)
-      setSupervisorError(null)
-      setGoalResumeHint(false)
-      setResumeRefused(null)
-      const generation = rollbackGeneration.current
-      void switchSupervisor(sessionId, { runId: supervisor.runId, role, resume: true }).then((answer) => {
-        if (rollbackGeneration.current !== generation) return
-        setSupervisorBusy(false)
-        if (answer.ok) { applySupervisorAnswer(answer.value); return }
-        setSupervisorError({ action: 'switch', message: answer.message, code: answer.code })
-      })
+      if (supervisor === null || typeof sessionId !== 'string' || sessionId === '') return
+      if (mergeActionBusyOf(sessionId)) return
+      resetConfirmArmed()
+      const runId = supervisor.runId
+      const ownerSession = sessionId
+      runSupervisorWrite('switch', runId,
+        () => switchSupervisor(ownerSession, { runId, role, resume: true }),
+        (answer, observation) => {
+          if (answer.ok) { applySupervisorAnswer(ownerSession, answer.value, observation); return }
+          setSupervisorError({ action: 'switch', message: answer.message, code: answer.code })
+        })
     }
 
     /**
@@ -1349,26 +879,21 @@ export function makeContextView(
      * 直接跳到新会话。失败时保留原卡片与可读原因，绝不假装交接成功。
      */
     const breatheSupervisorRun = (): void => {
-      if (supervisor === null || supervisorBusy || typeof sessionId !== 'string' || sessionId === '') return
+      if (supervisor === null || typeof sessionId !== 'string' || sessionId === '') return
+      if (mergeActionBusyOf(sessionId)) return
       if (supervisor.agentLive === false) return
-      if (!breatheArmed) { setBreatheArmed(true); return }
-      setBreatheArmed(false)
-      supervisorPollGen.current += 1
-      setSupervisorBusy(true)
-      setSupervisorError(null)
-      setGoalResumeHint(false)
-      setResumeRefused(null)
-      const generation = rollbackGeneration.current
-      void breatheSupervisor(sessionId, supervisor.runId).then((answer) => {
-        if (rollbackGeneration.current !== generation) return
-        setSupervisorBusy(false)
+      if (!breatheArmed) { resetConfirmArmed(); setBreatheArmed(true); return }
+      resetConfirmArmed()
+      const runId = supervisor.runId
+      const ownerSession = sessionId
+      runSupervisorWrite('breathe', runId, () => breatheSupervisor(ownerSession, runId), (answer, observation) => {
         if (!answer.ok) {
           setSupervisorError({ action: 'breathe', message: answer.message, code: answer.code })
           return
         }
         // The answer's session owns the run now. Clearing the old card prevents a
         // stale 3-second poll from repainting a run this session no longer owns.
-        setSupervisor(null)
+        applySupervisorSnapshot(ownerSession, null, observation)
         openSessionVia(ctx, answer.value.sessionId)
       })
     }
@@ -1376,20 +901,18 @@ export function makeContextView(
     // Explicit judge switch for a run whose configured routes are unusable — the
     // card must keep offering it even when a fallback is configured.
     const switchEvaluatorTo = (): void => {
-      if (supervisor === null || supervisorBusy || switchTarget === '' || typeof sessionId !== 'string') return
+      if (supervisor === null || switchTarget === '' || typeof sessionId !== 'string' || sessionId === '') return
+      if (mergeActionBusyOf(sessionId)) return
       const picked = switchModels.find(model => `${model.provider}/${model.model}` === switchTarget)
       if (picked === undefined) return
       // Only a level this model actually advertises; a stale selection from the
       // previous model must not reach the host.
       const effort = picked.efforts.some(level => level.id === switchEffort) ? switchEffort : ''
-      supervisorPollGen.current += 1
-      setSupervisorBusy(true)
-      setSupervisorError(null)
-      setGoalResumeHint(false)
-      setResumeRefused(null)
-      const generation = rollbackGeneration.current
-      void switchSupervisor(sessionId, {
-        runId: supervisor.runId,
+      resetConfirmArmed()
+      const runId = supervisor.runId
+      const ownerSession = sessionId
+      runSupervisorWrite('switch', runId, () => switchSupervisor(ownerSession, {
+        runId,
         role: 'evaluator',
         route: {
           provider: picked.provider,
@@ -1397,10 +920,8 @@ export function makeContextView(
           ...(effort === '' ? {} : { reasoningEffort: effort }),
         },
         resume: true,
-      }).then((answer) => {
-        if (rollbackGeneration.current !== generation) return
-        setSupervisorBusy(false)
-        if (answer.ok) { applySupervisorAnswer(answer.value); setSwitchTarget(''); setSwitchEffort(''); return }
+      }), (answer, observation) => {
+        if (answer.ok) { applySupervisorAnswer(ownerSession, answer.value, observation); setSwitchTarget(''); setSwitchEffort(''); return }
         setSupervisorError({ action: 'switch', message: answer.message, code: answer.code })
       })
     }
@@ -1559,7 +1080,9 @@ export function makeContextView(
           previewMerge,
           applyMerge,
           cleanup: cleanupRun,
-          onRefresh: refreshSupervisorNow,
+          // 刷新走共享总线通知（Dock / 状态卡任一挂载面完成都同步刷新本卡）；
+          // 确认态清理由 onActionStart 与同步 action-start 订阅共同保证。
+          onActionStart: () => { resetConfirmArmed() },
         }),
         supervisor.evaluatorModel === undefined
           ? null
@@ -1609,10 +1132,23 @@ export function makeContextView(
             // Recovery first; destructive last.
             h('button', {
               type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-resume': '1',
+              ...(milestoneBlocked ? { 'data-redline-supervisor-override': '1' } : {}),
               disabled: writeBlocked, onClick: resumeSupervisorRun,
             }, milestoneBlocked
-              ? (overrideArmed ? t('supervisor.overrideMilestoneArmed') : t('supervisor.overrideMilestone'))
-              : t('supervisor.resume')),
+              ? (overrideArmed ? t('supervisor.stopped.review.overrideArmed') : t('supervisor.stopped.review.override'))
+              : reviewRetryable ? t('supervisor.stopped.review.retry') : t('supervisor.resume')),
+            // insufficient 的第二条动作：显式「人工放行本轮」（二次确认，发送
+            // overrideMilestone: true）；普通「继续运行（重试审阅）」仍走上面
+            // 的一次点击、不带 override 的 resume 按钮。
+            reviewRetryable && (supervisor.status === 'blocked' || supervisorStopNoticeOf(supervisor) !== undefined)
+              ? h('button', {
+                type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok',
+                'data-redline-supervisor-override': '1',
+                disabled: writeBlocked, onClick: overrideSupervisorRun,
+              }, overrideArmed
+                ? t('supervisor.stopped.review.overrideArmed')
+                : t('supervisor.stopped.review.override'))
+              : null,
             supervisor.executorFallbackModel === undefined || executorOnFallback
               ? null
               : h('button', {
@@ -1646,7 +1182,7 @@ export function makeContextView(
             h(SupervisorBreatheButton, {
               t,
               armed: breatheArmed,
-              busy: supervisorBusy,
+              busy: mergeActionBusy,
               disabled: supervisor.agentLive === false,
               onClick: breatheSupervisorRun,
             }))

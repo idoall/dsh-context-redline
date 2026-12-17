@@ -39,10 +39,12 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { stableFingerprint } from '../../redline/manifest'
 import { isSafeBaseBranchRef } from '../dsh-worktree'
 import {
+  dirtyPathsStrict,
   isAncestor,
   mergeTreeCheck,
   repoFacts,
   targetBranchCheckout,
+  type DirtyScan,
   type GitResult,
   type GitRunner,
 } from './git'
@@ -221,60 +223,6 @@ function seal(draft: Draft, input: MergePreviewInput): MergePreview {
   }
 }
 
-/**
- * Paths from `git status --porcelain=v1 -z`, rename/copy pairs included.
- *
- * A rename arrives as TWO NUL-separated records (destination first), and the
- * source record must be consumed even when it is irrelevant, or the next entry
- * would be parsed as a status line.
- */
-function statusPaths(stdout: string): string[] {
-  const entries = stdout.split('\u0000').filter(entry => entry !== '')
-  const paths: string[] = []
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index] ?? ''
-    if (entry.length < 4) continue
-    const status = entry.slice(0, 2)
-    const path = entry.slice(3)
-    paths.push(path)
-    if (status.includes('R') || status.includes('C')) {
-      const source = entries[++index]
-      if (typeof source === 'string' && source !== '') paths.push(source)
-    }
-  }
-  return [...new Set(paths)]
-}
-
-/** One strict dirty scan: a failed `git status` is a FAILURE, not "clean". */
-interface DirtyScan {
-  readonly ok: boolean
-  readonly paths: readonly string[]
-  readonly stderr: string
-  readonly code: number
-}
-
-/**
- * The dirty paths of one checkout, fail-CLOSED.
- *
- * `changedPaths()` (git.ts) answers `[]` when `git status` fails, which is right
- * for its callers ("could not read" must not fail a turn) and catastrophic here:
- * a held `index.lock`, an unreadable index or a permission error would read as a
- * clean tree and let the merge through. The merge engine therefore keeps its own
- * strict scan and refuses on exit != 0. `guardDir` is the run's own ledger
- * directory, which is never the task's work.
- */
-async function dirtyPathsStrict(exec: GitRunner, cwd: string, guardDir = ''): Promise<DirtyScan> {
-  const result = await exec(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
-  if (result.code !== 0) {
-    return { ok: false, paths: [], stderr: result.stderr.trim(), code: result.code }
-  }
-  const all = statusPaths(result.stdout)
-  const paths = guardDir === ''
-    ? all
-    : all.filter(path => path !== guardDir && !path.startsWith(`${guardDir}/`))
-  return { ok: true, paths, stderr: '', code: 0 }
-}
-
 /** The sentence a failed strict scan reports; it must carry git's own words. */
 function dirtyFailureText(label: string, scan: DirtyScan): string {
   const detail = scan.stderr === '' ? 'git printed nothing on stderr' : scan.stderr
@@ -409,7 +357,7 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
 
   // 5. The run checkout must hold no uncommitted work, or the merge would leave
   //    it behind and the branch would silently miss part of the task.
-  const sourceScan = await dirtyPathsStrict(exec, input.runCwd, guardDirRelOf(storageModeOf(meta), input.runId))
+  const sourceScan = await dirtyPathsStrict(input.runCwd, exec, guardDirRelOf(storageModeOf(meta), input.runId))
   if (!sourceScan.ok) {
     return stop('source-dirty', dirtyFailureText('the run checkout cannot be inspected:', sourceScan))
   }
@@ -453,7 +401,7 @@ export async function previewRunMerge(input: MergePreviewInput): Promise<MergePr
   if (checkout !== null) {
     const path = await canonicalPath(checkout.path)
     draft.targetWorktreePath = path
-    const dirty = await dirtyPathsStrict(exec, checkout.path)
+    const dirty = await dirtyPathsStrict(checkout.path, exec)
     if (!dirty.ok) {
       return stop('target-dirty', dirtyFailureText(`the checkout of ${targetBranch} cannot be inspected:`, dirty),
         { dirtyFiles: [] })

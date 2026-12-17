@@ -32,20 +32,18 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { DANGER_FULL_ACCESS } from '../shared/redline-permission'
 import type { RedlineCall } from '../shared/redline-route'
 import {
   OPEN_PHASES,
   SUPERVISED_HANDOFF_ACTION,
   handoffBlockedByOf,
-  handoffPreflightProbesOf,
-  handoffPreflightTasksOf,
+  handoffGuardPreflightFieldsOf,
+  comparablePlanOfWire,
   supervisedHandoffDetailsSchema,
   supervisedHandoffPayloadSchema,
   supervisedHandoffPlanOf,
   type HandoffCheckSummary,
   type HandoffComparablePlan,
-  type HandoffComparableTask,
   type SupervisedHandoffDetails,
   type SupervisedHandoffPayload,
   type SupervisedHandoffPlan,
@@ -70,7 +68,7 @@ import {
   type CarryInDigestRow,
 } from './redline-card-schedule'
 import { guardPreflightWithExam } from './preflight-exam'
-import { examReportOf, type ExamReport } from '../shared/redline-exam'
+import { examGateOf, examReportOf, type ExamReport } from '../shared/redline-exam'
 
 /** The card's own effect label; one constant so a test can find the registration. */
 export const CARD_EFFECT_LABEL = 'dsh-context-redline: supervised handoff card'
@@ -259,34 +257,18 @@ async function preflightOf(
   plan: ReturnType<typeof supervisedHandoffPlanOf>,
 ): Promise<PreflightOutcome> {
   if (!plan.ok) return { ok: false, reason: plan.reason }
+  // 字段派生只走共享这一份（与客户端 autoPreflightInputOf 同源）；宿主只补
+  // op/sessionId/cardId，并把 visualEnabled 包成宿主线形状 visual.enabled。
+  const { visualEnabled, ...sharedFields } = handoffGuardPreflightFieldsOf(plan.plan, details)
   const call: RedlineCall = {
     op: 'guard.preflight',
     sessionId,
     // 让宿主知道"我在哪一张卡上"：它据此找到本会话里排在它之前的那一张同类卡
     // （`docs/26` §二十一）。这个字段只影响那条只读对比，不参与任何判定。
     ...(cardId === '' ? {} : { cardId }),
-    tasks: handoffPreflightTasksOf(plan.plan.tasks),
-    probes: handoffPreflightProbesOf(plan.plan.probes),
-    ...(plan.plan.evaluator === undefined ? {} : { evaluator: plan.plan.evaluator }),
-    ...(plan.plan.evaluatorFallback === undefined ? {} : { evaluatorFallback: plan.plan.evaluatorFallback }),
+    ...sharedFields,
     // The host reads `visual.enabled`; a bare boolean would be silently ignored.
-    visual: { enabled: plan.plan.visualEnabled },
-    // The seventh row (`worktree.service`): this is an L2 run, and turning the
-    // option off is itself a fact the pre-flight should report on.
-    worktree: plan.plan.useWorktree,
-    ...(plan.plan.worktreeFrom === undefined ? {} : { worktreeFrom: plan.plan.worktreeFrom }),
-    acceptance: details.acceptance,
-    // 体检 8 项的两项新输入：目标原文与预估花费。卡片永远有目标；成本是可选字段，
-    // 缺省时第 7 项在自己的判据里记红（不是在这里补一个假值）。
-    // 成本读的是**合并后**的计划：人工在卡上补/改的值优先于卡里模型写的值。
-    goal: details.goal,
-    ...(plan.plan.costEstimate === undefined ? {} : { costEstimate: plan.plan.costEstimate }),
-    // A card always launches an L2 supervised run, so the tier row is exact.
-    guardTier: 'supervised',
-    // 权限那一行（`permission.ledger`）依赖人的勾选：运行的台账在工作区**之外**
-    // （`plugin-data`），没有这个预设，主会话根本写不了它。没勾时整个字段省略
-    // （绝不给 `undefined`），与对话框自己的预检完全一致。
-    ...(plan.plan.dangerFullAccess ? { permissionPreset: DANGER_FULL_ACCESS } : {}),
+    visual: { enabled: visualEnabled },
   }
   const answer = await guardPreflightWithExam({ ctx, call })
   if (!answer.ok) return { ok: false, reason: `${answer.error.code}: ${answer.error.message}` }
@@ -295,59 +277,29 @@ async function preflightOf(
   const checks = checksOf((report as { checks?: unknown }).checks)
   if (checks === null) return { ok: false, reason: 'the pre-flight answer is unreadable' }
   const elapsedMs = (report as { elapsedMs?: unknown }).elapsedMs
-  // 体检报告读不懂就**丢掉这一条**，不让整份预检失效：checks 才是发车判据，exam 是
-  // 新增的 8 项汇总。这与客户端对 previousPlan 的宽容一致（多一句信息，不改结论）。
-  const exam = examReportOf((report as { exam?: unknown }).exam)
+  // 体检报告读不懂绝不当成「没有体检」：它是发车双绿门的一份判据，缺报告 = 拒绝。
+  // 旧宿主不返回 exam 键时仍按缺失处理（下面 blocked 会以「没有体检报告」拒绝）。
+  const rawExam = (report as { exam?: unknown }).exam
+  // 显式收窄：`rawExam` 存在时要么解析成功得到 ExamReport，要么直接拒绝；
+  // 只有键缺席（旧宿主）才是 undefined。避免把 null 带进成功分支的类型里。
+  let exam: ExamReport | undefined
+  if (rawExam !== undefined) {
+    const parsedExam = examReportOf(rawExam)
+    if (parsedExam === null) {
+      return { ok: false, reason: 'the pre-flight exam report is unreadable' }
+    }
+    exam = parsedExam
+  }
+  // previousPlan 只解析一次：畸形形状整块丢弃（undefined = fresh），不影响预检结论。
+  const previousPlan = comparablePlanOfWire((report as { previousPlan?: unknown }).previousPlan)
   return {
     ok: true,
     checks,
     elapsedMs: typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) ? elapsedMs : 0,
     digests: digestsOf((report as { carryInDigests?: unknown }).carryInDigests),
-    ...(exam === null ? {} : { exam }),
-    ...(previousPlanOf((report as { previousPlan?: unknown }).previousPlan) === undefined
-      ? {}
-      : { previousPlan: previousPlanOf((report as { previousPlan?: unknown }).previousPlan) }),
+    ...(exam === undefined ? {} : { exam }),
+    ...(previousPlan === undefined ? {} : { previousPlan }),
   }
-}
-
-/**
- * 读回宿主给出的「上一张卡的可比投影」；形状不成立就整块丢弃。
- *
- * 丢一条对比只意味着卡片少说一句话，绝不该让整次预检失败 —— 一次只读体检的结论
- * 比一句"和上一版比怎样"重要得多（`docs/26` §二十一 K10）。
- */
-function previousPlanOf(raw: unknown): HandoffComparablePlan | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const bag = raw as Record<string, unknown>
-  if (typeof bag.goal !== 'string' || typeof bag.acceptance !== 'string' || typeof bag.discipline !== 'string') {
-    return undefined
-  }
-  if (!Array.isArray(bag.tasks) || !Array.isArray(bag.probes)) return undefined
-  const tasks: HandoffComparableTask[] = []
-  for (const item of bag.tasks) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
-    const task = item as Record<string, unknown>
-    if (typeof task.id !== 'string' || typeof task.title !== 'string') return undefined
-    if (!Array.isArray(task.scope) || !task.scope.every(entry => typeof entry === 'string')) return undefined
-    if (!Array.isArray(task.dependsOn) || !task.dependsOn.every(entry => typeof entry === 'string')) return undefined
-    if (!Array.isArray(task.carryIn)) return undefined
-    const carryIn: { from: string; path: string }[] = []
-    for (const entry of task.carryIn) {
-      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined
-      const shaped = entry as Record<string, unknown>
-      if (typeof shaped.from !== 'string' || typeof shaped.path !== 'string') return undefined
-      carryIn.push({ from: shaped.from, path: shaped.path })
-    }
-    tasks.push({ id: task.id, title: task.title, scope: task.scope, dependsOn: task.dependsOn, carryIn })
-  }
-  const probes: { taskId: string; command: string }[] = []
-  for (const item of bag.probes) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
-    const probe = item as Record<string, unknown>
-    if (typeof probe.taskId !== 'string' || typeof probe.command !== 'string') return undefined
-    probes.push({ taskId: probe.taskId, command: probe.command })
-  }
-  return { goal: bag.goal, acceptance: bag.acceptance, discipline: bag.discipline, tasks, probes }
 }
 
 /**
@@ -376,6 +328,20 @@ function textOf(value: unknown, key: string): string | undefined {
   if (value === null || typeof value !== 'object') return undefined
   const field = (value as Record<string, unknown>)[key]
   return typeof field === 'string' && field !== '' ? field : undefined
+}
+
+/**
+ * 体检这一层挡住发车的理由；`null` = 体检没有红灯且报告可信。
+ *
+ * 判定复用共享的 `examGateOf`（指纹/版本一致 + 8 项无红），不在这里另写一份
+ * 「什么算红」，也不再用 `!exam.ok` 抢先返回：那会把所有真实红灯压成一句笼统的
+ * 「not ok」，既丢掉红灯标题，也与 `guard.prepare` 的口径不一致（`ok:false` 但
+ * 8 项无红时 guard.prepare 只看 `examGateOf`）。缺失/畸形 exam 仍 fail-closed 拒绝。
+ */
+function examRefusalOf(exam: ExamReport | undefined): string | null {
+  if (exam === undefined) return 'the pre-flight returned no exam report'
+  const gate = examGateOf(exam)
+  return gate === null ? null : gate.message
 }
 
 /**
@@ -631,12 +597,21 @@ function kindOf(ctx: Context, cards: ActionCardsHostFace) {
       if (!preflight.ok) {
         return record('preflight-failed', { error: preflight.reason })
       }
-      const blocked = handoffBlockedByOf(preflight.checks)
+      // 旧 checks 全绿不等于能发车：体检 8 项的红灯/不可读/缺失同样拦住预检与发车。
+      // 过去只看 checks，仅 exam 红的卡会记 preflight-ok，点发车先写 launching 再被
+      // guard.prepare 的双绿门拒绝，用户看到错误的阶段与原因（审查 §2.2 第 1 条）。
+      const checksRed = handoffBlockedByOf(preflight.checks)
+      const examRefusal = examRefusalOf(preflight.exam)
+      const blocked = checksRed || examRefusal !== null
       if (verb === 'preflight' || blocked) {
+        const reasons = [
+          ...(checksRed ? ['a red light blocks the launch'] : []),
+          ...(examRefusal === null ? [] : [examRefusal]),
+        ]
         return record(blocked ? 'preflight-failed' : 'preflight-ok', {
           checks: preflight.checks,
           elapsedMs: preflight.elapsedMs,
-          ...(blocked ? { error: 'a red light blocks the launch' } : {}),
+          ...(blocked ? { error: reasons.join('; ') } : {}),
           // 上一张同类卡的可比投影随预检一起回来（`docs/26` §二十一）：手动"仅预检"
           // 与卡片挂载时的自动预检因此说的是同一件事。
           ...(preflight.previousPlan === undefined ? {} : { previousPlan: preflight.previousPlan }),

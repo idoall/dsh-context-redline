@@ -337,6 +337,26 @@ export interface VisualEvidenceConfig {
   readonly fallback?: ModelRoute
 }
 
+/**
+ * 删除前落盘的清理意图（`GuardState.cleanup`，`docs/26` §二十二）。
+ *
+ * 为什么必须在第一次删除之前写：`worktree remove` 成功之后，进程中断或 `cleaned`
+ * 写账失败会留下「检出已删、台账未 cleaned」的残态；没有意图时，重试会被「检出缺失」
+ * 挡住，分支与 tag 永远清不掉。意图只在四道闸门全部通过之后写入，并且只对同一 run /
+ * 同一 merged 记录 / 同一检出路径生效。读取时由 `cleanupIntentOf` 校验形状与命名空间。
+ */
+export interface CleanupIntent {
+  readonly version: 1
+  readonly runId: string
+  readonly worktreePath: string
+  readonly branch: string
+  readonly fromSha: string
+  readonly to: string
+  readonly startedAt: number
+  /** 写入意图时该前缀下的 tag 全名，重试时据此补记第一次已删掉的 tag。 */
+  readonly tags: readonly string[]
+}
+
 /** `tasks.json`: the machine source of truth for one run. */
 export interface GuardState {
   readonly version: typeof GUARD_SCHEMA_VERSION
@@ -444,6 +464,13 @@ export interface GuardState {
     readonly branchDeleted: boolean
     readonly deletedTags: readonly string[]
   }
+  /**
+   * 删除前落盘的清理意图（`docs/26` §二十二）。
+   *
+   * 旧台账没有这个字段；读取时由 `cleanupIntentOf` 做形状与命名空间校验，非法意图
+   * 一律读成 `undefined`，绝不删除任意 ref。
+   */
+  readonly cleanup?: CleanupIntent
   /** Optional project-level compile/smoke command for the merge queue. */
   readonly smokeCommand?: SmokeCommand
   /** Optional dedicated evaluator model; when absent, follows the session's main model. */
@@ -503,6 +530,43 @@ export interface GuardState {
     readonly defects: readonly string[]
     readonly taskIds: readonly string[]
     readonly at: number
+  }
+  /**
+   * 最近一次里程碑/收口审阅「阻断」的机器可读事实。
+   *
+   * `outcome: 'fail'` 表示返工次数耗尽后的失败阻断：既包括审阅判了功能缺陷
+   * 的自动返工用完，也包括审阅 pass 后返工确定性验收（verifyOnly，探针/证据/
+   * 写域/提交）连续失败达到上限；
+   * `outcome: 'insufficient'` 表示审阅不可用/证据不足（模型缺失、超时、不可解析、
+   * 视觉取证不可用等）。`insufficient` 不消耗返工次数，普通「继续」可重试审阅，
+   * 只有显式 overrideMilestone 才记录放行。
+   *
+   * 普通恢复 insufficient 后这个字段保留在 active 台账上，作为「这一轮还没重审」
+   * 的待重审标记；`auditTurn`/`settle` 在调度新任务或写 completed 之前必须先对
+   * 原批次重跑审阅，只有重审通过、进入返工/阻塞、显式 override 或回退重开后才清掉。
+   */
+  readonly reviewGate?: {
+    readonly round: number
+    readonly final: boolean
+    readonly outcome: 'insufficient' | 'fail'
+    readonly at: number
+  }
+  /**
+   * 人工放行某一轮审阅的持久化凭据（`round` + `final` + 任务快照）。
+   *
+   * 只对该轮有效：任务被回退/重做导致快照不一致时自动失效，仍会重新审阅。
+   */
+  readonly milestoneOverride?: {
+    readonly round: number
+    readonly final: boolean
+    readonly at: number
+    readonly reason?: string
+    readonly tasks: readonly {
+      readonly id: string
+      readonly checkpointRef?: string
+      readonly reopenedAt?: number
+    }[]
+    readonly taskCount: number
   }
   /**
    * 运行级停机的归因档位；与 `goalBlocked` 同时写、同时清。
@@ -802,6 +866,20 @@ export type GuardEvent =
     readonly attempt: number
     readonly path: string
     readonly taskIds: readonly string[]
+    /**
+     * 这次返工要求修复的缺陷/原因（与 tasks.json 的 reviewRework.defects 同源）。
+     * 返工后的确定性验收失败也会把失败原因追加进来，审计流水不能只看到
+     * 「审阅 pass 后紧跟 rework」而看不到为什么被打回。
+     */
+    readonly defects?: readonly string[]
+  }
+  /** 人工放行某一轮审阅（周期/收口）的审计事件。 */
+  | {
+    readonly type: 'review.overridden'
+    readonly at: number
+    readonly round: number
+    readonly final?: boolean
+    readonly reason?: string
   }
   /**
    * 主督导会话的 agent 被处置时的销毁溯源（进程被重启、宿主回收、插件卸载）。

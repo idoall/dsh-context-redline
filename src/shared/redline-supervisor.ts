@@ -23,6 +23,21 @@ export interface SupervisorSummary {
    * 旧宿主/旧台账没有这个键 = 不出现，卡片退回既有停机文案。
    */
   readonly blockingReview?: SupervisorBlockingReview
+  /**
+   * 最近一次里程碑/最终审阅闸门的机器可读结论。
+   *
+   * 只在台账确实记了 `reviewGate`（停在审阅闸门）时出现；旧宿主/旧台账没有
+   * 这个键（普通恢复 insufficient 后 active 台账暂存的待重审标记也会带它）。
+   * `retryable: true`（outcome='insufficient'）表示「未证明」，普通
+   * 「继续」就能重试审阅，绝不能发送 overrideMilestone 永久放行；只有
+   * outcome='fail'（返工耗尽）才需要人工显式放行/二次确认。
+   */
+  readonly reviewGate?: {
+    readonly outcome: 'fail' | 'insufficient'
+    readonly round: number
+    readonly final: boolean
+    readonly retryable: boolean
+  }
   readonly runId: string
   readonly phase: 'creating' | 'ready' | 'running' | 'paused' | 'blocked' | 'completed' | 'aborted' | 'setup-failed'
   readonly status: 'active' | 'paused' | 'completed' | 'blocked'

@@ -40,7 +40,7 @@ afterEach(async () => {
   for (const sessionId of [
     'session-supervisor', 's', 's-bg', 's-bg-claimed', 'session-cold', 'session-reopen', 'session-mirror',
     's-nav', 's-nav-blocked', 's-nav-same-ms', 's-nav-attempts', 's-nav-probe',
-    's-nav-detach', 's-nav-disabled', 's-nav-probe-missing',
+    's-nav-detach', 's-nav-disabled', 's-nav-probe-missing', 's-nav-gate',
   ]) {
     forgetSessionAttachments(sessionId)
   }
@@ -960,6 +960,71 @@ describe('goal-supervisor arming and path hardening', () => {
     assert.match(String(after.goalBlocked), /里程碑/)
   })
 
+  test('P2-2: 会话内继续 retries an insufficient review gate without overriding; fail gate stays blocked', async () => {
+    const cwd = await workspace()
+    const runId = await prepared(cwd)
+    const store = new GuardStore(join(cwd, 'docs', 'guard', runId))
+    await store.mutate(state => ({
+      state: {
+        ...state,
+        status: 'blocked' as const,
+        goalBlockKind: 'milestone' as const,
+        goalBlocked: '里程碑审阅不可用（第 1 轮）：审阅模型没有给出可用结论',
+        reviewGate: { round: 1, final: false, outcome: 'insufficient' as const, at: Date.now() },
+      },
+      events: [{ type: 'run.blocked' as const, at: Date.now(), reason: '里程碑审阅不可用' }],
+    }))
+    let armed = false
+    let resumeCalls = 0
+    const ctx = {
+      get(name: string) {
+        if (name !== 'goals') return undefined
+        return {
+          get: () => ({
+            id: 'goal-1', revision: 2,
+            phase: armed ? 'active' : 'blocked',
+            activation: armed ? 'armed' : 'disarmed',
+          }),
+          create: () => { throw new Error('must not create') },
+          resume: () => { resumeCalls += 1; armed = true },
+        }
+      },
+    }
+    const outcome = await reviveRunFromConversation({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    assert.equal(outcome.code, 'resumed', 'insufficient is a retryable gate, a message may retry it')
+    const after = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(after.status, 'active')
+    // P1-1：普通恢复不是清掉闸门，而是保留“这一轮还没重审”的待重审标记；
+    // 下一次 auditTurn/settle 必须先对原批次重跑审阅，不能直接调度后续任务/写 completed。
+    assert.equal(after.reviewGate?.outcome, 'insufficient', 'the retry keeps the pending re-review marker')
+    assert.equal(after.reviewGate?.round, 1)
+    assert.equal(after.reviewGate?.final, false)
+    assert.equal(after.milestoneOverride, undefined, 'retrying insufficient must not record an override')
+    assert.equal(resumeCalls, 1)
+    const events = (await readFile(join(cwd, 'docs', 'guard', runId, 'state.jsonl'), 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string })
+    assert.ok(!events.some(event => event.type === 'review.overridden'), 'no permanent waiver is recorded')
+
+    // fail 耗尽的闸门仍必须由人显式放行，一条消息不能替代。
+    await store.mutate(state => ({
+      state: {
+        ...state,
+        status: 'blocked' as const,
+        goalBlockKind: 'milestone' as const,
+        goalBlocked: '里程碑审阅未通过：返工次数耗尽',
+        reviewGate: { round: 1, final: false, outcome: 'fail' as const, at: Date.now() },
+      },
+      events: [{ type: 'run.blocked' as const, at: Date.now(), reason: '里程碑审阅未通过' }],
+    }))
+    armed = false
+    const refused = await reviveRunFromConversation({ ctx: ctx as never, agent: { id: 's' } as never, cwd, runId })
+    assert.equal(refused.code, 'blocked', 'a failed review still requires explicit human override')
+    assert.match(refused.reason ?? '', /显式放行/)
+    const still = JSON.parse(await readFile(join(cwd, 'docs', 'guard', runId, 'tasks.json'), 'utf8')) as GuardState
+    assert.equal(still.status, 'blocked')
+    assert.equal(still.reviewGate?.outcome, 'fail')
+  })
+
 
   test('mounting a paused ledger keeps `run.json.phase` paused', () => {
     // 挂载不是“开始跑”：一张暂停台账在冷启动挂载后仍然是暂停。无条件写 running
@@ -1403,10 +1468,31 @@ describe('goal-supervisor turn-stopping skips premature audit while background s
     await writeFile(join(cwd, 'a.ts'), 'a')
     await writeFile(join(cwd, 'b.ts'), 'b')
     const injected: { content?: { type: string; text?: string }[] }[] = []
+    // A configured passing evaluator: without a model the closing review is
+    // `insufficient` and blocks, which is not what this navigation test exercises.
+    const passingCtx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async (config: Record<string, unknown>) => ({
+            config,
+            stream: async function* () {
+              const body = JSON.stringify({ verdict: 'pass', reasons: ['通过'], defects: [] })
+              yield { type: 'text-delta', index: 0, text: body }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+            },
+          }),
+        }
+      },
+    }
     await attachSupervisor({
-      ctx: { get: () => undefined } as never,
+      ctx: passingCtx as never,
       agentCtx: { get: () => undefined, on() {} } as never,
-      agent: { id: 's-nav', inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) } } as never,
+      agent: {
+        id: 's-nav',
+        model: { current: () => ({ provider: 'p', model: 'm' }) },
+        inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) },
+      } as never,
       runId,
       cwd,
     })
@@ -1626,6 +1712,78 @@ describe('goal-supervisor turn-stopping skips premature audit while background s
     assert.equal(texts.length, 2, 'only the two real rejections navigate; the fuse itself does not')
     assert.ok(texts.every(text => text.includes('【督导导航 · 验收打回】')))
     assert.ok(!texts.some(text => /等待督导收口/.test(text)), 'a stopped run must not be told to wait for close-out')
+  })
+
+  test('P2-2: pending 重审通过后注入「当前任务：T3」的切换导航（主会话不滞留上一批任务）', async () => {
+    const cwd = await workspace()
+    const runId = (await prepareGuardRun(cwd, {
+      goal: '把目标漂移修好', acceptance: '所有任务 DONE', discipline: '主会话只规划/分派/审查',
+      tasks: 'T1 | 第一步 | 文件存在 | a.ts\nT2 | 第二步 | 文件存在 | b.ts\nT3 | 第三步 | 文件存在 | c.ts',
+      milestoneEvery: 2,
+      scopes: { T1: ['a.ts'], T2: ['b.ts'], T3: ['c.ts'] },
+      probes: [
+        { id: 'P1', taskId: 'T1', weight: 'light', spec: { kind: 'file_exists', path: 'a.ts' }, enabled: true },
+        { id: 'P2', taskId: 'T2', weight: 'light', spec: { kind: 'file_exists', path: 'b.ts' }, enabled: true },
+        { id: 'P3', taskId: 'T3', weight: 'light', spec: { kind: 'file_exists', path: 'c.ts' }, enabled: true },
+      ],
+    })).runId
+    await writeFile(join(cwd, 'a.ts'), 'a')
+    await writeFile(join(cwd, 'b.ts'), 'b')
+    await writeFile(join(cwd, 'c.ts'), 'c')
+    const store = new GuardStore(join(cwd, 'docs/guard', runId))
+    const initial = await store.readState()
+    assert.ok(initial !== null)
+    // 上一批 T1/T2 已完成、审阅不可用，普通恢复后在 active 台账上保留待重审标记；
+    // 当前在途/可启动任务一直是 T3（前后 activeTaskKey 不变）。
+    await store.update({
+      ...initial,
+      status: 'active',
+      tasks: initial.tasks.map(task => task.id === 'T1' || task.id === 'T2'
+        ? { ...task, status: 'DONE' as const }
+        : task),
+      doneOrder: ['T1', 'T2'],
+      activeTaskIds: [],
+      reviewGate: { round: 1, final: false, outcome: 'insufficient', at: 1 },
+      reviewRework: undefined,
+      updatedAt: initial.updatedAt + 1,
+    })
+    const injected: { content?: { type: string; text?: string }[] }[] = []
+    const passingCtx = {
+      get(name: string) {
+        if (name !== 'llm') return undefined
+        return {
+          prepareCall: async (config: Record<string, unknown>) => ({
+            config,
+            stream: async function* () {
+              const body = JSON.stringify({ verdict: 'pass', reasons: ['通过'], defects: [] })
+              yield { type: 'text-delta', index: 0, text: body }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+            },
+          }),
+        }
+      },
+    }
+    await attachSupervisor({
+      ctx: passingCtx as never,
+      agentCtx: { get: () => undefined, on() {} } as never,
+      agent: {
+        id: 's-nav-gate',
+        model: { current: () => ({ provider: 'p', model: 'm' }) },
+        inject: (message: { content?: { type: string; text?: string }[] }) => { injected.push(message) },
+      } as never,
+      runId,
+      cwd,
+    })
+    const attached = attachedSupervisorFor('s-nav-gate', runId)
+    assert.ok(attached !== undefined)
+    await attached.handler()
+    const after = await store.readState()
+    assert.equal(after?.reviewGate, undefined, '重审通过后待重审标记已清')
+    assert.equal(after?.tasks.find(task => task.id === 'T3')?.status, 'TODO')
+    assert.equal(injected.length, 1, 'pending 重审通过后必须向主会话注入下一次任务导航')
+    const text = (injected[0]?.content ?? []).map(block => block.text ?? '').join('')
+    assert.match(text, /【督导导航 · 任务切换】/)
+    assert.match(text, /当前任务：T3/)
   })
 
   test('two rejections in the same millisecond still both reach the session', async () => {

@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, test } from 'vitest'
 import {
-  changedPaths, changedPathsSince, commitPaths, dirtyHashes, globsOverlap, hasRef, headCommit, ignoredScopeSnapshot,
-  matchesGlob, normalizeScopePath, pathInScope, pluginCommitShas, resetPaths, restorePaths, restoreTrackedToHead,
-  revertCommit, rollbackToCheckpoint, scopeDiffPieces, scopeDiffStat, tagCheckpoint, untrackedPaths,
+  changedPaths, changedPathsSince, commitPaths, deleteTagRef, dirtyHashes, globsOverlap, hasRef, headCommit, ignoredScopeSnapshot,
+  dirtyPathsStrict, matchesGlob, normalizeScopePath, pathInScope, pluginCommitShas, resetPaths, restorePaths, restoreTrackedToHead,
+  probeRef, revertCommit, rollbackToCheckpoint, scopeDiffPieces, scopeDiffStat, tagCheckpoint, tagsUnderPrefix, untrackedPaths,
+  type GitRunner,
 } from '../../src/host/goal-supervisor/git'
 
 const run = promisify(execFile)
@@ -168,6 +170,95 @@ describe('goal-supervisor git surface', () => {
     assert.ok(head !== null)
     assert.equal(await revertCommit(cwd, head), true)
     assert.equal(await readFile(join(cwd, 'a.ts'), 'utf8'), 'one')
+  })
+
+  test('P2-1 probeRef separates confirmed absence (exit 1, no output) from a git failure (exit 128)', async () => {
+    const cwd = await repo()
+    await writeFile(join(cwd, 'a.ts'), 'one')
+    await run('git', ['add', '.'], { cwd })
+    await run('git', ['commit', '-qm', 'T1'], { cwd })
+    await run('git', ['tag', 'guard/run/T1'], { cwd })
+    const present = await probeRef(cwd, 'guard/run/T1')
+    assert.deepEqual({ ok: present.ok, present: present.present, code: present.code }, { ok: true, present: true, code: 0 })
+    const absent = await probeRef(cwd, 'guard/run/T2')
+    assert.deepEqual({ ok: absent.ok, present: absent.present, code: absent.code, stderr: absent.stderr }, { ok: true, present: false, code: 1, stderr: '' })
+    // 退出码 128 是执行错误，不是「不存在」：旧实现只看 code===0，会把 128 读成 absent。
+    const failing: GitRunner = () => Promise.resolve({ code: 128, stdout: '', stderr: 'fatal: bad object' })
+    const broken = await probeRef(cwd, 'guard/run/T1', failing)
+    assert.equal(broken.ok, false, 'git 执行错误必须报 ok=false')
+    assert.equal(broken.present, false)
+    assert.equal(broken.code, 128)
+    assert.equal(broken.stderr, 'fatal: bad object')
+    assert.equal(await hasRef(cwd, 'guard/run/T1', failing), false, '兼容入口仍不把错误当存在')
+    // 退出码 1 但带 stderr 也不是确认不存在，而是执行错误。
+    const noisyAbsent: GitRunner = () => Promise.resolve({ code: 1, stdout: '', stderr: 'fatal: not a repository' })
+    const noisy = await probeRef(cwd, 'guard/run/T2', noisyAbsent)
+    assert.equal(noisy.ok, false)
+    assert.equal(noisy.present, false)
+    assert.equal(noisy.stderr, 'fatal: not a repository')
+  })
+
+  test('P2-1b probeRef exit 0: empty output is confirmed absence, stdout wins over stderr, stderr only without stdout is a failure', async () => {
+    // docs/26 §二十二 Q13：退出码 0 且 stdout/stderr 都为空也属于「确认不存在」；
+    // stdout 非空优先视为存在（即使 stderr 也非空）；只有 stdout 为空且 stderr 非空才是执行错误，不是「不存在」。
+    const cwd = await repo()
+    const empty: GitRunner = () => Promise.resolve({ code: 0, stdout: '', stderr: '' })
+    const absent = await probeRef(cwd, 'guard/run/T9', empty)
+    assert.deepEqual(
+      { ok: absent.ok, present: absent.present, code: absent.code, stderr: absent.stderr },
+      { ok: true, present: false, code: 0, stderr: '' },
+      '退出码 0 空输出 -> ok true present false',
+    )
+    const sha = 'a'.repeat(40)
+    const presentRunner: GitRunner = () => Promise.resolve({ code: 0, stdout: `${sha}\n`, stderr: '' })
+    const present = await probeRef(cwd, 'guard/run/T1', presentRunner)
+    assert.deepEqual(
+      { ok: present.ok, present: present.present, code: present.code },
+      { ok: true, present: true, code: 0 },
+      '退出码 0 有输出 -> present true',
+    )
+    const noisyRunner: GitRunner = () => Promise.resolve({ code: 0, stdout: '', stderr: 'warning: something odd' })
+    const noisy = await probeRef(cwd, 'guard/run/T9', noisyRunner)
+    assert.deepEqual(
+      { ok: noisy.ok, present: noisy.present, code: noisy.code, stderr: noisy.stderr },
+      { ok: false, present: false, code: 0, stderr: 'warning: something odd' },
+      '退出码 0 仅 stderr（stdout 为空）-> ok false',
+    )
+    // review-cleanup-r4 P3：退出码 0 且 stdout 与 stderr 都非空时，stdout 非空优先视为存在。
+    const noisyPresentRunner: GitRunner = () => Promise.resolve({ code: 0, stdout: `${sha}\n`, stderr: 'warning: something odd' })
+    const noisyPresent = await probeRef(cwd, 'guard/run/T1', noisyPresentRunner)
+    assert.deepEqual(
+      { ok: noisyPresent.ok, present: noisyPresent.present, code: noisyPresent.code, stderr: noisyPresent.stderr },
+      { ok: true, present: true, code: 0, stderr: 'warning: something odd' },
+      '退出码 0 且 stdout 非空、stderr 也非空 -> stdout 优先，ok true present true',
+    )
+  })
+
+  test('P2-1 tagsUnderPrefix reports failure instead of an empty list, and deleteTagRef reports failure', async () => {
+    const cwd = await repo()
+    await writeFile(join(cwd, 'a.ts'), 'one')
+    await run('git', ['add', '.'], { cwd })
+    await run('git', ['commit', '-qm', 'T1'], { cwd })
+    await run('git', ['tag', 'guard/run/T1'], { cwd })
+    await run('git', ['tag', 'guard/run/T2'], { cwd })
+    await run('git', ['tag', 'other/T1'], { cwd })
+    const listed = await tagsUnderPrefix(cwd, 'guard/run/', undefined)
+    assert.equal(listed.ok, true)
+    assert.deepEqual([...listed.tags].sort(), ['guard/run/T1', 'guard/run/T2'])
+    const failing: GitRunner = () => Promise.resolve({ code: 128, stdout: '', stderr: 'fatal: bad ref prefix' })
+    const failedList = await tagsUnderPrefix(cwd, 'guard/run/', failing)
+    assert.equal(failedList.ok, false, '列举失败不得伪装成空列表')
+    assert.deepEqual([...failedList.tags], [])
+    assert.equal(failedList.code, 128)
+    assert.equal(failedList.stderr, 'fatal: bad ref prefix')
+    const failedDelete = await deleteTagRef(cwd, 'guard/run/T1', failing)
+    assert.equal(failedDelete.ok, false)
+    assert.equal(failedDelete.code, 128)
+    assert.equal(failedDelete.stderr, 'fatal: bad ref prefix')
+    const deleted = await deleteTagRef(cwd, 'guard/run/T1')
+    assert.equal(deleted.ok, true)
+    assert.equal(await hasRef(cwd, 'guard/run/T1'), false)
+    assert.equal(await hasRef(cwd, 'guard/run/T2'), true)
   })
 
   test('excludes the guard directory from change detection', async () => {
@@ -787,6 +878,60 @@ describe('goal-supervisor changed paths', () => {
     assert.ok(paths.includes('a.ts'), 'the modified source keeps its own entry')
     assert.ok(paths.includes('zeta.ts'), 'the entry after the pair is parsed intact')
     assert.equal(paths.filter(path => path === 'a.ts').length, 1, 'no duplicates from the pair')
+  })
+
+  test('dirtyPathsStrict treats a C entry as the destination only and reuses the ONE parser', async () => {
+    // `status.renames=copies` emits `C  copy\0source\0`; a copy leaves its source
+    // in place, so only the destination is dirty (same rule as dirtyPathsOf).
+    const runner: GitRunner = (_cwd, args) => {
+      if (args[0] === 'status') {
+        return Promise.resolve({
+          code: 0,
+          stdout: 'C  copied.txt\u0000source.txt\u0000 M edited.txt\u0000R  new.txt\u0000old.txt\u0000',
+          stderr: '',
+        })
+      }
+      return Promise.resolve({ code: 1, stdout: '', stderr: 'unexpected git call' })
+    }
+    const scan = await dirtyPathsStrict('/nonexistent-checkout', runner)
+    assert.equal(scan.ok, true)
+    assert.deepEqual([...scan.paths], ['copied.txt', 'edited.txt', 'new.txt', 'old.txt'])
+  })
+
+  test('dirtyPathsStrict parses a real status.renames=copies fixture with every entry intact', async () => {
+    const cwd = await seeded()
+    const body = 'export const one = 1\n'.repeat(20)
+    await writeFile(join(cwd, 'a.ts'), body)
+    await run('git', ['add', 'a.ts'], { cwd })
+    await run('git', ['commit', '-qm', 'grow a.ts'], { cwd })
+    await run('git', ['config', 'status.renames', 'copies'], { cwd })
+    await run('cp', ['a.ts', 'a-copy.ts'], { cwd })
+    await run('git', ['add', 'a-copy.ts'], { cwd })
+    await writeFile(join(cwd, 'a.ts'), `${body}export const two = 2\n`)
+    await run('git', ['add', 'a.ts'], { cwd })
+    await writeFile(join(cwd, 'zeta.ts'), 'z')
+    const raw = await run('git', ['status', '--porcelain', '-z'], { cwd })
+    assert.ok(raw.stdout.includes('C  a-copy.ts\u0000a.ts\u0000'), `the fixture really is a copy entry: ${JSON.stringify(raw.stdout)}`)
+    const scan = await dirtyPathsStrict(cwd)
+    assert.equal(scan.ok, true)
+    assert.deepEqual([...scan.paths], ['a-copy.ts', 'a.ts', 'zeta.ts'])
+  })
+
+  test('dirtyPathsStrict stays the single porcelain v1 reader in git.ts', async () => {
+    const source = await readFile(
+      fileURLToPath(new URL('../../src/host/goal-supervisor/git.ts', import.meta.url)),
+      'utf8',
+    )
+    const reads = source.match(/['"]status['"],\s*['"]--porcelain=v1['"]/g) ?? []
+    assert.equal(reads.length, 1, `exactly one status --porcelain=v1 read, found ${reads.length}`)
+    assert.ok(source.includes('function statusEntriesOf'), 'the single parser stays')
+    assert.equal(source.includes('function statusPaths'), false, 'no second porcelain parser')
+    const strictStart = source.indexOf('export async function dirtyPathsStrict')
+    assert.ok(strictStart >= 0, 'dirtyPathsStrict exists')
+    const strictEnd = source.indexOf('\n}\n', strictStart)
+    const strictBody = source.slice(strictStart, strictEnd)
+    assert.ok(strictBody.includes('statusScan('), 'dirtyPathsStrict reuses the single scan')
+    assert.equal(/['"]status['"]/.test(strictBody), false, 'dirtyPathsStrict spawns no status read of its own')
   })
 
   test('restorePaths refuses a missing ref instead of deleting every path', async () => {

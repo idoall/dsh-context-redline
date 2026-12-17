@@ -376,6 +376,12 @@ export interface FileOpRecord {
   program?: string
   /** The searched-pattern marker: `path` is a pattern, not a file — display must not relativize it. */
   pattern?: true
+  /**
+   * 宿主拥有的截断标记：该记录的 path/detail/program 至少一项来自 >16KB 参数的截断投影；
+   * str_replace_editor 的 command 被截断/舍弃（kind 可能受影响）或更靠前路径别名被丢弃导致目标漂移时也标。
+   * 只由宿主 callNames.truncated/truncatedFields 判定，不读模型参数。
+   */
+  truncated?: true
   /** Client-joined archive stamp (see the type note); absent on the wire. */
   gone?: number
 }

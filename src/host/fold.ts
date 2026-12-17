@@ -36,7 +36,8 @@ import type { ContentBlock, MessageSource } from './pricing'
 import { deriveEventMessage } from '@deepseek-ai/dsh-session'
 import { decodeTallyOfStream, firstTokenTimeOfStream, replaceRangeOf } from './logShapes'
 import type { DecodeKind } from './logShapes'
-import { opBearingTool, opsOfCall, parseCallArgs, rawArgsNeeded } from '../shared/fileOps'
+import { compactCallArgs, opBearingTool, opsOfCall, parseCallArgs, rawArgsNeeded } from '../shared/fileOps'
+import type { DerivedDelta } from '../shared/fileOps'
 
 /**
  * The runtime event envelope this fold consumes. The core
@@ -195,8 +196,19 @@ export interface TimelineState {
    * shallow-copied by every fold step). The start instant prices the call's
    * duration into `timing.toolsMs` when the result arrives; the raw arguments
    * feed the file-op derivation (shared/fileOps.ts) at that same moment.
+   * 超长参数在 tool/call 折叠期由 compactCallArgs 投影为有界派生 JSON（先按完整
+   * 白名单序列化，仅超限时收缩并优先保留关键字段；确实截断时投影 argsRaw 与宿主
+   * 拥有的 `truncated` 都带标记）；预计算行增量放在宿主拥有的 `derived` 字段，
+   * 不写进模型可写的 argsRaw。
    */
-  callNames: Record<string, { name: string; start: number; argsRaw?: string }>
+  callNames: Record<string, {
+    name: string
+    start: number
+    argsRaw?: string
+    derived?: DerivedDelta
+    truncated?: true
+    truncatedFields?: string[]
+  }>
   /**
    * Seq list of the surface nodes the next replacement will shadow, armed by
    * the metering event (`compaction/summary` | `compaction/prune`) and
@@ -814,6 +826,31 @@ function ensureTiming(st: TimelineState): TimingTotals {
   return st.timing
 }
 
+/**
+ * 以自有可枚举数据属性写入工具计时行：工具名可能为 `__proto__`（或
+ * constructor/toString 等原型链属性名），普通 `table[name] = row` 对
+ * `__proto__` 会触发 Object.prototype 的 setter 改原型而不是写入自有键，
+ * 计时统计静默丢失且污染原型。Object.defineProperty 始终写自有数据属性，
+ * 保持普通对象形态，与 state/wire 的 z.record 结构兼容。
+ */
+function setOwnToolTiming(table: Record<string, ToolTimingTotals>, name: string, row: ToolTimingTotals): void {
+  Object.defineProperty(table, name, { value: row, enumerable: true, configurable: true, writable: true })
+}
+
+/**
+ * 复制工具计时表为干净普通对象：只遍历自有键（Object.keys，不用会枚举继承属性
+ * 的 for...in），并逐键用安全自有属性写入；同时把行的浅副本放进新表，使视图
+ * 与持久化状态解耦。旧状态若被原型污染，继承属性不会进入副本。
+ */
+function copyToolTimingTable(source: Record<string, ToolTimingTotals>): Record<string, ToolTimingTotals> {
+  const out: Record<string, ToolTimingTotals> = {}
+  for (const k of Object.keys(source)) {
+    const row = source[k]
+    setOwnToolTiming(out, k, { ...row })
+  }
+  return out
+}
+
 /** The TimingTotals fields each decode bucket's span and count land in. */
 const DECODE_FIELDS: Record<DecodeKind, { ms: 'reasoningMs' | 'textMs' | 'toolArgMs'; n: 'reasoningBlocks' | 'textBlocks' | 'toolArgBlocks' }> = {
   reasoning: { ms: 'reasoningMs', n: 'reasoningBlocks' },
@@ -841,31 +878,31 @@ function addDecode(timing: TimingTotals, kind: DecodeKind, ms: number, blocks: n
  * stays bounded even over a hostile log of unique names.
  */
 function bumpToolTotals(timing: TimingTotals, name: string, ms: number): void {
-  // hasOwn, not an index check: a missing key IS possible at runtime (a name
-  // outside the persisted tally), and the hasOwn guard reads honestly.
+  // 只用自有键判断与读取：避免 constructor/toString 或历史污染的原型链属性
+  // 被当成已有统计行；写入一律走 setOwnToolTiming，__proto__ 也写为自有键。
   if (!Object.hasOwn(timing.tools, name)) {
     if (Object.keys(timing.tools).length >= TOOL_TIMING_CAP) {
       // The record is non-empty whenever the cap binds, so the scan always
       // names a minimum (the first probe wins against +Infinity).
       let minKey = ''
       let minMs = Infinity
-      for (const k in timing.tools) {
+      for (const k of Object.keys(timing.tools)) {
         if (timing.tools[k].ms < minMs) {
           minMs = timing.tools[k].ms
           minKey = k
         }
       }
       const kept: Record<string, ToolTimingTotals> = {}
-      for (const k in timing.tools) {
-        if (k !== minKey) kept[k] = timing.tools[k]
+      for (const k of Object.keys(timing.tools)) {
+        if (k !== minKey) setOwnToolTiming(kept, k, timing.tools[k])
       }
       timing.tools = kept
     }
-    timing.tools[name] = { calls: 1, ms }
+    setOwnToolTiming(timing.tools, name, { calls: 1, ms })
     return
   }
   const cur = timing.tools[name]
-  timing.tools[name] = { calls: cur.calls + 1, ms: cur.ms + ms }
+  setOwnToolTiming(timing.tools, name, { calls: cur.calls + 1, ms: cur.ms + ms })
 }
 
 /**
@@ -906,7 +943,7 @@ export function applyTimeline(state: TimelineState, event: TimelineEvent, bounds
       // ever reaching `ensureTiming` (an unpaired tool/result prices no call),
       // and an own `undefined`-valued property fails EVERY projection-cache
       // write for the session (the plain-JSON precondition, see TimelineState).
-      else if (state.timing !== undefined) st.timing = { ...state.timing, tools: { ...state.timing.tools } }
+      else if (state.timing !== undefined) st.timing = { ...state.timing, tools: copyToolTimingTable(state.timing.tools) }
     }
     return st
   }
@@ -992,13 +1029,13 @@ export function applyTimeline(state: TimelineState, event: TimelineEvent, bounds
       case 'tool/call': {
         if (data && typeof data.callId === 'string' && typeof data.name === 'string') {
           const s = ensure(['callNames'])
-          // The raw arguments ride along for the result-time file-op derivation
-          // (shared/fileOps.ts) — ONLY where they can be read: an op-bearing
-          // tool, or the run_code root whose description the flush reads.
-          // Skipping the stringify for the rest keeps a large bash/pwsh call's
-          // arguments out of the persisted state.
+          // 原始参数只在结果期仍需推导文件操作或 run_code 描述时随折叠状态走：
+          // 文件操作工具与 run_code。跳过其余工具避免把大 bash/pwsh 参数写进状态；
+          // 超长参数由 compactCallArgs 在折叠期解析并投影成有界、可解析的派生 JSON，
+          // 既不把完整 >16KB 内容写入状态，也不会截断出非法 JSON。派生行增量
+          // 放在宿主拥有的 derived 字段，不进入模型可写的 argsRaw 命名空间。
           const raw = rawArgsNeeded(data.name) ? argsRawOf(data.arguments) : undefined
-          const argsRaw = raw !== undefined && raw.length > 16_384 ? raw.slice(0, 16_384) : raw
+          const projected = raw !== undefined ? compactCallArgs(data.name, raw) : undefined
           const callKeys = Object.keys(s.callNames)
           if (callKeys.length >= 256) {
             const kept: Record<string, (typeof s.callNames)[string]> = {}
@@ -1008,7 +1045,12 @@ export function applyTimeline(state: TimelineState, event: TimelineEvent, bounds
           s.callNames[data.callId] = {
             name: data.name,
             start: event.time,
-            ...(argsRaw !== undefined ? { argsRaw } : {}),
+            ...(projected !== undefined ? { argsRaw: projected.argsRaw } : {}),
+            ...(projected?.derived !== undefined ? { derived: projected.derived } : {}),
+            ...(projected?.truncated === true ? { truncated: true as const } : {}),
+            ...(projected?.truncatedFields !== undefined && projected.truncatedFields.length > 0
+              ? { truncatedFields: projected.truncatedFields }
+              : {}),
           }
         }
         break
@@ -1213,6 +1255,10 @@ export function applyTimeline(state: TimelineState, event: TimelineEvent, bounds
             time: event.time,
             tool: pendingEntry.name,
             argsRaw: pendingEntry.argsRaw,
+            derived: pendingEntry.derived,
+            // 宿主拥有的截断标记：参数被投影截断时，结果期记录也必须可观察。
+            truncated: pendingEntry.truncated,
+            truncatedFields: pendingEntry.truncatedFields,
             meta: data?.meta,
             err: Boolean(data?.error) || toolMsg?.isError === true || firstBlock?.isError === true,
           })
@@ -1222,10 +1268,17 @@ export function applyTimeline(state: TimelineState, event: TimelineEvent, bounds
           // The run_code root settles: its nested ops land with `parent` = this
           // result's row, plus the program description off its call arguments.
           const program = parseCallArgs(pendingEntry?.argsRaw)?.description
+          // 只有 run_code 的 description（program 的输出来源）被截断/舍弃时才标；
+          // 旧条目没有 truncatedFields 时退回原来的粗粒度 truncated 标记。
+          const programTruncated = pendingEntry?.truncatedFields !== undefined
+            ? pendingEntry.truncatedFields.includes('description')
+            : pendingEntry?.truncated === true
           pushFileOps(s, buffered.map(op => ({
             ...op,
             parent: event.seq,
             ...(typeof program === 'string' && program !== '' ? { program } : {}),
+            // run_code 的描述被截断时，带 program 的嵌套记录同样带宿主截断标记。
+            ...(programTruncated ? { truncated: true as const } : {}),
           })))
           const kept: Record<string, FileOpRecord[]> = {}
           for (const k in s.pendingCodeOps) {
@@ -1510,8 +1563,7 @@ function headFieldsOf(state: TimelineState): Snapshot {
   }
   // The timing totals ride the wire as COPIES too (per-name rows included).
   if (state.timing !== undefined) {
-    const tools: Record<string, ToolTimingTotals> = {}
-    for (const k in state.timing.tools) tools[k] = { ...state.timing.tools[k] }
+    const tools = copyToolTimingTable(state.timing.tools)
     result.timing = { ...state.timing, tools }
   }
   // The live system-prompt nodes ride the wire as COPIES: the browser resolves

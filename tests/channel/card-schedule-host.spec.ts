@@ -851,6 +851,8 @@ describe('docs/29 复核 — A/B/C/D/E 与冻结指纹', () => {
 // （`acceptance.machine`、`cost.estimate`），运行目录都没建 —— 红灯既没出在出卡时，
 // 也没出在定时创建时，用户到点才发现「什么都没发生」。现在创建处先过同一道双绿门
 // （`scheduleExamRefusalOf` 调 `examGateOf`），红灯卡直接拒绝且**不落盘**。
+// 宿主 `act` 的预检也把 exam 红灯记为 `preflight-failed`（P1 契约）：红灯卡在
+// 写 `launching` / 进 `scheduleOnce` 之前就停在决策里，连排期入口都不进。
 // ---------------------------------------------------------------------------
 
 /** 一份真实的体检报告：只有第 7 项（成本量级）红。指纹用运行期那个常量。 */
@@ -881,23 +883,46 @@ describe('R4 — 体检红灯的卡不许排期（创建处拒绝，读取照旧
     assert.equal(refusal.includes('跑一次发车体检'), false)
   })
 
-  test('缺 costEstimate（体检第 7 项红）→ 拒绝创建、不写记录、文案点名红灯', async () => {
+  test('缺 costEstimate（体检第 7 项红）→ 记 preflight-failed、不写记录/不建会话、文案点名红灯', async () => {
     const ops = await boot()
     const result = await act(ops, 'launch', oncePayload(), {
       // 少写一个数：卡照常通过 schema，但体检第 7 项红。
       details: detailsOf({ costEstimate: undefined }),
     })
-    assert.equal(result.status, 'refused', JSON.stringify(result))
-    assert.match(String(result.reason), /cost\.estimate/, String(result.reason))
-    assert.match(String(result.reason), /成本量级写进卡/, String(result.reason))
-    assert.match(String(result.reason), /怎么改|补一个预估花费/, String(result.reason))
-    // 不落盘：磁盘上一条排期记录都没有，到点不会再有第二次失败。
+    // P1 契约：宿主 act 的预检把体检红灯记成 preflight-failed 决策（settled），
+    // 在写 launching / 进 guard.prepare 之前返回；不再等发车口才拒绝。
+    assert.equal(result.status, 'settled', JSON.stringify(result))
+    assert.equal(result.decision?.phase, 'preflight-failed', JSON.stringify(result.decision?.data))
+    const data = result.decision?.data ?? {}
+    // 错误文案点名具体红灯（第 7 项标题：成本量级写进卡），不是笼统的 not ok。
+    assert.match(String(data.error), /体检有 1 项红灯/, String(data.error))
+    assert.match(String(data.error), /成本量级写进卡/, String(data.error))
+    assert.match(String(data.error), /先按体检建议改好卡再发车/, String(data.error))
+    // 旧 checks 保持无红（证明拦下它的是体检红灯），exam 报回 8 项且第 7 项是唯一红灯。
+    const checks = data.checks as { id: string; level: string }[]
+    assert.ok(Array.isArray(checks) && checks.length > 0, '决策必须保留旧 checks 供卡片展示')
+    assert.equal(checks.some(check => check.level === 'red'), false, '旧 checks 不得有红：拦截来自 exam')
+    const exam = data.exam as {
+      fingerprint?: string
+      ok?: boolean
+      items?: { id: string; level: string; title: string; fix?: string }[]
+    } | undefined
+    assert.ok(exam !== undefined, '决策必须带上体检报告')
+    assert.equal(exam?.fingerprint, examFingerprint())
+    assert.equal(exam?.ok, false)
+    assert.equal(exam?.items?.length, REDLINE_EXAM_ITEMS.length)
+    const red = exam?.items?.filter(item => item.level === 'red') ?? []
+    assert.deepEqual(red.map(item => item.id), ['cost.estimate'], JSON.stringify(exam))
+    assert.equal(red[0]?.title, '成本量级写进卡')
+    assert.match(String(red[0]?.fix), /补一个预估花费/)
+    // 只有这一条 preflight-failed 决策：没有 launching，也没有 scheduled。
+    assert.deepEqual(ops.decisions.map(decision => decision.phase), ['preflight-failed'])
+    // 不落盘、不建运行目录、不建会话、不 followup：到点不会再有第二次失败。
     assert.deepEqual(records(ops), [])
-    assert.equal(
-      ops.decisions.some(decision => decision.phase === 'scheduled'),
-      false,
-      '拒绝不写一个假的排期决策',
-    )
+    assert.equal(existsSync(schedulesDir(ops)), false, '红灯卡不得写排期目录')
+    assert.equal(existsSync(pluginDataRunsRoot(ops.home)), false, '拒绝发生在 guard.prepare 之前')
+    assert.equal(ops.creates.length, 0, '红灯卡不得建会话')
+    assert.equal(ops.followups.length, 0, '红灯卡不得发起对话')
   })
 
   test('全绿 → 照常落盘（反例：不能靠恒拒「通过」）', async () => {

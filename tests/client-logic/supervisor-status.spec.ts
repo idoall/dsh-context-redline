@@ -97,6 +97,12 @@ interface StatusView {
   readonly suggestedAction?: unknown
   readonly suggestedActionId?: unknown
   readonly turnOpen?: unknown
+  readonly reviewGate?: {
+    readonly outcome?: unknown
+    readonly round?: unknown
+    readonly final?: unknown
+    readonly retryable?: unknown
+  }
 }
 
 function viewOf(value: unknown): StatusView {
@@ -421,5 +427,85 @@ describe('U35 · turnOpen 只认 boolean 事实', () => {
 
   test('老宿主没有这个键：缺省而不是 false，卡片不因此禁用任何按钮', async () => {
     assert.equal((await readViaChannel(payload()))?.turnOpen, undefined)
+  })
+})
+
+// ── review-execution P2-2 · 审阅闸门结论透出（insufficient 可重试 / fail 需人工放行）──
+describe('P2-2 · reviewGate 摘要与线协议', () => {
+  test('宿主摘要透出 insufficient + retryable=true，fail 则 retryable=false', async () => {
+    const insufficient = await summaryFor({
+      tasks: [task('T1', 'DONE')],
+      extra: {
+        status: 'blocked',
+        goalBlockKind: 'milestone',
+        reviewGate: { round: 1, final: false, outcome: 'insufficient', at: 1 },
+      },
+    })
+    assert.deepEqual(insufficient.reviewGate, {
+      outcome: 'insufficient', round: 1, final: false, retryable: true,
+    })
+    const failed = await summaryFor({
+      tasks: [task('T1', 'DONE')],
+      extra: {
+        status: 'blocked',
+        goalBlockKind: 'milestone',
+        reviewGate: { round: 2, final: true, outcome: 'fail', at: 2 },
+      },
+    })
+    assert.deepEqual(failed.reviewGate, {
+      outcome: 'fail', round: 2, final: true, retryable: false,
+    })
+  })
+
+  test('旧台账没有 reviewGate：摘要键集不增长', async () => {
+    const legacy = await summaryFor({ tasks: [task('T1', 'DONE')], extra: { status: 'blocked' } })
+    assert.equal('reviewGate' in legacy, false)
+  })
+
+  test('客户端线协议原样保留 reviewGate，让继续按钮能区分 insufficient 与 fail', async () => {
+    const view = await readViaChannel(payload({
+      goalBlockKind: 'milestone',
+      reviewGate: { outcome: 'insufficient', round: 1, final: false, retryable: true },
+    }))
+    assert.deepEqual(view?.reviewGate, {
+      outcome: 'insufficient', round: 1, final: false, retryable: true,
+    })
+  })
+
+  test('P3-1 畸形 reviewGate 整块丢弃：不会把 fail 闸门伪装成普通继续', async () => {
+    // 每个坏形状都必须让 reviewGate 键整个缺席（客户端退回旧的安全语义），
+    // 而不是带着残缺字段进入卡片。尤其只有 retryable:true 没有 outcome 的形状。
+    const bads: readonly unknown[] = [
+      { retryable: true },
+      { outcome: 'fail', round: 1, final: false },
+      { outcome: 'pass', round: 1, final: false, retryable: false },
+      { outcome: 'insufficient', round: 0, final: false, retryable: true },
+      { outcome: 'insufficient', round: -1, final: false, retryable: true },
+      { outcome: 'insufficient', round: 1.5, final: false, retryable: true },
+      { outcome: 'insufficient', round: '1', final: false, retryable: true },
+      { outcome: 'insufficient', round: 1, final: 'false', retryable: true },
+      { outcome: 'insufficient', round: 1, final: false, retryable: 'true' },
+      // outcome 与 retryable 自相矛盾：fail 闸门带着 retryable:true 也不能被当普通继续。
+      { outcome: 'fail', round: 1, final: false, retryable: true },
+      { outcome: 'insufficient', round: 1, final: false, retryable: false },
+      null, [], 'fail',
+    ]
+    for (const bad of bads) {
+      const view = await readViaChannel(payload({ goalBlockKind: 'milestone', reviewGate: bad }))
+      assert.equal(view !== null && 'reviewGate' in view, false, JSON.stringify(bad))
+    }
+  })
+
+  test('P3-1 合法 reviewGate 逐字段透传且多余字段不搭车', async () => {
+    for (const [raw, expected] of [
+      [{ outcome: 'fail', round: 2, final: true, retryable: false, at: 99, extra: 'x' },
+        { outcome: 'fail', round: 2, final: true, retryable: false }],
+      [{ outcome: 'insufficient', round: 1, final: false, retryable: true },
+        { outcome: 'insufficient', round: 1, final: false, retryable: true }],
+    ] as const) {
+      const view = await readViaChannel(payload({ goalBlockKind: 'milestone', reviewGate: raw }))
+      assert.deepEqual(view?.reviewGate, expected)
+      assert.equal(Object.keys(view?.reviewGate ?? {}).includes('at'), false)
+    }
   })
 })

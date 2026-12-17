@@ -526,11 +526,11 @@ function statusEntriesOf(stdout: string): StatusEntry[] {
 async function statusScan(
   cwd: string,
   runner?: GitRunner,
-): Promise<{ readonly code: number; readonly entries: readonly StatusEntry[] }> {
+): Promise<{ readonly code: number; readonly entries: readonly StatusEntry[]; readonly stderr: string }> {
   const exec = runner ?? run
   const result = await exec(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
-  if (result.code !== 0) return { code: result.code, entries: [] }
-  return { code: 0, entries: statusEntriesOf(result.stdout) }
+  if (result.code !== 0) return { code: result.code, entries: [], stderr: result.stderr.trim() }
+  return { code: 0, entries: statusEntriesOf(result.stdout), stderr: '' }
 }
 
 /**
@@ -1583,10 +1583,61 @@ export async function tagCheckpoint(cwd: string, name: string, message: string):
   if (result.code !== 0) throw new Error(`git tag failed: ${result.stderr.trim()}`)
 }
 
+/**
+ * 一次 ref 存在性查询的结构化结果（review-cleanup-r2 P2-1）。
+ *
+ * 只有 git **确认**这个 ref 不存在时 `ok: true` 与 `present: false` 才同时成立；
+ * `ok: false` 是 git 执行错误（例如退出码 128、stderr 非空）。旧实现只看退出码是否为 0，
+ * 把 128 当成「不存在」，清理就会把没删掉的 ref 报成已删。
+ */
+export interface RefProbe {
+  readonly ok: boolean
+  readonly present: boolean
+  readonly code: number
+  readonly stderr: string
+}
+
+/**
+ * Query one exact ref, separating a confirmed absence from a git failure.
+ *
+ * `rev-parse --verify --quiet <ref>^{commit}` 对不存在的 ref 退出码为 1、无输出、无 stderr；
+ * 退出码 0 且无输出、无 stderr 同样只能是「没有可验证的 ref」。其它非零退出码（如 128）
+ * 或带 stderr 的失败都是执行错误，绝不能读成「不存在」。
+ */
+export async function probeRef(cwd: string, ref: string, runner?: GitRunner): Promise<RefProbe> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+  const stdout = result.stdout.trim()
+  const stderr = result.stderr.trim()
+  if (result.code === 0) {
+    if (stdout !== '') return { ok: true, present: true, code: 0, stderr }
+    return stderr === ''
+      ? { ok: true, present: false, code: 0, stderr }
+      : { ok: false, present: false, code: 0, stderr }
+  }
+  if (result.code === 1 && stdout === '' && stderr === '') {
+    return { ok: true, present: false, code: 1, stderr }
+  }
+  return { ok: false, present: false, code: result.code, stderr }
+}
+
 /** True when the exact ref already exists in this repository. */
-export async function hasRef(cwd: string, ref: string): Promise<boolean> {
-  const result = await run(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
-  return result.code === 0
+export async function hasRef(cwd: string, ref: string, runner?: GitRunner): Promise<boolean> {
+  return (await probeRef(cwd, ref, runner)).present
+}
+
+/** 一次 tag 删除的结构化结果：失败时保留退出码与 stderr，调用方不得当成已删。 */
+export interface RefDeleteResult {
+  readonly ok: boolean
+  readonly code: number
+  readonly stderr: string
+}
+
+/** Delete one local tag and report whether git accepted the deletion. */
+export async function deleteTagRef(cwd: string, ref: string, runner?: GitRunner): Promise<RefDeleteResult> {
+  const exec = runner ?? run
+  const result = await exec(cwd, ['tag', '-d', ref])
+  return { ok: result.code === 0, code: result.code, stderr: result.stderr.trim() }
 }
 
 /**
@@ -1596,9 +1647,8 @@ export async function hasRef(cwd: string, ref: string): Promise<boolean> {
  * longer DONE must not keep a ref that would make its next completion fail with
  * "tag already exists".
  */
-export async function deleteRef(cwd: string, ref: string): Promise<boolean> {
-  const result = await run(cwd, ['tag', '-d', ref])
-  return result.code === 0
+export async function deleteRef(cwd: string, ref: string, runner?: GitRunner): Promise<boolean> {
+  return (await deleteTagRef(cwd, ref, runner)).ok
 }
 
 /** Commit sha a ref points at; `null` when the ref is unknown. */
@@ -2035,21 +2085,43 @@ export async function createRunWorktree(
   }
 }
 
-/** `git status --porcelain` 的路径清单：空数组 = 干净（`docs/26` §二十二 闸门 4）。 */
-export async function porcelainPaths(cwd: string, runner?: GitRunner): Promise<string[]> {
+/** One strict dirty scan: a failed `git status` is a FAILURE, not "clean". */
+export interface DirtyScan {
+  readonly ok: boolean
+  readonly paths: readonly string[]
+  readonly stderr: string
+  readonly code: number
+}
+
+/**
+ * The dirty paths of one checkout, fail-CLOSED.
+ *
+ * `changedPaths()` answers `[]` when `git status` fails, which is right for its
+ * callers ("could not read" must not fail a turn) and catastrophic for a gate:
+ * a held `index.lock`, an unreadable index or a permission error would read as a
+ * clean tree and let a merge or a forced cleanup delete uncommitted work. The
+ * merge engine and the cleanup gate share this ONE strict scan and refuse on
+ * exit != 0. `guardDir` is the run's own ledger directory, which is never the
+ * task's work. `runner` defaults to this module's own git runner.
+ *
+ * It has no parser of its own: paths come from {@link statusScan} and
+ * {@link dirtyPathsOf}, the ONE porcelain read and the ONE copy/rename rule
+ * (`R` contributes both halves, `C` only its destination). A second parser here
+ * used to disagree with `changedPaths`/`dirtyPathsOf` about copies.
+ */
+export async function dirtyPathsStrict(
+  cwd: string,
+  runner?: GitRunner,
+  guardDir = '',
+): Promise<DirtyScan> {
   const exec = runner ?? run
-  const result = await exec(cwd, ['status', '--porcelain'])
-  if (result.code !== 0) return []
-  return result.stdout
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line !== '')
-  // 只保留路径：`?? a.txt` / ` M a.txt` 都取最后一段（重命名行取箭头后的新名）。
-    .map((line) => {
-      const renamed = line.includes(' -> ') ? line.slice(line.indexOf(' -> ') + 4) : line.slice(3)
-      return renamed.trim()
-    })
-    .filter(path => path !== '')
+  const scan = await statusScan(cwd, exec)
+  if (scan.code !== 0) return { ok: false, paths: [], stderr: scan.stderr, code: scan.code }
+  const all = dirtyPathsOf(scan.entries)
+  const paths = guardDir === ''
+    ? all
+    : all.filter(path => path !== guardDir && !path.startsWith(`${guardDir}/`))
+  return { ok: true, paths, stderr: '', code: 0 }
 }
 
 /** `git worktree remove`；`force` 只在人二次确认之后才允许。 */
@@ -2075,10 +2147,21 @@ export async function deleteMergedBranch(cwd: string, branch: string, runner?: G
   return await exec(cwd, ['branch', '-d', branch])
 }
 
+/** 某前缀下本地 tag 的列举结果：列举失败时 `ok: false`，绝不伪装成「没有 tag」。 */
+export interface TagListResult {
+  readonly ok: boolean
+  readonly tags: readonly string[]
+  readonly code: number
+  readonly stderr: string
+}
+
 /** 某前缀下的本地 tag 全名（`guard/<runId>/*`）。 */
-export async function tagsUnderPrefix(cwd: string, prefix: string, runner?: GitRunner): Promise<string[]> {
+export async function tagsUnderPrefix(cwd: string, prefix: string, runner?: GitRunner): Promise<TagListResult> {
   const exec = runner ?? run
   const result = await exec(cwd, ['for-each-ref', '--format=%(refname:short)', `refs/tags/${prefix}`])
-  if (result.code !== 0) return []
-  return result.stdout.split('\n').map(line => line.trim()).filter(line => line.startsWith(prefix))
+  if (result.code !== 0) {
+    return { ok: false, tags: [], code: result.code, stderr: result.stderr.trim() }
+  }
+  const tags = result.stdout.split('\n').map(line => line.trim()).filter(line => line.startsWith(prefix))
+  return { ok: true, tags, code: 0, stderr: result.stderr.trim() }
 }

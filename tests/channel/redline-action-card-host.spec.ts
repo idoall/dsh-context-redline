@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, test } from 'vitest'
+import { afterEach, describe, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
@@ -27,10 +27,36 @@ import { DANGER_FULL_ACCESS, permissionPresetOf } from '../../src/shared/redline
 import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
 import {
   SUPERVISED_HANDOFF_ACTION,
+  handoffGuardPreflightFieldsOf,
   supervisedHandoffDetailsSchema,
+  supervisedHandoffPayloadSchema,
+  supervisedHandoffPlanOf,
   type SupervisedHandoffDetails,
 } from '../../src/shared/redline-action-card'
+import { REDLINE_EXAM_ITEMS, examReportOfItems } from '../../src/shared/redline-exam'
 import SessionStore, { createSession } from '../helpers/session-store'
+import { countCalls, definesLocal, importBindingsFrom, importsModule } from '../helpers/sourceGuard'
+
+/**
+ * 让宿主 `guard.preflight` 的原始回答可注入（仅本 spec 使用）：
+ * `exam` 不可读/缺失/指纹不符这些分支只有把一份**原始宿主回答**喂给 `act` 才能
+ * 走到真实记录路径（记 preflight-failed、不写 launching、不建运行目录）。默认委托给
+ * 真实实现，既有用例行为不变。
+ */
+const preflightOverride = vi.hoisted(() => ({
+  current: undefined as undefined | ((args: { readonly ctx: unknown; readonly call: unknown }) => Promise<unknown>),
+}))
+
+vi.mock('../../src/host/preflight-exam', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/host/preflight-exam')>()
+  return {
+    ...actual,
+    guardPreflightWithExam: async (args: Parameters<typeof actual.guardPreflightWithExam>[0]) => {
+      if (preflightOverride.current !== undefined) return await preflightOverride.current(args)
+      return await actual.guardPreflightWithExam(args)
+    },
+  }
+})
 
 interface CapturedRoute {
   readonly path: string
@@ -78,9 +104,40 @@ const homes: string[] = []
 const workspaces: string[] = []
 
 afterEach(() => {
+  preflightOverride.current = undefined
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true })
   for (const dir of workspaces.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
+
+/** 一份当前版本、8 项齐全的体检报告（默认全绿）。 */
+function examReportOf(over: Partial<Record<string, 'green' | 'yellow' | 'red' | 'gray'>> = {}) {
+  return examReportOfItems(REDLINE_EXAM_ITEMS.map(item => ({
+    id: item.id,
+    level: over[item.id] ?? 'green',
+    title: item.title,
+    detail: 'ok',
+  })))
+}
+
+/** 一份旧 checks 全绿的原始宿主预检回答（exam 字段由各用例自行给）。 */
+function preflightAnswerWith(value: Record<string, unknown>): { readonly ok: true; readonly value: Record<string, unknown> } {
+  return {
+    ok: true,
+    value: {
+      checks: [{ id: 'probes.commands', level: 'green', title: '探针命令', detail: 'ok' }],
+      elapsedMs: 3,
+      ...value,
+    },
+  }
+}
+
+async function assertNoLaunchingOrRunDir(ops: Ops): Promise<void> {
+  assert.deepEqual(ops.decisions.map(decision => decision.phase), ['preflight-failed'])
+  assert.equal(ops.creates.length, 0, 'anchor.start 不得运行')
+  assert.equal(ops.followups.length, 0)
+  assert.equal(existsSync(pluginDataRunsRoot(ops.home)), false, 'guard.prepare 不得运行（不建运行目录/台账）')
+  assert.equal(existsSync(join(ops.cwd, '.guard')), false, '工作区不得出现 guard 运行目录')
+}
 
 function gitRepo(): string {
   const cwd = mkdtempSync(join(tmpdir(), 'redline-card-ws-'))
@@ -374,7 +431,7 @@ describe('supervised handoff card — preflight', () => {
       tasks: [{
         id: 'T1',
         title: '接管验收入口',
-        acceptance: ['探针退出 0'],
+        acceptance: ['探针退出码 0'],
         // 写域里没有 apps/web/scripts：这条路径只能靠 carryIn 进入写域。
         scope: ['src'],
         carryIn: [{ from: script, path: 'apps/web/scripts/verify-home-redesign.mjs' }],
@@ -393,13 +450,81 @@ describe('supervised handoff card — preflight', () => {
   test('H10 the same card without carryIn is recorded as preflight-failed', async () => {
     const ops = await boot()
     const details = detailsOf({
-      tasks: [{ id: 'T1', title: '接管验收入口', acceptance: ['探针退出 0'], scope: ['src'] }],
+      tasks: [{ id: 'T1', title: '接管验收入口', acceptance: ['探针退出码 0'], scope: ['src'] }],
       probes: [{ taskId: 'T1', command: 'node apps/web/scripts/verify-home-redesign.mjs' }],
     })
     const result = await act(ops, 'preflight', PAYLOAD, { details })
     assert.equal(result.decision?.phase, 'preflight-failed')
     const checks = result.decision?.data?.checks as { id: string, level: string }[]
     assert.ok(checks.some(check => check.id === 'probes.commands' && check.level === 'red'), JSON.stringify(checks))
+  })
+
+  /**
+   * P1-1（2026-12-17 审查 §2.2 第 1 条）：旧 checks 全绿但 exam 有红。
+   *
+   * 现场：卡上缺 `costEstimate` 时，七项旧检查全部是绿的，只有体检第 7 项红。
+   * 过去宿主 `act` 只看 `handoffBlockedByOf(preflight.checks)`，于是「仅预检」记
+   * `preflight-ok`，点发车先写 `launching` 再到 `guard.prepare` 才被双绿门拒绝。
+   * 这里直接调用注册进 `actionCards` 的真实 kind，断言阶段与副作用都可观察。
+   */
+  test('P1-1 仅 exam 红（缺成本）：仅预检记 preflight-failed，不记 preflight-ok，也不建任何东西', async () => {
+    const ops = await boot()
+    const details = detailsOf({ costEstimate: undefined })
+    const result = await act(ops, 'preflight', PAYLOAD, { details, cardId: 'card-exam-red-pre' })
+    assert.equal(result.status, 'settled')
+    assert.equal(result.decision?.phase, 'preflight-failed', JSON.stringify(result.decision?.data))
+    const data = result.decision?.data ?? {}
+    const checks = data.checks as { id: string; level: string }[]
+    assert.ok(Array.isArray(checks) && checks.length > 0)
+    assert.equal(checks.some(check => check.level === 'red'), false, '旧 checks 必须仍然全绿（证明拦下它的是 exam）')
+    const exam = data.exam as { items?: { id: string; level: string }[] } | undefined
+    assert.ok(exam !== undefined, '体检报告必须随决策记录返回')
+    const cost = exam?.items?.find(item => item.id === 'cost.estimate')
+    assert.equal(cost?.level, 'red', JSON.stringify(exam))
+    assert.equal(ops.decisions.some(decision => decision.phase === 'preflight-ok'), false, '绝不能记 preflight-ok')
+    assert.equal(ops.decisions.some(decision => decision.phase === 'launching'), false)
+    assert.equal(ops.creates.length, 0, '仅预检不创建会话')
+    assert.equal(existsSync(pluginDataRunsRoot(ops.home)), false, '仅预检不写台账')
+  })
+
+  test('P1-1 仅 exam 红的卡点发车：在写 launching / guard.prepare 之前以 preflight-failed 拒绝', async () => {
+    const ops = await boot()
+    const details = detailsOf({ costEstimate: undefined })
+    const result = await act(ops, 'launch', PAYLOAD, { details, cardId: 'card-exam-red-launch' })
+    assert.equal(result.status, 'settled')
+    assert.equal(result.decision?.phase, 'preflight-failed', JSON.stringify(result.decision?.data))
+    assert.deepEqual(ops.decisions.map(decision => decision.phase), ['preflight-failed'])
+    const data = result.decision?.data ?? {}
+    const checks = data.checks as { id: string; level: string }[]
+    assert.equal(checks.some(check => check.level === 'red'), false, '旧 checks 全绿')
+    const exam = data.exam as { items?: { id: string; level: string }[] } | undefined
+    assert.equal(exam?.items?.find(item => item.id === 'cost.estimate')?.level, 'red')
+    // P3：错误原因必须保留真实红灯项标题（不再被 !exam.ok 抢先压成笼统的 not ok）。
+    assert.match(String(data.error), /成本量级写进卡/, 'decision error 必须带具体红灯标题')
+    assert.equal(ops.creates.length, 0, 'anchor.start 不得运行')
+    assert.equal(ops.followups.length, 0)
+    assert.equal(existsSync(pluginDataRunsRoot(ops.home)), false, 'guard.prepare 不得运行（不建台账/工作树）')
+  })
+
+  test('P1-1 正例：同一张卡补上成本（checks 全绿、exam 全绿）→ preflight-ok，发车走 launching → launched', async () => {
+    const ops = await boot()
+    const details = detailsOf({ costEstimate: '约 5 万 tokens / 半天' })
+    const pre = await act(ops, 'preflight', PAYLOAD, { details, cardId: 'card-exam-green-pre' })
+    assert.equal(pre.decision?.phase, 'preflight-ok', JSON.stringify(pre.decision?.data))
+    const preData = pre.decision?.data ?? {}
+    const preChecks = preData.checks as { level: string }[]
+    assert.equal(preChecks.some(check => check.level === 'red'), false)
+    const preExam = preData.exam as { items?: { level: string }[] } | undefined
+    assert.ok(preExam?.items?.length === 8)
+    assert.equal(preExam?.items?.some(item => item.level === 'red'), false)
+    assert.equal(ops.creates.length, 0, '仅预检仍然零创建')
+
+    const launched = await act(ops, 'launch', PAYLOAD, { details, cardId: 'card-exam-green-launch' })
+    assert.equal(launched.decision?.phase, 'launched', JSON.stringify(launched.decision?.data))
+    // 同一次 act 内先写 launching 再写 launched；两次点击分别观察自己的阶段序列。
+    assert.deepEqual(ops.decisions.map(decision => decision.phase), ['preflight-ok', 'launching', 'launched'])
+    assert.equal(ops.creates.length, 1)
+    assert.equal(ops.followups.length, 1)
   })
 })
 
@@ -685,7 +810,7 @@ describe('supervised handoff card — the recorded kind contract', () => {
     const ops = await boot()
     const plannedDetails = detailsOf({
       tasks: [
-        { id: 'T1', title: '导出切片', acceptance: ['脚本存在'], scope: ['src', 'scripts/verify-new.mjs'] },
+        { id: 'T1', title: '导出切片', acceptance: ['scripts/verify-new.mjs 存在'], scope: ['src', 'scripts/verify-new.mjs'] },
       ],
       probes: [{ taskId: 'T1', command: 'node scripts/verify-new.mjs' }],
     })
@@ -699,7 +824,7 @@ describe('supervised handoff card — the recorded kind contract', () => {
 
     const unownedDetails = detailsOf({
       tasks: [
-        { id: 'T1', title: '导出切片', acceptance: ['脚本存在'], scope: ['src'] },
+        { id: 'T1', title: '导出切片', acceptance: ['scripts/missing-unowned.mjs 存在'], scope: ['src'] },
       ],
       probes: [{ taskId: 'T1', command: 'node scripts/missing-unowned.mjs' }],
     })
@@ -802,5 +927,224 @@ describe('supervised handoff card — launch identity (G12)', () => {
     // 垃圾值不猜：按 1 处理再加一。
     const junk = { cardId: 'card-1', action: SUPERVISED_HANDOFF_ACTION, phase: 'failed', data: { attempt: -3 } }
     assert.equal(attemptOfDecision(junk), 2)
+  })
+})
+// ---------------------------------------------------------------------------
+// previousPlan 解析收口（evidence/review-2026-12-17 §6.4）：宿主不再自留一份
+// previousPlanOf，也不对同一份报告重复解析两次；源码守卫统一走 sourceGuard AST。
+// ---------------------------------------------------------------------------
+
+describe('supervised handoff card — previousPlan parsing is shared and single-call', () => {
+  const HOST_ACTION_CARD_PATH = join(process.cwd(), 'src/host/redline-action-card.ts')
+  const SHARED_ACTION_CARD_PATH = join(process.cwd(), 'src/shared/redline-action-card.ts')
+
+  test('host imports comparablePlanOfWire from the shared module, keeps no local duplicate, and calls it exactly once', () => {
+    const source = readFileSync(HOST_ACTION_CARD_PATH, 'utf8')
+    assert.ok(
+      importsModule(source, HOST_ACTION_CARD_PATH, SHARED_ACTION_CARD_PATH),
+      '宿主必须从 ../shared/redline-action-card 导入',
+    )
+    const bindings = importBindingsFrom(source, HOST_ACTION_CARD_PATH, SHARED_ACTION_CARD_PATH)
+    assert.ok(
+      bindings.some((binding) => binding.importedName === 'comparablePlanOfWire'
+        && binding.localName === 'comparablePlanOfWire'
+        && !binding.typeOnly),
+      'comparablePlanOfWire 必须作为值来自 ../shared/redline-action-card（相对路径变体解析到 shared/redline-action-card.ts）',
+    )
+    assert.ok(
+      !definesLocal(source, ['comparablePlanOfWire', 'previousPlanOf'], HOST_ACTION_CARD_PATH),
+      '不许再保留本地 comparablePlanOfWire / previousPlanOf 定义或赋值',
+    )
+    assert.equal(countCalls(source, 'comparablePlanOfWire', HOST_ACTION_CARD_PATH), 1, '同一份 previousPlan 只解析一次')
+  })
+
+  test('previousPlan guard rejects local arrow copies, non-shared imports and string-only fake calls', () => {
+    for (const localCopy of [
+      'const comparablePlanOfWire = (raw: unknown) => raw',
+      'comparablePlanOfWire = (raw: unknown) => raw',
+      'exports.comparablePlanOfWire = (raw: unknown) => raw',
+      'function previousPlanOf(report: unknown) { return report }',
+      'const { previousPlanOf } = helpers',
+    ]) {
+      assert.ok(
+        definesLocal(localCopy, ['comparablePlanOfWire', 'previousPlanOf'], HOST_ACTION_CARD_PATH),
+        `本地副本必须被拦截: ${localCopy}`,
+      )
+    }
+    const nonShared = "import { comparablePlanOfWire } from './redline-card-schedule'\ncomparablePlanOfWire(report)\n"
+    assert.equal(
+      importBindingsFrom(nonShared, HOST_ACTION_CARD_PATH, SHARED_ACTION_CARD_PATH)
+        .filter((binding) => binding.importedName === 'comparablePlanOfWire').length,
+      0,
+      '非 shared 导入不得算作共享实现',
+    )
+    const sharedVariants = [
+      "import { comparablePlanOfWire } from '../shared/redline-action-card'",
+      "import{comparablePlanOfWire}from'../shared/redline-action-card.ts'",
+      'import type { comparablePlanOfWire } from "../shared/redline-action-card"',
+    ]
+    for (const variant of sharedVariants) {
+      const bindings = importBindingsFrom(variant, HOST_ACTION_CARD_PATH, SHARED_ACTION_CARD_PATH)
+      assert.equal(bindings.length, 1, `相对路径变体必须解析到共享模块: ${variant}`)
+      assert.equal(bindings[0]?.importedName, 'comparablePlanOfWire')
+      assert.equal(bindings[0]?.localName, 'comparablePlanOfWire')
+      if (variant.startsWith('import type')) assert.equal(bindings[0]?.typeOnly, true)
+    }
+    const fakeCalls = [
+      "import { comparablePlanOfWire } from '../shared/redline-action-card'",
+      "const note = 'comparablePlanOfWire(report)'",
+      "const tpl = `comparablePlanOfWire(report)`",
+      "const view = <p>comparablePlanOfWire(report)</p>",
+      '// comparablePlanOfWire(report)',
+      '/* comparablePlanOfWire(report) */',
+      'comparablePlanOfWire(report)',
+    ].join('\n')
+    assert.equal(countCalls(fakeCalls, 'comparablePlanOfWire', 'snippet.tsx'), 1, '字符串/模板/JSX/注释里的同名调用不得被计数')
+    assert.equal(countCalls("const note = 'comparablePlanOfWire(report)'", 'comparablePlanOfWire', HOST_ACTION_CARD_PATH), 0, '只有字符串假调用时计数必须为 0')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 体检报告异常分支（review 2026-12-17 P2/P3）：宿主必须 fail-closed。
+// 旧 checks 全绿、exam 无红也不能放行：不可读/缺失/指纹或版本不符都记
+// preflight-failed，且在写 launching / guard.prepare 之前返回（无运行目录）。
+// ---------------------------------------------------------------------------
+
+describe('supervised handoff card — exam report anomalies are fail-closed', () => {
+  test('rawExam present but malformed → preflight-failed，无 launching、无运行目录', async () => {
+    const ops = await boot()
+    preflightOverride.current = async () => preflightAnswerWith({ exam: { version: '1', fingerprint: 'x' } })
+    try {
+      const result = await act(ops, 'launch', PAYLOAD, { cardId: 'card-exam-malformed' })
+      assert.equal(result.decision?.phase, 'preflight-failed', JSON.stringify(result.decision?.data))
+      assert.match(String(result.decision?.data?.error), /exam report is unreadable/)
+      await assertNoLaunchingOrRunDir(ops)
+    } finally {
+      preflightOverride.current = undefined
+    }
+  })
+
+  test('缺 exam（旧宿主/漏字段）→ preflight-failed，无 launching、无运行目录', async () => {
+    const ops = await boot()
+    preflightOverride.current = async () => preflightAnswerWith({})
+    try {
+      const result = await act(ops, 'launch', PAYLOAD, { cardId: 'card-exam-missing' })
+      assert.equal(result.decision?.phase, 'preflight-failed', JSON.stringify(result.decision?.data))
+      assert.match(String(result.decision?.data?.error), /no exam report/)
+      await assertNoLaunchingOrRunDir(ops)
+    } finally {
+      preflightOverride.current = undefined
+    }
+  })
+
+  test('exam 指纹不符 → preflight-failed，原因点名版本/指纹不一致', async () => {
+    const ops = await boot()
+    preflightOverride.current = async () => preflightAnswerWith({
+      exam: { ...examReportOf(), fingerprint: '0'.repeat(64) },
+    })
+    try {
+      const result = await act(ops, 'launch', PAYLOAD, { cardId: 'card-exam-fingerprint' })
+      assert.equal(result.decision?.phase, 'preflight-failed', JSON.stringify(result.decision?.data))
+      assert.match(String(result.decision?.data?.error), /体检规则版本不一致/)
+      await assertNoLaunchingOrRunDir(ops)
+    } finally {
+      preflightOverride.current = undefined
+    }
+  })
+
+  test('exam 版本不符 → preflight-failed，原因点名版本/指纹不一致', async () => {
+    const ops = await boot()
+    preflightOverride.current = async () => preflightAnswerWith({
+      exam: { ...examReportOf(), version: '0' },
+    })
+    try {
+      const result = await act(ops, 'launch', PAYLOAD, { cardId: 'card-exam-version' })
+      assert.equal(result.decision?.phase, 'preflight-failed', JSON.stringify(result.decision?.data))
+      assert.match(String(result.decision?.data?.error), /体检规则版本不一致/)
+      await assertNoLaunchingOrRunDir(ops)
+    } finally {
+      preflightOverride.current = undefined
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// P3-2：宿主 guard.preflight 请求的公共字段与共享派生逐字段对齐（全字段与缺省两形）。
+// 任何一边漏字段/多字段、或 visual 线形状没包对，这里都会红。
+// ---------------------------------------------------------------------------
+
+describe('supervised handoff card — guard.preflight fields align with shared derivation', () => {
+  test('P3-2 宿主 preflightOf 发出的 guard.preflight 字段与共享派生一致（全字段与缺省两形）', async () => {
+    const ops = await boot()
+    const captured: Record<string, unknown>[] = []
+    preflightOverride.current = async ({ call }) => {
+      captured.push(call as Record<string, unknown>)
+      return preflightAnswerWith({ exam: examReportOf() })
+    }
+    try {
+      const fullDetails = detailsOf()
+      const fullPayloadRaw = {
+        useWorktree: true,
+        visualEnabled: true,
+        dangerFullAccess: true,
+        evaluator: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+        evaluatorFallback: { provider: 'provider-b', model: 'model-b' },
+        worktreeFrom: 'dev',
+        costEstimate: '约 9 万 tokens / 半天',
+      }
+      const fullResult = await act(ops, 'preflight', fullPayloadRaw, {
+        details: fullDetails,
+        cardId: 'card-fields-full',
+      })
+      assert.equal(fullResult.decision?.phase, 'preflight-ok', JSON.stringify(fullResult.decision?.data))
+
+      const minimalDetails = detailsOf({ costEstimate: undefined })
+      const minimalPayloadRaw = { useWorktree: false, visualEnabled: false, dangerFullAccess: false }
+      const minimalResult = await act(ops, 'preflight', minimalPayloadRaw, {
+        details: minimalDetails,
+        cardId: 'card-fields-minimal',
+      })
+      assert.equal(minimalResult.decision?.phase, 'preflight-ok', JSON.stringify(minimalResult.decision?.data))
+    } finally {
+      preflightOverride.current = undefined
+    }
+    assert.equal(captured.length, 2)
+
+    const checkOne = (call: Record<string, unknown>, details: SupervisedHandoffDetails, payloadRaw: Record<string, unknown>, cardId: string): void => {
+      const parsedPayload = supervisedHandoffPayloadSchema.safeParse(payloadRaw)
+      assert.equal(parsedPayload.success, true)
+      if (!parsedPayload.success) return
+      const plan = supervisedHandoffPlanOf(details, parsedPayload.data)
+      assert.equal(plan.ok, true)
+      if (!plan.ok) return
+      const fields = handoffGuardPreflightFieldsOf(plan.plan, details)
+      const { op, sessionId, cardId: sentCardId, visual, ...rest } = call
+      assert.equal(op, 'guard.preflight')
+      assert.equal(sessionId, ops.agent.id)
+      assert.equal(sentCardId, cardId)
+      const visualBag = visual as { enabled?: unknown } | undefined
+      assert.deepEqual(visual, { enabled: plan.plan.visualEnabled }, '宿主线形状必须是 visual.enabled')
+      assert.equal(visualBag?.enabled, fields.visualEnabled)
+      assert.equal(Object.hasOwn(rest, 'visualEnabled'), false, '宿主请求不直接发 visualEnabled')
+      // 去掉调用方私有字段并还原 visualEnabled 形状后，字段集合与值必须与共享派生逐字一致。
+      const normalized = { ...rest, visualEnabled: visualBag?.enabled }
+      assert.deepEqual(Object.keys(normalized).sort(), Object.keys(fields).sort(), '宿主字段集合必须与共享派生完全对齐')
+      assert.deepEqual(normalized, fields, '宿主字段值必须与共享派生逐字一致')
+    }
+
+    checkOne(captured[0]!, detailsOf(), {
+      useWorktree: true,
+      visualEnabled: true,
+      dangerFullAccess: true,
+      evaluator: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+      evaluatorFallback: { provider: 'provider-b', model: 'model-b' },
+      worktreeFrom: 'dev',
+      costEstimate: '约 9 万 tokens / 半天',
+    }, 'card-fields-full')
+    checkOne(captured[1]!, detailsOf({ costEstimate: undefined }), {
+      useWorktree: false,
+      visualEnabled: false,
+      dangerFullAccess: false,
+    }, 'card-fields-minimal')
   })
 })

@@ -35,6 +35,7 @@ import {
   type SupervisedHandoffTaskKind,
 } from './redline-card-plan'
 import { strictModeDecisionOf, type StrictModeDecision } from './redline-strict-mode'
+import { permissionPresetOf, type DangerFullAccess } from './redline-permission'
 
 /** The `action` value the model must write, and the kind the client registers. */
 export const SUPERVISED_HANDOFF_ACTION = 'dsh-context-redline:supervised-handoff'
@@ -478,6 +479,55 @@ export function supervisedHandoffPlanOf(
 }
 
 /**
+ * `guard.preflight` 的公共字段集合（宿主与客户端共用的唯一一份派生）。
+ *
+ * `visualEnabled` 是客户端 `GuardPreflightInput` 的形状；宿主自己的线调用按
+ * `guard.preflight` 的参数形状把它包成 `visual: { enabled }`（channel 的映射不变）。
+ */
+export interface HandoffGuardPreflightFields {
+  readonly tasks: ReturnType<typeof handoffPreflightTasksOf>
+  readonly probes: ReturnType<typeof handoffPreflightProbesOf>
+  readonly evaluator?: SupervisedHandoffRoute
+  readonly evaluatorFallback?: SupervisedHandoffRoute
+  readonly visualEnabled: boolean
+  readonly worktree: boolean
+  readonly worktreeFrom?: string
+  readonly acceptance: string
+  readonly goal: string
+  readonly costEstimate?: string
+  readonly guardTier: 'supervised'
+  readonly permissionPreset?: DangerFullAccess
+}
+
+/**
+ * plan → `guard.preflight` 公共字段派生：宿主 `preflightOf` 与客户端
+ * `autoPreflightInputOf` 都必须走这一份，绝不再各自手写一份字段清单（P3-2）。
+ *
+ * 只派生两个调用方共有的字段；`op` / `sessionId` / `cardId` 与宿主线形状的
+ * `visual` 包装由调用方各自补上。
+ */
+export function handoffGuardPreflightFieldsOf(
+  plan: SupervisedHandoffPlan,
+  card: Pick<SupervisedHandoffDetails, 'goal' | 'acceptance'>,
+): HandoffGuardPreflightFields {
+  const permissionPreset = permissionPresetOf(plan.dangerFullAccess)
+  return {
+    tasks: handoffPreflightTasksOf(plan.tasks),
+    probes: handoffPreflightProbesOf(plan.probes),
+    ...(plan.evaluator === undefined ? {} : { evaluator: plan.evaluator }),
+    ...(plan.evaluatorFallback === undefined ? {} : { evaluatorFallback: plan.evaluatorFallback }),
+    visualEnabled: plan.visualEnabled,
+    worktree: plan.useWorktree,
+    ...(plan.worktreeFrom === undefined ? {} : { worktreeFrom: plan.worktreeFrom }),
+    acceptance: card.acceptance,
+    goal: card.goal,
+    ...(plan.costEstimate === undefined ? {} : { costEstimate: plan.costEstimate }),
+    guardTier: 'supervised',
+    ...(permissionPreset === undefined ? {} : { permissionPreset }),
+  }
+}
+
+/**
  * 把卡片里的 `carryIn` 按**任务 id** 回填到点击载荷的计划行上。
  *
  * 按 id 而不是按位置：载荷可能增删过任务，位置对不上就会把一条引入声明挂到别的
@@ -578,6 +628,54 @@ export function comparablePlanOf(details: SupervisedHandoffDetails): HandoffComp
     })),
     probes: details.probes.map(probe => ({ taskId: probe.taskId, command: probe.command.trim() })),
   }
+}
+
+/**
+ * 严格解析线上传来的「上一张卡的可比投影」（`docs/26` §二十一）。
+ *
+ * 宿主与客户端都调用这一份 `comparablePlanOfWire`：
+ * 任何一项不成形就整块丢弃（返回 `undefined` = `fresh`）—— 宁可少显示一句对比，
+ * 也不拿半块数据去算差异。未知键与嵌套验收文本不在比较域，直接忽略。
+ */
+export function comparablePlanOfWire(raw: unknown): HandoffComparablePlan | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const bag = raw as Record<string, unknown>
+  const goal = typeof bag.goal === 'string' ? bag.goal : null
+  const acceptance = typeof bag.acceptance === 'string' ? bag.acceptance : null
+  const discipline = typeof bag.discipline === 'string' ? bag.discipline : null
+  if (goal === null || acceptance === null || discipline === null) return undefined
+  if (!Array.isArray(bag.tasks) || !Array.isArray(bag.probes)) return undefined
+  const tasks: HandoffComparableTask[] = []
+  for (const item of bag.tasks) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
+    const task = item as Record<string, unknown>
+    if (typeof task.id !== 'string' || typeof task.title !== 'string') return undefined
+    if (!Array.isArray(task.scope) || !task.scope.every(entry => typeof entry === 'string')) return undefined
+    if (!Array.isArray(task.dependsOn) || !task.dependsOn.every(entry => typeof entry === 'string')) return undefined
+    if (!Array.isArray(task.carryIn)) return undefined
+    const carryIn: { from: string; path: string }[] = []
+    for (const entry of task.carryIn) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined
+      const shaped = entry as Record<string, unknown>
+      if (typeof shaped.from !== 'string' || typeof shaped.path !== 'string') return undefined
+      carryIn.push({ from: shaped.from, path: shaped.path })
+    }
+    tasks.push({
+      id: task.id,
+      title: task.title,
+      scope: task.scope,
+      dependsOn: task.dependsOn,
+      carryIn,
+    })
+  }
+  const probes: { taskId: string; command: string }[] = []
+  for (const item of bag.probes) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
+    const probe = item as Record<string, unknown>
+    if (typeof probe.taskId !== 'string' || typeof probe.command !== 'string') return undefined
+    probes.push({ taskId: probe.taskId, command: probe.command })
+  }
+  return { goal, acceptance, discipline, tasks, probes }
 }
 
 function sameTask(left: HandoffComparableTask, right: HandoffComparableTask): boolean {

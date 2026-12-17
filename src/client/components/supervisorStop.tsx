@@ -40,10 +40,14 @@ export interface SupervisorStopActions {
   readonly busy?: boolean
   readonly disabled?: boolean
   readonly disabledNote?: string
+  /** insufficient 闸门：提供一次点击、不带 overrideMilestone 的普通继续/重试审阅。 */
+  readonly showRetry?: boolean
   readonly overrideArmed?: boolean
   readonly rollbackArmed?: boolean
   readonly showRollback?: boolean
   readonly error?: string
+  /** 普通继续/重试审阅（不带 override）；只有 showRetry 为真时渲染。 */
+  readonly onRetry?: () => void
   readonly onOverride: () => void
   readonly onRollback: () => void
 }
@@ -148,14 +152,41 @@ function reviewFindingGroupOf(
     ...items.map((item, index) => reviewFindingItemOf(item, index))))
 }
 
+/** 普通重试的可操作指引：只在真实渲染了重试按钮时出现，fail/旧摘要不点名不存在的动作。 */
+function retryHintOf(actions: SupervisorStopActions | undefined, t: Translate): ReactElement | null {
+  const retryVisible = actions?.showRetry === true && actions.onRetry !== undefined
+  return retryVisible
+    ? h('div', {
+      className: 'redline-guard-alert-body',
+      'data-redline-supervisor-stopped-retry-hint': '1',
+    }, t('supervisor.stopped.review.retryHint'))
+    : null
+}
+
 function stopActionsOf(actions: SupervisorStopActions, t: Translate): ReactElement {
   const disabled = actions.busy === true || actions.disabled === true
   const rollbackVisible = actions.showRollback !== false
+  const retryVisible = actions.showRetry === true && actions.onRetry !== undefined
   return h('div', { className: 'redline-guard-actions', 'data-redline-supervisor-stop-actions': '1' },
+    // insufficient：两条清晰动作——普通「继续运行（重试审阅）」一次点击、不带
+    // override；显式「人工放行本轮」仍要二次确认才发送 overrideMilestone: true。
+    // fail 耗尽只保留显式放行（二次确认），普通继续会被宿主拒绝。
+    !retryVisible
+      ? null
+      : h('button', {
+        type: 'button',
+        className: 'redline-confirm-btn redline-confirm-btn-ok',
+        'data-redline-supervisor-resume': '1',
+        disabled,
+        onClick: actions.onRetry,
+      }, t('supervisor.stopped.review.retry')),
     h('button', {
       type: 'button',
       className: 'redline-confirm-btn redline-confirm-btn-ok',
-      'data-redline-supervisor-resume': '1',
+      // fail 闸门没有普通重试按钮，保留既有 resume 选择器指向显式放行按钮；
+      // insufficient 的重试按钮已占用 resume，显式放行用 override 选择器区分。
+      ...(retryVisible ? {} : { 'data-redline-supervisor-resume': '1' }),
+      'data-redline-supervisor-override': '1',
       disabled,
       onClick: actions.onOverride,
     }, actions.overrideArmed === true
@@ -249,6 +280,7 @@ function reviewStopNoticeOf(
       'data-redline-supervisor-review-report-path': '1',
     }, t('supervisor.stopped.review.report', { path: review.reportPath })),
   summary === undefined ? null : reviewReportLinkOf(summary, t, openPath, sessionId),
+  retryHintOf(actions, t),
   h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-next': '1' },
     t('supervisor.stopped.review.next')),
   actions === undefined ? null : stopActionsOf(actions, t))
@@ -290,6 +322,8 @@ export function SupervisorStopNoticeView(
     ? null
     : h('div', { className: 'redline-guard-alert-body', 'data-redline-supervisor-stopped-next': '1' },
       t('supervisor.stopped.next', { next: notice.next })),
+  // 真实 insufficient 摘要没有 blockingReview，走本通用分支；重试指引同样按真实动作渲染。
+  retryHintOf(actions, t),
   actions === undefined ? null : stopActionsOf(actions, t))
 }
 

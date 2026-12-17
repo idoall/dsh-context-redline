@@ -834,7 +834,8 @@ F28b 是改写，不增条数）。
 | Q2 | `git merge-base --is-ancestor <merged.fromSha> <merged.to>` 为假（目标分支被 reset 过） | 拒绝：`target-lost`，文案点明目标分支；零删除 |
 | Q3 | 该 run 的执行会话此刻有进行中的 turn | 拒绝：`turn-open`；零删除 |
 | Q4 | 检出目录已不存在 / 不是本仓的检出（软链、异仓） | 拒绝：`missing-checkout` / `foreign-checkout`；零删除 |
-| Q5 | `git status --porcelain` 非空且 `force !== true` | 拒绝：`dirty`，并把脏路径清单原样返回；零删除 |
+| Q5 | `git status --porcelain=v1 -z --untracked-files=all` 非空且 `force !== true` | 拒绝：`dirty`，并把脏路径清单原样返回；零删除 |
+| Q5b | `git status --porcelain=v1 -z --untracked-files=all` 失败（退出码非 0） | 拒绝：`status-failed`，返回退出码与 git stderr；即使 `force=true` 也零删除、不写 `cleanup`/`cleaned` |
 | Q6 | 四道闸门全过 | 依次：`git worktree remove`（`force` 时加 `--force`）→ `git worktree prune` → `git branch -d guard/<runId>` → 删除 `guard/<runId>/*` 本地 tag |
 | Q7 | 分支上还有合并之外的提交（`branch -d` 会拒绝） | 分支**保留**，如实回答 `branchDeleted: false`；**绝不**改用 `-D` |
 | Q8 | 清理成功 | `tasks.json` 写入 `cleaned: {at, worktreeRemoved, branchDeleted, deletedTags}`，`state.jsonl` 追加 `run.cleaned`；**台账目录 `runs/<runId>` 保留** |
@@ -842,6 +843,12 @@ F28b 是改写，不增条数）。
 | Q10 | 对已清理的运行再点一次 | 幂等：不删任何东西，如实回答"已清理" |
 | Q11 | 运行没有工作树 | 拒绝：`no-worktree`（没有可清理的对象） |
 | Q12 | 后台自动清理 | 永不存在：只有显式 `guard.cleanup` 调用，且 UI 只在「已合并 + 未清理 + 用了工作树」时显示按钮 |
+| Q13 | `git rev-parse --verify --quiet <ref>^{commit}` 退出码 128，或 `for-each-ref` 失败 | 拒绝：`ref-query-failed` + 可读 stderr；不写 `cleaned`、保留 `cleanup` 意图，重试补删剩余项；只有退出码 1 且无 stdout、无 stderr，或退出码 0 且 stdout 与 stderr 都为空，才算确认不存在（退出码 0 且 stdout 非空优先视为存在，即使 stderr 也非空；只有 stdout 为空且 stderr 非空，或其它非零退出码，才算查询失败） |
+| Q14 | `git tag -d` 失败，或删后 `for-each-ref` 仍有本轮残留 tag | 拒绝：`tag-delete-failed` + 可读详情；不写 `cleaned`、保留 `cleanup` 意图，重试补删剩余项；绝不把没删掉的 ref 报成已删 |
+| Q15 | 清理意图或 `cleaned` 写账期间有并发台账写入（扩域、新回合状态等） | 两处写账都走 `GuardStore.mutate`：锁内基于 `current` 重新校验并合并，并发写入不丢失；写 `cleaned` 同时清掉 `cleanup` |
+| Q16 | `tasks.json` 已写 `cleaned`，但 `state.jsonl` 追加 `run.cleaned` 失败 | 首调返回 `ledger-write-failed`（可观察失败）；重试或 `alreadyClean` 入口在 `GuardStore` 同一把 run 锁内检查对应 `runId + at` 的 `run.cleaned`，缺失才幂等补写并尽量重渲染 `TASKS.md`；已有对应事件绝不重复追加，并发入口最终恰好一条事件，崩溃留下的半行不会误报解析失败 |
+| Q17 | 篡改/损坏的 `cleanup` 意图（tag 不在 `guard/<runId>/` 命名空间、`startedAt` 非有限数等） | `cleanupIntentOf` 读作 `undefined`；拒绝（例如 `missing-checkout`），绝不删除或谎报任意 ref |
+| Q18 | 重启后冷启动（`ctx.sessions.get(sessionId) === undefined`） | 回合状态未知：仅「已有合法 `cleanup` 意图 + 检出缺失」允许继续补删分支/tag 并写 `cleaned`；有意图但检出仍在→拒绝且零删除；live 但无意图且检出缺失→返回清理语言的 `missing-checkout`，不泄露合并措辞 |
 
 ### 22.2 摆放（SSOT）
 
@@ -854,6 +861,23 @@ F28b 是改写，不增条数）。
   幂等判定也读它 —— 绝不再另存一个标记文件。
 
 ### 22.3 变异证据（本轮实测）
+
+补充（2026-12-17 `review-cleanup-r2`）：删除前落盘的 `cleanup` 意图是 `GuardState` 的正式
+可选字段（`schema.ts` 的 `CleanupIntent`，与 `cleaned` 同一类型真相源）；旧台账没有该字段，
+读取时由 `cleanupIntentOf` 校验形状、`tags` 前缀（每项必须以 `guard/<runId>/` 开头）与
+`startedAt` 为有限数，非法即读作 `undefined`。意图与 `cleaned` 的写入都走 `GuardStore.mutate`
+（锁内基于最新台账重新校验合并），不得用删除前的 `state` 快照 `update` 覆盖并发写入；
+`tasks.json` 的 `cleaned` 由 `GuardStore.mutate` 提交；`run.cleaned` 事件由
+`ensureCleanupRecorded` 在已清理入口幂等补齐（review-cleanup-r3 P2：检查与追加统一走
+`GuardStore.appendEventsOnce`，在同一把 run 锁内完成，只补事件、不写 `tasks.json`），
+`TASKS.md` 只是渲染、可重渲染。
+
+补充（2026-12-17 `review-cleanup-r4`）：`state.jsonl` 的唯一追加出口 `GuardStore.appendEventsUnlocked`
+（`update`/`mutate`/`appendEvents` 与 `appendEventsOnce` 共用，均在 run 锁内）在追加前检查既有文件：
+存在且末尾非换行（崩溃半行）时先补一个 `\n` 再追加事件，仍只追加不改写既有字节；因此
+`runCleanup` 的 `mutate → appendEventsUnlocked` 主提交路径不会把 `run.cleaned` 粘在残片后成为非法行，
+重试也只会幂等补齐缺失事件。Q13 的条目同时与 `probeRef` 实现对齐：退出码 0 且 stdout 非空时
+优先 `present: true`（stderr 非空也不改判），只有 stdout 为空且 stderr 非空才是查询失败。
 
 每个变异都是**故意改坏实现** → 跑 `tests/channel/goal-supervisor-cleanup.spec.ts` → 确认变红 → 还原。
 
@@ -873,6 +897,10 @@ F28b 是改写，不增条数）。
 对应用例立刻指出是哪一道。
 
 ## 二十三、R8 独立复审：未修复清单（2026-12-10）
+
+（后续 `review-cleanup-r2` 修复轮已落地：`cleanup` 意图成为 `GuardState` 正式字段并校验
+命名空间与有限 `startedAt`；`status-failed` / `ref-query-failed` / `tag-delete-failed` /
+`ledger-write-failed` / `missing-checkout` 的判定与恢复语义见 §二十二 Q5b、Q13–Q18。）
 
 一轮**独立只读复审**（只给 diff、不给实现过程）在 §十九–§二十二 的成品上发现问题。下面的
 条目是**待办**，不是已修：本轮交付时它们全部仍然存在，按严重度排序，修复时每条都要先补

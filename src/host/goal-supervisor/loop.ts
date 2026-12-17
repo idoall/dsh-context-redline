@@ -52,7 +52,7 @@ import { goalBudgetLow, goalRounds, nextGoalRounds } from './budget'
 import { nextProgressOf, progressFuseLimitOf, type ProgressSignals } from './progress'
 import { phaseOfRunState } from './run-phase'
 import { spendDecisionOf, spendPolicyOf } from './spend'
-import { attributionLineOf, recordedAttributionOf, stopAttributionOf } from './attribution'
+import { attributionLineOf, recordedAttributionOf, stopAttributionOf, type StopAttributionKind } from './attribution'
 import {
   attemptLimitCopyOf, blockedStopCopyOf, progressFuseCopyOf, reviewBlockedCopyOf, type StopCopy,
 } from './runtime-copy'
@@ -469,7 +469,17 @@ export function mergeRuntimeConfig(
   let goalBlockKind = next.goalBlockKind
   let attribution = next.attribution
   let reviewRework = next.reviewRework
-  if (base !== undefined && auditedTaskId !== undefined && current.updatedAt !== base.updatedAt) {
+  let reviewGate = next.reviewGate
+  let milestoneOverride = next.milestoneOverride
+  // pauseRunOf 只写 status 不推进 updatedAt：即使时间戳没变，运行级强状态变化
+  // 也必须进入并发合并分支，否则旧审计快照会把 paused 复活成 active。
+  const concurrentRuntimeChange = base !== undefined && auditedTaskId !== undefined
+    && (current.updatedAt !== base.updatedAt || current.status !== base.status)
+  if (concurrentRuntimeChange) {
+    // 运行级强状态在并发期间被改写（最典型是 pauseRunOf 把 tasks.json 写成 paused）：
+    // 这份审计快照读的是旧 active 台账，整体作废，原样返回锁内最新台账，
+    // 调用方不得把审计结论、commit.done 或后续调度写回去。
+    if (current.status !== base.status) return current
     const baseById = new Map(base.tasks.map(task => [task.id, task]))
     const currentById = new Map(current.tasks.map(task => [task.id, task]))
     tasks = next.tasks.map((nextTask) => {
@@ -499,15 +509,53 @@ export function mergeRuntimeConfig(
     })
     const currentAudited = currentById.get(auditedTaskId)
     const baseAudited = baseById.get(auditedTaskId)
-    if (currentAudited !== undefined && baseAudited !== undefined && currentAudited.reopenedAt !== baseAudited.reopenedAt) {
+    const auditedReopened = currentAudited !== undefined && baseAudited !== undefined
+      && currentAudited.reopenedAt !== baseAudited.reopenedAt
+    if (auditedReopened) {
       status = current.status
       activeTaskIds = current.activeTaskIds
       doneOrder = current.doneOrder
       goalBlocked = current.goalBlocked
       goalBlockKind = current.goalBlockKind
       attribution = current.attribution
-      reviewRework = current.reviewRework
+    } else {
+      // 三路合并运行级字段：current 相对 base 改过的字段（并发 pause/恢复/人工回退
+      // 兄弟任务清掉残态）一律以 current 为准；没改过的才采信本次审计的 next。
+      const preferCurrent = <T>(fromBase: T, fromCurrent: T, fromNext: T): T =>
+        sameValueOf(fromCurrent, fromBase) ? fromNext : fromCurrent
+      status = next.status
+      goalBlocked = preferCurrent(base.goalBlocked, current.goalBlocked, next.goalBlocked)
+      goalBlockKind = preferCurrent(base.goalBlockKind, current.goalBlockKind, next.goalBlockKind)
+      attribution = preferCurrent(base.attribution, current.attribution, next.attribution)
+      // activeTaskIds / doneOrder 保留并发写入的增删（例如回退兄弟任务把它的 id 从
+      // doneOrder 与进行中集合移除），同时叠加本次审计对自身任务做的开始/完成变更。
+      const baseActive = base.activeTaskIds
+      const removedByAudit = new Set(baseActive.filter(id => !next.activeTaskIds.includes(id)))
+      const mergedActive = current.activeTaskIds.filter(id => !removedByAudit.has(id))
+      for (const id of next.activeTaskIds) {
+        if (!baseActive.includes(id) && !mergedActive.includes(id)) mergedActive.push(id)
+      }
+      activeTaskIds = mergedActive
+      if (current.doneOrder === undefined && base.doneOrder === undefined) {
+        doneOrder = next.doneOrder
+      } else {
+        const baseDone = base.doneOrder ?? []
+        const nextDone = next.doneOrder ?? []
+        const removedDone = new Set(baseDone.filter(id => !nextDone.includes(id)))
+        const mergedDone = (current.doneOrder ?? []).filter(id => !removedDone.has(id))
+        for (const id of nextDone) {
+          if (!baseDone.includes(id) && !mergedDone.includes(id)) mergedDone.push(id)
+        }
+        doneOrder = mergedDone
+      }
     }
+    // 并发写入（人工回退重开任务、普通恢复清闸门、人工放行/清除放行记录）期间，
+    // 在途审计快照里的审阅/放行字段已经过期：一律以锁内最新台账为准，否则人工
+    // 刚清掉的 reviewGate/milestoneOverride/reviewRework 会被 verifyOnly/普通审计
+    // 写回复活（review-execution-r4 P2-1）。审阅合并路径不走这里，仍用 next。
+    reviewRework = current.reviewRework
+    reviewGate = current.reviewGate
+    milestoneOverride = current.milestoneOverride
   }
   return {
     ...next,
@@ -519,6 +567,8 @@ export function mergeRuntimeConfig(
     ...(goalBlockKind === undefined ? { goalBlockKind: undefined } : { goalBlockKind }),
     ...(attribution === undefined ? { attribution: undefined } : { attribution }),
     reviewRework,
+    reviewGate,
+    milestoneOverride,
     evaluator: current.evaluator,
     evaluatorFallback: current.evaluatorFallback,
     executor: current.executor,
@@ -531,16 +581,158 @@ export function mergeRuntimeConfig(
   }
 }
 
+interface PersistMergeOptions {
+  readonly base?: GuardState
+  readonly auditedTaskId?: string
+  /**
+   * 审阅结论写回的并发合并：审阅耗时数分钟，落盘前必须在锁内核对最新台账，
+   * 不能用旧快照覆盖并发的人工回退/恢复/扩域。
+   */
+  readonly review?: {
+    readonly base: GuardState
+    readonly batchIds: readonly string[]
+    /**
+     * 落盘时发现被审阅批次/运行级审阅字段被并发人工改写：置 true。
+     * 调用方据此停止后续副作用（如 blockGoal、commit.done），保留最新台账并
+     * 让下一轮重试，而不是把未落盘的旧结论当成成功继续。
+     */
+    readonly conflict?: { value: boolean }
+  }
+}
+
+/**
+ * 规范化 JSON 序列化：对象键排序、忽略 undefined 字段。
+ *
+ * `store.mutate` 每次从磁盘重读台账，同一份值也会是不同的对象引用；并发合并
+ * 必须按值比较（逐字段/规范化序列化），否则任何并发写入都会被误判成冲突，
+ * 静默丢掉审阅结论与事件（review-execution P2-1）。
+ */
+function canonicalJsonOf(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    const serialized = JSON.stringify(value) as string | undefined
+    return serialized ?? 'null'
+  }
+  if (Array.isArray(value)) return `[${value.map(canonicalJsonOf).join(',')}]`
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).filter(key => record[key] !== undefined).sort()
+  return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalJsonOf(record[key])}`).join(',')}}`
+}
+
+function sameValueOf(left: unknown, right: unknown): boolean {
+  return canonicalJsonOf(left) === canonicalJsonOf(right)
+}
+
+/**
+ * 审阅快照是否与锁内最新台账冲突：`persist` 的审阅合并与返工提交前的预检
+ * 共用这一份判据，避免提交路径与落盘路径各写一套「什么叫被并发改写」。
+ *
+ * 只看被审阅批次与运行级审阅字段；切模型、子代理台账、扩域等无害并发写入
+ * 不算冲突。不能以 updatedAt 未变当「没有并发写入」的早退：pauseRunOf 只把
+ * status 写成 paused，不推进 updatedAt（review-execution-r6 P2-2）。
+ */
+function reviewConflictOf(
+  base: GuardState,
+  current: GuardState,
+  batchIds: readonly string[],
+): boolean {
+  // 运行级强状态（尤其 paused）必须先于任何时间戳早退比较：updatedAt 相同也
+  // 可能发生了只改 status 的并发暂停，旧 active 快照绝不能把 paused 复活。
+  if (current.status !== base.status
+    || current.goalBlocked !== base.goalBlocked
+    || !sameValueOf(current.reviewRework, base.reviewRework)
+    || !sameValueOf(current.reviewGate, base.reviewGate)
+    || !sameValueOf(current.milestoneOverride, base.milestoneOverride)) return true
+  for (const id of batchIds) {
+    const before = base.tasks.find(task => task.id === id)
+    const latest = current.tasks.find(task => task.id === id)
+    if (before === undefined || latest === undefined) return true
+    if (latest.status !== before.status
+      || latest.reopenedAt !== before.reopenedAt
+      || latest.checkpointRef !== before.checkpointRef) return true
+  }
+  return false
+}
+
+interface UndoReworkCommitResult {
+  readonly undone: boolean
+  readonly parent: string | null
+  readonly priorHead: string | null
+  readonly reason?: 'missing-sha' | 'head-moved' | 'no-parent' | 'update-failed'
+}
+
+/**
+ * 撤销本路径刚刚创建的返工提交（并发冲突已判定时）。
+ *
+ * 只要 HEAD 仍是该提交，就把它原子地移回**直接父提交**：直接父提交可能是
+ * 读取 priorHead 之后并发落地的提交，移回它既撤销自己的返工提交，又保留并发
+ * 提交历史。`git update-ref HEAD <parent> <sha>` 的旧值校验保证 HEAD 已前进时
+ * 绝不误移；不触碰工作区与暂存区。无法安全撤销时返回可追溯原因，由调用方落
+ * 冲突事件，不再静默返回 false 让旧返工提交看起来像被处理过。
+ */
+async function undoReworkCommit(cwd: string, sha: string, priorHead: string | null): Promise<UndoReworkCommitResult> {
+  if (sha === '') return { undone: false, parent: null, priorHead, reason: 'missing-sha' }
+  if (await headCommit(cwd) !== sha) return { undone: false, parent: null, priorHead, reason: 'head-moved' }
+  const parent = await new Promise<string | null>((resolve) => {
+    execFile('git', ['rev-parse', `${sha}^`], {
+      cwd,
+      timeout: 30_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' },
+    }, (error, stdout) => { resolve(error === null ? stdout.trim() : null) })
+  })
+  if (parent === null || parent === '') return { undone: false, parent: null, priorHead, reason: 'no-parent' }
+  const undone = await new Promise<boolean>((resolve) => {
+    execFile('git', ['update-ref', 'HEAD', parent, sha], {
+      cwd,
+      timeout: 30_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' },
+    }, (error) => { resolve(error === null) })
+  })
+  return { undone, parent, priorHead, ...(undone ? {} : { reason: 'update-failed' as const }) }
+}
+
 async function persist(
   deps: LoopDeps,
   next: GuardState,
   events: readonly GuardEvent[] = [],
-  mergeOptions?: { readonly base?: GuardState; readonly auditedTaskId?: string },
+  mergeOptions?: PersistMergeOptions,
 ): Promise<GuardState | null> {
-  const saved = await deps.store.mutate(current => ({
-    state: mergeRuntimeConfig(next, current, mergeOptions),
-    ...(events.length === 0 ? {} : { events }),
-  }))
+  const saved = await deps.store.mutate((current) => {
+    const review = mergeOptions?.review
+    if (review !== undefined) {
+      const base = review.base
+      // 审阅期间台账变过：先校验被审阅批次与运行状态没有被人工改写。
+      // 判据必须按值比较（磁盘重读出的对象引用必然不同），见 reviewConflictOf。
+      // 显式再判一次运行级强状态（paused 只改 status、不推进 updatedAt）：
+      // 冲突时 fail-closed 返回锁内 current，不写 events，调用方不得 blockGoal。
+      if (current.status !== base.status || reviewConflictOf(base, current, review.batchIds)) {
+        if (review.conflict !== undefined) review.conflict.value = true
+        return current
+      }
+      const merged = mergeRuntimeConfig(next, current)
+      return {
+        state: {
+          ...merged,
+          // 任务表/扩域/完成顺序属于锁内最新台账：审阅结论只改运行级审阅字段。
+          tasks: current.tasks,
+          activeTaskIds: current.activeTaskIds,
+          ...(current.doneOrder === undefined ? { doneOrder: undefined } : { doneOrder: current.doneOrder }),
+          // 审阅耗时数分钟：期间无冲突并发写入（切模型/扩域/subagents）可能已把
+          // 锁内 updatedAt 推进到更晚；落盘时间戳必须取单调最大值，不能被旧快照回拨。
+          updatedAt: Math.max(current.updatedAt, next.updatedAt),
+        },
+        ...(events.length === 0 ? {} : { events }),
+      }
+    }
+    const merged = mergeRuntimeConfig(next, current, mergeOptions)
+    // 强状态冲突时 mergeRuntimeConfig 原样返回锁内最新台账：这次审计的状态与事件
+    // （acceptance.passed/task.done 等）都不能再落盘，返回 null 让 mutate 放弃本次写入。
+    if (mergeOptions?.base !== undefined && mergeOptions.auditedTaskId !== undefined
+      && merged === current) return null
+    return {
+      state: merged,
+      ...(events.length === 0 ? {} : { events }),
+    }
+  })
   if (saved !== null) await syncRunPhase(deps.store, saved)
   return saved
 }
@@ -864,7 +1056,10 @@ async function milestoneReviewRecorded(deps: LoopDeps, round: number): Promise<b
     if (row.final === true) continue
     if (typeof row.path === 'string' && row.path.includes('round-final-')) continue
     if (row.round !== round) continue
-    passed = row.blocking !== true
+    // `insufficient` 不是审阅通过：旧台账里它可能带着 blocking:false，
+    // 但恢复时同样必须重新审阅，不能当成已经看过的通过结论。
+    const verdict = (row as { readonly verdict?: unknown }).verdict
+    passed = row.blocking !== true && verdict !== 'insufficient'
   }
   return passed
 }
@@ -918,6 +1113,7 @@ async function finalizeCompletion(
     if (latest.status !== 'active') return latest
     if (latest.tasks.length === 0) return latest
     if (latest.reviewRework !== undefined) return latest
+    if (latest.reviewGate !== undefined) return latest
     if (!latest.tasks.every(task => task.status === 'DONE')) return latest
     return {
       ...latest,
@@ -978,6 +1174,9 @@ function blockGoal(deps: LoopDeps, reason: string): void {
  */
 async function extendGoalBudget(deps: LoopDeps, state: GuardState): Promise<void> {
   if (state.status !== 'active') return
+  // 自动返工期间不延长目标预算：返工有界（提交持续失败也会递增并最终 blocked），
+  // 不能让一个反复失败的重审循环无限买回合。
+  if (state.reviewRework !== undefined) return
   // The surviving stall signal: a task whose diff and probes stopped moving.
   if (state.tasks.some(task => (task.stall?.streak ?? 0) > 0)) return
   const goals = goalsOf(deps.ctx)
@@ -1007,8 +1206,12 @@ async function extendGoalBudget(deps: LoopDeps, state: GuardState): Promise<void
 }
 
 /** Settle the run, then give a still-active goal enough rounds to keep going. */
-async function finishTurn(deps: LoopDeps, state: GuardState): Promise<GuardState | null> {
-  const settled = await settle(deps, state)
+async function finishTurn(
+  deps: LoopDeps,
+  state: GuardState,
+  options: { readonly finalReviewed?: boolean } = {},
+): Promise<GuardState | null> {
+  const settled = await settle(deps, state, options)
   if (settled !== null) await extendGoalBudget(deps, settled)
   return settled
 }
@@ -1050,8 +1253,8 @@ async function finishTask(
    * Closing acceptance: a run that ends on a PARTIAL milestone has never had its
    * last batch reviewed (`completed % milestoneEvery !== 0`), so the final
    * delivery is gated by one more full-panel review of exactly that batch. It
-   * reuses `maybeMilestoneReview`'s blocking rule — a `fail` stops the run, an
-   * `insufficient` is recorded and does not.
+   * reuses `maybeMilestoneReview`'s blocking rule — a `fail` and an
+   * `insufficient` both block completion (insufficient never writes completed).
    *
    * The completion write lives INSIDE `finalizeCompletion`, after the gate:
    * `doneState` (already on disk at this point) deliberately stays `active`.
@@ -1148,10 +1351,65 @@ async function finishTask(
   return reviewed
 }
 
+/** 任务快照：用来校验一次人工放行是否仍对应同一批已完成产物。 */
+function overrideTasksOf(state: GuardState): NonNullable<GuardState['milestoneOverride']>['tasks'] {
+  return state.tasks
+    .filter(task => task.status === 'DONE')
+    .map(task => ({
+      id: task.id,
+      ...(task.checkpointRef === undefined ? {} : { checkpointRef: task.checkpointRef }),
+      ...(task.reopenedAt === undefined ? {} : { reopenedAt: task.reopenedAt }),
+    }))
+}
+
+/**
+ * 人工放行是否仍然对「这一轮 + 同一批产物」有效。
+ *
+ * 周期里程碑按 round 区分；收口按 final 区分。任务被回退重做后 `reopenedAt`/
+ * `checkpointRef`/任务数会变化，旧放行自动失效，必须重新审阅。
+ */
+function milestoneOverrideMatches(state: GuardState, round: number, final: boolean): boolean {
+  const override = state.milestoneOverride
+  if (override === undefined) return false
+  if (override.round !== round || override.final !== final) return false
+  if (override.taskCount !== state.tasks.length) return false
+  const current = overrideTasksOf(state)
+  if (current.length !== override.tasks.length) return false
+  return override.tasks.every((entry, index) => {
+    const latest = current[index]
+    return latest.id === entry.id
+      && latest.checkpointRef === entry.checkpointRef
+      && latest.reopenedAt === entry.reopenedAt
+  })
+}
+
+/** 一轮不可用（insufficient）审阅的阻断文案：说明未证明通过、可重试或人工放行。 */
+function insufficientReviewBlockOf(input: {
+  readonly final: boolean
+  readonly round: number
+  readonly completed: number
+  readonly path?: string
+  readonly detail: string
+}): { readonly reason: string; readonly attribution: StopAttributionKind } {
+  const base = input.final
+    ? `最终验收不可用（已完成 ${String(input.completed)} 个任务）：审阅模型没有给出可用结论，交付尚未被证明通过`
+    : `里程碑审阅不可用（第 ${String(input.round)} 轮）：审阅模型没有给出可用结论，本批尚未被证明通过`
+  const detail = input.detail.trim() === '' ? '' : `（${input.detail.trim()}）`
+  const what = `${base}${detail}`
+  const attribution = stopAttributionOf({ category: 'review-blocked', reason: what })
+  const next = '可以继续重试这次审阅（审阅恢复后会重新判定），或确认风险后人工放行本轮；'
+    + `完整记录见审阅报告${input.path === undefined ? '' : ` ${input.path}`} 与状态事件`
+  return {
+    reason: `发生了什么：${what}。缺什么：一次可用的审阅结论（pass 或可返工的 fail）。下一步：${next}\n${attribution.line}`,
+    attribution: attribution.kind,
+  }
+}
+
 /**
  * Every `milestoneEvery` completed tasks, three reviewers plus one adjudicator
- * look at the batch. A `fail` stops the run for a human; `insufficient` is
- * recorded and the run keeps going (nothing is marked done by a review).
+ * look at the batch. A `fail` enters bounded auto-rework and then stops for a
+ * human; `insufficient` blocks completion without consuming rework attempts and
+ * can be retried or explicitly overridden by a human.
  *
  * `final` is the closing acceptance at the end of a run whose last batch never
  * formed a full milestone: same panel, same blocking rule, numbered by the
@@ -1169,6 +1427,66 @@ async function maybeMilestoneReview(
   if (completed === 0) return state
   if (!final && completed % every !== 0) return state
   const round = final ? completed : completed / every
+  // 人工放行只对这一轮有效；任务被回退重做后快照不匹配，仍必须重新审阅。
+  if (milestoneOverrideMatches(state, round, final)) {
+    await deps.store.appendEvents([{
+      type: 'review.overridden',
+      at: Date.now(),
+      round,
+      ...(final ? { final: true } : {}),
+      reason: '本轮已人工放行，跳过重审',
+    }])
+    return state
+  }
+  const reviewBatchIds = doneTasks.map(task => task.id)
+  /**
+   * 审阅结论的落盘入口：每次写入都带独立的冲突信号盒。
+   * 冲突时返回锁内最新台账且 conflict=true，调用方不得继续副作用。
+   */
+  const persistReview = async (
+    next: GuardState,
+    events: readonly GuardEvent[] = [],
+  ): Promise<{ readonly state: GuardState | null; readonly conflict: boolean }> => {
+    const conflict = { value: false }
+    const saved = await persist(deps, next, events, {
+      review: { base: state, batchIds: reviewBatchIds, conflict },
+    })
+    return { state: saved, conflict: conflict.value }
+  }
+  /** 审阅不可用（模型缺失/超时/不可解析/视觉取证不可用）：阻断但不算返工。 */
+  const blockInsufficient = async (
+    path: string | undefined,
+    detail: string,
+    reviewEvent?: GuardEvent,
+  ): Promise<GuardState | null> => {
+    const at = Date.now()
+    const copy = insufficientReviewBlockOf({
+      final, round, completed, detail,
+      ...(path === undefined ? {} : { path }),
+    })
+    const blocked: GuardState = {
+      ...state,
+      status: 'blocked',
+      goalBlocked: copy.reason,
+      goalBlockKind: 'milestone',
+      attribution: copy.attribution,
+      // 返工中的重审遇到 insufficient：保留返工态与原 attempt，不消耗返工次数。
+      reviewRework: state.reviewRework,
+      reviewGate: { round, final, outcome: 'insufficient', at },
+      updatedAt: at,
+    }
+    const { state: blockedSaved, conflict } = await persistReview(blocked, [
+      ...(reviewEvent === undefined ? [] : [reviewEvent]),
+      { type: 'run.blocked', at, reason: copy.reason, attribution: copy.attribution },
+    ])
+    if (blockedSaved === null) return null
+    // 并发人工改写冲突时保留最新台账，不把宿主目标停在一个没有落盘的结论上。
+    if (!conflict && blockedSaved.status === 'blocked' && blockedSaved.reviewGate?.outcome === 'insufficient'
+      && blockedSaved.reviewGate.round === round && blockedSaved.reviewGate.final === final) {
+      blockGoal(deps, copy.reason)
+    }
+    return blockedSaved
+  }
   // Completion order, shared with the rollback path: a duplicated `doneOrder` id
   // ranks by its LAST occurrence and every task appears exactly once, so the batch
   // can neither review the same task twice nor drop a genuinely completed one.
@@ -1208,14 +1526,18 @@ async function maybeMilestoneReview(
     }
   }
   if (review === null) {
-    // No evaluator model: record the skip with its cause instead of pretending it passed.
-    await deps.store.appendEvents([{
+    // No evaluator model: record the blocking insufficient outcome instead of pretending it passed.
+    // review.milestone 随 block 状态同一次落盘提交，并发冲突/台账丢失时不留下未落盘的结论事件。
+    const reviewEvent: GuardEvent = {
       type: 'review.milestone', at: Date.now(), round, verdict: 'insufficient', reason: '审阅模型不可用',
+      severity: 'insufficient', blocking: true,
       ...(final ? { final: true } : {}),
-    }])
-    return state
+    }
+    return await blockInsufficient(undefined, '审阅模型不可用', reviewEvent)
   }
-  await deps.store.appendEvents([{
+  // 审阅结论事件不先于状态落盘写出：由各分支与 persistReview 的 state+events 一起提交，
+  // 仅在无需写状态（纯 advisory 通过且无标记可清）时才在返回前单独追加。
+  const reviewEvent: GuardEvent = {
     type: 'review.milestone',
     at: Date.now(),
     round,
@@ -1227,67 +1549,85 @@ async function maybeMilestoneReview(
     ...(final ? { final: true } : {}),
     ...(review.judgedBy === undefined ? {} : { judgedBy: review.judgedBy }),
     ...(review.reason === undefined ? {} : { reason: review.reason }),
-  }])
+  }
   await syncMirror(
     deps,
     state,
     `${final ? '最终验收' : `里程碑 ${round}`}：${review.verdict}${review.severity === 'advisory' ? '（非阻断告警）' : ''}（${review.path}）`,
   )
+  if (review.verdict === 'insufficient') {
+    return await blockInsufficient(review.path, review.reason ?? '审阅结论为 insufficient', reviewEvent)
+  }
   // Only a BLOCKING outcome may stop the run. When every required probe in the
   // batch passed and the reviewers only cited process/format issues, the report
   // is kept for a human but the tasks and the completion merge stay unlocked
   // (docs/17 §23.3 M1).
   if (!review.blocking) {
-    if (state.reviewRework === undefined) return state
+    if (state.reviewRework === undefined) {
+      // 普通恢复 insufficient 后在 active 台账上保留了待重审的 reviewGate；
+      // 只有这次重审真的通过（非阻断）才清标记，而且清态本身走审阅合并的
+      // 冲突检测：并发人工回退/改写时保留锁内最新台账。
+      if (state.reviewGate !== undefined
+        && state.reviewGate.outcome === 'insufficient'
+        && state.reviewGate.round === round
+        && state.reviewGate.final === final) {
+        const clearedAt = Date.now()
+        const { state: clearedGate } = await persistReview({
+          ...state,
+          reviewGate: undefined,
+          updatedAt: clearedAt,
+        }, [reviewEvent])
+        if (clearedGate === null) return null
+        return clearedGate
+      }
+      // 无可清状态：advisory 通过事件仍需落审计流水。
+      // 纯事件分支同样必须在锁内核对最新台账：审阅耗时期间可能发生只改
+      // status、不推进 updatedAt 的并发暂停（pauseRunOf），或人工回退/清除
+      // 审阅字段。直接 appendEvents 并返回旧 active 快照会让调用方拿到过期
+      // 状态（续预算、导航、把 live/guard 改回 active），还会给 paused 台账
+      // 留下一条未落盘的 review.milestone 事件（review-execution-r7 P2-1）。
+      // 统一走 persistReview：冲突时返回锁内 current 且不追加事件；无冲突才
+      // 把事件与状态一起落盘并返回锁内一致状态。
+      const { state: appended } = await persistReview(state, [reviewEvent])
+      if (appended === null) return null
+      return appended
+    }
     // 返工后的重审通过了（或只剩非阻断流程瑕疵）：先把返工修复提交，再清除返工态，
     // 后续任务与收口都从干净的工作区开始，合并也不会丢掉这些修复。
     const rework = state.reviewRework
     const guardDir = guardDirOf(deps)
     const repairing = runningTasks(state)
-    const at = Date.now()
     const commitMessage = `guard(${deps.runId}): review ${final ? 'final' : `round-${round}`} rework`
     const commitTaskId = rework.taskIds.at(-1) ?? ''
-    const git = await hasGit(deps.cwd)
-    if (!git) return await persist(deps, { ...state, reviewRework: undefined, updatedAt: at })
-    const rawDirty = await changedPaths(deps.cwd, guardDir)
-    const dirty: string[] = []
-    for (const path of rawDirty) {
-      let unchanged = false
-      for (const task of repairing) {
-        if (await matchesTaskBaseline(deps.cwd, state.baselineDirty, task.baselineDirty, path)) {
-          unchanged = true
-          break
-        }
-      }
-      if (!unchanged) dirty.push(path)
-    }
-    const outside = dirty.filter(path => !repairing.some(task => pathInScope(path, task.scope)))
-    const restoreRework = async (detail: string): Promise<GuardState | null> => {
-      const defects = [...new Set([...rework.defects, detail])].slice(0, 8)
-      return await persist(deps, {
-        ...state,
-        reviewRework: { ...rework, defects, at: Date.now() },
-        updatedAt: Date.now(),
-      }, [{ type: 'commit.failed', at: Date.now(), taskId: commitTaskId, message: detail }])
-    }
-    if (outside.length > 0) {
-      const scopes = [...new Set(repairing.flatMap(task => task.scope))]
-      const detail = `返工改动超出允许写域：${outside.slice(0, 5).join('、')}`
-        + `${outside.length > 5 ? ` 等 ${outside.length} 个文件` : ''}（只允许改：${scopes.join('、') || '（无）'}）`
+    /** 返工未通过（越界/探针/证据/提交失败）：保持返工态并递增次数，超上限转 blocked。 */
+    const holdRework = async (
+      detail: string,
+      extraEvents: readonly GuardEvent[] = [],
+    ): Promise<GuardState | null> => {
       const nextAttempt = rework.attempt + 1
+      const defects = [...new Set([...rework.defects, detail])].slice(0, 8)
+      const holdAt = Date.now()
       if (nextAttempt <= MILESTONE_REWORK_LIMIT) {
-        const defects = [...new Set([...rework.defects, detail])].slice(0, 8)
-        const saved = await persist(deps, {
+        const { state: held } = await persistReview({
           ...state,
           status: 'active',
-          reviewRework: { ...rework, attempt: nextAttempt, defects, at },
-          updatedAt: at,
-        }, [{
-          type: 'review.rework', at, round, ...(final ? { final: true } : {}),
-          attempt: nextAttempt, path: review.path, taskIds: rework.taskIds,
-        }])
-        if (saved === null) return null
-        return saved
+          // 重审已经 pass；若这次是恢复 insufficient 后的返工重审，待重审标记随之
+          // 清掉（现在停在返工验证未通过，不是停在审阅闸门）。
+          reviewGate: undefined,
+          reviewRework: { ...rework, attempt: nextAttempt, defects, at: holdAt },
+          updatedAt: holdAt,
+        }, [
+          reviewEvent,
+          ...extraEvents,
+          {
+            type: 'review.rework', at: holdAt, round, ...(final ? { final: true } : {}),
+            attempt: nextAttempt, path: review.path, taskIds: rework.taskIds,
+            // 审计流水必须能回答「审阅 pass 后为什么又打回」：缺陷原因随事件落盘，
+            // 不只藏在 tasks.json 的 reviewRework.defects 里（review-execution P3-2）。
+            defects,
+          },
+        ])
+        return held
       }
       const copy = reviewBlockedCopyOf({
         final, round, completed, path: review.path, findings: reviewFindingsOf(review),
@@ -1301,31 +1641,127 @@ async function maybeMilestoneReview(
         goalBlockKind: 'milestone',
         attribution: copy.attribution.kind,
         reviewRework: undefined,
-        updatedAt: at,
+        reviewGate: { round, final, outcome: 'fail', at: holdAt },
+        updatedAt: holdAt,
       }
-      const blockedSaved = await persist(deps, blocked, [{
-        type: 'run.blocked', at, reason, attribution: copy.attribution.kind,
-      }])
+      const { state: blockedSaved, conflict } = await persistReview(blocked, [
+        reviewEvent,
+        ...extraEvents,
+        { type: 'run.blocked', at: holdAt, reason, attribution: copy.attribution.kind },
+      ])
       if (blockedSaved === null) return null
-      blockGoal(deps, reason)
+      if (!conflict && blockedSaved.status === 'blocked' && blockedSaved.reviewGate?.outcome === 'fail') blockGoal(deps, reason)
       return blockedSaved
     }
-    const clearedState: GuardState = { ...state, reviewRework: undefined, updatedAt: at }
+    const git = await hasGit(deps.cwd)
+    const dirty: string[] = []
+    if (git) {
+      const rawDirty = await changedPaths(deps.cwd, guardDir)
+      for (const path of rawDirty) {
+        let unchanged = false
+        for (const task of repairing) {
+          if (await matchesTaskBaseline(deps.cwd, state.baselineDirty, task.baselineDirty, path)) {
+            unchanged = true
+            break
+          }
+        }
+        if (!unchanged) dirty.push(path)
+      }
+      const outside = dirty.filter(path => !repairing.some(task => pathInScope(path, task.scope)))
+      if (outside.length > 0) {
+        const scopes = [...new Set(repairing.flatMap(task => task.scope))]
+        const detail = `返工改动超出允许写域：${outside.slice(0, 5).join('、')}`
+          + `${outside.length > 5 ? ` 等 ${outside.length} 个文件` : ''}（只允许改：${scopes.join('、') || '（无）'}）`
+        return await holdRework(detail)
+      }
+    }
+    // 重审通过后、提交与清态之前，用既有确定性验收重跑受影响任务：
+    // 探针/scope/证据任何一项失败都保持返工态并记录新缺陷。
+    for (const taskId of rework.taskIds) {
+      const verifyResult: { value?: TaskAcceptance } = {}
+      const verified = await auditTask(deps, taskId, rework.taskIds, { verifyOnly: true, verifyResult })
+      if (verified === null) return null
+      // verifyOnly 落盘期间运行被并发暂停/阻塞：锁内最新台账已非 active，立刻停手，
+      // 不得再提交返工改动、写 commit.done 或继续收口。
+      if (verified.status !== 'active') return verified
+      const acceptance = verifyResult.value
+      if (acceptance === undefined) {
+        return await holdRework(`返工后确定性验收无法完成（${taskId}）：任务不存在或台账不可读`)
+      }
+      if (!acceptance.passed) {
+        const missing = acceptance.missing.length === 0 ? '' : `（${acceptance.missing.join('、')}）`
+        return await holdRework(`返工后确定性验收未通过（${taskId}）：${acceptance.reason}${missing}`, [{
+          // 审阅 pass 后 verifyOnly 失败必须留下确定性验收的原始 reason/missing，
+          // 否则 state.jsonl 只看到 review pass 紧跟 rework，无法追溯（P3-2）。
+          type: 'acceptance.rejected',
+          at: Date.now(),
+          taskId,
+          reason: acceptance.reason,
+          missing: acceptance.missing,
+        }])
+      }
+    }
+    // verifyOnly 可能跑完重探针/冒烟耗时数秒：清态与提交事件改用这个新时间，
+    // 避免 updatedAt/commit.done 早于 task.lastEvalAt 与 probe.run.at。
+    const clearedAt = Date.now()
+    if (!git) {
+      const { state: clearedNoGit } = await persistReview({
+        ...state, reviewRework: undefined, reviewGate: undefined, updatedAt: clearedAt,
+      }, [reviewEvent])
+      return clearedNoGit
+    }
+    const clearedState: GuardState = {
+      ...state, reviewRework: undefined, reviewGate: undefined, updatedAt: clearedAt,
+    }
     const paths = guardDir === '' ? dirty : [...new Set([...dirty, guardDir])]
-    const saved = await persist(deps, clearedState)
-    if (saved === null) return null
     let sha = ''
+    let created = false
+    let priorHead: string | null = null
     if (paths.length > 0) {
+      // 提交前先对一次锁内台账：审阅期间（返工修复可能又跑了探针/冒烟）若人工
+      // 回退已在锁内获胜，旧返工的验证明明是对旧批次做的，绝不能把这个修复
+      // 提交到已经被回退/重开的 HEAD 上，也不能留下无 commit.done 的孤儿提交。
+      const latestBeforeCommit = await deps.store.readState()
+      if (latestBeforeCommit === null) return null
+      if (reviewConflictOf(state, latestBeforeCommit, reviewBatchIds)) return latestBeforeCommit
+      priorHead = await headCommit(deps.cwd)
       try {
         const committed = await commitPaths(deps.cwd, paths, commitMessage)
         sha = committed.sha ?? ''
+        created = committed.created
       } catch (error) {
         const detail = `返工改动提交失败：${error instanceof Error ? error.message : 'commit failed'}`
-        return await restoreRework(detail)
+        return await holdRework(detail, [{ type: 'commit.failed', at: Date.now(), taskId: commitTaskId, message: detail }])
       }
     }
+    // 先提交再清返工态：中途崩溃时返工态仍在，不会留下无主修复。
+    const { state: saved, conflict } = await persistReview(clearedState, [reviewEvent])
+    if (saved === null) return null
+    // 并发人工改写冲突（包括预检与提交之间才赢下锁的回退）：保留锁内最新台账，
+    // 撤销刚落下的旧返工提交（仅 HEAD 仍是它时原子移回），不再写 commit.done /
+    // amend，让下一轮按最新台账重新审阅（不把旧结论当成功继续）。
+    if (conflict) {
+      // created 为真但 sha 为空（commitPaths 已创建提交、headCommit 读取失败）时
+      // 也必须进入撤销入口：空 sha 走 missing-sha，并落 commit.failed 留痕，
+      // 不能因 sha === '' 静默跳过（review-execution-r6 P3-2）。
+      if (created) {
+        const undo = await undoReworkCommit(deps.cwd, sha, priorHead)
+        if (!undo.undone) {
+          // 无法安全撤销时必须留下可追溯的冲突事件：旧返工提交既没有 commit.done，
+          // 又可能仍在 HEAD 历史里，不能静默当成已清理。
+          const target = sha === '' ? '（SHA 缺失）' : ` ${sha} `
+          await deps.store.appendEvents([{
+            type: 'commit.failed',
+            at: Date.now(),
+            taskId: commitTaskId,
+            message: `并发冲突后返工提交${target}未能自动撤销（${undo.reason ?? 'unknown'}）；该提交未被记为 commit.done，可能仍留在 HEAD 历史中，需按最新台账重审`,
+          }])
+        }
+      }
+      return saved
+    }
     await deps.store.appendEvents([{
-      type: 'commit.done', at, taskId: commitTaskId, sha, checkpointRef: '',
+      type: 'commit.done', at: clearedAt, taskId: commitTaskId, sha, checkpointRef: '',
     }])
     if (guardDir !== '') {
       try {
@@ -1357,6 +1793,7 @@ async function maybeMilestoneReview(
       goalBlocked: undefined,
       goalBlockKind: undefined,
       attribution: undefined,
+      reviewGate: undefined,
       reviewRework: {
         round,
         final,
@@ -1368,7 +1805,7 @@ async function maybeMilestoneReview(
       },
       updatedAt: at,
     }
-    const saved = await persist(deps, reworking, [{
+    const { state: saved } = await persistReview(reworking, [reviewEvent, {
       type: 'review.rework',
       at,
       round,
@@ -1376,6 +1813,7 @@ async function maybeMilestoneReview(
       attempt: reworkAttempt,
       path: review.path,
       taskIds,
+      defects,
     }])
     if (saved === null) return null
     return saved
@@ -1386,6 +1824,7 @@ async function maybeMilestoneReview(
     autoReworkAttempts: MILESTONE_REWORK_LIMIT,
   })
   const reason = copy.reason
+  const blockedAt = Date.now()
   const blocked: GuardState = {
     ...state,
     status: 'blocked',
@@ -1393,16 +1832,18 @@ async function maybeMilestoneReview(
     goalBlockKind: 'milestone',
     attribution: copy.attribution.kind,
     reviewRework: undefined,
-    updatedAt: Date.now(),
+    reviewGate: { round, final, outcome: 'fail', at: blockedAt },
+    updatedAt: blockedAt,
   }
   // Persist FIRST: stopping the host goal is a consequence of a recorded block.
   // If the ledger vanished, there is no block to enforce and the goal must stay
   // untouched instead of being stopped by a write that never happened.
-  const blockedSaved = await persist(deps, blocked, [{
-    type: 'run.blocked', at: Date.now(), reason, attribution: copy.attribution.kind,
-  }])
+  const { state: blockedSaved, conflict } = await persistReview(blocked, [
+    reviewEvent,
+    { type: 'run.blocked', at: blockedAt, reason, attribution: copy.attribution.kind },
+  ])
   if (blockedSaved === null) return null
-  blockGoal(deps, reason)
+  if (!conflict && blockedSaved.status === 'blocked' && blockedSaved.reviewGate?.outcome === 'fail') blockGoal(deps, reason)
   return blockedSaved
 }
 
@@ -1469,7 +1910,35 @@ function stuckReason(state: GuardState): string {
  * running. Keeps `goalBlocked` idempotent so a blocked run does not call the
  * host goal again on every turn.
  */
-async function settle(deps: LoopDeps, state: GuardState): Promise<GuardState | null> {
+/**
+ * 普通恢复 `insufficient` 后，active 台账上的 `reviewGate` 不再是「停机结论」，
+ * 而是「这一轮还没重审」的待重审标记（P1-1）。调度任何新任务或写 completed
+ * 之前必须先对原批次重跑 `maybeMilestoneReview`：
+ *   - 重审通过：maybeMilestoneReview 会把标记清掉（只有通过才清）；
+ *   - 仍 insufficient / 判 fail：写回 blocked 或进入返工，调用方不得继续；
+ *   - 显式 override：resumeBlockedRun 清标记并写 milestoneOverride，不会走到这里；
+ *   - 并发冲突：保留锁内最新台账，未清标记就不得继续调度。
+ * 返回 `finalReviewed` 表示这次是通过了收口（final）重审，后续收口不再重复调用审阅。
+ */
+async function reviewPendingGate(
+  deps: LoopDeps,
+  state: GuardState,
+): Promise<{ readonly state: GuardState | null; readonly finalReviewed: boolean }> {
+  if (state.status !== 'active') return { state, finalReviewed: false }
+  const gate = state.reviewGate
+  if (gate === undefined || gate.outcome !== 'insufficient') return { state, finalReviewed: false }
+  const reviewed = await maybeMilestoneReview(deps, state, gate.final ? { final: true } : {})
+  if (reviewed === null) return { state: null, finalReviewed: false }
+  const finalReviewed = gate.final && reviewed.status === 'active'
+    && reviewed.reviewRework === undefined && reviewed.reviewGate === undefined
+  return { state: reviewed, finalReviewed }
+}
+
+async function settle(
+  deps: LoopDeps,
+  state: GuardState,
+  options: { readonly finalReviewed?: boolean } = {},
+): Promise<GuardState | null> {
   if (state.status !== 'active') return state
   // 自动返工期间不跑下一格、也不重算旧任务的确定性验收；每次回合结束只让同一轮
   // 审阅重新看一遍修复结果。重审通过后再回到正常的任务调度/收口。
@@ -1505,11 +1974,22 @@ async function settle(deps: LoopDeps, state: GuardState): Promise<GuardState | n
     }
     return settled
   }
+  // P1-1：恢复 insufficient 保留的待重审标记必须先重审原批次，才能继续调度或收口。
+  let finalReviewed = options.finalReviewed === true
+  if (state.reviewGate !== undefined) {
+    if (state.reviewGate.outcome !== 'insufficient') return state
+    const pending = await reviewPendingGate(deps, state)
+    if (pending.state === null) return null
+    state = pending.state
+    if (state.status !== 'active' || state.reviewRework !== undefined) return state
+    if (state.reviewGate !== undefined) return state
+    if (pending.finalReviewed) finalReviewed = true
+  }
   if (state.tasks.length > 0 && state.tasks.every(task => task.status === 'DONE')) {
     // A ledger that is already all-DONE but still `active` is a run whose last
     // `finishTask` was interrupted; the same closing gate must run before this
     // path may write `completed` either.
-    const doneSaved = await finalizeCompletion(deps, state)
+    const doneSaved = await finalizeCompletion(deps, state, finalReviewed ? { finalReviewed: true } : {})
     if (doneSaved === null) return null
     await syncMirror(deps, doneSaved, '全部任务完成')
     return doneSaved
@@ -1562,6 +2042,22 @@ export async function auditTurn(deps: LoopDeps): Promise<GuardState | null> {
   const initial = await deps.store.readState()
   if (initial === null || initial.status !== 'active') return initial
   if (initial.reviewRework !== undefined) return await finishTurn(deps, initial)
+  // P1-1：普通恢复 insufficient 后的待重审标记：先重审原批次，再谈调度新任务。
+  if (initial.reviewGate !== undefined) {
+    if (initial.reviewGate.outcome !== 'insufficient') return initial
+    const pending = await reviewPendingGate(deps, initial)
+    if (pending.state === null) return null
+    const resolved = pending.state
+    if (resolved.status !== 'active') return resolved
+    if (resolved.reviewRework !== undefined || resolved.reviewGate !== undefined) return resolved
+    if (resolved.tasks.length > 0 && resolved.tasks.every(task => task.status === 'DONE')) {
+      return await finishTurn(deps, resolved, pending.finalReviewed ? { finalReviewed: true } : {})
+    }
+    // 原批次已重审通过：后面的任务留给下一个回合调度，这一回合不把它们当已完成审计。
+    // 与正常 finishTurn 对称：仍有后续任务的 active 运行也要给低预算 goal 续回合。
+    await extendGoalBudget(deps, resolved)
+    return resolved
+  }
   const limit = initial.parallel > 1 && (await hasGit(deps.cwd)) ? initial.parallel : 1
   const batch = selectBatch(initial, limit)
   let state: GuardState = initial
@@ -1636,7 +2132,7 @@ export interface ResumeBlockedOptions {
 }
 
 export function canResume(
-  state: Pick<GuardState, 'status' | 'tasks' | 'goalBlocked' | 'goalBlockKind'>,
+  state: Pick<GuardState, 'status' | 'tasks' | 'goalBlocked' | 'goalBlockKind' | 'reviewGate'>,
   options?: ResumeBlockedOptions,
 ): ResumeEligibility {
   if (state.status === 'completed') return { ok: false, code: 'completed', reason: 'run 已全部完成，无需继续' }
@@ -1663,7 +2159,12 @@ export function canResume(
   // is all-DONE), so the all-DONE leg alone is not enough either.
   const legacyMilestone = state.goalBlocked?.includes('里程碑审阅未通过') === true
   const allDone = state.tasks.length > 0 && state.tasks.every(task => task.status === 'DONE')
-  if ((state.goalBlockKind === 'milestone' || legacyMilestone || allDone) && options?.overrideMilestone !== true) {
+  // 审阅不可用（insufficient）的阻断是「未证明」，普通继续即可重试审阅；
+  // 真正的失败阻断仍必须显式 overrideMilestone 才放行。
+  const insufficientGate = state.reviewGate?.outcome === 'insufficient'
+  if ((state.goalBlockKind === 'milestone' || legacyMilestone || allDone)
+    && !insufficientGate
+    && options?.overrideMilestone !== true) {
     return { ok: false, code: 'milestone-pending', reason: MILESTONE_REFUSAL }
   }
   return { ok: true }
@@ -1696,13 +2197,22 @@ export async function resumeBlockedRun(
       box.refusal = { code: eligibility.code, reason: eligibility.reason }
       return state
     }
-    const isMilestoneBlock = state.goalBlockKind === 'milestone'
-      || state.goalBlocked?.includes('里程碑审阅未通过') === true
+    const gate = state.reviewGate
+    const allDone = state.tasks.length > 0 && state.tasks.every(task => task.status === 'DONE')
+    const legacyMilestone = state.goalBlocked?.includes('里程碑审阅未通过') === true
+    const isMilestoneBlock = state.goalBlockKind === 'milestone' || legacyMilestone || gate !== undefined || allDone
     const effectiveReason = reason ?? (isMilestoneBlock && options?.overrideMilestone === true
       ? '人工放行里程碑阻塞：清除阻断后继续运行'
       : '人工继续：清除阻断后重试')
     const blockedTasks = state.tasks.filter(task => task.status === 'BLOCKED')
     const at = Date.now()
+    const every = Math.max(1, state.milestoneEvery)
+    const completed = state.tasks.filter(task => task.status === 'DONE').length
+    const inferredFinal = allDone && completed > 0 && completed % every !== 0
+    const overrideRound = gate?.round ?? (inferredFinal ? completed : Math.floor(completed / every))
+    const overrideFinal = gate?.final ?? inferredFinal
+    const recordOverride = options?.overrideMilestone === true && isMilestoneBlock
+    const insufficientRetry = gate?.outcome === 'insufficient' && !recordOverride
     return {
       state: {
         ...state,
@@ -1710,7 +2220,24 @@ export async function resumeBlockedRun(
         goalBlocked: undefined,
         goalBlockKind: undefined,
         attribution: undefined,
-        reviewRework: undefined,
+        // 审阅不可用重试时保留返工态与 attempt；其余恢复/放行都清掉返工态。
+        reviewRework: insufficientRetry ? state.reviewRework : undefined,
+        // P1-1：普通恢复 insufficient 只保留待重审的轮次/收口标记，下一次
+        // auditTurn/settle 必须先对原批次重跑审阅；显式 override 才清掉它并
+        // 写入 milestoneOverride。
+        reviewGate: insufficientRetry ? gate : undefined,
+        ...(recordOverride
+          ? {
+            milestoneOverride: {
+              round: overrideRound,
+              final: overrideFinal,
+              at,
+              reason: effectiveReason,
+              tasks: overrideTasksOf(state),
+              taskCount: state.tasks.length,
+            },
+          }
+          : {}),
         // Keep any sibling that is still running (parallel batches share the ledger).
         activeTaskIds: [...new Set([
           ...state.activeTaskIds,
@@ -1734,6 +2261,15 @@ export async function resumeBlockedRun(
       },
       events: [
         ...blockedTasks.map(task => ({ type: 'task.unblocked' as const, at, taskId: task.id, note: effectiveReason })),
+        ...(recordOverride
+          ? [{
+            type: 'review.overridden' as const,
+            at,
+            round: overrideRound,
+            ...(overrideFinal ? { final: true } : {}),
+            reason: effectiveReason,
+          }]
+          : []),
         { type: 'run.resumed' as const, at, reason: effectiveReason },
       ],
     }
@@ -2346,12 +2882,24 @@ export async function taskAcceptanceOf(input: {
  * `batchIds` names the tasks audited in the same turn: they share one worktree,
  * so another batch task's declared scope is never "out of scope" for this one.
  */
-export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: readonly string[] = []): Promise<GuardState | null> {
+export interface AuditTaskOptions {
+  /** 只跑确定性验收与探针并把结果写进 `verifyResult`，不写 DONE/不提交（返工重审复用同一判定）。 */
+  readonly verifyOnly?: boolean
+  readonly verifyResult?: { value?: TaskAcceptance }
+}
+
+export async function auditTask(
+  deps: LoopDeps,
+  taskId?: string,
+  batchIds: readonly string[] = [],
+  options: AuditTaskOptions = {},
+): Promise<GuardState | null> {
   const initial = await deps.store.readState()
   if (initial === null || initial.status !== 'active') return initial
+  const verifyOnly = options.verifyOnly === true
   // 花费口径在跑任何探针之前读一次：硬上限命中时，这一轮不该再花一分钱。
   // 卡里没写预估/上限、或实际花费读不到，都返回 undefined，台账逐字不变。
-  const spend = await spendRoundOf(deps, initial)
+  const spend = verifyOnly ? undefined : await spendRoundOf(deps, initial)
   if (spend?.stop !== undefined) {
     const blocked: GuardState = {
       ...initial,
@@ -2373,6 +2921,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     ? currentTask(initial)
     : initial.tasks.find(item => item.id === taskId)
   if (task === undefined) {
+    if (verifyOnly) return initial
     // No runnable task: only a run with at least one task and every task DONE is
     // complete. An EMPTY table is stuck, not finished (`settle` names it
     //「任务表为空」), a run with only BLOCKED tasks is stuck too, and neither may
@@ -2383,21 +2932,25 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     return await finalizeCompletion(deps, initial)
   }
 
-  const starting = !initial.activeTaskIds.includes(task.id) && task.status !== 'IN_PROGRESS'
+  const starting = !verifyOnly && !initial.activeTaskIds.includes(task.id) && task.status !== 'IN_PROGRESS'
   // `baseCommit` is the commit this task's work is measured FROM, so it is only
   // ever recorded once. Overwriting it on a restart would hide the work done
   // before the block — and, for a task reopened out of DONE, it would move the
   // baseline onto the very commit the rollback just undid, so a later rollback
   // would restore that stale code.
   const head = starting && task.baseCommit === undefined ? await headCommit(deps.cwd) : null
-  const base: GuardTask = starting
-    ? { ...task, status: 'IN_PROGRESS', ...(head === null ? {} : { baseCommit: head }) }
-    : { ...task, status: 'IN_PROGRESS' }
+  const base: GuardTask = verifyOnly
+    ? { ...task }
+    : starting
+      ? { ...task, status: 'IN_PROGRESS', ...(head === null ? {} : { baseCommit: head }) }
+      : { ...task, status: 'IN_PROGRESS' }
   const events: GuardEvent[] = []
   let state: GuardState = {
     ...initial,
     ...(spend === undefined ? {} : { spend: spend.record }),
-    activeTaskIds: initial.activeTaskIds.includes(task.id) ? initial.activeTaskIds : [...initial.activeTaskIds, task.id],
+    activeTaskIds: verifyOnly
+      ? initial.activeTaskIds
+      : initial.activeTaskIds.includes(task.id) ? initial.activeTaskIds : [...initial.activeTaskIds, task.id],
     tasks: updateTask(initial, task.id, base),
     updatedAt: Date.now(),
   }
@@ -2463,7 +3016,7 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // resume 回去，那条 `humanOnly` 打回一条都不会被记，导航还停在上一轮。
   //
   // 申请文件原样留在盘上：把卡改回去之后，下一轮照常处理它们。
-  const scopeOutcome: ScopeOutcome = preProbeRejection === undefined
+  const scopeOutcome: ScopeOutcome = preProbeRejection === undefined && !verifyOnly
     ? await processScopeRequests(deps.store, state, base, siblingScopesForScope)
     : { state, events: [], pending: [], approved: [], invalid: [] }
   state = scopeOutcome.state
@@ -2522,7 +3075,12 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     ? await scopeFingerprint(deps, state, guardDir, taskForFingerprint, cache)
     : undefined
   const scopeMoved = earlyFingerprint !== undefined && earlyFingerprint !== task.lastEvalScopeHash
-  const runHeavy = !priorRequiredPass || scopeMoved
+  // 返工后的 verifyOnly 确定性验收必须重跑 heavy 探针：兄弟任务在同一批次里
+  // 改了共享构建产物（或整批写域内的任何文件），本任务的 scope 指纹可能没变、
+  // 旧 probeResults 仍是 pass，沿用旧绿灯会让坏构建通过验收并被提交
+  // （review-execution P1-1）。普通审计仍保留「scope 未动且已 pass 就不重跑」
+  // 的缓存语义，避免误伤正常回合。
+  const runHeavy = verifyOnly || !priorRequiredPass || scopeMoved
   if (preProbeRejection === undefined && runHeavy) {
     const heavyProbes = probes.filter(item => item.enabled && item.weight === 'heavy')
     const heavyMeasured = await runWithConcurrency(heavyProbes, PROBE_CONCURRENCY, async (probe) => {
@@ -2672,7 +3230,8 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
   // G2 于是把写域改了、写了审批文件、记了 `scope.auto_approved` —— 一条「本轮无法判定、
   // 只能由发车人处理」的轮次单方面改了运行台账里唯一的真相源（评审 P1-1）。
   // 判定只看这一处前置条件，不动 `decideAutoTestScope` 自己的规则。
-  if (acceptance.humanOnly !== true
+  if (!verifyOnly
+    && acceptance.humanOnly !== true
     && !acceptance.passed
     && acceptance.outsideScope.length > 0
     && state.enforcement === 'enforce') {
@@ -2719,8 +3278,27 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
         probeChangedTaskIds,
       })
     }
-  } else if (!acceptance.passed && acceptance.outsideScope.length > 0 && state.enforcement !== 'enforce') {
+  } else if (!verifyOnly && !acceptance.passed && acceptance.outsideScope.length > 0 && state.enforcement !== 'enforce') {
     events.push({ type: 'scope.violation', at: Date.now(), taskId: task.id, paths: [...outside], enforcement: state.enforcement })
+  }
+
+  if (verifyOnly) {
+    if (options.verifyResult !== undefined) options.verifyResult.value = acceptance
+    const probeEvents = events.filter(event => event.type === 'probe.run')
+    // 返工重验的探针结果、新证据引用、评估时间与 scope 指纹必须和 probe.run
+    // 事件一起落盘：返工按钮成功清态与失败 holdRework 都从锁内最新任务表合并，
+    // 只写内存/事件会让 tasks.json 与 state.jsonl 长期不一致（review-execution P3-2）。
+    const verifiedAt = Date.now()
+    const verifiedState: GuardState = {
+      ...state,
+      tasks: updateTask(state, task.id, {
+        status: task.status,
+        lastEvalAt: verifiedAt,
+        lastEvalScopeHash: diffHash,
+      }),
+      updatedAt: verifiedAt,
+    }
+    return await persist(deps, verifiedState, probeEvents, mergeOptions)
   }
 
   if (acceptance.passed) {
@@ -2782,6 +3360,9 @@ export async function auditTask(deps: LoopDeps, taskId?: string, batchIds: reado
     // The ledger vanished between this audit's read and its write: do NOT
     // commit, tag or complete a task the ledger no longer knows about.
     if (persisted === null) return null
+    // 并发暂停/阻塞/完成把运行级强状态改掉时，合并原样返回锁内最新台账：
+    // 即使任务的旧快照算出了 DONE，也不能再进入 finishTask 去 commit/tag/收官。
+    if (persisted.status !== 'active') return persisted
     // If a human concurrently rolled back this task mid-audit, honor the rollback
     // and skip commit/tag.
     if (persisted.tasks.find(item => item.id === task.id)?.status !== 'DONE') return persisted

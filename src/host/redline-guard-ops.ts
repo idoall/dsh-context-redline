@@ -42,17 +42,18 @@ import { prepareGuardRun, type PrepareRunInput } from './goal-supervisor/create'
 import { examGateOf, examReportOf, type ExamReport } from '../shared/redline-exam'
 import { writeExamReport } from './preflight-exam'
 import type { CarryInEntry } from './goal-supervisor/carry-in'
-import type { GateSpec } from './goal-supervisor/schema'
+import type { GateSpec, RunMeta } from './goal-supervisor/schema'
 import { effectiveCwdOf } from './effective-cwd'
 import { dshWorktreeServiceOf } from './dsh-worktree'
 import { checkoutUsability, dirtyRefusalOf, gitCommonDir, repoFacts } from './goal-supervisor/git'
 import { applyRunMerge, previewRunMerge } from './goal-supervisor/merge'
-import { runCleanup } from './goal-supervisor/cleanup'
+import { cleanupIntentOf, ensureCleanupRecorded, runCleanup } from './goal-supervisor/cleanup'
 import { routeLabel } from './goal-supervisor/evaluator'
 import { findSupervisorRun, findSupervisorRunWithoutAgent, type SupervisorStatusSummary } from './goal-supervisor/status'
 import { rollbackRun } from './goal-supervisor/rollback'
 import { canResume, resumeBlockedRun } from './goal-supervisor/loop'
 import { GuardStore } from './goal-supervisor/store'
+import { scanRuns } from './goal-supervisor/run-location'
 import { isBroadScopePath, isSafeScopePath, normalizeScopePath } from './goal-supervisor/scope'
 import {
   attachedSupervisorFor,
@@ -1081,6 +1082,120 @@ function mergeTargetBranchOf(call: RedlineCall): string | null {
   return raw === '' ? null : raw
 }
 
+/** 清理要读的台账：根目录、当前状态与不靠猜 cwd 得到的源项目根（冷启动可能没有）。 */
+type CleanupLedgerProbe =
+  | {
+    readonly ok: true
+    readonly root: string
+    readonly state: Awaited<ReturnType<GuardStore['readState']>>
+    /** 清理的源项目根；冷启动读不到会话 header 且不是 DSH run 时为 `null`。 */
+    readonly ownerCwd: string | null
+  }
+  | { readonly ok: false; readonly envelope: RedlineEnvelope<never> }
+
+/**
+ * 会话 header 的原始项目目录：冷启动时唯一不靠猜 cwd 的归属线索。
+ *
+ * 走公开的 `ctx.sessionQuery`（`readSession` / `readSurface` 返回的 `session.cwd`），
+ * 绝不读同步 Session。读不到就是 `undefined`，调用方退回只扫 plugin-data。
+ */
+async function sessionHeaderCwdOf(ctx: Context, sessionId: string): Promise<string | undefined> {
+  const query = ctx.get('sessionQuery') as {
+    readSession?(id: string): Promise<unknown>
+    readSurface?(id: string): Promise<unknown>
+  } | undefined
+  const cwdOfSnapshot = (snapshot: unknown): string | undefined => {
+    if (snapshot === null || typeof snapshot !== 'object') return undefined
+    const session = (snapshot as { readonly session?: unknown }).session
+    if (session === null || typeof session !== 'object') return undefined
+    const cwd = (session as { readonly cwd?: unknown }).cwd
+    return typeof cwd === 'string' && cwd.trim() !== '' ? cwd.trim() : undefined
+  }
+  if (query !== undefined) {
+    for (const key of ['readSession', 'readSurface'] as const) {
+      try {
+        const cwd = cwdOfSnapshot(await query[key]?.(sessionId))
+        if (cwd !== undefined) return cwd
+      } catch { /* try the next reader */ }
+    }
+  }
+  return undefined
+}
+
+/** 清理的 owner 目录：与 mergeRunTargetOf 同一条规则，但不要求检出仍在。 */
+function cleanupOwnerCwdOf(meta: RunMeta, headerCwd: string | undefined): string | null {
+  if (meta.worktreeMode === 'dsh') {
+    const source = typeof meta.sourceWorkspace === 'string' && meta.sourceWorkspace.trim() !== ''
+      ? meta.sourceWorkspace.trim()
+      : undefined
+    return source ?? headerCwd ?? null
+  }
+  return headerCwd ?? null
+}
+
+/**
+ * 按 sessionId 反查台账（跨三种布局）。
+ *
+ * `cwd` 已知（live header 或冷启动从 sessionQuery 读到的 header）时扫三种布局；
+ * 未知时只扫所有工作区共用的 plugin-data。只认 `run.json.sessionId === sessionId`
+ * 且 `ownershipGate` 也通过的台账，绝不跨会话。
+ */
+async function cleanupLedgerBySession(
+  sessionId: string,
+  runId: string,
+  home: string | null,
+  cwd: string | undefined,
+): Promise<CleanupLedgerProbe | null> {
+  const scanned = await scanRuns({
+    cwd: cwd ?? '',
+    home,
+    ...(cwd === undefined ? { modes: ['plugin-data'] as const } : {}),
+  })
+  const found = scanned.find(run => run.runId === runId && run.meta.sessionId === sessionId)
+  if (found === undefined) return null
+  const owner = await ownershipGate(new GuardStore(found.root), sessionId)
+  if (owner !== null) return { ok: false, envelope: owner }
+  const state = await new GuardStore(found.root).readState().catch(() => null)
+  return { ok: true, root: found.root, state, ownerCwd: cleanupOwnerCwdOf(found.meta, cwd) }
+}
+
+/**
+ * 按 sessionId / runId 定位清理要读的台账。
+ *
+ * 与 `mergeRunTargetOf` 分开的原因：清理的幂等分支只读台账，不需要 live agent，
+ * 也不需要检出还在（第一次清理成功就会删掉它）。有 live agent 时仍走与合并相同
+ * 的 `probeGuardRunRoot` + `ownershipGate`，probe 失败时按 sessionId 回退查台账；
+ * 没有 live agent（重启后）时用 `sessionQuery` 读到的会话 header cwd 扫描三种布局
+ * （workspace-ignored / legacy-docs / plugin-data），读不到 header 才只扫 plugin-data；
+ * 无论哪条路径都用 `ownershipGate` 校验归属。
+ */
+async function cleanupLedgerOf(ctx: Context, sessionId: string, runId: string): Promise<CleanupLedgerProbe> {
+  const home = dshHomeOf(ctx)
+  const agents = ctx.get('agents') as { get?(id: string): SupervisorAgent | undefined } | undefined
+  const agent = agents?.get?.(sessionId)
+  const agentHeaderCwd = agent?.session?.header?.cwd
+  if (agent !== undefined && agentHeaderCwd !== undefined) {
+    const sourceCwd = effectiveCwdOf(ctx, agent.session, agentHeaderCwd)
+    const probed = await probeGuardRunRoot(ctx, sessionId, sourceCwd, runId, home, { includeOwnedCheckout: true })
+    if (probed.ok) {
+      const owner = await ownershipGate(new GuardStore(probed.root), sessionId)
+      if (owner !== null) return { ok: false, envelope: owner }
+      const state = await new GuardStore(probed.root).readState().catch(() => null)
+      return { ok: true, root: probed.root, state, ownerCwd: cleanupOwnerCwdOf(probed.meta, agentHeaderCwd) }
+    }
+    // probe 失败（例如会话当前目录已不在源仓）时仍按 sessionId 回退查台账。
+    const fallback = await cleanupLedgerBySession(sessionId, runId, home, agentHeaderCwd)
+    if (fallback !== null) return fallback
+    return { ok: false, envelope: fail(REDLINE_ERROR.badRequest, probed.message) }
+  }
+  // 冷启动：没有 live agent，用 sessionQuery 读到的会话 header cwd 定位三种布局
+  // （不猜 cwd）；读不到 header 时只扫所有工作区共用的 plugin-data 目录。
+  const headerCwd = await sessionHeaderCwdOf(ctx, sessionId)
+  const found = await cleanupLedgerBySession(sessionId, runId, home, headerCwd)
+  if (found !== null) return found
+  return { ok: false, envelope: fail(REDLINE_ERROR.notLive) }
+}
+
 /**
  * `guard.cleanup`：合并之后**显式**清理工作树（`docs/26` §二十二）。
  *
@@ -1088,26 +1203,100 @@ function mergeTargetBranchOf(call: RedlineCall): string | null {
  * 连带删掉人还能修的检出，清理失败时也不该把已经成功的合并说成失败。两次显式动作、
  * 两条独立答案。
  *
- * 关键的 fail-closed：读不到会话回合状态（`turn.known === false`）时**不清理**。
- * "不知道它是不是正在写这棵树"和"它没在写"是两件事，后者才能删。
+ * 幂等优先：台账已经记下 `cleaned` 时直接答回那份记录，不要求 live agent、回合状态
+ * 或检出仍在（第一次清理成功已经删掉检出，重启后也没有 live agent）。只有真正要删除
+ * 时才要求检出可用并走四道闸门。
+ *
+ * 默认 fail-closed：读不到会话回合状态（`turn.known === false`）时**不清理** ——
+ * "不知道它是不是正在写这棵树"和"它没在写"是两件事，后者才能删。唯一例外
+ * （`docs/26` Q18）：台账里已有合法 `cleanup` 意图、且经 `checkoutUsability` 确认检出
+ * 缺失时，允许冷启动继续补删剩余分支/tag 并补写 `cleaned`；有意图但检出仍在，或无
+ * 意图且检出缺失，一律拒绝且零删除。
  */
 export const cleanupMergedRun: RedlineOpHandler = async ({ ctx, call }) => {
   const sessionId = sessionIdOf(call)
   if (sessionId === null) return fail(REDLINE_ERROR.badRequest)
   const runId = typeof call.runId === 'string' ? call.runId.trim() : ''
   if (!isSafeRunId(runId)) return fail(REDLINE_ERROR.badRequest)
-  const target = await mergeRunTargetOf(ctx, sessionId, runId)
-  if (!target.ok) return target.envelope
   const force = call.force === true
+
+  // 幂等优先：已经清理过的运行只读台账就能回答，不先走 live agent / 检出探测。
+  const ledger = await cleanupLedgerOf(ctx, sessionId, runId)
+  if (!ledger.ok) return ledger.envelope
+  if (ledger.state?.cleaned !== undefined) {
+    // 幂等分支也要补齐可能缺失的审计事件（tasks.json 已写 cleaned、appendEvents 失败时）。
+    const ensured = await ensureCleanupRecorded(new GuardStore(ledger.root), ledger.state.runId, ledger.state.cleaned)
+    if (!ensured.ok) {
+      return fail(
+        REDLINE_ERROR.badRequest,
+        `台账已记录清理完成，但补写 run.cleaned 事件失败：${ensured.message}（ledger-write-failed）。重试会再次幂等补写`,
+      )
+    }
+    return redlineOk({ runId, alreadyClean: true, cleaned: ledger.state.cleaned })
+  }
+
   return await withSessionLock(sessionId, async () => {
+    // 等锁期间另一个清理可能刚写完 cleaned 并删掉检出：锁内先重读台账。
+    const latest = await new GuardStore(ledger.root).readState().catch(() => null)
+    if (latest?.cleaned !== undefined) {
+      const ensured = await ensureCleanupRecorded(new GuardStore(ledger.root), latest.runId, latest.cleaned)
+      if (!ensured.ok) {
+        return fail(
+          REDLINE_ERROR.badRequest,
+          `台账已记录清理完成，但补写 run.cleaned 事件失败：${ensured.message}（ledger-write-failed）。重试会再次幂等补写`,
+        )
+      }
+      return redlineOk({ runId, alreadyClean: true, cleaned: latest.cleaned })
+    }
+    // 真正要删除时才要求检出可用，并与合并共用同一套 owner / 检出探测。
+    const target = await mergeRunTargetOf(ctx, sessionId, runId)
+    const intent = latest === null ? undefined : cleanupIntentOf(latest)
+    let runRoot: string
+    let ownerCwd: string
+    if (target.ok) {
+      runRoot = target.value.runRoot
+      ownerCwd = target.value.ownerCwd
+    } else {
+      // 只有台账里已有清理意图（上一次已过闸门并删掉检出）时，才允许在检出缺失后
+      // 继续补完分支/tag；未合并、非本仓、他人 run 仍由 ownershipGate 与闸门 1/3 拒绝。
+      if (intent === undefined || ledger.ownerCwd === null) {
+        // live + 无意图 + 检出缺失：清理接口不该泄露合并的措辞，按清理语言的 missing-checkout 回答。
+        const liveAgent = (ctx.get('agents') as { get?(id: string): unknown } | undefined)?.get?.(sessionId) !== undefined
+        if (liveAgent && ledger.ownerCwd !== null && latest !== null) {
+          const checkoutPath = typeof latest.worktree.path === 'string' ? latest.worktree.path.trim() : ''
+          const checkoutState = checkoutPath === '' ? 'missing' : await checkoutUsability(ledger.ownerCwd, checkoutPath)
+          if (checkoutState === 'missing') {
+            return fail(REDLINE_ERROR.badRequest, cleanupFailureMessageOf({
+              reasonCode: 'missing-checkout',
+              message: `检出「${checkoutPath}」已不存在或不再是 git 检出，无法确认要删的是什么`,
+            }))
+          }
+          if (checkoutState === 'foreign') {
+            return fail(REDLINE_ERROR.badRequest, cleanupFailureMessageOf({
+              reasonCode: 'foreign-checkout',
+              message: `检出「${checkoutPath}」属于另一个仓库（软链被改指过？）：绝不越界删除`,
+            }))
+          }
+        }
+        return target.envelope
+      }
+      runRoot = ledger.root
+      ownerCwd = ledger.ownerCwd
+    }
     const turn = await turnStateOfSession(ctx, sessionId)
     if (!turn.known) {
-      return fail(REDLINE_ERROR.internal, '读不到这个会话的回合状态：无法确认它是不是正在写这棵树，先不清理')
+      // 只有「检出已缺失 + 有清理意图」的重试才能在没有 live agent 时继续：那棵树已经
+      // 不在了，剩下的只是补删分支/tag 与补写台账；闸门 1 仍由 runCleanup 重新实证。
+      const checkoutPath = latest !== null && typeof latest.worktree.path === 'string' ? latest.worktree.path : ''
+      const checkoutState = intent === undefined ? 'missing' : await checkoutUsability(ownerCwd, checkoutPath)
+      if (intent === undefined || checkoutState !== 'missing') {
+        return fail(REDLINE_ERROR.internal, '读不到这个会话的回合状态：无法确认它是不是正在写这棵树，先不清理')
+      }
     }
     const outcome = await runCleanup({
-      runRoot: target.value.runRoot,
-      ownerCwd: target.value.ownerCwd,
-      turnOpen: turn.open,
+      runRoot,
+      ownerCwd,
+      turnOpen: turn.known ? turn.open : false,
       ...(force ? { force: true } : {}),
     })
     if (!outcome.ok) return fail(REDLINE_ERROR.badRequest, cleanupFailureMessageOf(outcome))

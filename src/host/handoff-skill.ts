@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 export const HANDOFF_SKILL_NAME = 'context-redline-handoff'
 
-export const HANDOFF_SKILL_DESCRIPTION = 'Build both Context Redline handoff shapes from the current conversation: migration fields (first task + per-request runtime rule) and anchored fields (first task, goal, acceptance criteria, discipline), plus the optional supervised-run package every time (four-column task table with required scope, probe commands, and an explicit recommendation with a reason for every run option: evaluator model and reasoning effort, executor and evaluator fallback models, the visual-evidence toggle and its multimodal witness model, strict enforce mode, and isolated worktree) so the user can decide whether to enable it, with mandatory task decomposition and review gates.'
+export const HANDOFF_SKILL_DESCRIPTION = 'Build both Context Redline handoff shapes from the current conversation: migration fields (first task + per-request runtime rule) and anchored fields (first task, goal, acceptance criteria, discipline), plus the optional supervised-run package every time (four-column task table with required scope, probe commands, and an explicit recommendation with a reason for every run option in a decision table) so the user can decide whether to enable it, with mandatory task decomposition and review gates. The recommendation fields are exactly executorEffort, evaluatorEffort, wantVisualWitness, wantWorktree, and notes; strict mode is decided by the host from the card\'s shape, never written into recommendations, and model, fallback and visual-witness choices go only in notes or the decision-table body.'
 
 export const HANDOFF_SKILL_WHEN_TO_USE = 'Use when a conversation is long or drifting, when the user asks how to continue without losing the goal, before opening a fresh anchored conversation with Context Redline, or when the user asks about the supervised run, its task table, its probes, or its evaluator model.'
 
@@ -74,6 +74,15 @@ export function guardCardLintBuilt(): boolean {
 // 替换（`handoffSkillContentOf`），模板本身不写死任何机器上的路径。
 export const CARD_LINT_PLACEHOLDER = '{{CARD_LINT}}'
 
+/**
+ * 出卡自检 CLI 的零探针边界（技能正文与 CLI note 共用这一句，避免两处各写一份）。
+ *
+ * 事实来源：宿主 `guard.preflight` 目前不传 `dryRun`，体检第 6 项默认灰、不执行探针；
+ * 模型探活只发生在发车预检（CLI 零模型调用）。旧文案「以发车预检为准」会让人以为
+ * 发车预检会自动真跑探针，所以这里把 dryRun:true 的显式条件写死。
+ */
+export const ZERO_PROBE_BOUNDARY_NOTE = '模型探活发生在发车预检；第 6 项真跑需调用方显式传 dryRun:true（默认灰、不执行）'
+
 export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 
 用户说“接下来怎么继续 / 别跑偏 / 拆成目标、验收、纪律”时，用本卡压成可直接粘贴的交接卡。新建带规则的对话即督导运行。
@@ -125,12 +134,14 @@ Step 0 不能替代 Step 2：四问答「要不要跑这一趟」，Step 2 问�
 
 ### 机器可判（硬规则：缺锚点就是体检红灯）
 
-每条验收按 \`；\` 分条，**每个从句至少一个可复核锚点**：反引号里的代码/路径/文件名、仓库路径、已知命令（pnpm / node / tsc / vitest…）、\`退出码\`、带单位的数字（\`375px\` / \`5 秒\` / \`2 条\` / \`1%\`）。
+每条验收的**每个从句至少一个可复核锚点**：反引号里的代码/路径/文件名、仓库路径、已知命令（pnpm / node / tsc / vitest…）、\`退出码\`、带单位的数字（\`375px\` / \`5 秒\` / \`2 条\` / \`1%\`）。
 
 - ✗ \`服务端有且仅有一行档案\` → ✓ \`psql -c "select count(*) from birth_profiles"\` 输出 = 1，退出码 0
 - ✗ \`要有重试\` → ✓ \`apps/web/src/bazi/birth-profile-client.ts\` 连续 2 次失败后第 3 次成功
 
-体检第 2 项就判这一条（见 \`docs/30-preflight-exam.md\`）：从句里只剩主观词（\`体验流畅\` / \`稳定可靠\`）或一个锚点都没有，贴卡自检直接判红。\`；\` 是分条符：一条验收写一件事，别用 \`，\` 把两件事挤进一句。
+体检第 2 项就判这一条（见 \`docs/30-preflight-exam.md\`）：从句里只剩主观词（\`体验流畅\` / \`稳定可靠\`）或一个锚点都没有，贴卡自检直接判红。
+
+**Action Card JSON 的 \`tasks[].acceptance\` 是字符串数组，一个数组元素就是一条验收**：多条验收写成多个数组元素，不要用分号在同一个元素里分条。每个元素**禁止**含 ASCII 的 \`;\`、\`|\`、双引号 \`"\`、反引号与换行（schema 会直接拒绝）。全角 \`；\` 能过 schema，但发车时会按它切分验收（一个元素变两条），所以也不要写；单引号 \`'\` 能过 acceptance schema（只在探针命令里被拒绝）。数组元素里的锚点用路径、已知命令、\`退出码\`、带单位的数字或文件名；Markdown 正文、\`details.acceptance\` 与任务表验收列仍可按 \`；\` 分条并可用反引号锚点。别用 \`，\` 把两件事挤进一句。
 
 ## 垂直切片铁律
 
@@ -171,7 +182,7 @@ expand / contract 不是用户可见功能，验收按「非用户可见任务�
 - **坏例子（本仓库真实事故）**：「先取消勾选权限开关点一次『仅预检』，再勾回去点一次，对比两次报告差异」。
   锚定会话既没有开关也没有按钮，只能满仓搜文案。
 - **好例子**：「在 evidence/<任务>/ 下写 report.md（记录版本号与日期）与 done.txt（一行 DONE），不要跑命令」。
-- **UI 验收归人**：界面行为写进**验收标准**（「用户勾选后预检出现黄色『会话权限』行」），由人在发车前自己看；
+- **UI 验收归人**：界面行为写进**验收标准**（「用户勾选后预检出现黄色『会话权限』行：evidence/preflight.md 含 permission.ledger」），由人在发车前自己看；
   不要把它改写成会话任务。
 - 校验法：写完首条任务，问一句「一个只能读文件、写文件、跑探针的会话，能独立完成它吗？」答不上就重写。
 
@@ -237,23 +248,22 @@ T5 | pnpm --filter web run verify:web
 
 ## 附 Action Card
 
-末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,costEstimate,tasks[{id,title,acceptance[],scope[],dependsOn?,kind?}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
+末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,costEstimate,tasks[{id,title,acceptance[],scope[],dependsOn?,kind?,carryIn?[{from,path}]}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
 
 \`kind\` 可选：\`behavior\`（缺省）改行为、\`refactor\` 只重构不改行为且至少一条探针、\`docs\` 只出文档与证据（每一处改动只能是 \`.md\` 或落在 \`evidence/\` 里）、\`experiment\` 实验/调优（允许多轮对比调参，每轮把假设与实测记入笔记与证据，且至少一条探针验证）；\`refactor\` 默认不改 \`tests/**\`（非要动就把那些文件写进该任务 \`scope\`，并在验收里写清为什么——典型是改名波及调用点）；声明类型不是放行条。
 
-**贴进回答之前必须自检这一段 JSON**：先写到临时文件，跑 \`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\`，退出码 0 才贴。宿主对解析失败的块是**静默丢弃**的（不报错、不通知你），少一个 \`}\` 就等于没出卡 —— 2026-12-09 一张卡因此被同一个会话连写两次都没人知道。
+**贴进回答之前必须自检这一段 JSON**：先写到临时文件，跑 \`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件> --root <目标仓库>\`，退出码 0 才贴。宿主对解析失败的块是**静默丢弃**的（不报错、不通知你），少一个 \`}\` 就等于没出卡 —— 2026-12-09 一张卡因此被同一个会话连写两次都没人知道。
 
 ## 出卡前自检
 
-- Action Card JSON 自检：\`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件>\` 退出码必须为 0（配 \`--root <目标仓库>\`：体检第 3/4 项要在那个目录上判）。
+- **Action Card 唯一必跑门**：\`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件> --root <目标仓库>\` 退出码必须为 0。
   报 \`card.json.syntax\` 会给出行号、列号与附近内容，照着补；报 \`card.json.schema\` 是字段形状不对（键名、类型、计划冲突）。
-  schema 过了还会跑体检 8 项：红/黄逐条点名（\`cost.estimate\` / \`acceptance.machine\` 这类 id）并各给一句怎么改：红灯退出码 1；黄灯逐条 ⚠ 提醒、退出码仍是 0（黄 = 无法确认，只提醒、不阻断贴卡与发车，与发车门只拦红一致）。
+  schema 过了还会跑**与宿主 \`guard.preflight\` 同源**的判定：体检 8 项 + 计划一致性（写域/依赖/引入来源可读性/引入落点在基线是否已存在且内容不同/本机大小写语义）。红/黄逐条点名（\`cost.estimate\` / \`acceptance.machine\` / \`carryIn.from.missing\` / \`carryIn.landing.conflict\` / \`carryIn.path.conflict\` 这类问题码）并各给一句怎么改：红灯退出码 1；黄灯逐条 ⚠ 提醒、退出码仍是 0（黄 = 无法确认，只提醒、不阻断贴卡与发车，与发车门只拦红一致）。
+  这一步**零模型调用**：不探活模型、不执行探针；${ZERO_PROBE_BOUNDARY_NOTE}。
   宿主对非法 JSON **静默丢弃整块**，所以这一步不是可选的：不验就等于赌自己没写错括号。
-- 机器自检：\`node ${CARD_LINT_PLACEHOLDER} --card <卡文件> --root <目标仓库>\` 退出码必须为 0；
-  红灯按 \`--json\` 逐条改。（这个路径随插件安装位置解析；若提示文件不存在，说明插件尚未构建，先在插件目录运行 \`pnpm run build\`。
-  也可以从 stdin 读卡，或 \`--tasks\` / \`--probes\`。）
-  卡里指定了基础分支（\`worktreeFrom\`）时追加 \`--base <该分支>\`：引入落点按**那棵树**核对，
-  不加就是按 \`HEAD\` 核对，两者不是同一份基线。
+  发车时在卡上选定基础分支（载荷里的 \`worktreeFrom\`，不是卡片字段：\`details\` 的 strict schema 不接受 \`worktreeFrom\`，它由人在发车时选择，或由人告诉模型基线）后，用同一个分支值重新自检：\`--base <分支>\`。引入落点按**那棵树**核对，不加就是按 \`HEAD\` 核对，两者不是同一份基线。
+- **旧 Markdown 卡兼容路径（可选，不是 Action Card 出卡门）**：只有还在出旧 Markdown 卡（四个字段 + 任务表 + 探针 + \`## 产品场景矩阵\`）时，才用 \`node ${CARD_LINT_PLACEHOLDER} --card <卡文件> --root <目标仓库>\` 自检，红灯按 \`--json\` 逐条改；它不跑体检 8 项（缺成本量级、验收不可机器判这类问题它不报），仍要求旧 Markdown 卡的四个字段 / 任务表 / 探针 / 产品场景矩阵章节。Action Card 出卡不需要、也不要求跑这条命令。
+  （这个路径随插件安装位置解析；若提示文件不存在，说明插件尚未构建，先在插件目录运行 \`pnpm run build\`。也可以从 stdin 读卡，或 \`--tasks\` / \`--probes\`。）
 - 验收里点名的写入路径必须在该任务写域内；「只读参考 / 禁止修改 X」这类约束不算写入，不需要进写域。
 - 清单：正常路径 / 异常输入 / 兼容性 / 关键交互四类齐全，每类都有可观察结果，且已冻结进目标卡；缺类不出卡。
 - 实证：每条现状含路径 + 行号 + 退出码；歧义已问清，未确认项标「待确认」；任何任务都要有 \`evidence/\` 之外的真实改动（diff 为空不算违规：这条挡的是只拿证据冒充产出）。

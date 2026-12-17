@@ -26,6 +26,7 @@ import {
   type WorktreeMergeSummary,
 } from '../../src/client/components/contextView'
 import { createContextSettings } from '../../src/client/settings'
+import { DICT_EN } from '../../src/client/i18n'
 import type {
   GuardPrepareInput,
   MergePreviewSnapshot,
@@ -1101,12 +1102,14 @@ describe('N5.9 · L1 卡片只有徽标', () => {
     })
     const btn = m.container.querySelector('[data-redline-supervisor-resume]') as HTMLButtonElement | null
     assert.ok(btn !== null, '里程碑阻塞必须展示人工放行按钮')
-    assert.match(text(btn), /人工放行并继续|Override milestone & continue/, '按钮文案必须明确提示人工放行而非普通继续')
+    assert.equal(text(btn), DICT_EN['supervisor.stopped.review.override'],
+      '按钮与卡片指引使用同一套「人工放行本轮」文案')
 
     // First click arms confirmation; must NOT send guard.continue yet.
     await click(btn)
     assert.equal(calls.filter(c => c.op === 'guard.continue').length, 0, '首次点击仅进入二次确认态')
-    assert.match(text(btn), /再次点击确认放行|Click again to override milestone block/)
+    assert.equal(text(btn), DICT_EN['supervisor.stopped.review.overrideArmed'],
+      '二次确认文案与「人工放行本轮」一致')
 
     // Second click sends guard.continue with overrideMilestone: true.
     await click(btn)
