@@ -3,25 +3,17 @@
 import { act, createElement as h } from 'react'
 import assert from 'node:assert/strict'
 import { afterEach, describe, test, vi } from 'vitest'
-import { expireActionNoticesOf, makeContextView } from '../../src/client/components/contextView'
+import { expireActionNoticesOf } from '../../src/client/components/supervisorControls'
 import { makeSupervisorDock } from '../../src/client/components/supervisorDock'
 import {
   endMergeAction, mergeActionBusyOf, mergeActionSummaryObservationOf, notifyMergeActionRefresh,
   startMergeAction, subscribeMergeActionRefresh,
 } from '../../src/client/components/mergeActionBus'
-import { createContextSettings } from '../../src/client/settings'
 import { DICT_EN } from '../../src/client/i18n'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
-import { asClientCtx, TestClientCtx } from '../client/helpers/harness'
 import { click, makeKit, mount, text, until, type Mounted } from '../client/helpers/kit'
 
 const kit = makeKit()
-
-const TIMELINE = {
-  ok: true,
-  current: { system: 0, tools: 0, user: 0, inject: 0, skill: 0, assistant: 0, tool: 0, total: 0 },
-  requests: [], events: [], nodes: [], droppedNodes: 0, archive: [],
-}
 
 function cardSummaryOf(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -69,15 +61,13 @@ async function mountStatusCard(
   onCall: (body: Record<string, unknown>) => Record<string, unknown> | undefined,
 ): Promise<Mounted> {
   stubSupervisor(summary, onCall)
-  const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-  const m = await mount(h(View, {
-    sessionId: 'session-card',
-    useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-  } as never))
+  const Dock = makeSupervisorDock(kit, { pollMs: 0 })
+  const m = await mount(h(Dock, { sessionId: 'session-card' } as never))
   await until(
-    () => m.container.querySelector('[data-redline-supervisor-card]') !== null,
-    '督导状态卡没有渲染出来：' + text(m.container).slice(0, 200),
+    () => m.container.querySelector('[data-redline-supervisor-dock="1"]') !== null,
+    '督导 Dock 没有渲染出来：' + text(m.container).slice(0, 200),
   )
+  await expandDockForTest(m)
   return m
 }
 
@@ -422,12 +412,12 @@ describe('P2-2 · 审阅闸门继续交互', () => {
     assert.equal(text(rollbackBtn()), DICT_EN['supervisor.rollbackArmed'], '第一次点击回退进入确认态')
     await click(m.container.querySelector('[data-testid="merge-target-dev"]') as HTMLButtonElement)
     await until(
-      () => m.container.querySelector('[data-testid="merge-confirm"]') !== null,
+      () => document.body.querySelector('[data-testid="merge-confirm"]') !== null,
       '合并预览弹窗没有出现',
     )
-    await click(m.container.querySelector('[data-testid="merge-confirm"]') as HTMLButtonElement)
+    await click(document.body.querySelector('[data-testid="merge-confirm"]') as HTMLButtonElement)
     await until(
-      () => m.container.querySelector('[data-testid="merge-apply-error"]') !== null,
+      () => document.body.querySelector('[data-testid="merge-apply-error"]') !== null,
       '合并失败文案没有出现',
     )
     assert.equal(text(rollbackBtn()), DICT_EN['supervisor.rollback'],
@@ -524,15 +514,13 @@ describe('P2-2 · 审阅闸门继续交互', () => {
       return Promise.resolve({ ok: true, json: async () => ({ ok: false, code: 'redline/unknown-op', message: String(body.op) }) } as Response)
     }
     vi.stubGlobal('fetch', fetchStub)
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-    const m = await mount(h(View, {
-      sessionId: 'session-card',
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never))
+    const Dock = makeSupervisorDock(kit, { pollMs: 0 })
+    const m = await mount(h(Dock, { sessionId: 'session-card' } as never))
     await until(
-      () => m.container.querySelector('[data-redline-supervisor-card]') !== null,
-      '督导状态卡没有渲染出来',
+      () => m.container.querySelector('[data-redline-supervisor-dock="1"]') !== null,
+      '督导 Dock 没有渲染出来',
     )
+    await expandDockForTest(m)
     const rollbackBtn = (): HTMLButtonElement =>
       m.container.querySelector('[data-redline-supervisor-rollback]') as HTMLButtonElement
     await click(rollbackBtn())
@@ -651,15 +639,13 @@ describe('P2-2 r7 · Dock 与状态卡共享合并/清理在途状态', () => {
       }
       return Promise.resolve(mergeFetchResponse({ ok: false, code: 'redline/unknown-op', message: String(body.op) }, false))
     })
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-    const card = await mount(h(View, {
-      sessionId: 'session-card',
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never))
+    const CardDock = makeSupervisorDock(kit, { pollMs: 0 })
+    const card = await mount(h(CardDock, { sessionId: 'session-card' } as never))
     const Dock = makeSupervisorDock(kit, { pollMs: 0 })
     const dock = await mount(h(Dock, { sessionId: 'session-card' } as never))
     try {
-      await until(() => card.container.querySelector('[data-redline-supervisor-card]') !== null, '督导状态卡没有渲染出来')
+      await until(() => card.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, '督导 Dock 没有渲染出来')
+      await expandDockForTest(card)
       await until(() => dock.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, 'Dock 没有渲染出来')
       await expandDockForTest(dock)
       const cardRollback = (): HTMLButtonElement =>
@@ -722,15 +708,13 @@ describe('P2-2 r7 · Dock 与状态卡共享合并/清理在途状态', () => {
       }
       return Promise.resolve(mergeFetchResponse({ ok: false, code: 'redline/unknown-op', message: String(body.op) }, false))
     })
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-    const card = await mount(h(View, {
-      sessionId: 'session-card-reverse',
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never))
+    const CardDock = makeSupervisorDock(kit, { pollMs: 0 })
+    const card = await mount(h(CardDock, { sessionId: 'session-card-reverse' } as never))
     const Dock = makeSupervisorDock(kit, { pollMs: 0 })
     const dock = await mount(h(Dock, { sessionId: 'session-card-reverse' } as never))
     try {
-      await until(() => card.container.querySelector('[data-redline-supervisor-card]') !== null, '督导状态卡没有渲染出来')
+      await until(() => card.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, '督导 Dock 没有渲染出来')
+      await expandDockForTest(card)
       await until(() => dock.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, 'Dock 没有渲染出来')
       await expandDockForTest(dock)
       const cardCleanup = (): HTMLButtonElement =>
@@ -750,7 +734,7 @@ describe('P2-2 r7 · Dock 与状态卡共享合并/清理在途状态', () => {
       })
       await until(() => dock.container.querySelector('[data-testid="cleanup-done"]') !== null,
         '状态卡清理成功后 Dock 没有收到跨面刷新')
-      assert.equal(dock.container.querySelector('[data-testid="cleanup-run"]'), null,
+      assert.equal(dock.container.querySelector('[data-testid="cleanup-run"]') === null, true,
         '清理结算后 Dock 的清理入口随摘要更新消失')
     } finally {
       await card.unmount()
@@ -806,15 +790,13 @@ describe('P2-2 r7 · Dock 与状态卡共享合并/清理在途状态', () => {
       }
       return Promise.resolve(mergeFetchResponse({ ok: false, code: 'redline/unknown-op', message: String(body.op) }, false))
     })
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-    const card = await mount(h(View, {
-      sessionId: 'session-card-merge',
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never))
+    const CardDock = makeSupervisorDock(kit, { pollMs: 0 })
+    const card = await mount(h(CardDock, { sessionId: 'session-card-merge' } as never))
     const Dock = makeSupervisorDock(kit, { pollMs: 0 })
     const dock = await mount(h(Dock, { sessionId: 'session-card-merge' } as never))
     try {
-      await until(() => card.container.querySelector('[data-redline-supervisor-card]') !== null, '督导状态卡没有渲染出来')
+      await until(() => card.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, '督导 Dock 没有渲染出来')
+      await expandDockForTest(card)
       await until(() => dock.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, 'Dock 没有渲染出来')
       await expandDockForTest(dock)
       const cardRollback = (): HTMLButtonElement =>
@@ -920,13 +902,11 @@ describe('P2-3 r7 · 跨会话迟到回包不得解除新会话动作的在途�
       }
       return Promise.resolve(mergeFetchResponse({ ok: false, code: 'redline/unknown-op', message: String(body.op) }, false))
     })
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-    const renderCard = (sid: string): ReturnType<typeof h> => h(View, {
-      sessionId: sid,
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never)
+    const CardDock = makeSupervisorDock(kit, { pollMs: 0 })
+    const renderCard = (sid: string): ReturnType<typeof h> => h(CardDock, { sessionId: sid } as never)
     const m = await mount(renderCard('session-A'))
     try {
+      await expandDockForTest(m)
       const cleanupBtn = (): HTMLButtonElement | null =>
         m.container.querySelector('[data-testid="cleanup-run"]')
       const rollbackBtn = (): HTMLButtonElement =>
@@ -936,7 +916,9 @@ describe('P2-3 r7 · 跨会话迟到回包不得解除新会话动作的在途�
       await until(() => releases.has('session-A'), 'A 的清理请求没有发出')
       assert.equal(rollbackBtn().disabled, true, 'A 清理在途时 A 回退按钮禁用')
       await m.update(renderCard('session-B'))
-      await until(() => (m.container.querySelector('[data-redline-supervisor-branch]')?.textContent ?? '').includes('guard/run-B'),
+      await until(() => m.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, 'Dock 没有切到 B 的摘要')
+      await expandDockForTest(m)
+      await until(() => (m.container.querySelector('[data-redline-supervisor-dock-branch]')?.textContent ?? '').includes('guard/run-B'),
         '状态卡没有切到 B 的摘要')
       await until(() => cleanupBtn() !== null, 'B 的清理入口没有渲染出来')
       await click(cleanupBtn() as HTMLButtonElement)
@@ -952,8 +934,8 @@ describe('P2-3 r7 · 跨会话迟到回包不得解除新会话动作的在途�
       assert.equal(rollbackBtn().disabled, true, 'A 旧回包结算后 B 回退按钮仍必须禁用')
       assert.equal((cleanupBtn() as HTMLButtonElement).disabled, true, 'A 旧回包结算后 B 清理按钮仍必须禁用')
       assert.equal(text(cleanupBtn() as HTMLButtonElement), DICT_EN['merge.cleaning'], 'B 仍显示清理进行中')
-      assert.equal(m.container.querySelector('[data-testid="cleanup-done"]'), null, 'A 的成功回包不得把 B 画成已清理')
-      assert.equal(m.container.querySelector('[data-testid="cleanup-error"]'), null, 'A 的回包不得在 B 上留下错误')
+      assert.equal(m.container.querySelector('[data-testid="cleanup-done"]') === null, true, 'A 的成功回包不得把 B 画成已清理')
+      assert.equal(m.container.querySelector('[data-testid="cleanup-error"]') === null, true, 'A 的回包不得在 B 上留下错误')
       // B 自己的回包：正常恢复并跨面刷新出已清理状态。
       await act(async () => {
         releases.get('session-B')?.()
@@ -1034,15 +1016,13 @@ describe('r8 · 跨挂载面共享写动作锁 / 卸载不结算 / 同步 start 
       }
       return Promise.resolve(mergeFetchResponse({ ok: false, code: 'redline/unknown-op', message: String(body.op) }, false))
     })
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-    const m = await mount(h(View, {
-      sessionId: options.sessionId,
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never))
+    const Dock = makeSupervisorDock(kit, { pollMs: 0 })
+    const m = await mount(h(Dock, { sessionId: options.sessionId } as never))
     await until(
-      () => m.container.querySelector('[data-redline-supervisor-card]') !== null,
-      '督导状态卡没有渲染出来：' + text(m.container).slice(0, 200),
+      () => m.container.querySelector('[data-redline-supervisor-dock="1"]') !== null,
+      '督导 Dock 没有渲染出来：' + text(m.container).slice(0, 200),
     )
+    await expandDockForTest(m)
     return m
   }
 
@@ -1451,10 +1431,10 @@ describe('r8 · 跨挂载面共享写动作锁 / 卸载不结算 / 同步 start 
         card.container.querySelector('[data-testid="merge-target-dev"]') as HTMLButtonElement
       assert.ok(cardTarget() !== null && !cardTarget().disabled, '空闲时状态卡合并入口可用')
       await click(cardTarget())
-      await until(() => card.container.querySelector('[data-testid="merge-confirm-dialog"]') !== null,
+      await until(() => document.body.querySelector('[data-testid="merge-confirm-dialog"]') !== null,
         '状态卡合并确认弹窗没有打开')
       const cardConfirm = (): HTMLButtonElement =>
-        card.container.querySelector('[data-testid="merge-confirm"]') as HTMLButtonElement
+        document.body.querySelector('[data-testid="merge-confirm"]') as HTMLButtonElement
       const dockOverride = (): HTMLButtonElement =>
         dock.container.querySelector('[data-redline-supervisor-override]') as HTMLButtonElement
       await click(dockOverride())
@@ -1996,12 +1976,10 @@ function r9StubHost(
 }
 
 async function r9MountCard(sessionId: string): Promise<Mounted> {
-  const View = makeContextView(asClientCtx(new TestClientCtx()), kit, createContextSettings())
-  const card = await mount(h(View, {
-    sessionId,
-    useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-  } as never))
-  await until(() => card.container.querySelector('[data-redline-supervisor-card]') !== null, '状态卡没有渲染出来')
+  const Dock = makeSupervisorDock(kit, { pollMs: 0 })
+  const card = await mount(h(Dock, { sessionId } as never))
+  await until(() => card.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, '督导 Dock 没有渲染出来')
+  await expandDockForTest(card)
   return card
 }
 
@@ -2034,9 +2012,9 @@ describe('r9 P1 · 督导写动作成功后跨挂载面共享刷新', () => {
       await until(() => (card.container.querySelector('.redline-guard-chip')?.textContent ?? '') === DICT_EN['supervisor.status.active'],
         'Dock 继续成功后状态卡摘要没有刷新为进行中')
       assert.ok(text(card.container).includes('Dock 继续后的摘要'), '状态卡必须显示动作后的新摘要')
-      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]'), null,
+      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]') === null, true,
         '摘要更新后旧的阻塞继续按钮必须消失')
-      assert.equal(card.container.querySelector('[data-redline-supervisor-override]'), null,
+      assert.equal(card.container.querySelector('[data-redline-supervisor-override]') === null, true,
         '摘要更新后旧的人工放行按钮必须消失')
       const cardRollback = card.container.querySelector('[data-redline-supervisor-rollback]') as HTMLButtonElement | null
       assert.ok(cardRollback !== null, '进行中且有已完成任务时状态卡仍提供回退入口')
@@ -2069,8 +2047,8 @@ describe('r9 P1 · 督导写动作成功后跨挂载面共享刷新', () => {
       await until(() => (card.container.querySelector('.redline-guard-chip')?.textContent ?? '') === DICT_EN['supervisor.status.active'],
         'Dock 回退成功后状态卡摘要没有刷新为进行中')
       assert.ok(text(card.container).includes('Dock 回退后的摘要'), '状态卡必须显示回退后的新摘要')
-      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]'), null, '旧阻塞继续按钮必须消失')
-      assert.equal(card.container.querySelector('[data-redline-supervisor-override]'), null, '旧人工放行按钮必须消失')
+      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]') === null, true, '旧阻塞继续按钮必须消失')
+      assert.equal(card.container.querySelector('[data-redline-supervisor-override]') === null, true, '旧人工放行按钮必须消失')
       const cardRollback = card.container.querySelector('[data-redline-supervisor-rollback]') as HTMLButtonElement | null
       assert.ok(cardRollback !== null && cardRollback.disabled === false, '刷新后状态卡回退按钮可用')
       assert.equal(calls.filter(body => body.op === 'guard.rollback').length, 1, 'Dock 回退请求只发一次')
@@ -2096,15 +2074,17 @@ describe('r9 P1 · 督导写动作成功后跨挂载面共享刷新', () => {
       const cardRollback = (): HTMLButtonElement =>
         card.container.querySelector('[data-redline-supervisor-rollback]') as HTMLButtonElement
       await click(cardRollback())
-      assert.equal(text(cardRollback()), DICT_EN['supervisor.rollbackArmed'], '状态卡首次点击进入回退武装态')
+      assert.equal(text(cardRollback()), DICT_EN['supervisor.stopped.review.rollbackArmed'], '状态卡首次点击进入回退武装态')
       await click(cardRollback())
       await until(() => (dock.container.querySelector('.redline-guard-chip')?.textContent ?? '') === DICT_EN['supervisor.status.active'],
         '状态卡回退成功后 Dock 摘要没有刷新为进行中')
       assert.ok(text(dock.container).includes('状态卡回退后的摘要'), 'Dock 必须显示状态卡动作后的新摘要')
-      assert.equal(dock.container.querySelector('[data-redline-supervisor-override]'), null,
+      assert.equal(dock.container.querySelector('[data-redline-supervisor-override]') === null, true,
         '刷新后 Dock 旧人工放行动作必须消失')
-      assert.equal(dock.container.querySelector('[data-redline-supervisor-rollback]'), null,
-        '刷新后 Dock 旧停机回退动作必须消失')
+      assert.equal(dock.container.querySelector('[data-redline-supervisor-stop-actions]') === null, true,
+        '刷新后 Dock 旧停机动作区必须消失（进行中只保留通用回退入口）')
+      assert.equal(dock.container.querySelector('[data-redline-supervisor-stopped]') === null, true,
+        '摘要刷新后进行中不再有旧停机提示')
       assert.equal(calls.filter(body => body.op === 'guard.rollback').length, 1, '状态卡回退请求只发一次')
     } finally {
       await card.unmount()
@@ -2167,7 +2147,7 @@ describe('r9 P1 · 督导写动作成功后跨挂载面共享刷新', () => {
       await until(() => (dock.container.querySelector('[data-redline-supervisor-dock-active-executor]')?.textContent ?? '')
         .includes('provider-b/model-b'), '状态卡切模型成功后 Dock 没有刷新出新的执行模型')
       assert.ok(text(dock.container).includes('切模型后的摘要'), 'Dock 必须显示切模型后的新摘要')
-      assert.equal(dock.container.querySelector('[data-redline-supervisor-override]'), null,
+      assert.equal(dock.container.querySelector('[data-redline-supervisor-override]') === null, true,
         '刷新后 Dock 旧人工放行动作必须消失')
       assert.equal((dock.container.querySelector('.redline-guard-chip')?.textContent ?? '') === DICT_EN['supervisor.status.active'], true,
         '刷新后 Dock 状态应为进行中')
@@ -2212,9 +2192,9 @@ describe('r9 P2-1 · 状态卡写动作回包校验当前 runId', () => {
       assert.equal(text(card.container).includes('A 迟到摘要'), false, '旧 run 摘要不得落在当前状态卡上')
       assert.equal(card.container.querySelector('.redline-guard-chip')?.textContent, DICT_EN['supervisor.status.active'],
         '状态卡仍显示 run-B 的进行中状态')
-      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]'), null,
+      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]') === null, true,
         '旧 run 的阻塞按钮不得被画到当前 run 上')
-      assert.equal(card.container.querySelector('[data-redline-supervisor-override]'), null,
+      assert.equal(card.container.querySelector('[data-redline-supervisor-override]') === null, true,
         '旧 run 的放行按钮不得被画到当前 run 上')
     } finally {
       await card.unmount()
@@ -2250,7 +2230,7 @@ describe('r9 P2-1 · 状态卡写动作回包校验当前 runId', () => {
       assert.ok(text(card.container).includes('run-B 新摘要'), '当前卡片仍显示 run-B 摘要')
       assert.equal(card.container.querySelector('.redline-guard-chip')?.textContent, DICT_EN['supervisor.status.active'],
         '状态卡仍显示 run-B 的进行中状态')
-      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]'), null,
+      assert.equal(card.container.querySelector('[data-redline-supervisor-resume]') === null, true,
         '旧 run 的阻塞按钮不得被画到当前 run 上')
     } finally {
       await card.unmount()
@@ -2378,7 +2358,7 @@ describe('r10 P2-2 · 状态卡 runId 变化直接作废旧 run token', () => {
         document.dispatchEvent(new Event('visibilitychange'))
         await new Promise(resolve => setTimeout(resolve, 10))
       })
-      await until(() => card.container.querySelector('[data-redline-supervisor-card]') === null,
+      await until(() => card.container.querySelector('[data-redline-supervisor-dock="1"]') === null,
         '摘要为 null 时状态卡应隐藏')
       current = runB
       await act(async () => {

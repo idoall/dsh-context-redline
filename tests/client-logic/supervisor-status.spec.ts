@@ -2,7 +2,8 @@
 //
 // 这张卡的断言跨两半：
 //  1. 宿主 `status.ts` 的 summary：新字段、阻塞分类映射；
-//  2. 客户端 `redlineChannel.ts` 的解析与「迟到回答不污染当前会话」防线。
+//  2. 客户端 `redlineChannel.ts` 的摘要解析；「迟到回答不污染当前会话」的防线
+//     在 Dock 的观察代次/会话校验（见 tests/client-ui/supervisor-dock.spec.tsx）。
 //
 // 宿主那一半直接在真实台账目录上跑（和 tests/channel/goal-supervisor-status.spec.ts
 // 同一套写法：写 docs/guard/<id>/{tasks.json,run.json,state.jsonl}，再读回 summary），
@@ -18,7 +19,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
-import { breatheSupervisor, readSupervisor, readSupervisorSnapshot, supervisorOf } from '../../src/client/redlineChannel'
+import { breatheSupervisor, readSupervisor } from '../../src/client/redlineChannel'
 import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
 import {
   BLOCK_CATEGORIES,
@@ -368,43 +369,6 @@ describe('U17 · 运行级阻塞与残缺台账', () => {
     })
     assert.equal(summary.guardTier, undefined, 'L2 不是合法 wire 值，不许照收')
     assert.equal(summary.blockCategory, 'scope-violation')
-  })
-})
-
-// ── 迟到响应：归属标签而不是猜测 ──────────────────────────────────────────
-
-describe('U17 · 迟到的回答不许污染当前会话', () => {
-  test('旧会话的回答晚到：它只属于旧会话，当前会话的值不变', async () => {
-    const pending = new Map<string, (response: Response) => void>()
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
-      const sessionId = String(body.sessionId)
-      return await new Promise<Response>((resolve) => { pending.set(sessionId, resolve) })
-    }) as typeof fetch
-
-    // 两次轮询同时在途：旧会话先发起，新会话后发起。
-    const oldRead = readSupervisorSnapshot('session-old')
-    const currentRead = readSupervisorSnapshot('session-current')
-    assert.equal(pending.size, 2, '两次读都要在途，才谈得上“迟到”')
-
-    // 当前会话先回；旧会话的回答随后才到（这就是切换会话后的迟到响应）。
-    pending.get('session-current')?.(envelope(payload({ runId: 'run-current', updatedAt: 2 })))
-    const current = await currentRead
-    pending.get('session-old')?.(envelope(payload({ runId: 'run-old', guardTier: 'side-eval', updatedAt: 1 })))
-    const late = await oldRead
-
-    assert.equal(current.ok, true)
-    assert.equal(late.ok, true)
-    const currentSnapshot = current.ok ? current.value : null
-    const lateSnapshot = late.ok ? late.value : null
-    // 旧回答带着自己的归属：拿它当当前会话的值必须落空（store 不会被写脏）。
-    assert.equal(supervisorOf('session-current', lateSnapshot), null)
-    assert.equal(supervisorOf('session-current', currentSnapshot)?.runId, 'run-current')
-    assert.equal(supervisorOf('session-old', lateSnapshot)?.runId, 'run-old')
-    // 没有会话 id（卡片还没挂上）时也不许显示任何一张卡。
-    assert.equal(supervisorOf(undefined, currentSnapshot), null)
-    assert.equal(supervisorOf('', currentSnapshot), null)
-    assert.equal(supervisorOf('session-current', null), null)
   })
 })
 

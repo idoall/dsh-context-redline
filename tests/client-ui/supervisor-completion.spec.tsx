@@ -1,5 +1,5 @@
 /**
- * 任务完成汇总卡的客户端呈现：dock 与 contextView 状态卡同一份组件。
+ * 任务完成汇总卡的客户端呈现：Dock 与（WP2 起的）督导状态卡同一份组件。
  * 断言只读 DOM 文本 / data 属性 / boolean，不对 live React 元素做 equality/deep 比较。
  */
 
@@ -7,14 +7,11 @@ import { act, createElement as h } from 'react'
 import assert from 'node:assert/strict'
 import { afterEach, describe, test, vi } from 'vitest'
 import { makeSupervisorDock } from '../../src/client/components/supervisorDock'
-import { makeContextView } from '../../src/client/components/contextView'
 import { formatCompletionDuration, formatCompletionTokens } from '../../src/client/components/supervisorCompletion'
-import { createContextSettings } from '../../src/client/settings'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import type { SupervisorCompletionSummary } from '../../src/shared/redline-supervisor'
 import type { SupervisorStatusSummary } from '../../src/client/redlineChannel'
-import { asClientCtx, TestClientCtx } from '../client/helpers/harness'
 import { makeKit, mount, text, until } from '../client/helpers/kit'
 
 const kitEn = makeKit('en')
@@ -170,12 +167,6 @@ describe('SupervisorDock completion summary', () => {
   })
 })
 
-const TIMELINE = {
-  ok: true,
-  current: { system: 0, tools: 0, user: 0, inject: 0, skill: 0, assistant: 0, tool: 0, total: 0 },
-  requests: [], events: [], nodes: [], droppedNodes: 0, archive: [],
-}
-
 function stubGuardSupervisor(summary: SupervisorStatusSummary): void {
   vi.stubGlobal('fetch', (url: unknown, init?: { body?: unknown }) => {
     if (!String(url).includes(REDLINE_CHANNEL_ROUTE)) {
@@ -192,15 +183,12 @@ function stubGuardSupervisor(summary: SupervisorStatusSummary): void {
   })
 }
 
-describe('contextView supervisor status card completion summary', () => {
-  test('contextView status card renders the completion summary too', async () => {
+describe('supervisor status Dock completion summary (second mounted surface)', () => {
+  test('the status surface renders the completion summary too', async () => {
     stubGuardSupervisor(summaryOf({ completionSummary: completionOf() }))
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kitEn, createContextSettings())
-    const m = await mount(h(View, {
-      sessionId: 'session-card',
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never))
-    await until(() => m.container.querySelector('[data-redline-supervisor-card]') !== null, 'status card appears')
+    const Dock = makeSupervisorDock(kitEn, { pollMs: 0 })
+    const m = await mount(h(Dock, { sessionId: 'session-card' } as never))
+    await until(() => m.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, 'status card appears')
     const body = completionTextOf(m.container)
     assert.ok(body !== null, 'completion summary is inside the status card')
     assert.ok(body.includes(DICT_EN['supervisor.completion.title']))
@@ -211,14 +199,11 @@ describe('contextView supervisor status card completion summary', () => {
     await m.unmount()
   })
 
-  test('contextView legacy completed summary has no completion card', async () => {
+  test('legacy completed summary has no completion card', async () => {
     stubGuardSupervisor(summaryOf())
-    const View = makeContextView(asClientCtx(new TestClientCtx()), kitEn, createContextSettings())
-    const m = await mount(h(View, {
-      sessionId: 'session-card-legacy',
-      useProjection: (key: string) => (key === 'redlineTimeline' ? TIMELINE : undefined),
-    } as never))
-    await until(() => m.container.querySelector('[data-redline-supervisor-card]') !== null, 'status card appears')
+    const Dock = makeSupervisorDock(kitEn, { pollMs: 0 })
+    const m = await mount(h(Dock, { sessionId: 'session-card-legacy' } as never))
+    await until(() => m.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, 'status card appears')
     assert.equal(completionTextOf(m.container), null)
     await m.unmount()
   })

@@ -62,20 +62,30 @@
 
 ## 生产发车路径怎么带报告
 
+当前客户端入口只有 **Action Card**：`src/client/index.ts` 只向 `actionCards` 注册
+`dsh-context-redline:supervised-handoff` 卡片 body，并挂载 `SupervisorDock`；旧面板的
+「新建带规则对话」/「迁移 L2」两个对话框已随 2026-12-18 旧面板下线删除，不再是发车路径。
+幸存的发车路径如下：
+
 | 路径 | 谁跑预检 | 谁把 `exam` 交给 `guard.prepare` |
 | --- | --- | --- |
-| Action Card 点击「发车」 | 宿主 `redline-action-card` 的 `guard.preflight` | 同一个 `act` 里的 `createHandoffConversation`：带 `cardId` + 本轮 `exam` |
-| Action Card 定时到点 | 点击排期那一刻的 `guard.preflight` | `exam` 冻进排期记录的 `frozen.exam`，到点原样读出；缺报告的老记录由宿主按「这张卡还没体检」拒绝 |
-| 新建带规则对话 / 迁移 L2 对话框 | 对话框先 `guard.preflight`（准备台账时一次、发车前一次） | 准备台账的 `guard.prepare` 带本轮 `exam`；红灯或预检失败不建台账 |
-| 老调用方（脚本/旧客户端） | 不跑 | 不带 `cardId`、不带 `exam`，历史行为不变 |
+| Action Card 点击「预检并创建」 | 宿主 `redline-action-card` 的 `act` 在 `preflight` / `launch` 两个动词上都先跑 `guard.preflight`（带 `cardId`） | 同一个 `act` 里的 `createHandoffConversation`：带 `cardId` + 本轮 `exam` |
+| Action Card 「预检并排期」/ 定时到点 | 点击排期那一刻宿主 `act` 的 `guard.preflight`（与点击发车同一段）；到点不再重跑 | `exam` 冻进排期记录的 `frozen.exam`，到点由 `fireCardSchedule` 原样读出并交给同一个 `createHandoffConversation`；缺报告或读不懂的老记录按「这张卡还没体检」拒绝 |
+| 非 Action Card 的老调用方（脚本 / 旧版本集成） | 不跑 | 不带 `cardId`、不带 `exam`，历史行为不变（宿主兼容路径，不是当前界面入口） |
 
-**定时创建是独立的一道门**：写排期记录之前先过同一道双绿门（`scheduleExamRefusalOf` 调
-`examGateOf`）——`exam` 有红（或缺报告）直接拒绝，**不落盘**，原因逐条列出红灯
+**定时创建是独立的一道门**：写排期记录之前先过同一道双绿门（`writeCardSchedule` 调
+`scheduleExamRefusalOf`，后者调 `examGateOf`）——`exam` 有红（或缺报告）直接拒绝，**不落盘**，原因逐条列出红灯
 `id`/标题/怎么改。这样红灯卡不会冻进记录等到点才失败（2026-12-16 的定时卡事故）。
 
-**客户端顺序（对话框）**：`guard.preflight` → 看 `exam.items[].level` → 有红灯就把
-「发车」按钮禁用，并在按钮上方逐条列出红灯（标题 + 一句怎么改）→ 无红灯才
-`guard.prepare` 并带上本轮报告（含指纹）。预检 RPC 失败/超时同样禁用发车（fail-closed）。
+**客户端顺序（Action Card）**：卡片挂载（记录尚无 `checks`）或编辑控件后，客户端按当前
+plan 自动发一次只读 `guard.preflight`，把回答里的 `exam.items[].level` 与 `checks` 合并显示
+（记录已有 `checks` 且未编辑时以记录为权威，不重跑）；它只用于展示，点击/排期时宿主 `act`
+会自己再跑一次。有红灯就把主按钮禁用——同一个主按钮按模式分别是
+「预检并创建」或「预检并排期」，红灯卡两个动作都不会发生——并在卡上逐条列出红/黄项
+（标题 + 说明 + 一句怎么改）。预检 RPC 失败/超时/报告读不懂时显示错误与重试，并按
+fail-closed 禁用主按钮；决策记录里的 `exam` 存在但读不懂（`examUnreadable`）、
+`preflight-failed` 带错误、或需要自动预检但尚未完成/失败时同样禁用主按钮。无红灯才由按钮触发
+`act('launch', …)`，宿主重新预检通过后进 `guard.prepare` 并带上本轮 `exam`。
 成本量级在卡上有人工输入框：模型写进 `details.costEstimate` 的值作默认，人可以在
 卡上补/改。成本输入有约 400ms 防抖：输入框自己立即回显，体检在**停顿后**才重算一次
 （逐字触发会连发十几次 `guard.preflight`，每次都读盘、解析探针、跑依赖检查）；探针
@@ -84,9 +94,13 @@
 客户端**不复制** 8 项词表、也不自己判红：它只读 `ExamReport.items[].level`，判据仍然只有
 `src/shared/redline-exam.ts` 一份。
 
-对话框没有 `cardId`（它不是 Action Card），所以宿主对它的兜底是「带了 `exam` 就校验」；
-真正的硬门在 Action Card 路径的卡片身份上。预检报告缺失时对话框同样不发车——
-拿不到 8 项结论就不能自证通过。
+Action Card 的点击与排期都带 `proposal.cardId`，所以卡片身份是宿主硬门的分支键：
+`guard.prepare` 见到 `cardId` 却没收 `exam` 就直接拒绝（「这张卡还没体检」），且拒绝发生在
+`prepareGuardRun` 之前；收到 `exam` 还要 8 项齐全、指纹与版本同源、无红灯（`examGateOf`）。
+定时到点也用同一个 `createHandoffConversation` 带 `cardId` + 冻结的 `exam`，不绕开双绿门。
+历史上两个旧面板对话框没有 `cardId`，它们的发送逻辑与红灯禁用已删除；「带了 `exam` 就校验、
+不带 `cardId` 也不带 `exam` 则保持历史行为」只作为宿主对脚本/旧版本调用的兼容路径保留，
+不是界面路径，也不再是任何正式发车路径的兜底。
 
 ## 报告落盘
 

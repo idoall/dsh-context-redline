@@ -107,7 +107,7 @@ const TAILWIND_ENTRY = 'tailwind.css'
  * `:where()` 的特异性为 **0** ⟹ 选择器的特异性与收缩前**完全一样**（不会翻转级联顺序），
  * 但规则**再也匹配不到别人的 DOM**。
  */
-const REDLINE_UTILITY_ROOTS = ['.redline-root', '.redline-modal-backdrop', '.redline-jump']
+const REDLINE_UTILITY_ROOTS = ['.redline-handoff', '.redline-supervisor-dock', '.redline-merge-section', '.redline-modal-backdrop', '.redline-diag']
 
 /** 把工具类表里每条规则的每个选择器，包进我们的根（后代 + 自身两种形态）。 */
 function scopeUtilitiesToRedline(css: string): string {

@@ -9,7 +9,8 @@
 //   ⑥ keep/dismiss/撤销/清除 语义分开；冲突**重读**而不是盲目重发；重复点击只发一次；
 //   ⑦ 切会话后迟到的回答不污染新会话；
 //   ⑧ 没有健康分、没有未经选择的"省了多少 token"；
-//   ⑨ 承载会话卡的统计（carried/deleted/有效 trim/明确 keep）与"手改后降级为默认方案参考"。
+//   ⑨ 独立组件契约：无 onLocate 自动按身份读全文、同 sourceKey 双 finding 确认框隔离、
+//      消费 diagnostic.read 的 overriddenKeys/turnOpen（兼容老宿主缺省），零旧面板 import。
 //
 // 一切请求都走**真实传输**（stub 掉 fetch），与 `tests/client-logic/diagnostics.spec.ts` 同一口径。
 
@@ -19,14 +20,12 @@ import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { afterEach, describe, test } from 'vitest'
 import { makeDiagnosticsCard, type DiagnosticsCardProps } from '../../src/client/components/diagnostics'
-import { makeChildCard, type ChildCardProps } from '../../src/client/components/childCard'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
 import { REDLINE_DIAGNOSTIC_RULES_VERSION, REDLINE_DIAGNOSTIC_SCHEMA_VERSION } from '../../src/shared/redline-diagnostics'
-import { makeKit, click, flush, mount, query, queryAll, text, until, type Mounted } from '../client/helpers/kit'
+import { makeKit, click, flush, keydown, mount, query, queryAll, text, until, type Mounted } from '../client/helpers/kit'
 
 const kit = makeKit()
 const DiagnosticsCard = makeDiagnosticsCard(kit)
-const ChildCard = makeChildCard(kit)
 
 // ── fetch 桩（按 op 分派） ────────────────────────────────────────────────────
 
@@ -109,13 +108,20 @@ const decisions = (over: Record<string, unknown> = {}): Record<string, unknown> 
   revision: 2, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 }, ...over,
 })
 
-const IDLE_TURN = { known: true, open: false }
-
 /** 默认桩表：合法报告 + live 且轮次已闭合。 */
-function stubHappy(readReport: unknown = report(), readDecisions: unknown = decisions()): void {
+function stubHappy(readReport: unknown = report(), readDecisions: unknown = decisions(), readExtra: Record<string, unknown> = {}): void {
+  const topTurnOpen = typeof readReport === 'object' && readReport !== null
+    && typeof (readReport as Record<string, unknown>).turnOpen === 'boolean'
+    ? (readReport as Record<string, unknown>).turnOpen
+    : undefined
   stubOps({
-    'diagnostic.read': () => ok({ report: readReport, decisions: readDecisions }),
-    'turnState': () => ok(IDLE_TURN),
+    'diagnostic.read': () => ok({
+      report: readReport,
+      decisions: readDecisions,
+      overriddenKeys: [],
+      ...(topTurnOpen === undefined ? {} : { turnOpen: topTurnOpen }),
+      ...readExtra,
+    }),
     'diagnostic.decide': (body) => ok({
       changed: true,
       decisions: decisions({
@@ -132,8 +138,13 @@ function stubHappy(readReport: unknown = report(), readDecisions: unknown = deci
   })
 }
 
-async function openCard(props: Partial<DiagnosticsCardProps> = {}, reportValue: unknown = report(), decisionsValue: unknown = decisions()): Promise<Mounted> {
-  stubHappy(reportValue, decisionsValue)
+async function openCard(
+  props: Partial<DiagnosticsCardProps> = {},
+  reportValue: unknown = report(),
+  decisionsValue: unknown = decisions(),
+  readExtra: Record<string, unknown> = {},
+): Promise<Mounted> {
+  stubHappy(reportValue, decisionsValue, readExtra)
   return await mount(h(DiagnosticsCard, { sessionId: 'sv-1', onLocate: () => true, ...props }))
 }
 
@@ -164,7 +175,6 @@ describe('C15 · loading / ready / empty / incomplete / error / stale', () => {
     const gate = deferred<Response>()
     stubOps({
       'diagnostic.read': () => gate.promise,
-      'turnState': () => ok(IDLE_TURN),
     })
     const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
     await click(query(m.container, '[data-redline-diag-run]'))
@@ -245,8 +255,12 @@ describe('C15 · loading / ready / empty / incomplete / error / stale', () => {
 
   test('轮次未闭合：这是"现在不能提交"（硬门禁），与这一条无关，且不给裁剪按钮', async () => {
     stubOps({
-      'diagnostic.read': () => ok({ report: report(), decisions: decisions() }),
-      'turnState': () => ok({ known: true, open: true }),
+      'diagnostic.read': () => ok({
+        report: report({ turnOpen: true }),
+        decisions: decisions(),
+        overriddenKeys: [],
+        turnOpen: true,
+      }),
     })
     const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1', onLocate: () => true }))
     await run(m)
@@ -259,13 +273,13 @@ describe('C15 · loading / ready / empty / incomplete / error / stale', () => {
     for (const button of queryAll<HTMLButtonElement>(m.container, '[data-redline-diag-trim]')) {
       assert.equal(button.disabled, true, '硬门禁下裁剪按钮不可点')
     }
+    assert.equal(callsOf('turnState').length, 0, '不再依赖独立的 turnState 门禁来源')
     await m.unmount()
   })
 
   test('error：读出失败时给出可操作的原因（码 + 宿主原文），不是一句泛泛的失败', async () => {
     stubOps({
       'diagnostic.read': () => err('redline/diagnostic-unavailable', 'no sessionQuery service in this runtime'),
-      'turnState': () => ok(IDLE_TURN),
     })
     const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
     await run(m)
@@ -275,6 +289,60 @@ describe('C15 · loading / ready / empty / incomplete / error / stale', () => {
     assert.ok(body.includes(DICT_EN['redline.err.diagnostic-unavailable']), '本地化句子')
     assert.ok(body.includes('no sessionQuery service in this runtime'), '宿主原文不能被吃掉')
     await m.unmount()
+  })
+
+  test('畸形 overriddenKeys / turnOpen：显示字段级原因，不显示“决定文件损坏请删除”的文案', async () => {
+    const malformed: Record<string, unknown>[] = [
+      { overriddenKeys: 'event:sv-1:7:user/message', turnOpen: false },
+      { overriddenKeys: [], turnOpen: true },
+    ]
+    for (const extra of malformed) {
+      stubOps({
+        'diagnostic.read': () => ok({ report: report(), decisions: decisions(), ...extra }),
+      })
+      const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+      await run(m)
+      const body = text(query(m.container, '[data-redline-diag-error]'))
+      assert.ok(body.includes(DICT_EN['redline.err.diagnostic-read-invalid']), '必须用字段形状错误的专用文案')
+      assert.ok(body.includes('read-overridden-keys') || body.includes('read-turn-open'), '字段级解析码必须可见')
+      assert.ok(body.includes('overriddenKeys is not an array') || body.includes('contradicts report.turnOpen'),
+        '字段级原因必须可见')
+      assert.equal(body.includes(DICT_EN['redline.err.diagnostic-corrupt']), false, '不得误报决定文件损坏')
+      assert.equal(/deleting it rebuilds|删掉它|删除它/i.test(body), false, '不得建议删除健康的决定文件')
+      await m.unmount()
+    }
+  })
+
+  test('报告/决定本身损坏仍显示原“决定文件损坏”文案（既有语义不回归）', async () => {
+    stubOps({
+      'diagnostic.read': () => ok({ report: report({ schemaVersion: 99 }), decisions: decisions() }),
+    })
+    const brokenReport = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(brokenReport)
+    const reportText = text(query(brokenReport.container, '[data-redline-diag-error]'))
+    assert.ok(reportText.includes(DICT_EN['redline.err.diagnostic-corrupt']), '坏报告仍走 corrupt 文案')
+    assert.equal(reportText.includes(DICT_EN['redline.err.diagnostic-read-invalid']), false)
+    await brokenReport.unmount()
+
+    stubOps({
+      'diagnostic.read': () => ok({
+        report: report(),
+        decisions: {
+          revision: 1,
+          stale: false,
+          entries: [
+            { key: 'k', action: 'keep', findingId: 'F-1', ruleId: 'D02', reason: '', decidedAt: '' },
+            { key: 'k', action: 'keep', findingId: 'F-1', ruleId: 'D02', reason: '', decidedAt: '' },
+          ],
+        },
+      }),
+    })
+    const brokenDecisions = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(brokenDecisions)
+    const decisionsText = text(query(brokenDecisions.container, '[data-redline-diag-error]'))
+    assert.ok(decisionsText.includes(DICT_EN['redline.err.diagnostic-corrupt']), '坏决定状态仍走 corrupt 文案')
+    assert.equal(decisionsText.includes(DICT_EN['redline.err.diagnostic-read-invalid']), false)
+    await brokenDecisions.unmount()
   })
 
   test('stale：决定不生效要明说；没有"沿用旧报告"的按钮；trim/keep/dismiss 禁用但可清除', async () => {
@@ -361,7 +429,7 @@ describe('C15 · 定位；定位不到就解释并按身份读全文（不伪造
       calls.push({ op: String(body.op), body })
       if (body.op === 'node.read') return err('redline/not-found', 'that seq is not in this session log')
       if (body.op === 'diagnostic.read') return ok({ report: report(), decisions: decisions() })
-      return ok(IDLE_TURN)
+      return err('redline/internal', `unexpected op ${String(body.op)}`)
     }) as typeof fetch
     const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1', onLocate: () => false }))
     await run(m)
@@ -370,6 +438,54 @@ describe('C15 · 定位；定位不到就解释并按身份读全文（不伪造
     await until(() => queryAll(m.container, '[data-redline-diag-fulltext-error]').length === 1, '错误没显示')
     assert.ok(text(query(m.container, '[data-redline-diag-fulltext-error]')).includes(DICT_EN['redline.err.not-found']))
     assert.equal(queryAll(m.container, '[data-redline-diag-fulltext-body]').length, 0, '读不回来就不给正文')
+    await m.unmount()
+  })
+
+  test('未传 onLocate：点击定位直接降级为按身份读全文，不停在"定位失败"等第二次点击', async () => {
+    stubHappy()
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-locate]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-fulltext-body]').length === 1, '全文没有自动读回来')
+    assert.ok(text(query(m.container, '[data-redline-diag-fulltext-body]')).includes('完整正文'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-locate-failed]').length, 0, '没有 onLocate 不是"定位失败"')
+    assert.equal(queryAll(m.container, '[data-redline-diag-fulltext]').length, 0, '不需要用户再点一次按身份读全文')
+    assert.equal(/已定位|located successfully/i.test(text(m.container)), false, '不许伪造定位成功')
+    assert.deepEqual(callsOf('node.read').map(c => c.body), [{ op: 'node.read', sessionId: 'sv-1', seq: 7 }])
+    await m.unmount()
+  })
+
+  test('onLocate 由失败转成功：定位成功后清掉旧的按身份全文，不再显示在行下', async () => {
+    const m = await openCard({ onLocate: () => false })
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-locate]'))
+    await click(query(m.container, '[data-redline-diag-fulltext]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-fulltext-body]').length === 1, '全文没读回来')
+    await m.update(h(DiagnosticsCard, { sessionId: 'sv-1', onLocate: () => true }))
+    await click(query(m.container, '[data-redline-diag-locate]'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-locate-failed]').length, 0, '定位成功不再显示失败提示')
+    assert.equal(queryAll(m.container, '[data-redline-diag-fulltext-body]').length, 0, '定位成功后旧正文必须清掉')
+    await m.unmount()
+  })
+
+  test('onLocate 由失败转成功：定位成功后清掉旧的全文错误', async () => {
+    stubHappy()
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      calls.push({ op: String(body.op), body })
+      if (body.op === 'node.read') return err('redline/not-found', 'that seq is not in this session log')
+      if (body.op === 'diagnostic.read') return ok({ report: report(), decisions: decisions(), overriddenKeys: [], turnOpen: false })
+      return err('redline/internal', `unexpected op ${String(body.op)}`)
+    }) as typeof fetch
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1', onLocate: () => false }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-locate]'))
+    await click(query(m.container, '[data-redline-diag-fulltext]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-fulltext-error]').length === 1, '错误没显示')
+    await m.update(h(DiagnosticsCard, { sessionId: 'sv-1', onLocate: () => true }))
+    await click(query(m.container, '[data-redline-diag-locate]'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-locate-failed]').length, 0)
+    assert.equal(queryAll(m.container, '[data-redline-diag-fulltext-error]').length, 0, '定位成功后旧错误必须清掉')
     await m.unmount()
   })
 })
@@ -424,6 +540,246 @@ describe('C16 · 「本次不迁移」要第二次局部确认（精确身份 + 
     await m.unmount()
   })
 
+  test('无 onLocate 自动读全文与确认框展开并发：两路各自完成，互不取消', async () => {
+    const first = deferred<Response>()
+    const second = deferred<Response>()
+    let reads = 0
+    stubOps({
+      'diagnostic.read': () => ok({ report: report(), decisions: decisions(), overriddenKeys: [], turnOpen: false }),
+      'node.read': () => { reads += 1; return reads === 1 ? first.promise : second.promise },
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-locate]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-fulltext-loading]').length === 1, '自动读全文没进入 loading')
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '确认框全文没进入 loading')
+    second.resolve(ok({ seq: 7, type: 'user/message', text: '确认框正文', reasoning: '', isError: false }))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-body]').length === 1, '确认框全文没完成')
+    first.resolve(ok({ seq: 7, type: 'user/message', text: '行下正文', reasoning: '', isError: false }))
+    await until(() => queryAll(m.container, '[data-redline-diag-fulltext-body]').length === 1, '行下全文没完成')
+    assert.ok(text(query(m.container, '[data-redline-diag-fulltext-body]')).includes('行下正文'))
+    assert.ok(text(query(m.container, '[data-redline-diag-trim-body]')).includes('确认框正文'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-fulltext-loading]').length, 0)
+    await m.unmount()
+  })
+
+  // ── 确认框正文读取的代次隔离（并发回归） ──────────────────────────────────
+  // 确认框正文是全卡唯一一份状态，异步读取却可能迟到：所有让旧读取失效的路径
+  // （切到另一条确认框、取消、Escape、收起）都必须让在飞的旧响应作废。
+  const KEY_B = 'event:sv-1:8:user/message'
+  const twoKeysReport = (): Record<string, unknown> => report({
+    findings: [
+      finding({ id: 'F-A', sourceKeys: [KEY] }),
+      finding({ id: 'F-B', ruleId: 'D03', kind: 'duplicate', i18nKey: 'diag.kind.duplicate', sourceKeys: [KEY_B] }),
+    ],
+  })
+  const rowOf = (m: Mounted, id: string): HTMLElement => query(m.container, `[data-redline-diag-finding="${id}"]`)
+  const settle = async (): Promise<void> => {
+    await flush()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await flush()
+  }
+
+  test('A 确认框正文还在飞时切到 B：A 的迟到正文不得写进 B 的确认框', async () => {
+    const readA = deferred<Response>()
+    const readB = deferred<Response>()
+    stubOps({
+      'diagnostic.read': () => ok({ report: twoKeysReport(), decisions: decisions(), overriddenKeys: [], turnOpen: false }),
+      'node.read': body => Number(body.seq) === 7 ? readA.promise : readB.promise,
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    const rowA = (): HTMLElement => rowOf(m, 'F-A')
+    const rowB = (): HTMLElement => rowOf(m, 'F-B')
+    await click(query(rowA(), '[data-redline-diag-trim]'))
+    await click(query(rowA(), '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, 'A 确认框正文没有进入 loading')
+    await click(query(rowB(), '[data-redline-diag-trim]'))
+    assert.equal(query(m.container, '[data-redline-diag-trim-confirm]').getAttribute('data-redline-diag-trim-confirm'), KEY_B, '当前确认框应是 F-B')
+    readA.resolve(ok({ seq: 7, type: 'user/message', text: 'A 的迟到正文', reasoning: '', isError: false }))
+    await settle()
+    assert.equal(queryAll(rowB(), '[data-redline-diag-trim-body]').length, 0, 'B 的确认框不得显示 A 的迟到正文')
+    assert.equal(query(rowB(), '[data-redline-diag-trim-expand]').getAttribute('aria-expanded'), 'false', 'B 的展开区保持收起')
+    // B 自己的展开仍能正常读到自己的全文。
+    await click(query(rowB(), '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(rowB(), '[data-redline-diag-trim-loading]').length === 1, 'B 确认框正文没有进入 loading')
+    readB.resolve(ok({ seq: 8, type: 'user/message', text: 'B 自己的正文', reasoning: '', isError: false }))
+    await until(() => queryAll(rowB(), '[data-redline-diag-trim-body]').length === 1, 'B 自己的正文没落地')
+    const bodyText = text(query(rowB(), '[data-redline-diag-trim-body]'))
+    assert.ok(bodyText.includes('B 自己的正文'))
+    assert.equal(bodyText.includes('A 的迟到正文'), false, 'A 的正文不得混进 B')
+    await m.unmount()
+  })
+
+  test('取消确认框后，迟到的正文响应不得让正文重新出现', async () => {
+    const late = deferred<Response>()
+    stubOps({
+      'diagnostic.read': () => ok({ report: report(), decisions: decisions(), overriddenKeys: [], turnOpen: false }),
+      'node.read': () => late.promise,
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '确认框正文没有进入 loading')
+    await click(query(m.container, '[data-redline-diag-trim-cancel]'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-confirm]').length, 0)
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    late.resolve(ok({ seq: 7, type: 'user/message', text: '取消后的迟到正文', reasoning: '', isError: false }))
+    await settle()
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-body]').length, 0, '取消后迟到的正文不得重新出现')
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-loading]').length, 0)
+    assert.equal(query(m.container, '[data-redline-diag-trim-expand]').getAttribute('aria-expanded'), 'false')
+    await m.unmount()
+  })
+
+  test('Escape 关闭确认框后，迟到的正文响应不得让正文重新出现', async () => {
+    const late = deferred<Response>()
+    stubOps({
+      'diagnostic.read': () => ok({ report: report(), decisions: decisions(), overriddenKeys: [], turnOpen: false }),
+      'node.read': () => late.promise,
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '确认框正文没有进入 loading')
+    await keydown('Escape', query(m.container, '[data-redline-diag-trim-confirm]'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-confirm]').length, 0, 'Escape 应关闭确认框')
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    late.resolve(ok({ seq: 7, type: 'user/message', text: 'Escape 后的迟到正文', reasoning: '', isError: false }))
+    await settle()
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-body]').length, 0, 'Escape 后迟到的正文不得重新出现')
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-loading]').length, 0)
+    assert.equal(query(m.container, '[data-redline-diag-trim-expand]').getAttribute('aria-expanded'), 'false')
+    await m.unmount()
+  })
+
+  test('收起确认框正文后，迟到的正文响应不得让展开区重新出现', async () => {
+    const late = deferred<Response>()
+    stubOps({
+      'diagnostic.read': () => ok({ report: report(), decisions: decisions(), overriddenKeys: [], turnOpen: false }),
+      'node.read': () => late.promise,
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '确认框正文没有进入 loading')
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    assert.equal(query(m.container, '[data-redline-diag-trim-expand]').getAttribute('aria-expanded'), 'false', '再次点击应收起')
+    late.resolve(ok({ seq: 7, type: 'user/message', text: '收起后的迟到正文', reasoning: '', isError: false }))
+    await settle()
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-body]').length, 0, '收起后迟到的正文不得重新出现')
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-loading]').length, 0)
+    assert.equal(query(m.container, '[data-redline-diag-trim-expand]').getAttribute('aria-expanded'), 'false')
+    await m.unmount()
+  })
+
+  test('同会话报告换代：旧确认框的在飞正文读取迟到，不得污染新报告下重开的确认框正文', async () => {
+    const oldRead = deferred<Response>()
+    const newRead = deferred<Response>()
+    let nodeReads = 0
+    let reportReads = 0
+    stubOps({
+      'diagnostic.read': () => {
+        reportReads += 1
+        return ok({
+          report: report({ reportRevision: reportReads === 1 ? 'dr1-abc' : 'dr2-def' }),
+          decisions: decisions(),
+          overriddenKeys: [],
+          turnOpen: false,
+        })
+      },
+      'node.read': () => {
+        nodeReads += 1
+        return nodeReads === 1 ? oldRead.promise : newRead.promise
+      },
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '旧确认框正文没有进入 loading')
+
+    // 同一会话重新体检：reportRevision 换代，旧确认框与旧正文状态必须失效。
+    await click(query(m.container, '[data-redline-diag-run]'))
+    await until(() => callsOf('diagnostic.read').length === 2
+      && queryAll(m.container, '[data-redline-diag-loading]').length === 0
+      && queryAll(m.container, '[data-redline-diag-trim-confirm]').length === 0, '新报告没落地或旧确认框没清')
+    await settle()
+
+    // 在新报告下重开确认框并展开，随后旧报告的在飞读取迟到。
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '新确认框正文没有进入 loading')
+    oldRead.resolve(ok({ seq: 7, type: 'user/message', text: '旧报告的迟到正文', reasoning: '', isError: false }))
+    await settle()
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-body]').length, 0, '旧报告的迟到正文不得污染新报告下重开的确认框')
+    assert.ok(query(m.container, '[data-redline-diag-trim-expand]').getAttribute('aria-expanded') === 'true')
+
+    newRead.resolve(ok({ seq: 7, type: 'user/message', text: '新报告下的正文', reasoning: '', isError: false }))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-body]').length === 1, '新确认框正文没落地')
+    const bodyText = text(query(m.container, '[data-redline-diag-trim-body]'))
+    assert.ok(bodyText.includes('新报告下的正文'))
+    assert.equal(bodyText.includes('旧报告的迟到正文'), false, '旧正文不得混进新确认框')
+    await m.unmount()
+  })
+
+  test('确认提交成功关闭后有在飞正文读取：迟到响应不得重开旧正文，也不改变下一次打开的初态', async () => {
+    const late = deferred<Response>()
+    const fresh = deferred<Response>()
+    let nodeReads = 0
+    stubOps({
+      'diagnostic.read': () => ok({ report: report(), decisions: decisions(), overriddenKeys: [], turnOpen: false }),
+      'diagnostic.decide': (body) => ok({
+        changed: true,
+        decisions: decisions({
+          revision: 3,
+          entries: [{
+            key: KEY, action: 'trim', findingId: body.findingId, ruleId: 'D02', reason: 'host reason', decidedAt: 'x',
+          }],
+          counts: { trim: 1, keep: 0, dismiss: 0 },
+        }),
+      }),
+      'node.read': () => {
+        nodeReads += 1
+        return nodeReads === 1 ? late.promise : fresh.promise
+      },
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '确认框正文没有进入 loading')
+    await click(query(m.container, '[data-redline-diag-trim-ok]'))
+    await until(() => callsOf('diagnostic.decide').length === 1
+      && queryAll(m.container, '[data-redline-diag-trim-confirm]').length === 0, '确认提交成功后确认框应关闭')
+
+    // 成功关闭之后，旧的在飞读取才返回。
+    late.resolve(ok({ seq: 7, type: 'user/message', text: '成功关闭后的迟到正文', reasoning: '', isError: false }))
+    await settle()
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-confirm]').length, 0, '迟到响应不得重新打开确认框')
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-body]').length, 0, '迟到响应不得重新渲染正文')
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-loading]').length, 0)
+
+    // 下一次打开必须是干净初态（收起、无旧正文），展开后读到的是新读取的正文。
+    await click(query(m.container, '[data-redline-diag-trim]'))
+    assert.equal(query(m.container, '[data-redline-diag-trim-expand]').getAttribute('aria-expanded'), 'false', '下一次打开应为收起初态')
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-body]').length, 0)
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-loading]').length, 0)
+    await click(query(m.container, '[data-redline-diag-trim-expand]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-loading]').length === 1, '下一次展开没有进入 loading')
+    fresh.resolve(ok({ seq: 7, type: 'user/message', text: '下一次打开的正文', reasoning: '', isError: false }))
+    await until(() => queryAll(m.container, '[data-redline-diag-trim-body]').length === 1, '下一次打开的正文没落地')
+    const bodyText = text(query(m.container, '[data-redline-diag-trim-body]'))
+    assert.ok(bodyText.includes('下一次打开的正文'))
+    assert.equal(bodyText.includes('成功关闭后的迟到正文'), false)
+    await m.unmount()
+  })
+
   test('重复点击只写一次（飞行中的同一条直接忽略）', async () => {
     const gate = deferred<Response>()
     const m = await openCard()
@@ -448,16 +804,73 @@ describe('C16 · 「本次不迁移」要第二次局部确认（精确身份 + 
   })
 
   test('已被人工编辑覆盖的裁剪：明确标注"裁剪决定被人工编辑覆盖"', async () => {
-    const m = await openCard({
-      drafts: { '7': { seq: 7, text: '我改过了', reasoning: '', isError: false, updatedAt: 'x' } },
-    }, report(), decisions({
+    const m = await openCard({}, report(), decisions({
       revision: 3,
       entries: [{ key: KEY, action: 'trim', findingId: 'F-1', ruleId: 'D02', reason: 'r', decidedAt: 'x' }],
       counts: { trim: 1, keep: 0, dismiss: 0 },
-    }))
+    }), { overriddenKeys: [KEY] })
     await run(m)
     const overridden = query(m.container, '[data-redline-diag-trim-overridden]')
     assert.ok(text(overridden).includes(DICT_EN['diag.trim.overridden']))
+    await m.unmount()
+  })
+
+  test('老宿主省略 overriddenKeys / turnOpen：不伪造覆盖徽标，表卡仍可用', async () => {
+    stubOps({
+      'diagnostic.read': () => ok({
+        report: report(),
+        decisions: decisions({
+          revision: 3,
+          entries: [{ key: KEY, action: 'trim', findingId: 'F-1', ruleId: 'D02', reason: 'r', decidedAt: 'x' }],
+          counts: { trim: 1, keep: 0, dismiss: 0 },
+        }),
+      }),
+    })
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-overridden]').length, 0, '缺省不等同于已覆盖')
+    assert.equal(queryAll(m.container, '[data-redline-diag-gate]').length, 0, '兼容老宿主后仍可操作')
+    await m.unmount()
+  })
+
+  test('同 sourceKey 的两个 finding：确认框只属于被点击的那一条，提交归属正确', async () => {
+    const shared = report({
+      findings: [
+        finding({ id: 'F-A' }),
+        finding({ id: 'F-B', ruleId: 'D03', kind: 'duplicate', i18nKey: 'diag.kind.duplicate' }),
+      ],
+    })
+    const m = await openCard({}, shared)
+    await run(m)
+    const rowA = () => query(m.container, '[data-redline-diag-finding="F-A"]')
+    const rowB = () => query(m.container, '[data-redline-diag-finding="F-B"]')
+    await click(query(rowA(), '[data-redline-diag-trim]'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-confirm]').length, 1, '只能出现一个确认框')
+    assert.equal(queryAll(rowA(), '[data-redline-diag-trim-confirm]').length, 1, '确认框属于被点击的 F-A')
+    assert.equal(queryAll(rowB(), '[data-redline-diag-trim-confirm]').length, 0, '同一 sourceKey 的 F-B 不得串框')
+    assert.equal(queryAll(rowA(), '[data-redline-diag-trim-ok]').length, 1)
+    await click(query(rowA(), '[data-redline-diag-trim-ok]'))
+    await until(() => callsOf('diagnostic.decide').length === 1, '确认后没有提交决定')
+    const body = callsOf('diagnostic.decide')[0]!.body
+    assert.equal(body.action, 'trim')
+    assert.equal(body.findingId, 'F-A', '提交必须归属于被点击的 finding')
+    assert.deepEqual(body.sourceKey, { kind: 'event', sourceSessionId: 'sv-1', seq: 7, type: 'user/message' })
+    await m.unmount()
+  })
+
+  test('同 sourceKey 的两个 finding：先点 F-B 也只显示 F-B 的确认框', async () => {
+    const shared = report({
+      findings: [
+        finding({ id: 'F-A' }),
+        finding({ id: 'F-B', ruleId: 'D03', kind: 'duplicate', i18nKey: 'diag.kind.duplicate' }),
+      ],
+    })
+    const m = await openCard({}, shared)
+    await run(m)
+    await click(query(query(m.container, '[data-redline-diag-finding="F-B"]'), '[data-redline-diag-trim]'))
+    assert.equal(queryAll(m.container, '[data-redline-diag-trim-confirm]').length, 1)
+    assert.equal(queryAll(query(m.container, '[data-redline-diag-finding="F-B"]'), '[data-redline-diag-trim-confirm]').length, 1)
+    assert.equal(queryAll(query(m.container, '[data-redline-diag-finding="F-A"]'), '[data-redline-diag-trim-confirm]').length, 0)
     await m.unmount()
   })
 
@@ -525,7 +938,6 @@ describe('C16 · 「本次不迁移」要第二次局部确认（精确身份 + 
     let reads = 0
     stubOps({
       'diagnostic.read': () => { reads += 1; return ok({ report: report(), decisions: decisions({ revision: reads === 1 ? 2 : 9 }) }) },
-      'turnState': () => ok(IDLE_TURN),
       'diagnostic.decide': () => err('redline/diagnostic-conflict', 'another decision landed first'),
     })
     const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
@@ -548,7 +960,6 @@ describe('C16 · 切会话后迟到的回答不得污染新会话', () => {
     const gate = deferred<Response>()
     stubOps({
       'diagnostic.read': () => gate.promise,
-      'turnState': () => ok(IDLE_TURN),
     })
     const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-A' }))
     await click(query(m.container, '[data-redline-diag-run]'))
@@ -564,104 +975,20 @@ describe('C16 · 切会话后迟到的回答不得污染新会话', () => {
   })
 })
 
-// ── ⑥ 承载会话卡的统计 ──────────────────────────────────────────────────────
-
-const PLAN_BASE = {
-  items: [{ label: '取消', text: '取消就是什么都不发生。' }],
-  carriedSeqs: [7879],
-  excludedSeqs: [],
-  draftRevision: 'd1-plan',
-  prompt: '默认全文',
-  metrics: { bytes: 120, lines: 3, edits: 1 },
-  refusal: null,
-  config: { agentPreset: 'standard', provider: 'p', model: 'm' },
-}
-
-async function openChild(planOver: Record<string, unknown> = {}): Promise<Mounted> {
-  const plan = { ...PLAN_BASE, ...planOver }
-  const props = {
-    sessionId: 'sv-1',
-    rows: [],
-    live: true,
-    turnOpen: false,
-    carriedCount: 1,
-    models: [{ provider: 'p', providerName: 'P', model: 'm', modelName: 'M', efforts: [] }],
-    plan: () => Promise.resolve({ ok: true as const, value: plan }),
-    start: () => Promise.resolve({ ok: false as const, code: 'redline/internal', message: 'not used' }),
-  } as unknown as ChildCardProps
-  const m = await mount(h(ChildCard, props))
-  await act(async () => { (query<HTMLButtonElement>(m.container, '[data-redline-spawn]')).click() })
-  await act(async () => { await new Promise(r => setTimeout(r, 300)) })
-  return m
-}
-
-describe('C16 · 承载会话卡的确认统计（宿主算，客户端不重算）', () => {
-  test('显示 carried / deleted / 有效 trim / 明确 keep，并说明不是账单节省', async () => {
-    const m = await openChild({
-      counts: { total: 9, carried: 4, edited: 2, deleted: 1, trimmed: 3, kept: 1 },
-    })
-    const line = query(m.container, '[data-redline-plan-counts]')
-    const body = text(line)
-    for (const n of ['4', '1', '3', '1']) assert.ok(body.includes(n), `统计里要有 ${n}`)
-    assert.ok(body.includes(DICT_EN['child.counts.line']) || body.includes('4'), '整行文案在')
-    assert.ok(text(m.container).includes(DICT_EN['child.counts.noSavings']), '不得把缩减说成账单节省')
-    // 统计行里不许出现一个"省了多少"的数字。
-    assert.equal(/\b(saved|savings|省)\b[^。.\n]{0,12}\d+/i.test(text(line)), false)
-    await m.unmount()
-  })
-
-  test('手改最终全文后：条目统计降级标注为"仅默认方案参考"，实际文本仍逐字投递', async () => {
-    const m = await openChild({ counts: { total: 9, carried: 4, edited: 2, deleted: 1, trimmed: 3, kept: 1 } })
-    assert.equal(queryAll(m.container, '[data-redline-plan-counts-degraded]').length, 0, '没手改就不降级')
-    const final = query<HTMLTextAreaElement>(m.container, '[data-redline-final]')
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-      setter?.call(final, '我手改后的全文')
-      final.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    const degraded = query(m.container, '[data-redline-plan-counts-degraded]')
-    assert.ok(text(degraded).includes(DICT_EN['child.counts.defaultOnly']))
-    await m.unmount()
-  })
-
-  test('诊断决定 stale：承载卡也要说"不生效"', async () => {
-    const m = await openChild({
-      counts: { total: 2, carried: 1, edited: 1, deleted: 0, trimmed: 0, kept: 0 },
-      diagnosticStale: true,
-    })
-    assert.ok(text(query(m.container, '[data-redline-plan-stale]')).includes(DICT_EN['child.counts.stale']))
-    await m.unmount()
-  })
-
-  test('老宿主没有 counts：只显示草稿读数并明确标注（不编造 trim/keep）', async () => {
-    const m = await openChild({})
-    const legacy = query(m.container, '[data-redline-plan-counts-legacy]')
-    // 断言"插值后的句子"：模板里的 {carried} 会被换成真实条数。
-    assert.ok(text(legacy).includes('no checkup counts'), '明确标注这是"没有体检统计"的降级显示')
-    assert.ok(text(legacy).includes(String(1)), '只说已带入的本地改动条数')
-    assert.equal(queryAll(m.container, '[data-redline-plan-counts]').length, 0)
-    await m.unmount()
-  })
-})
-
-// ── ⑦ 双语文案与样式闭包（源码级） ──────────────────────────────────────────
+// ── ⑦ 独立组件契约（不读旧面板源码） ────────────────────────────────────────
 
 describe('C17 · 文案与样式（源码级门禁）', () => {
-  test('集成顺序：上下文浏览器 → 上下文体检 → 承载会话卡；其他卡一个都不少', () => {
-    const src = readFileSync(join(process.cwd(), 'src/client/components/contextView.tsx'), 'utf8')
-    const masonry = src.indexOf('className="redline-masonry"')
-    const browser = src.indexOf('{browserCard}', masonry)
-    const diagnostics = src.indexOf('<DiagnosticsCard', masonry)
-    const child = src.indexOf('<ChildCard', masonry)
-    assert.ok(masonry >= 0 && browser >= masonry, '右列必须先有浏览器卡')
-    assert.ok(diagnostics > browser, '体检卡在上下文浏览器**下**')
-    assert.ok(child > diagnostics, '体检卡在承载会话卡**上**')
-    for (const tag of ['StatsContext', 'TrendChart', 'EventList', 'ContextBrowser', 'ChildCard']) {
-      assert.ok(src.includes('<' + tag), `原有卡不能消失：${tag}`)
-    }
-    assert.equal(src.includes('<PluginInfo'), false, '不恢复已删除的洞察面/上游卡')
+  test('独立组件契约：不传 onLocate、不传 drafts 仅传 sessionId 即可完成体检与按身份读全文', async () => {
+    stubHappy()
+    const m = await mount(h(DiagnosticsCard, { sessionId: 'sv-1' }))
+    await run(m)
+    assert.equal(queryAll(m.container, '[data-redline-diag-finding]').length, 1)
+    await click(query(m.container, '[data-redline-diag-locate]'))
+    await until(() => queryAll(m.container, '[data-redline-diag-fulltext-body]').length === 1, '独立组件无法按身份读全文')
+    assert.ok(text(query(m.container, '[data-redline-diag-fulltext-body]')).includes('完整正文'))
     const index = readFileSync(join(process.cwd(), 'src/client/index.ts'), 'utf8')
     assert.ok(index.includes("import './styles/diagnostics.css'"), 'diagnostics.css 要被客户端入口 import')
+    await m.unmount()
   })
 
   test('体检卡的每条文案 zh/en 都是人话（不是键名）', () => {

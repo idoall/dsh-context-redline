@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { afterEach, describe, test } from 'vitest'
-import { REDLINE_ERROR } from '../../src/shared/redline-errors'
+import { REDLINE_ERROR, isRedlineErrorCode } from '../../src/shared/redline-errors'
 import { REDLINE_CHANNEL_ROUTE } from '../../src/shared/redline-route'
 import {
   REDLINE_DIAGNOSTIC_RULES_VERSION,
@@ -20,7 +20,11 @@ import {
   type DiagnosticFinding,
   type DiagnosticReport,
 } from '../../src/shared/redline-diagnostics'
-import { clearDiagnostics, decideDiagnostic, planDecisionSnapshotOf, readDiagnostics } from '../../src/client/redlineChannel'
+import {
+  clearDiagnostics,
+  decideDiagnostic,
+  readDiagnostics,
+} from '../../src/client/redlineChannel'
 import {
   DIAGNOSTIC_FINDINGS_PAGE,
   diagnosticEventSeqOf,
@@ -101,9 +105,7 @@ function report(over: Partial<DiagnosticReport> = {}): DiagnosticReport {
 }
 
 const DECISIONS = { revision: 2, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }
-const TURN_OPEN = { known: true, open: true }
-const TURN_IDLE = { known: true, open: false }
-const TURN_NOT_LIVE = { known: false, open: false }
+const EMPTY_DECISIONS = { revision: 0, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }
 
 // ── ① 同一条路由 ────────────────────────────────────────────────────────────
 
@@ -168,6 +170,84 @@ describe('C14 · 宿主的回答由共享解析器重新证明', () => {
     if (result.ok) return
     assert.equal(result.code, REDLINE_ERROR.diagnosticCorrupt)
     assert.match(result.message, /sv-OTHER/, '必须说出是哪个会话，不许压成一句话')
+  })
+
+  test('新宿主字段 overriddenKeys / turnOpen 通过严格解析并可被消费', async () => {
+    stubFetch(() => envelope({
+      report: report(),
+      decisions: DECISIONS,
+      overriddenKeys: ['event:sv-1:7:user/message'],
+      turnOpen: false,
+    }))
+    const result = await readDiagnostics('sv-1')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.value.overriddenKeys, ['event:sv-1:7:user/message'])
+    assert.equal(result.value.turnOpen, false)
+  })
+
+  test('老宿主省略新字段：保持缺失（不猜成空列表、不伪造 turnOpen），解析仍成功', async () => {
+    stubFetch(() => envelope({ report: report(), decisions: DECISIONS }))
+    const result = await readDiagnostics('sv-1')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal('overriddenKeys' in result.value, false)
+    assert.equal('turnOpen' in result.value, false)
+    assert.equal(result.value.report.turnOpen, false)
+  })
+
+  test('新字段形状非法（类型/元素/重复/与报告矛盾）被拒绝为字段级错误，带明确 code 与原因', async () => {
+    const badValues: Record<string, unknown>[] = [
+      { overriddenKeys: 'event:sv-1:7:user/message' },
+      { overriddenKeys: null },
+      { overriddenKeys: [1] },
+      { overriddenKeys: [''] },
+      { overriddenKeys: ['event:sv-1:7:user/message', 'event:sv-1:7:user/message'] },
+      { turnOpen: 'yes' },
+      { turnOpen: 1 },
+      { turnOpen: null },
+      { turnOpen: true },
+    ]
+    for (const extra of badValues) {
+      stubFetch(() => envelope({ report: report(), decisions: DECISIONS, ...extra }))
+      const result = await readDiagnostics('sv-1')
+      assert.equal(result.ok, false, JSON.stringify(extra))
+      if (result.ok) continue
+      assert.equal(result.code, REDLINE_ERROR.diagnosticReadInvalid, '新字段形状失败不是决定文件损坏')
+      assert.equal(isRedlineErrorCode(result.code), true, '新码必须纳入共享错误码表')
+      assert.notEqual(result.code, REDLINE_ERROR.diagnosticCorrupt)
+      assert.match(result.message, /read-(overridden|turn)/, `明确 code: ${result.message}`)
+      assert.match(result.message, /(not an array|not a non-empty string|duplicate overridden key|not a boolean|contradicts)/,
+        `字段级原因必须可见: ${result.message}`)
+    }
+  })
+
+  test('报告/决定本身损坏仍走 diagnosticCorrupt（既有语义不回归）', async () => {
+    stubFetch(() => envelope({ report: report({ schemaVersion: 99 }), decisions: DECISIONS }))
+    const badReport = await readDiagnostics('sv-1')
+    assert.equal(badReport.ok, false)
+    if (!badReport.ok) {
+      assert.equal(badReport.code, REDLINE_ERROR.diagnosticCorrupt)
+      assert.match(badReport.message, /report-schema/)
+    }
+
+    stubFetch(() => envelope({
+      report: report(),
+      decisions: {
+        revision: 1,
+        stale: false,
+        entries: [
+          { key: 'k', action: 'keep', findingId: 'F-1', ruleId: 'D02', reason: '', decidedAt: '' },
+          { key: 'k', action: 'keep', findingId: 'F-1', ruleId: 'D02', reason: '', decidedAt: '' },
+        ],
+      },
+    }))
+    const badDecisions = await readDiagnostics('sv-1')
+    assert.equal(badDecisions.ok, false)
+    if (!badDecisions.ok) {
+      assert.equal(badDecisions.code, REDLINE_ERROR.diagnosticCorrupt)
+      assert.match(badDecisions.message, /duplicate/)
+    }
   })
 
   test('未知 schema / 坏决定状态都是值，不是异常', async () => {
@@ -266,7 +346,7 @@ describe('C14 · 发现排序与分页（卡片首屏最多 20 组）', () => {
 
 describe('C14 · 决定门禁（incomplete 禁裁剪 / stale 不生效 / 轮次与 live 门禁）', () => {
   test('完整、非 stale、live 且轮次已闭合：三种决定 + 撤销都允许', () => {
-    const gate = diagnosticGateOf(report(), { revision: 0, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }, TURN_IDLE)
+    const gate = diagnosticGateOf(report(), EMPTY_DECISIONS)
     assert.deepEqual([...gate.allow].sort(), ['clear', 'dismiss', 'keep', 'trim'])
     assert.equal(gate.blockedReason, null)
   })
@@ -283,57 +363,48 @@ describe('C14 · 决定门禁（incomplete 禁裁剪 / stale 不生效 / 轮次�
         limits: { maxEvents: 2000, maxTextBytes: 4 * 1024 * 1024 }, unknownReasons: ['event-limit-exceeded'],
       },
     })
-    const gate = diagnosticGateOf(incomplete, { revision: 0, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }, TURN_IDLE)
+    const gate = diagnosticGateOf(incomplete, EMPTY_DECISIONS)
     assert.deepEqual([...gate.allow].sort(), ['clear', 'dismiss', 'keep'])
     assert.equal(gate.blockedReason, 'incomplete', '原因是覆盖，不是"只读"')
     assert.equal(gate.kind, 'soft', '不完整是"这次不能裁剪"，不是"现在什么都不许做"')
   })
 
   test('硬门禁与软分流必须分得开（用户要知道"等一会儿能不能做"）', () => {
-    const base = { revision: 0, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }
     // 硬：现在什么都不许写（与这一条无关）
-    assert.equal(diagnosticGateOf(report(), base, TURN_OPEN).kind, 'hard')
-    assert.equal(diagnosticGateOf(report(), base, TURN_NOT_LIVE).kind, 'hard')
-    assert.equal(diagnosticGateOf(report({ readOnly: true }), base, TURN_IDLE).kind, 'hard')
-    assert.deepEqual(diagnosticGateOf(report(), base, TURN_OPEN).allow, [], '硬门禁一个动作都不放')
+    assert.equal(diagnosticGateOf(report({ turnOpen: true }), EMPTY_DECISIONS).kind, 'hard')
+    assert.equal(diagnosticGateOf(report({ live: false }), EMPTY_DECISIONS).kind, 'hard')
+    assert.equal(diagnosticGateOf(report({ turnKnown: false }), EMPTY_DECISIONS).kind, 'hard')
+    assert.equal(diagnosticGateOf(report({ readOnly: true }), EMPTY_DECISIONS).kind, 'hard')
+    assert.deepEqual(diagnosticGateOf(report({ turnOpen: true }), EMPTY_DECISIONS).allow, [], '硬门禁一个动作都不放')
     // 软：这次不能这么做，但别的动作还在
-    assert.equal(diagnosticGateOf(report({ incomplete: true, readOnly: true }), base, TURN_IDLE).kind, 'soft')
+    assert.equal(diagnosticGateOf(report({ incomplete: true, readOnly: true }), EMPTY_DECISIONS).kind, 'soft')
     assert.equal(
-      diagnosticGateOf(report(), { ...base, stale: true, revision: 3 }, TURN_IDLE).kind,
+      diagnosticGateOf(report(), { ...EMPTY_DECISIONS, stale: true, revision: 3 }).kind,
       'soft',
     )
-    assert.deepEqual(diagnosticGateOf(report(), { ...base, stale: true, revision: 3 }, TURN_IDLE).allow, ['clear'])
+    assert.deepEqual(diagnosticGateOf(report(), { ...EMPTY_DECISIONS, stale: true, revision: 3 }).allow, ['clear'])
   })
 
-  test('plan 的逐条去向必须先验形状：任何一条不合规就当没有（不猜）', () => {
-    const good = [
-      { key: 'event:s:1:user/message', action: 'keep' },
-      { key: 'event:s:2:user/message', action: 'trimmed', reason: 'D02:large-text' },
-      { key: 'event:s:3:user/message', action: 'deleted' },
-    ]
-    assert.deepEqual(planDecisionSnapshotOf(good), good)
-    assert.deepEqual(planDecisionSnapshotOf([]), [])
-    for (const bad of [
-      undefined, null, 'nope', {}, [null], [{ key: '', action: 'keep' }],
-      [{ key: 'k', action: 'kept' }], [{ key: 'k', action: 'keep', reason: 3 }],
-    ]) {
-      assert.equal(planDecisionSnapshotOf(bad), null, JSON.stringify(bad))
-    }
+  test('轮次门禁来自 diagnostic.read 的 turnOpen（顶层优先；缺省回退报告字段），不再接收独立 TurnState', () => {
+    assert.equal(diagnosticGateOf(report(), EMPTY_DECISIONS, true).blockedReason, 'turn-open')
+    assert.equal(diagnosticGateOf(report(), EMPTY_DECISIONS, true).kind, 'hard')
+    assert.equal(diagnosticGateOf(report({ turnOpen: true }), EMPTY_DECISIONS).blockedReason, 'turn-open')
+    assert.equal(diagnosticGateOf(report(), EMPTY_DECISIONS, false).blockedReason, null)
   })
 
   test('stale 决定不生效：trim/keep/dismiss 全禁，只允许清除（旧报告按钮必须没有）', () => {
-    const gate = diagnosticGateOf(report(), { revision: 4, stale: true, entries: [], counts: { trim: 1, keep: 0, dismiss: 0 } }, TURN_IDLE)
+    const gate = diagnosticGateOf(report(), { revision: 4, stale: true, entries: [], counts: { trim: 1, keep: 0, dismiss: 0 } })
     assert.deepEqual([...gate.allow], ['clear'])
     assert.equal(gate.blockedReason, 'stale')
   })
 
   test('运行中 / 不在本进程 / 还没跑过：禁止一切写入并给出理由', () => {
-    const base = { revision: 0, stale: false, entries: [], counts: { trim: 0, keep: 0, dismiss: 0 } }
-    assert.equal(diagnosticGateOf(report(), base, TURN_OPEN).blockedReason, 'turn-open')
-    assert.deepEqual(diagnosticGateOf(report(), base, TURN_OPEN).allow, [])
-    assert.equal(diagnosticGateOf(report(), base, TURN_NOT_LIVE).blockedReason, 'not-live')
-    assert.equal(diagnosticGateOf(null, null, TURN_IDLE).blockedReason, 'no-report')
-    assert.deepEqual(diagnosticGateOf(null, null, TURN_IDLE).allow, [])
+    assert.equal(diagnosticGateOf(report({ turnOpen: true }), EMPTY_DECISIONS).blockedReason, 'turn-open')
+    assert.deepEqual(diagnosticGateOf(report({ turnOpen: true }), EMPTY_DECISIONS).allow, [])
+    assert.equal(diagnosticGateOf(report({ live: false }), EMPTY_DECISIONS).blockedReason, 'not-live')
+    assert.equal(diagnosticGateOf(report({ turnKnown: false }), EMPTY_DECISIONS).blockedReason, 'not-live')
+    assert.equal(diagnosticGateOf(null, null).blockedReason, 'no-report')
+    assert.deepEqual(diagnosticGateOf(null, null).allow, [])
   })
 })
 
@@ -382,5 +453,43 @@ describe('C14 · 没有轮询、没有后台循环', () => {
     assert.equal(/\bsetTimeout\b/.test(source), false, '体检不许用定时器重试')
     const channel = readFileSync(join(process.cwd(), 'src/client/redlineChannel.ts'), 'utf8')
     assert.equal(/\bsetInterval\b/.test(channel), false)
+  })
+})
+
+describe('WP1 · 诊断模块与旧面板/草稿表零依赖（源码守卫）', () => {
+  const panelModules = ['contextView', 'browser', 'redlineDrafts', 'childCard']
+
+  test('诊断 Hook 与组件不 import contextView / browser / redlineDrafts / childCard（含 type import）', () => {
+    for (const rel of ['src/client/redlineDiagnostics.ts', 'src/client/components/diagnostics.tsx']) {
+      const source = readFileSync(join(process.cwd(), rel), 'utf8')
+      const specifiers = [...source.matchAll(/(?:import|export)\s+(?:type\s+)?[^'"]*?from\s+['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)|import\s+['"]([^'"]+)['"]/g)]
+        .map(match => match[1] ?? match[2] ?? match[3] ?? '')
+      assert.ok(specifiers.length > 0, `${rel} has imports`)
+      for (const specifier of specifiers) {
+        for (const panel of panelModules) {
+          assert.equal(specifier.toLowerCase().includes(panel.toLowerCase()), false,
+            `${rel} 不得依赖旧面板模块 ${panel}（发现 ${specifier}）`)
+        }
+      }
+    }
+    const css = readFileSync(join(process.cwd(), 'src/client/styles/diagnostics.css'), 'utf8')
+    const imports = [...css.matchAll(/@import\s+[^;]*['"]([^'"]+)['"]/g)].map(match => match[1] ?? '')
+    for (const specifier of imports) {
+      for (const panel of panelModules) {
+        assert.equal(specifier.toLowerCase().includes(panel.toLowerCase()), false,
+          `diagnostics.css 不得依赖旧面板样式 ${panel}（发现 ${specifier}）`)
+      }
+    }
+  })
+
+  test('诊断 Hook/组件不再持有草稿表与独立 turnState 门禁', () => {
+    const hook = readFileSync(join(process.cwd(), 'src/client/redlineDiagnostics.ts'), 'utf8')
+    for (const banned of ['DraftTable', 'LocalEdit', 'useRedlineDrafts', 'readTurnState', 'diagnosticTrimOverriddenByEdit', 'TurnState']) {
+      assert.equal(hook.includes(banned), false, `redlineDiagnostics.ts 不得再出现 ${banned}`)
+    }
+    const component = readFileSync(join(process.cwd(), 'src/client/components/diagnostics.tsx'), 'utf8')
+    for (const banned of ['DraftTable', 'useRedlineDrafts', 'readTurnState', 'diagnosticTrimOverriddenByEdit', 'drafts']) {
+      assert.equal(new RegExp(`\\b${banned}\\b`).test(component), false, `diagnostics.tsx 不得再出现 ${banned}`)
+    }
   })
 })

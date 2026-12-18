@@ -16,7 +16,7 @@
 // 2. `guard.merge.preview` / `guard.merge.apply` 的回答严格解析（9 个
 //    `reasonCode` 字面量、布尔、有限非负整数、非空字符串），读不懂就回
 //    `redline/internal` 并**带上坏掉的字段名**；
-// 3. 迟到响应防线与 `supervisorOf` 同构：快照的 `sessionId` 不等于当前会话 ⟹ `null`。
+// 3. 迟到响应防线：快照的 `sessionId` 不等于当前会话 ⟹ `null`。
 
 import assert from 'node:assert/strict'
 import { afterEach, describe, test } from 'vitest'
@@ -29,8 +29,6 @@ import {
   mergePreviewFor,
   mergePreviewOf,
   previewMerge,
-  readRepo,
-  repoFactsOf,
   supervisorSummaryOf,
   type MergeApplyValue,
   type MergePreviewValue,
@@ -325,140 +323,6 @@ describe('W10 · guard.merge.preview 严格解析', () => {
     assert.match(answer.message, /guard\.merge\.preview/)
   })
 })
-
-// ── 3 · 负例：repo facts 解析 ───────────────────────────────────────────────
-
-describe('W10 · guard.repo 严格解析', () => {
-  test('不可读的回答整份丢掉，非法分支项整键丢，非法 mergeTarget 项只丢该项', () => {
-    // 非对象 / 没有布尔 `isGit` ⟹ `null`。绝不假装 `isGit:false`（那会让界面
-    // 把一个坏回答读成"这里不是 git 仓库"，从而推荐一个错误的工作树选项）。
-    assert.equal(repoFactsOf({}), null)
-    assert.equal(repoFactsOf({ isGit: 'yes' }), null)
-    assert.equal(repoFactsOf(null), null)
-    assert.equal(repoFactsOf([]), null)
-    // `isGit:false` 是合法事实，不能被当成"读不懂"。
-    assert.deepEqual(repoFactsOf({ isGit: false }), { isGit: false })
-
-    const facts = repoFactsOf({
-      isGit: true,
-      branch: '',
-      defaultBranch: 'main',
-      remoteKind: 'bitbucket',
-      remoteHost: 'github.com',
-      localBranches: ['dev', 42],
-      mergeTargets: [{ branch: 'dev', checkedOutAt: '/repo/wt-dev' }, { branch: '' }],
-      worktreeServiceAvailable: 'yes',
-    })
-    assert.notEqual(facts, null)
-    // 空 branch 不是"没有分支"：它缺省。
-    assert.equal('branch' in (facts as object), false)
-    assert.equal((facts as { defaultBranch?: string }).defaultBranch, 'main')
-    // 未知 remoteKind 丢弃；remoteHost 非空则保留。
-    assert.equal('remoteKind' in (facts as object), false)
-    assert.equal((facts as { remoteHost?: string }).remoteHost, 'github.com')
-    // 数组里有一项非法 ⟹ 整键缺省（分支下拉退回自由输入，不显示半份列表）。
-    assert.equal('localBranches' in (facts as object), false)
-    // mergeTargets 只丢非法项，不整键丢。
-    assert.deepEqual((facts as { mergeTargets?: unknown }).mergeTargets, [{ branch: 'dev', checkedOutAt: '/repo/wt-dev' }])
-    // 非布尔的能力标记同样是"没给"。
-    assert.equal('worktreeServiceAvailable' in (facts as object), false)
-  })
-
-  test('localBranches 去重并截断到 50；空 mergeTargets 数组与布尔能力标记照常解析', () => {
-    const many = Array.from({ length: 60 }, (_value, index) => `b${String(index).padStart(2, '0')}`)
-    const facts = repoFactsOf({
-      isGit: true,
-      branch: 'dev',
-      localBranches: ['dev', 'dev', ...many],
-      mergeTargets: [],
-      worktreeServiceAvailable: true,
-    })
-    const value = facts as { localBranches?: string[], mergeTargets?: unknown, worktreeServiceAvailable?: boolean }
-    assert.equal(value.localBranches?.length, 50)
-    assert.equal(value.localBranches?.[0], 'dev')
-    assert.equal(value.localBranches?.[1], 'b00', 'duplicates collapse before the cap')
-    // 空数组 = 没有目标，键缺省（界面据此显示"没有可合并的目标分支"）。
-    assert.equal('mergeTargets' in value, false)
-    assert.equal(value.worktreeServiceAvailable, true)
-  })
-
-  test('runCheckoutMissing 只认布尔 true，其余一律当没给', () => {
-    // 这个字段是**只读事实**「运行目录已经不可用」，界面只把它透出来，不改任何
-    // 选择。所以解析要严：字符串 `'true'`、数字 `1`、对象、布尔 `false` 都不是
-    // 「不可用」——把 `false` 读成"有问题"或把 `'true'` 读成"没问题"都会让界面
-    // 说错话，而缺省（键不存在）才是健康唯一的形状。
-    const damaged = repoFactsOf({ isGit: true, branch: 'main', runCheckoutMissing: true })
-    assert.equal((damaged as { runCheckoutMissing?: unknown }).runCheckoutMissing, true)
-    for (const raw of ['true', 1, {}, [], false, null, undefined]) {
-      const facts = repoFactsOf({ isGit: true, branch: 'main', runCheckoutMissing: raw })
-      assert.equal(
-        'runCheckoutMissing' in (facts as object),
-        false,
-        `only a boolean true is a fact; ${JSON.stringify(raw) ?? String(raw)} must be dropped`,
-      )
-    }
-  })
-
-  // ── B1 · `dirty` / `dirtyFiles`（新建规则弹窗的脏源拦截唯一来源）────────────
-  test('B1 dirty / dirtyFiles 按白名单解析：老宿主缺字段仍可读，坏形状整键缺省', () => {
-    // 旧宿主：两个键都没有 ⟹ 事实缺省（不是 false、不是 []），回答仍然可读。
-    const old = repoFactsOf({ isGit: true, branch: 'dev' })
-    assert.notEqual(old, null, 'a missing dirty field is an old host, not an unreadable answer')
-    assert.equal('dirty' in (old as object), false)
-    assert.equal('dirtyFiles' in (old as object), false)
-
-    // `false` 是一个**事实**（读到了、干净），必须保留：否则界面分不清"干净"和"没读到"。
-    const clean = repoFactsOf({ isGit: true, branch: 'dev', dirty: false, dirtyFiles: [] })
-    assert.equal((clean as { dirty?: unknown }).dirty, false)
-    assert.deepEqual((clean as { dirtyFiles?: unknown }).dirtyFiles, [])
-
-    // 脏：路径原样保留（空格 / 中文 / 看起来像 HTML 的字符都不加工）。
-    const files = ['src/a b.ts', '文档/需求.md', '<img src=x onerror=alert(1)>.txt']
-    const dirty = repoFactsOf({ isGit: true, dirty: true, dirtyFiles: files })
-    assert.equal((dirty as { dirty?: unknown }).dirty, true)
-    assert.deepEqual((dirty as { dirtyFiles?: unknown }).dirtyFiles, files)
-
-    // 「读不懂」不许被当成任何一种答案：非布尔 dirty、坏列表都缺省。
-    for (const raw of ['true', 1, {}, [], null]) {
-      const parsed = repoFactsOf({ isGit: true, dirty: raw })
-      assert.equal('dirty' in (parsed as object), false, `only a boolean is a fact; ${JSON.stringify(raw)} must be dropped`)
-    }
-    // 半份清单比没有清单更危险（会说"只有这些脏文件"），所以一项非法就整键缺省。
-    for (const raw of ['src/a.ts', [1], ['src/a.ts', ''], {}]) {
-      const parsed = repoFactsOf({ isGit: true, dirty: true, dirtyFiles: raw })
-      assert.equal(
-        'dirtyFiles' in (parsed as object),
-        false,
-        `a partially readable list is not a list; ${JSON.stringify(raw)} must be dropped`,
-      )
-    }
-    // 只有 dirty 没有清单：脏的事实保留，清单缺省（界面只说"有未提交改动"）。
-    const withoutList = repoFactsOf({ isGit: true, dirty: true })
-    assert.equal((withoutList as { dirty?: unknown }).dirty, true)
-    assert.equal('dirtyFiles' in (withoutList as object), false)
-  })
-
-  test('readRepo 对不可读回答返回 ok:false，message 带原因', async () => {
-    stubFetch(() => Response.json({ ok: true, value: { isGit: 'yes', branch: 'dev' } }))
-    const answer = await readRepo('session-a')
-    assert.equal(answer.ok, false)
-    if (answer.ok) return
-    assert.equal(answer.code, REDLINE_ERROR.internal)
-    assert.equal(answer.message, 'guard.repo answer is not readable')
-    // 可读的回答照常返回解析后的字段（不是原样透传宿主对象）。
-    calls.length = 0
-    stubFetch(() => Response.json({
-      ok: true,
-      value: { isGit: true, branch: 'dev', extra: 'must not ride along' },
-    }))
-    const good = await readRepo('session-a')
-    assert.equal(good.ok, true)
-    if (!good.ok) return
-    assert.deepEqual(good.value, { isGit: true, branch: 'dev' })
-  })
-})
-
-// ── 4 · 负例：迟到回答防线 ─────────────────────────────────────────────────
 
 describe('W10 · 切会话迟到响应防线', () => {
   test('别的会话的快照永远读不出预览/已合并值', () => {

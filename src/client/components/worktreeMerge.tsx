@@ -1,12 +1,12 @@
 /**
  * 工作树合并区与「工作树已被移除」提示（`docs/23` §4.6-2、`docs/26` §二十二）。
  *
- * 从 `contextView.tsx` 拆出的独立模块（evidence/review-2026-12-17 §6.4）：
- * 督导 Dock 与状态卡共用同一份合并/清理 UI 入口，不再经由 `contextView` 导入。
+ * 独立拆出的模块（evidence/review-2026-12-17 §6.4）：
+ * 由 SupervisorDock 挂载的 WorktreeMergeArea 使用这一份合并/清理 UI 入口。
  *
  * 当前契约（不再声称与拆分前逐字一致）：
  *   - 合并/清理是所有挂载面共享的宿主写动作：开始即通过 `mergeActionBus` 持有
- *     带 sessionId / runId / 代次的 token；在途期间两面禁用全部写动作，handler
+ *     带 sessionId / runId / 代次的 token；在途期间所有挂载面禁用全部写动作，handler
  *     入口同步复查 `mergeActionBusyOf`，不只依赖 disabled（r8 P2-2）；
  *   - token 只由请求自身的 finally 按 owner token 结算；组件卸载或**会话切换**
  *     只推进本面 `requestGenRef` 丢弃迟到回包与 setState，不把卸载当作结算，
@@ -15,7 +15,7 @@
  *     会话内 runId 变化**才调用 `invalidateMergeActionScope` 作废旧 run token，
  *     旧代 finally 不会误解锁新代；
  *   - 合并/清理同步 throw 与 rejected Promise 走同一条 token 结算路径；成功后
- *     通过共享总线通知另一面刷新摘要；跨面二次确认态清零由总线同步 action-start
+ *     通过共享总线通知其他挂载面刷新摘要；跨面二次确认态清零由总线同步 action-start
  *     通知驱动，不依赖渲染后观察布尔中间态（r8 P2-3）。
  */
 

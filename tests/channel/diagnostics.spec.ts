@@ -22,14 +22,20 @@ import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   DIAGNOSTIC_MAX_SURFACE_EVENTS,
+  DIAGNOSTIC_MAX_TEXT_BYTES,
   REDLINE_DIAGNOSTIC_RULES_VERSION,
+  DIAGNOSTIC_UNKNOWN,
   diagnosticFileName,
   diagnosticSourceKeyOf,
   emptyDiagnosticDecisions,
+  parseDiagnosticReadValue,
   serializeDiagnosticDecisions,
   type DiagnosticDecisionFile,
+  type DiagnosticEntry,
+  type DiagnosticInput,
   type DiagnosticReadValue,
   type DiagnosticMutationValue,
+  type DiagnosticSourceRole,
   type DiagnosticSourceKey,
 } from '../../src/shared/redline-diagnostics'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
@@ -37,6 +43,7 @@ import { REDLINE_DATA_DIR_NAME } from '../../src/shared/redline-paths'
 import { draftFileName, draftRevisionOf } from '../../src/shared/redline-drafts'
 import type { RedlineCall, RedlineEnvelope } from '../../src/shared/redline-route'
 import { diagnosticClear, diagnosticDecide, diagnosticRead } from '../../src/host/redline-diagnostic-ops'
+import { diagnosticCaptureResultOf } from '../../src/host/redline-diagnostics'
 
 const SESSION = 'session-under-test'
 const BIG = 'x'.repeat(8193)
@@ -58,7 +65,7 @@ interface BootOptions {
   readonly boundary?: readonly unknown[]
   /** Omit `listEvents` entirely: a hosted session whose turn boundary cannot be read. */
   readonly noBoundary?: boolean
-  readonly drafts?: readonly { seq: number, text: string, reasoning: string, isError: boolean, deleted?: boolean }[]
+  readonly drafts?: readonly { seq: number, text: string, reasoning: string, isError: boolean, deleted?: boolean, excluded?: boolean }[]
   /** Provide a readSurface that always rejects (surface read failure path). */
   readonly readSurfaceThrows?: boolean
 }
@@ -131,6 +138,7 @@ function boot(options: BootOptions = {}): Ops {
         isError: edit.isError,
         updatedAt: '2026-10-17T00:00:00.000Z',
         ...(edit.deleted === true ? { deleted: true } : {}),
+        ...(edit.excluded === true ? { excluded: true } : {}),
       })),
     }, null, 2) + '\n', 'utf8')
   }
@@ -323,6 +331,197 @@ describe('C07 — diagnostic.read is strictly side-effect free', () => {
     assert.equal(readFileSync(seeded.decisionFile, 'utf8'), decisionBefore)
     assert.deepEqual(seeded.tree(), treeBefore)
     assert.equal(seeded.audit().sessionWrites, 0)
+  })
+})
+
+describe('WP1 — diagnostic.read carries local-edit overrides and turn state from one capture', () => {
+  const keyOf = (seq: number): string => diagnosticSourceKeyOf({
+    kind: 'event', sourceSessionId: SESSION, seq, type: 'user/message',
+  })
+  const entryOf = (seq: number, over: Partial<DiagnosticEntry> = {}): DiagnosticEntry => {
+    const sourceKey: DiagnosticSourceKey = { kind: 'event', sourceSessionId: SESSION, seq, type: 'user/message' }
+    return {
+      key: diagnosticSourceKeyOf(sourceKey),
+      sourceKey,
+      type: 'user/message',
+      sourceRole: 'user',
+      order: seq,
+      sourceText: '正文',
+      text: '本地改稿',
+      sourceReasoning: '',
+      reasoning: '',
+      isError: false,
+      imageBlocks: 0,
+      deleted: false,
+      edited: true,
+      migratable: true,
+      producer: null,
+      hasRejectedMedia: false,
+      unpairedTool: false,
+      ...over,
+    }
+  }
+  const inputOf = (entries: readonly DiagnosticEntry[]): DiagnosticInput => ({
+    sessionId: SESSION,
+    capturedThroughSeq: 20,
+    surfaceFingerprint: 'fp-degraded',
+    draftRevision: 'dr-1',
+    coverage: {
+      checkedEvents: entries.length,
+      uncheckedEvents: 0,
+      complete: true,
+      textBytesChecked: 100,
+      limits: { maxEvents: DIAGNOSTIC_MAX_SURFACE_EVENTS, maxTextBytes: DIAGNOSTIC_MAX_TEXT_BYTES },
+      unknownReasons: [],
+    },
+    measurements: [],
+    entries,
+    blockers: [],
+    live: true,
+    turnOpen: false,
+  })
+
+  test('no drafts: overriddenKeys is an explicit empty list and a closed turn is false; the shared parser round-trips it', async () => {
+    const ops = boot()
+    const value = readValue(await callRead(ops))
+    assert.deepEqual(value.overriddenKeys, [])
+    assert.equal(value.turnOpen, false)
+    const parsed = parseDiagnosticReadValue(value, SESSION)
+    assert.equal(parsed.ok, true)
+    if (!parsed.ok) return
+    assert.deepEqual(parsed.value.overriddenKeys, [])
+    assert.equal(parsed.value.turnOpen, false)
+    assert.deepEqual(ops.tree(), [], 'read stays side-effect free')
+    assert.deepEqual(ops.audit(), { sessionWrites: 0, agentCalls: 0, llmCalls: 0, compactionCalls: 0 })
+  })
+
+  test('overriddenKeys lists edited sourceKeys by full identity; deleted/excluded tombstones are excluded', async () => {
+    const events = [0, 1, 2, 3, 4, 5].map(seq => userMessage(seq, `正文-${String(seq)}`))
+    const ops = boot({
+      events,
+      cursor: 5,
+      drafts: [
+        { seq: 0, text: '本地改稿', reasoning: '', isError: false },
+        { seq: 1, text: '', reasoning: '本地思考改稿', isError: false },
+        { seq: 2, text: '   ', reasoning: '', isError: false },
+        { seq: 3, text: '', reasoning: '', isError: false, deleted: true },
+        { seq: 4, text: '已删除编辑稿', reasoning: '', isError: false, deleted: true },
+        { seq: 5, text: '旧排除镜像编辑稿', reasoning: '', isError: false, excluded: true },
+      ],
+    })
+    const value = readValue(await callRead(ops))
+    assert.deepEqual(value.overriddenKeys, [keyOf(0), keyOf(1), keyOf(2)],
+      'hasEditBody + not deleted/excluded, matching the carrier manifest (whitespace-only text still has an edit body)')
+    assert.equal(value.overriddenKeys?.includes(keyOf(3)), false, 'delete tombstone is not an edit override')
+    assert.equal(value.overriddenKeys?.includes(keyOf(4)), false, 'deleted edit draft is a deletion, not an edit override')
+    assert.equal(value.overriddenKeys?.includes(keyOf(5)), false, 'legacy excluded mirror is a deletion')
+    assert.equal(value.turnOpen, false)
+    const parsed = parseDiagnosticReadValue(value, SESSION)
+    assert.equal(parsed.ok, true)
+    if (parsed.ok) assert.deepEqual(parsed.value.overriddenKeys, value.overriddenKeys)
+  })
+
+  test('turnOpen follows the captured turn boundary: open true, closed false, unknown omitted without faking closed', async () => {
+    const open = boot({ boundary: [{ type: 'turn/start' }] })
+    const openValue = readValue(await callRead(open))
+    assert.equal(openValue.report.turnOpen, true)
+    assert.equal(openValue.turnOpen, true)
+
+    const closed = boot({ boundary: [{ type: 'turn/start' }, { type: 'turn/end' }] })
+    const closedValue = readValue(await callRead(closed))
+    assert.equal(closedValue.report.turnOpen, false)
+    assert.equal(closedValue.turnOpen, false)
+
+    const unknown = boot({ noBoundary: true })
+    const unknownValue = readValue(await callRead(unknown))
+    assert.equal(unknownValue.report.turnKnown, false)
+    assert.equal('turnOpen' in unknownValue, false, 'an unknown turn must not be reported as closed')
+    const parsed = parseDiagnosticReadValue(unknownValue, SESSION)
+    assert.equal(parsed.ok, true)
+    if (parsed.ok) assert.equal(parsed.value.report.turnKnown, false)
+  })
+
+  test('degraded identity with duplicate sourceKey + edit: read stays parseable, never diagnostic-corrupt, incomplete/D06/D07 stay', async () => {
+    // 非法身份折叠：第二条事件的 seq 与第一条相撞（0, 0），两条都进入 entries 且
+    // key 相同；本地编辑作用于 seq 0。宿主不得把重复 key 原样塞进 overriddenKeys。
+    const duplicate = { type: 'user/message', seq: 0, surfaceOp: 'append', data: { content: [{ type: 'text', text: '第二个同身份事件' }] } }
+    const ops = boot({
+      events: [userMessage(0, '第一个事件'), duplicate],
+      cursor: 0,
+      drafts: [{ seq: 0, text: '本地改稿', reasoning: '', isError: false }],
+    })
+    const before = ops.tree()
+    const value = readValue(await callRead(ops))
+    assert.equal(value.report.incomplete, true, '撞 key 的退化捕获仍是 incomplete')
+    assert.equal(value.report.readOnly, true, '身份不可核验 ⟹ 只读，remains fail-closed')
+    assert.equal(value.report.coverage.complete, false)
+    assert.ok(value.report.coverage.unknownReasons.includes(DIAGNOSTIC_UNKNOWN.identityUnverified))
+    assert.ok(value.report.findings.some(f => f.ruleId === 'D06'), 'D06 迁移阻断仍保留')
+    assert.ok(value.report.findings.some(f => f.ruleId === 'D07'), 'D07 未知/覆盖说明仍保留')
+    const parsed = parseDiagnosticReadValue(value, SESSION)
+    assert.equal(parsed.ok, true, JSON.stringify(parsed))
+    if (!parsed.ok) return
+    assert.deepEqual(value.overriddenKeys, [], '撞 key 的两条都不可作为核验身份，不得输出重复或任选一条')
+    assert.deepEqual(parsed.value.overriddenKeys, [])
+    assert.equal(parsed.value.report.incomplete, true)
+    assert.deepEqual(ops.tree(), before, 'read 仍严格无副作用')
+    assert.deepEqual(ops.audit(), { sessionWrites: 0, agentCalls: 0, llmCalls: 0, compactionCalls: 0 })
+  })
+
+  test('degraded entry shape (sourceRole/type/order/imageBlocks): D06 + incomplete, never in overriddenKeys; valid edits still override', async () => {
+    const degraded: readonly { readonly label: string; readonly over: Partial<DiagnosticEntry> }[] = [
+      { label: 'invalid sourceRole', over: { sourceRole: 'nope' as DiagnosticSourceRole } },
+      { label: 'empty type', over: { type: '' } },
+      { label: 'event type mismatch', over: { type: 'assistant/message' } },
+      { label: 'non-finite order', over: { order: Number.NaN } },
+      { label: 'negative imageBlocks', over: { imageBlocks: -1 } },
+      { label: 'fractional imageBlocks', over: { imageBlocks: 1.5 } },
+    ]
+    const good = entryOf(50, { edited: true })
+    for (const [index, item] of degraded.entries()) {
+      const bad = entryOf(index + 1, item.over)
+      const result = diagnosticCaptureResultOf(inputOf([bad, good]))
+      assert.equal(result.report.incomplete, true, `${item.label}: incomplete`)
+      assert.equal(result.report.readOnly, true, `${item.label}: readOnly`)
+      assert.equal(result.report.coverage.complete, false, `${item.label}: coverage.complete`)
+      assert.ok(result.report.coverage.unknownReasons.includes(DIAGNOSTIC_UNKNOWN.identityUnverified),
+        `${item.label}: identity-unverified reason`)
+      assert.ok(result.report.migrationBlockers.some(blocker =>
+        blocker.code === 'invalid-identity' && blocker.sourceKeys.includes(bad.key)), `${item.label}: invalid-identity blocker`)
+      assert.ok(result.report.findings.some(finding =>
+        finding.ruleId === 'D06' && finding.sourceKeys.includes(bad.key)), `${item.label}: D06 finding`)
+      assert.equal(result.overriddenKeys.includes(bad.key), false,
+        `${item.label}: degraded entry must not be in overriddenKeys`)
+      assert.deepEqual(result.overriddenKeys, [good.key], `${item.label}: the valid edited entry still overrides`)
+    }
+  })
+
+  test('request-material entry with empty type hits the empty-type criterion (not an event type mismatch)', () => {
+    const sourceKey: DiagnosticSourceKey = {
+      kind: 'request-material',
+      sourceSessionId: SESSION,
+      requestIdentity: 'req-1',
+      headerEpochIdentity: 'epoch-1',
+      section: 'system',
+      blockIdentity: 'block-1',
+    }
+    const badKey = diagnosticSourceKeyOf(sourceKey)
+    const bad = entryOf(60, { key: badKey, sourceKey, type: '' })
+    const good = entryOf(50, { edited: true })
+    const result = diagnosticCaptureResultOf(inputOf([bad, good]))
+    assert.equal(result.report.incomplete, true, 'empty type on request-material: incomplete')
+    assert.equal(result.report.readOnly, true, 'empty type on request-material: readOnly')
+    assert.equal(result.report.coverage.complete, false)
+    assert.ok(result.report.coverage.unknownReasons.includes(DIAGNOSTIC_UNKNOWN.identityUnverified))
+    assert.ok(result.report.migrationBlockers.some(blocker =>
+      blocker.code === 'invalid-identity' && blocker.sourceKeys.includes(badKey)),
+      'request-material empty type: invalid-identity blocker for its key')
+    assert.ok(result.report.findings.some(finding =>
+      finding.ruleId === 'D06' && finding.sourceKeys.includes(badKey)),
+      'request-material empty type: D06 finding for its key')
+    assert.equal(result.overriddenKeys.includes(badKey), false,
+      'request-material empty type: degraded entry must not be in overriddenKeys')
+    assert.deepEqual(result.overriddenKeys, [good.key], 'the valid edited entry still overrides')
   })
 })
 

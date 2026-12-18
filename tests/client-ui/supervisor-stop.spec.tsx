@@ -676,16 +676,39 @@ describe('审阅未通过：说清为什么，并直接给出人工选择', () =
     await failed.unmount()
   })
 
-  test('不是审阅停机时不画这两个选择（不误把熔断当成可放行的审阅）', async () => {
+  test('不是审阅停机时不画审阅放行动作（不误把熔断当成可放行的审阅），但仍保留通用继续/回退', async () => {
+    const calls: Record<string, unknown>[] = []
     const m = await mountDock(summaryOf({
       phase: 'blocked', status: 'blocked', goalBlockKind: undefined,
       blockedReason: progressFuseCopyOf({
         rounds: 2, newChange: false, newEvidence: false, newCommand: false, reason: '探针未全部通过', missing: ['P1'],
       }).reason,
-    }), kitZh)
+    }), kitZh, {
+      resumeSupervisor: async (sessionId, runId, options) => {
+        calls.push({ op: 'guard.continue', sessionId, runId, options })
+        return { ok: true, value: summaryOf({ phase: 'running', status: 'active' }) }
+      },
+      rollbackSupervisor: async (sessionId, runId) => {
+        calls.push({ op: 'guard.rollback', sessionId, runId })
+        return { ok: true, value: summaryOf({ phase: 'running', status: 'active' }) }
+      },
+    })
     assert.ok(hasNotice(m, '[data-redline-supervisor-stopped="1"]'))
-    assert.equal(hasNotice(m, '[data-redline-supervisor-resume]'), false)
-    assert.equal(hasNotice(m, '[data-redline-supervisor-rollback]'), false)
+    assert.equal(hasNotice(m, '[data-redline-supervisor-stop-actions]'), false, '非审阅停机不画审阅专用的放行/回退动作区')
+    assert.equal(hasNotice(m, '[data-redline-supervisor-override]'), false, '非审阅停机不提供人工放行')
+    const resume = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-resume]')
+    assert.equal(resume.textContent ?? '', DICT_ZH['supervisor.resume'], '非审阅停机保留通用继续')
+    await click(resume)
+    await flushMicrotasks()
+    assert.equal(calls.length, 1, '通用继续一次点击即发送')
+    assert.deepEqual(calls[0], { op: 'guard.continue', sessionId: 'sess-stop', runId: '20261212-stop-run', options: undefined })
+    const rollback = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback]')
+    await click(rollback)
+    assert.equal(calls.length, 1, '通用回退第一次点击只武装')
+    await click(rollback)
+    await flushMicrotasks()
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1]?.op, 'guard.rollback', '通用回退第二次点击发送 guard.rollback')
     await m.unmount()
   })
 

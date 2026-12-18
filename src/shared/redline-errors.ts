@@ -88,6 +88,8 @@ export const REDLINE_ERROR = {
   diagnosticIncomplete: 'redline/diagnostic-incomplete',
   /** The decision file is unreadable, has an unknown schema/rules version, or failed identity re-proof. */
   diagnosticCorrupt: 'redline/diagnostic-corrupt',
+  /** CLIENT-SIDE: `diagnostic.read` add-on fields failed shape validation; the decision file itself is not corrupt. */
+  diagnosticReadInvalid: 'redline/diagnostic-read-invalid',
   /** The submitted target is not a decidable finding in this exact report (forged/foreign/stale target). */
   invalidTarget: 'redline/invalid-target',
   /** 本地合并在锁内重验时发现分支已移动或有冲突：必须重新预览，且本次零写入。 */
@@ -134,6 +136,7 @@ export const REDLINE_ERROR_MESSAGE: Readonly<Record<RedlineErrorCode, string>> =
   [REDLINE_ERROR.diagnosticConflict]: 'another diagnostic decision landed first',
   [REDLINE_ERROR.diagnosticIncomplete]: 'this diagnostic report is incomplete, so no new trim can be accepted',
   [REDLINE_ERROR.diagnosticCorrupt]: 'the diagnostic decision file is not readable',
+  [REDLINE_ERROR.diagnosticReadInvalid]: 'the diagnostic read carries malformed add-on fields',
   [REDLINE_ERROR.invalidTarget]: 'that target is not a decidable finding in this report',
   [REDLINE_ERROR.conflict]: 'the branches moved or conflict; preview again',
 }

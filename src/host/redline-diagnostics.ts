@@ -72,7 +72,7 @@ import {
   type DraftTable,
 } from '../shared/redline-drafts'
 import { turnStateOf, type TurnBoundaryEvent } from '../shared/redline-turn'
-import { diagnose } from '../redline/diagnose'
+import { diagnose, overridableDiagnosticKeys } from '../redline/diagnose'
 
 // ── host service faces (structural: never assume more than we consume) ───────
 
@@ -1007,10 +1007,54 @@ export async function runDiagnostic(
   sessionId: string,
   options: DiagnosticCaptureOptions = {},
 ): Promise<RedlineEnvelope<DiagnosticReport>> {
+  const full = await runDiagnosticWithOverrides(ctx, sessionId, options)
+  if (!full.ok) return full
+  return redlineOk(full.value.report)
+}
+
+/** `diagnostic.read` 需要的同一份捕获形状：报告 + 已覆盖 sourceKey + 可选轮次状态。 */
+export interface DiagnosticCaptureResult {
+  readonly report: DiagnosticReport
+  /** 被本地编辑正文覆盖（编辑优先于裁剪建议）的完整 sourceKey，按捕获顺序。 */
+  readonly overriddenKeys: readonly string[]
+  /** 轮次边界可读时才给出；读不出来时省略（不伪造"已闭合"）。 */
+  readonly turnOpen?: boolean
+}
+
+/**
+ * 单次捕获 → `diagnostic.read` 回答投影（纯函数）。
+ *
+ * `overriddenKeys` 与 `report` 的 D06 身份核验共用 diagnose 导出的
+ * `verifyDiagnosticEntries`：身份不可核验或撞 key 的条目既不进覆盖列表，也如实进 D06/incomplete。
+ * 导出这份投影供契约测试直接驱动退化条目，生产路径 `runDiagnosticWithOverrides` 也走这里。
+ */
+export function diagnosticCaptureResultOf(input: DiagnosticInput): DiagnosticCaptureResult {
+  const report = diagnose(input)
+  return {
+    report,
+    overriddenKeys: overridableDiagnosticKeys(input.entries),
+    ...(input.turnKnown === false ? {} : { turnOpen: report.turnOpen }),
+  }
+}
+
+/**
+ * 与 {@link runDiagnostic} 同源单次捕获：报告、`overriddenKeys`、`turnOpen` 必须来自
+ * 同一份 `DiagnosticInput`，避免二次读草稿/轮次导致三者错位。
+ *
+ * `overriddenKeys` 复用捕获条目上的 `edited`（`hasEditBody`：正文或思考文本非空）与
+ * `deleted`（`deleted` / 旧镜像 `excluded`）判据，与 carrier manifest 的
+ * "删除 ＞ 保留 ＞ 编辑 ＞ 裁剪" 优先级一致：删除墓碑与已删除编辑稿都不算编辑覆盖。
+ * 身份与结构核验由 {@link diagnosticCaptureResultOf} 共用的 diagnose 核验提供（与 D06 单一真相源）。
+ */
+export async function runDiagnosticWithOverrides(
+  ctx: Context,
+  sessionId: string,
+  options: DiagnosticCaptureOptions = {},
+): Promise<RedlineEnvelope<DiagnosticCaptureResult>> {
   const captured = await captureDiagnosticInput(ctx, sessionId, options)
   if (!captured.ok) return captured
   try {
-    return redlineOk(diagnose(captured.value))
+    return redlineOk(diagnosticCaptureResultOf(captured.value))
   } catch (error) {
     // The pure diagnoser must not throw; if it ever does, the answer stays typed.
     return fail(REDLINE_ERROR.diagnosticUnavailable, messageOf(error))

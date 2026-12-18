@@ -232,7 +232,6 @@ describe('R10 轮询预算不允许硬编码（G4 收口）', () => {
     const wired = files.filter(file => readFileSync(join('tests', file), 'utf8').includes('scaledTimeout('))
     for (const expected of [
       'channel/goal-supervisor-channel.spec.ts',
-      'client/timelineSource.spec.ts',
       'client/helpers/kit.ts',
     ]) {
       assert.ok(wired.includes(expected), `${expected} must scale its wait budget`)

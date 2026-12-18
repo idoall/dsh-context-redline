@@ -26,13 +26,6 @@ describe('dictionaries', () => {
 
   test('interpolation placeholders agree between locales for every key', () => {
     for (const key of Object.keys(DICT_EN)) {
-      // 'block.line' is the one documented asymmetry: the en singular form
-      // is the fixed literal '1 line' while zh keeps the {n} measure word.
-      if (key === 'block.line') {
-        assert.deepEqual(placeholders(DICT_ZH[key]), ['n'])
-        assert.deepEqual(placeholders(DICT_EN[key]), [])
-        continue
-      }
       assert.deepEqual(placeholders(DICT_ZH[key]), placeholders(DICT_EN[key]), key)
     }
   })

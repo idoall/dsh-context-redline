@@ -141,7 +141,7 @@
   会话被重开（打开会话、回收后重建、插件热重载）只是重建 agent，不算重启——把 goal 重新
   武装即可，绝不把运行停掉；换了进程才暂停。老台账没有 `bootId`，按重启处理一次并补上。
   反过来，**已经暂停**的 run 不会因为重建而自动恢复：暂停的解除只走下面两条入口。
- - **两条等价的恢复入口**：面板「继续运行」（`guard.continue`）与会话里发一条消息
+ - **两条等价的恢复入口**：SupervisorDock 上的「继续运行」（`guard.continue`）与会话里发一条消息
    （`reviveRunFromConversation`：新回合触发；插件的导航用 `inject`，而 `inject` 不唤醒会话，所以
    新回合只可能来自人）。两者走同一条转换；能解除的是 `paused` 与**任务级** `blocked`
    （停顿熔断、任务被判阻塞），**里程碑/最终验收阻塞**（自动返工次数已用尽）仍必须显式放行——那是人的决定，一句消息不能替代。
@@ -163,7 +163,7 @@
 | --- | --- | --- | --- | --- |
 | 1 | 效率熔断 | 连续 `progressFuseLimitOf(kind)` 轮没有新改动 / 新证据内容 / 新命令记录（普通 2、experiment 4） | `blocked` | 人点「继续」或会话里说一句（先补一件真东西） |
 | 2 | 等扩域批准 | 越界改动不能自动并入 | `blocked` | 人批准 / 拒绝 |
-| 3 | 人工暂停 | 面板或指令 | `paused` | 人点「继续」 |
+| 3 | 人工暂停 | SupervisorDock 或指令 | `paused` | 人点「继续」 |
  | 4 | 重启 | 换了宿主进程（`bootId` 变） | `paused`（台账 + `run.json.phase` + `run.paused`） | 人点「继续」或会话里说一句 |
 | 5 | 卡被手改（**不写 `status`**） | 冻结卡哈希或探针种子对不上 | 只判红 + `humanOnly` 打回 | 发车人改卡或重建运行 |
 
@@ -205,7 +205,7 @@
 - 超过 2 MB 的 `git diff` 整体拒绝而不是截断；需要时用 `read_file_range` 按文件读。
 - 文本工具无法「看」图：截图只能给路径。开启视觉取证后，里程碑与最终收口会对「验收含视觉判据」
   或「产出截图」的任务调用独立的视觉取证模型（只观察、不给结论）；观察结果以 `visual.witness`
-  事件落盘（状态卡据此计数），并通过 `visual_witnesses` 字段与 `- 视觉取证：` 摘要随 MATERIAL
+  事件落盘（SupervisorDock 据此计数），并通过 `visual_witnesses` 字段与 `- 视觉取证：` 摘要随 MATERIAL
   交给审阅者与裁决者。视觉验收没有可用取证时，插件自己把 `pass` 改判 `insufficient`，不靠提示词
   自觉；未开启视觉取证时完全不调用，也不会把视觉规则注入审阅提示词。
 
@@ -227,11 +227,12 @@
 
 | 事实 | 摘要字段（唯一判据） | 卡片上的样子 |
 | --- | --- | --- |
-| 已停止 | `phase === 'blocked'` | 「已停止」区域：停在 `T2 · 标题`、为什么停（`task.blockedReason` → `blockedReason` → `spend.stopReason` 的第一句可用者）、怎么继续。一般停机的原因与下一步**逐字**来自宿主 `runtime-copy.ts` 的 `StopCopy`（客户端只在「下一步：」处换行）；摘要没有原因时说「宿主没有记录停机原因」，不编。里程碑阻塞且摘要带 `reviewReportPath` 时额外显示可点击的「查看审阅报告」按钮：优先在右侧栏预览报告，不可用时回退宿主文件打开器。 |
+| 已停止 | `phase === 'blocked'` | 「已停止」区域：停在 `T2 · 标题`、为什么停（`task.blockedReason` → `blockedReason` → `spend.stopReason` 的第一句可用者）、怎么继续。一般停机的原因与下一步**逐字**来自宿主 `runtime-copy.ts` 的 `StopCopy`（客户端只在「下一步：」处换行）；摘要没有原因时说「宿主没有记录停机原因」，不编。里程碑阻塞且摘要带 `reviewReportPath` 时额外显示可点击的「查看审阅报告」按钮：经宿主文件打开器打开（`openFileVia`；宿主未提供时不给按钮）。 |
 | 花费异常 | `spend.alert` | 一条警告：预估 vs 实际 + 「运行不会因为这条提醒停下」。客户端不拿 `estimate/actual` 自己算倍数。 |
 | 子代理被销毁 | `subagentDisposed`（`true`，或未来直接给条数） | 一条警告：「有 N 个子代理被销毁，它们的会话已结束；台账里有调用栈」。宿主今天只知道「有」，此时不编造 N。 |
 
-- 渲染点：会话输入框上方的 dock（`supervisorDock.tsx`）与面板状态卡（`contextView.tsx`）**同一份组件**（`supervisorStop.tsx`），不各写一套。
+- 渲染点：会话输入框上方的 SupervisorDock（`supervisorDock.tsx`）通过 `supervisorStop.tsx` 渲染停机与异常；旧面板状态卡已于 2026-12-18 下线，不再有第二个渲染点。
+- **SupervisorDock 是唯一督导操作面**：承载阻塞原因行（`supervisorControls.tsx` 的 `SupervisorBlockRow`）、执行/评估模型切换、长跑换气、通用继续与回退、`hostGoal` / 暂停与恢复提示、动作失败错误提示；并复用 `SupervisorCompletionSummaryView`、`WorktreeMergeArea` 展示任务完成汇总与完工合并确认。Dock 的动作入口服从 `mergeActionBus` 并发互斥与武装态清零，旧面板独有能力按 WP2 等价迁入。
 - 这三种事实出现时 dock 自动展开一次；用户手动收起后不再抢焦点。
 - **审阅停机的人话原因与人工选择**：里程碑 / 最终验收未通过时，宿主摘要额外带一个可选 `blockingReview`（轮次、本批任务、审阅人写下的 functional / process 发现、报告路径），从那次运行的审阅报告裁决段读取；`reviewBlockedCopyOf` 同时把 functional 缺陷的标题写进停机文案，不再只说「见 review/round-1.md」。会话输入框上方的停机卡片直接用这些发现说明「为什么没有通过」（不再显示「停在尚未开始的 T4」），并把两项人工选择放在卡片里：**回退并重开任务**（`guard.rollback`，重开最近完成的任务并修复）与**人工放行本轮**（`guard.continue` 带 `overrideMilestone: true`，跳过本次验收继续后面的任务）。两项都需要两次点击确认，执行中禁用，失败时保留宿主原因；未加载会话或本轮回合未结束时禁用并说明。非审阅停机（熔断、任务阻塞等）不显示这两个选择。旧宿主没有 `blockingReview` 时退回宿主 `StopCopy` 文案，但审阅阻塞仍给出这两个按钮；旧台账的摘要键集只在确实停在审阅闸门时增加。
 - 旧摘要没有这些键 = 这三块都不画，卡片保持原历史渲染（`phase` 缺失时绝不按 `status` 猜「已停止」）。
@@ -243,7 +244,7 @@
 - 口径：总耗时 = `completedAt - createdAt`（墙钟，并行子任务不累加）；Token 读取每个会话的 `redlineTimeline.cost`，把全部 provider / model / 计费时段的 `uncached`（输入）、`output`、`cacheRead`、`cacheWrite` 四桶相加，不计算价格。
 - 会话范围：主会话 + `subagents.listDescendants` 的递归子会话，并与台账 `subagents` 的 `sessionId` 取并集去重；`listDescendants` 失败时回退台账。元数据优先取台账（name/purpose/startedAt/endedAt），否则取 catalog 的 label/name/createdAt；子任务耗时 = `(endedAt ?? completedAt) - (startedAt ?? catalog.createdAt)`，无起始时间则缺省。
 - 读不到投影或 cost 不完整：该行 `tokensAvailable: false`、`complete: false`、`missingSessions` 列出会话 id，且该行不写伪造的 0；主任务读不到时汇总各 Token 字段缺省。
-- 渲染：`supervisorDock.tsx` 展开正文与 `contextView.tsx` 状态卡共用 `supervisorCompletion.tsx`（`SupervisorCompletionSummaryView`）；旧摘要没有该键或宿主给出非法形状时整块不渲染。
+- 渲染：`supervisorDock.tsx` 展开正文使用 `supervisorCompletion.tsx`（`SupervisorCompletionSummaryView`）；旧面板状态卡已下线，不再共用第二个渲染点。旧摘要没有该键或宿主给出非法形状时整块不渲染。
 - 回归：`tests/channel/goal-supervisor-completion-summary.spec.ts`、`tests/client-logic/supervisor-completion-summary.spec.ts`、`tests/client-ui/supervisor-completion.spec.tsx`。
 
 ## 12. 台账记录一切：子代理 / 销毁溯源 / 判定者
@@ -347,7 +348,7 @@
   审计流水：`state.jsonl` 的 `task.blocked` / `run.blocked` 事件同名字段（additive）。
 - 三处都只写四档字符串，整行文案已经在 `blocked.reason` / 事件 `reason` 末尾，不重复存。
 - 旧台账 / 旧事件没有这个字段：`recordedAttributionOf` 一律读成 `unknown`，不抛错；
-  状态卡摘要的 `attribution` 也照此兜底。旧台账的摘要键集在未阻塞时一字不增。
+  SupervisorDock 摘要的 `attribution` 也照此兜底。旧台账的摘要键集在未阻塞时一字不增。
 - 解除阻塞（人工继续 / 回滚重开 / 完成）时 `attribution` 与 `goalBlocked` 一起清掉；
   回滚若保留里程碑闸门，则两者一起保留，避免「有原因、没归因」的半截记录。
 

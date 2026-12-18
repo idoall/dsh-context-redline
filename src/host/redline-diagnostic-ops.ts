@@ -44,7 +44,7 @@ import {
 } from '../shared/redline-diagnostics'
 import { REDLINE_ERROR, REDLINE_ERROR_MESSAGE, isRedlineErrorCode } from '../shared/redline-errors'
 import { redlineFailure, redlineOk, type RedlineCall, type RedlineEnvelope } from '../shared/redline-route'
-import { runDiagnostic } from './redline-diagnostics'
+import { runDiagnostic, runDiagnosticWithOverrides } from './redline-diagnostics'
 import { DiagnosticStoreError, createRedlineDiagnosticStore, type RedlineDiagnosticStore } from './redline-diagnostic-store'
 
 /** One op call, matching `RedlineOpHandler`'s input without importing that module. */
@@ -242,8 +242,9 @@ async function mutateDecisions(
 export const diagnosticRead: DiagnosticOpHandler = async ({ ctx, call }) => {
   const sessionId = nonEmptyString(call.sessionId)
   if (sessionId === null) return fail(REDLINE_ERROR.badRequest)
-  const report = await runDiagnostic(ctx, sessionId)
-  if (!report.ok) return report
+  const captured = await runDiagnosticWithOverrides(ctx, sessionId)
+  if (!captured.ok) return captured
+  const report = captured.value.report
   const store = openStore(ctx)
   if (!store.ok) return store
   let file: DiagnosticDecisionFile
@@ -253,8 +254,10 @@ export const diagnosticRead: DiagnosticOpHandler = async ({ ctx, call }) => {
     return storeFailure(error)
   }
   const value: DiagnosticReadValue = {
-    report: report.value,
-    decisions: decisionStateOf(file, scopeOf(report.value)),
+    report,
+    decisions: decisionStateOf(file, scopeOf(report)),
+    overriddenKeys: captured.value.overriddenKeys,
+    ...(captured.value.turnOpen === undefined ? {} : { turnOpen: captured.value.turnOpen }),
   }
   return redlineOk(value)
 }
