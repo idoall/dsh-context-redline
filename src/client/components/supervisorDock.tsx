@@ -10,22 +10,31 @@
  *     auto-expand so the human can inspect and act right above the input box.
  *   - Any fixed confirmation modal (`WorktreeMergeArea`) portals to `document.body` so it
  *     escapes the sticky composer's compositor layer.
+ *   - WP2: the Dock also owns the former status-card supervisor capabilities (block row,
+ *     hostGoal display, model switch/fallback, breathe handoff, generic rollback, action
+ *     failure notices, shared merge-action lock / armed-state clearing).
  */
 
-import { createElement as h, useCallback, useEffect, useRef, useState, type ReactElement } from 'react'
+import { createElement as h, useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactElement } from 'react'
 import type { SessionStandardProps } from '../services'
 import type { ViewKit } from '../viewkit'
 import {
   applyMerge as defaultApplyMerge,
+  breatheSupervisor as defaultBreatheSupervisor,
   cleanupRun as defaultCleanupRun,
   previewMerge as defaultPreviewMerge,
+  readCarrierModels as defaultReadCarrierModels,
   readSupervisor as defaultReadSupervisor,
   resumeSupervisor as defaultResumeSupervisor,
   rollbackSupervisor as defaultRollbackSupervisor,
+  switchSupervisor as defaultSwitchSupervisor,
+  type CarrierModelOption,
   type MergeAppliedSnapshot,
   type MergePreviewSnapshot,
   type RedlineResult,
+  type SupervisorBreatheResult,
   type SupervisorStatusSummary,
+  type SupervisorSwitchInput,
 } from '../redlineChannel'
 import { handoffCollapsesForRun } from '../handoffCardCollapse'
 import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeAreaProps } from './worktreeMerge'
@@ -43,8 +52,25 @@ import {
   supervisorStopNoticeOf,
 } from './supervisorStop'
 import { SupervisorCompletionSummaryView } from './supervisorCompletion'
+import {
+  SupervisorBlockRow, SupervisorBreatheButton, canBreatheSupervisor, expireActionNoticesOf,
+  supervisorActionErrorTextOf, supervisorBlockedRunOf, supervisorEffectiveStatusOf,
+  supervisorHostGoalOf, supervisorHostStoppedOf, supervisorL1CardOf, supervisorReviewGateStateOf,
+  type ActionNoticeBaseline, type SupervisorActionError,
+} from './supervisorControls'
 
 const DOCK_POLL_MS = 3_000
+
+/** 写动作抛出的原因：Error 取 message，非 Error 用 String(error) 保留可操作原因（不得变成空串）。 */
+function supervisorActionErrorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** 模型目录归属键：只有当前摘要阻塞且 agent 存活时才属于某个可加载目录的会话/run。 */
+function catalogOwnerKeyOf(ownerSessionId: string, value: SupervisorStatusSummary | null): string | null {
+  if (value === null || value.agentLive === false || !supervisorBlockedRunOf(value)) return null
+  return `${ownerSessionId}\u0000${value.runId}`
+}
 
 /**
  * Pure policy: whether the dock should auto-expand for a given supervisor snapshot.
@@ -99,7 +125,25 @@ export interface SupervisorDockDeps {
     sessionId: string,
     runId: string,
   ) => Promise<RedlineResult<SupervisorStatusSummary | null>>
+  /** WP2：模型切换、换气、评估模型目录与换气后的会话跳转。 */
+  readonly switchSupervisor?: (
+    sessionId: string,
+    input: SupervisorSwitchInput,
+  ) => Promise<RedlineResult<SupervisorStatusSummary | null>>
+  readonly breatheSupervisor?: (
+    sessionId: string,
+    runId: string,
+  ) => Promise<RedlineResult<SupervisorBreatheResult>>
+  readonly readCarrierModels?: () => Promise<RedlineResult<{ readonly models: readonly CarrierModelOption[] }>>
+  readonly openSession?: (sessionId: string) => void
   readonly pollMs?: number
+}
+
+interface SwitchModelOption {
+  readonly provider: string
+  readonly model: string
+  readonly label: string
+  readonly efforts: readonly { readonly id: string; readonly name: string }[]
 }
 
 export function makeSupervisorDock(
@@ -113,6 +157,10 @@ export function makeSupervisorDock(
   const runCleanup: WorktreeMergeAreaProps['cleanup'] = deps.cleanup ?? defaultCleanupRun
   const runResumeSupervisor = deps.resumeSupervisor ?? defaultResumeSupervisor
   const runRollbackSupervisor = deps.rollbackSupervisor ?? defaultRollbackSupervisor
+  const runSwitchSupervisor = deps.switchSupervisor ?? defaultSwitchSupervisor
+  const runBreatheSupervisor = deps.breatheSupervisor ?? defaultBreatheSupervisor
+  const fetchCarrierModels = deps.readCarrierModels ?? defaultReadCarrierModels
+  const openSession = deps.openSession
   const pollMs = deps.pollMs ?? DOCK_POLL_MS
   const openPath = deps.openPath
 
@@ -129,12 +177,28 @@ export function makeSupervisorDock(
     // 最新摘要所属 runId：写动作回包（成功/失败/拒绝）必须与它仍相等，否则丢弃
     // （review-execution-r9 P2-1）；runId 变化也在此推进代次。
     const summaryRunIdRef = useRef<string | null>(null)
+    // 模型目录请求代次与归属键：切会话/切 run/阻塞解除/agentDown/卸载都推进代次，
+    // 旧 run 的迟到目录回包不得写回新摘要的界面（review-fix3 P2）。
+    const catalogGenRef = useRef(0)
+    const catalogOwnerKeyRef = useRef<string | null>(null)
     const prevAutoExpandRef = useRef<boolean | null>(null)
+    // 回退、人工放行与换气共用互斥确认态：任一写动作开始/完成或快照切换都一起清零。
     const [overrideArmed, setOverrideArmed] = useState(false)
     const [rollbackArmed, setRollbackArmed] = useState(false)
-    const [actionError, setActionError] = useState<string | null>(null)
-    // 同一会话任一挂载面（Dock/状态卡）的任一宿主写动作在途：Dock 的写动作必须
-    // 一起禁用并清零确认态（review-execution-r8 P2-2）。
+    const [breatheArmed, setBreatheArmed] = useState(false)
+    // Which action failed, so the card never labels a failed continue as a failed rollback.
+    const [supervisorError, setSupervisorError] = useState<SupervisorActionError | null>(null)
+    // `goalResumed:false` / `resumeRefused` are ACTION results, not durable ledger facts.
+    const [goalResumeHint, setGoalResumeHint] = useState(false)
+    const [resumeRefused, setResumeRefused] = useState<string | null>(null)
+    // 上一动作提示所依赖的运行进度基线：轮询/刷新据此清掉过期动作提示。
+    const lastProgressRef = useRef<ActionNoticeBaseline | null>(null)
+    // 显式评估模型选择器：目录只属于触发它加载的 blocked run/会话。
+    const [switchModels, setSwitchModels] = useState<readonly SwitchModelOption[]>([])
+    const [switchTarget, setSwitchTarget] = useState('')
+    const [switchEffort, setSwitchEffort] = useState('')
+    // 同一会话任一挂载面/实例的宿主写动作在途（当前 UI 只有 Dock，WorktreeMergeArea
+    // 也经同一总线）：Dock 的写动作必须一起禁用并清零确认态（review-execution-r8 P2-2）。
     const mergeActionBusy = useMergeActionBusy(sessionId)
 
     useEffect(() => {
@@ -143,13 +207,15 @@ export function makeSupervisorDock(
         mountedRef.current = false
         // 卸载也推进本地代次，任何未及复核 mountedRef 的旧回调都已失效。
         pollGenRef.current += 1
+        catalogGenRef.current += 1
       }
     }, [])
 
-    /** 放行与回退共用一组互斥确认态：任何写动作开始/完成或快照切换都一起清零。 */
+    /** 放行、回退与换气共用一组互斥确认态：任何写动作开始/完成或快照切换都一起清零。 */
     const resetArmed = useCallback((): void => {
       setOverrideArmed(false)
       setRollbackArmed(false)
+      setBreatheArmed(false)
     }, [])
 
     // 别的挂载面开始任一写动作时立即清零本面武装态：只用同步 action-start 通知，
@@ -161,28 +227,36 @@ export function makeSupervisorDock(
       ownerSessionId: string,
       value: SupervisorStatusSummary | null,
       observation: number,
-    ): void => {
-      if (!mountedRef.current) return
+    ): boolean => {
+      if (!mountedRef.current) return false
       const previousRunId = summaryRunIdRef.current
       const nextRunId = value?.runId ?? null
-      // 同一会话内摘要 runId 变化（含 old→null→new）：由共享总线按 per-session
-      // 记录直接作废旧 run 的在途写 token（r10 P2-2）。不能只靠 WorktreeMergeArea
-      // 的挂载 effect：Dock 折叠会卸载它，切会话再切回时它的上一轮 scope 也不是
-      // 本会话。切走会话时不会调用本函数，所以切回同 runId 时 token 仍保留（r9）。
-      // r11 P2：先按读取发起序列裁决；过期快照整份丢弃，不覆盖本面摘要，也不
-      // 倒退 lastSummaryRunId 或作废其它挂载面当前 run 的在途 token。
-      if (!observeMergeActionSummaryRun(ownerSessionId, nextRunId, observation)) return
+      // 同一会话内摘要 runId 变化（含 old→null→new）：共享总线按 per-session
+      // 记录直接作废旧 run 的在途写 token（r10 P2-2）。
+      // r11 P2：先按读取发起序列裁决；过期快照整份丢弃，不覆盖本面摘要。
+      if (!observeMergeActionSummaryRun(ownerSessionId, nextRunId, observation)) return false
       summaryRunIdRef.current = nextRunId
+      const nextCatalogOwner = catalogOwnerKeyOf(ownerSessionId, value)
+      if (catalogOwnerKeyRef.current !== nextCatalogOwner) {
+        // 阻塞资格/agentDown/所属会话变化：未回包的目录请求立即失效（不等 passive cleanup）。
+        catalogOwnerKeyRef.current = nextCatalogOwner
+        catalogGenRef.current += 1
+      }
       if (previousRunId !== nextRunId) {
         // 同一会话内 runId 切换：旧 run 的在途刷新与写回包都不能再落回本面。
         pollGenRef.current += 1
+        catalogGenRef.current += 1
+        // 模型目录与显式评估模型选择只属于加载它的 run；run 真正切换时一起清空。
+        setSwitchModels([])
+        setSwitchTarget('')
+        setSwitchEffort('')
       }
       resetArmed()
       setSummary(value)
       if (value === null) {
         prevAutoExpandRef.current = null
         setExpanded(false)
-        return
+        return true
       }
       const auto = shouldAutoExpandSupervisorDock(value)
       const prev = prevAutoExpandRef.current
@@ -194,6 +268,7 @@ export function makeSupervisorDock(
         setExpanded(true)
       }
       prevAutoExpandRef.current = auto
+      return true
     }, [resetArmed])
 
     const refreshNow = useCallback((): void => {
@@ -209,34 +284,41 @@ export function makeSupervisorDock(
         if (pollGenRef.current !== generation || sessionIdRef.current !== sessionId) return
         if (!claimSummaryObservation(sessionId, observation)) return
         if (!answer.ok) return
-        applySnapshot(sessionId, answer.value, observation)
+        const value = answer.value
+        const expiry = expireActionNoticesOf(lastProgressRef.current, value)
+        resetArmed()
+        if (!applySnapshot(sessionId, value, observation)) return
+        if (expiry.stale) {
+          setGoalResumeHint(false)
+          setResumeRefused(null)
+        }
+        if (expiry.unblocked) setResumeRefused(null)
+        lastProgressRef.current = value === null ? null : { status: value.status, done: value.done }
       }, () => { /* transport errors are swallowed; next poll retries */ })
-    }, [sessionId, applySnapshot])
+    }, [sessionId, applySnapshot, resetArmed, fetchSupervisor])
     const notifyOtherSurfaces = useMergeActionRefresh(sessionId, refreshNow)
 
-    const errorTextOf = useCallback((action: 'resume' | 'rollback', message: string): string => {
-      const reason = message.trim()
-      if (reason === '') return t(`supervisor.${action}Failed`)
-      return t('supervisor.actionFailedDetail', {
-        action: t(`supervisor.${action}Failed`),
-        reason,
-      })
-    }, [t])
+    const errorTextOf = useCallback((error: SupervisorActionError): string => (
+      supervisorActionErrorTextOf(t, error)
+    ), [t])
 
     /**
-     * Dock 的督导写动作（继续/放行/回退）共用 token 化派发：入口同步复查共享
+     * Dock 的督导写动作（继续/放行/回退/换气/切模型）共用 token 化派发：入口同步复查共享
      * 写锁（不只依赖 disabled），请求自身 finally 按 owner token 结算；旧会话/
      * 旧 run 的迟到 finally 由总线代次校验拒绝（r8 P2-2）。
      */
-    const runDockWrite = useCallback((
-      action: 'resume' | 'rollback',
+    const runDockWrite = useCallback(<T,>(
+      action: SupervisorActionError['action'],
       runId: string,
-      invoke: () => Promise<RedlineResult<SupervisorStatusSummary | null>>,
+      invoke: () => Promise<RedlineResult<T>>,
+      onAnswer: (answer: RedlineResult<T>, observation: number) => void,
     ): void => {
       if (sessionId === '' || !mountedRef.current || mergeActionBusyOf(sessionId)) return
       const token = startMergeAction(sessionId, runId)
       resetArmed()
-      setActionError(null)
+      setSupervisorError(null)
+      setGoalResumeHint(false)
+      setResumeRefused(null)
       // 动作开始即推进代次并记下所属会话：在途轮询/迟到回包都按这一代校验。
       pollGenRef.current += 1
       const generation = pollGenRef.current
@@ -248,13 +330,15 @@ export function makeSupervisorDock(
         && pollGenRef.current === generation
         && sessionIdRef.current === ownerSession
         && summaryRunIdRef.current === ownerRunId
-      const fail = (message: string): void => { setActionError(errorTextOf(action, message)) }
-      let request: Promise<RedlineResult<SupervisorStatusSummary | null>>
+      const fail = (message: string, code?: string): void => {
+        setSupervisorError({ action, message, ...(code === undefined ? {} : { code }) })
+      }
+      let request: Promise<RedlineResult<T>>
       try {
         request = invoke()
       } catch (error) {
         if (stillOwns() && claimSummaryObservation(ownerSession, observation)) {
-          fail(error instanceof Error ? error.message : '')
+          fail(supervisorActionErrorMessageOf(error))
         }
         endMergeAction(token)
         return
@@ -264,66 +348,209 @@ export function makeSupervisorDock(
         if (!claimSummaryObservation(ownerSession, observation)) return
         pollGenRef.current += 1
         resetArmed()
-        if (!answer.ok) {
-          fail(answer.message)
-          return
+        // onAnswer 内的异常（如换气成功后的会话跳转抛错）也必须被捕获并显示为动作错误；
+        // 不把异常吞成成功，也不在 onRejected 重复结算/重复报错。
+        try {
+          onAnswer(answer, observation)
+          if (answer.ok) notifyOtherSurfaces()
+        } catch (error) {
+          if (mountedRef.current && sessionIdRef.current === ownerSession) {
+            fail(supervisorActionErrorMessageOf(error))
+          }
         }
-        if (answer.value !== null) applySnapshot(ownerSession, answer.value, observation)
-        else refreshNow()
-        // 共享刷新：同一会话的其它挂载面（状态卡）必须重读摘要，完成态轮询已停也不依赖轮询；
-        // 本面已经应用了动作回包，跳过自身的刷新订阅（r9 P1）。
-        notifyOtherSurfaces()
       }, (error: unknown) => {
         if (!stillOwns()) return
         if (!claimSummaryObservation(ownerSession, observation)) return
         pollGenRef.current += 1
         resetArmed()
-        fail(error instanceof Error ? error.message : '')
+        fail(supervisorActionErrorMessageOf(error))
       }).finally(() => {
         // 只结算本次请求的 owner token；旧代/旧 run 的迟到 finally 不会解开新动作。
         endMergeAction(token)
       })
-    }, [sessionId, resetArmed, errorTextOf, applySnapshot, refreshNow, notifyOtherSurfaces])
+    }, [sessionId, resetArmed, notifyOtherSurfaces])
+
+    const applySummaryAction = useCallback((
+      ownerSession: string,
+      action: 'resume' | 'rollback' | 'switch',
+      answer: RedlineResult<SupervisorStatusSummary | null>,
+      observation: number,
+    ): void => {
+      if (!answer.ok) {
+        setSupervisorError({ action, message: answer.message, code: answer.code })
+        return
+      }
+      const value = answer.value
+      if (value === null) {
+        refreshNow()
+        return
+      }
+      if (!applySnapshot(ownerSession, value, observation)) return
+      setGoalResumeHint(value.goalResumed === false)
+      setResumeRefused(value.resumeRefused ?? null)
+      lastProgressRef.current = { status: value.status, done: value.done }
+    }, [applySnapshot, refreshNow])
 
     /** 普通「继续运行（重试审阅）」：一次点击、不带 overrideMilestone。 */
     const retryReview = useCallback((runId: string): void => {
       if (sessionId === '' || mergeActionBusyOf(sessionId)) return
-      runDockWrite('resume', runId, () => runResumeSupervisor(sessionId, runId))
-    }, [sessionId, runDockWrite, runResumeSupervisor])
+      runDockWrite('resume', runId, () => runResumeSupervisor(sessionId, runId),
+        (answer, observation) => { applySummaryAction(sessionId, 'resume', answer, observation) })
+    }, [sessionId, runDockWrite, runResumeSupervisor, applySummaryAction])
 
     /** 显式人工放行本轮：首次点击只进入确认态，第二次才发 overrideMilestone: true。 */
     const overrideMilestone = useCallback((runId: string): void => {
       if (sessionId === '' || mergeActionBusyOf(sessionId)) return
       if (!overrideArmed) {
-        setRollbackArmed(false)
-        setActionError(null)
+        resetArmed()
+        setSupervisorError(null)
         setOverrideArmed(true)
         return
       }
-      runDockWrite('resume', runId, () => runResumeSupervisor(sessionId, runId, { overrideMilestone: true }))
-    }, [sessionId, overrideArmed, runDockWrite, runResumeSupervisor])
+      runDockWrite('resume', runId, () => runResumeSupervisor(sessionId, runId, { overrideMilestone: true }),
+        (answer, observation) => { applySummaryAction(sessionId, 'resume', answer, observation) })
+    }, [sessionId, overrideArmed, runDockWrite, runResumeSupervisor, resetArmed, applySummaryAction])
 
     /** 回退并重开最近完成的任务（同一 guard.rollback）：同样需要两次点击确认。 */
     const rollbackTask = useCallback((runId: string): void => {
       if (sessionId === '' || mergeActionBusyOf(sessionId)) return
       if (!rollbackArmed) {
-        setOverrideArmed(false)
-        setActionError(null)
+        resetArmed()
+        setSupervisorError(null)
         setRollbackArmed(true)
         return
       }
-      runDockWrite('rollback', runId, () => runRollbackSupervisor(sessionId, runId))
-    }, [sessionId, rollbackArmed, runDockWrite, runRollbackSupervisor])
+      runDockWrite('rollback', runId, () => runRollbackSupervisor(sessionId, runId),
+        (answer, observation) => { applySummaryAction(sessionId, 'rollback', answer, observation) })
+    }, [sessionId, rollbackArmed, runDockWrite, runRollbackSupervisor, resetArmed, applySummaryAction])
+
+    // 通用恢复按钮（阻塞/宿主目标停止/台账暂停）：一次点击继续，
+    // 审阅 fail 闸门（milestoneBlocked）保持二次确认的显式放行语义。
+    const resumeSupervisorRun = (): void => {
+      if (summary === null || sessionId === '' || mergeActionBusyOf(sessionId)) return
+      if (milestoneBlocked && !overrideArmed) {
+        resetArmed()
+        setOverrideArmed(true)
+        return
+      }
+      resetArmed()
+      const runId = summary.runId
+      runDockWrite('resume', runId,
+        () => runResumeSupervisor(sessionId, runId, milestoneBlocked ? { overrideMilestone: true } : undefined),
+        (answer, observation) => { applySummaryAction(sessionId, 'resume', answer, observation) })
+    }
+
+    const overrideSupervisorRun = (): void => {
+      if (summary === null || sessionId === '' || mergeActionBusyOf(sessionId)) return
+      if (!overrideArmed) {
+        resetArmed()
+        setSupervisorError(null)
+        setOverrideArmed(true)
+        return
+      }
+      resetArmed()
+      const runId = summary.runId
+      runDockWrite('resume', runId,
+        () => runResumeSupervisor(sessionId, runId, { overrideMilestone: true }),
+        (answer, observation) => { applySummaryAction(sessionId, 'resume', answer, observation) })
+    }
+
+    const rollbackSupervisorRun = (): void => {
+      if (summary === null) return
+      rollbackTask(summary.runId)
+    }
+
+    const switchSupervisorModel = (role: 'executor' | 'evaluator'): void => {
+      if (summary === null || sessionId === '' || mergeActionBusyOf(sessionId)) return
+      resetArmed()
+      const runId = summary.runId
+      runDockWrite('switch', runId,
+        () => runSwitchSupervisor(sessionId, { runId, role, resume: true }),
+        (answer, observation) => { applySummaryAction(sessionId, 'switch', answer, observation) })
+    }
+
+    const switchEvaluatorTo = (): void => {
+      if (summary === null || switchTarget === '' || sessionId === '' || mergeActionBusyOf(sessionId)) return
+      const picked = switchModels.find(model => `${model.provider}/${model.model}` === switchTarget)
+      if (picked === undefined) return
+      // Only a level this model actually advertises; a stale selection must not reach the host.
+      const effort = picked.efforts.some(level => level.id === switchEffort) ? switchEffort : ''
+      resetArmed()
+      const runId = summary.runId
+      runDockWrite('switch', runId,
+        () => runSwitchSupervisor(sessionId, {
+          runId,
+          role: 'evaluator',
+          route: {
+            provider: picked.provider,
+            model: picked.model,
+            ...(effort === '' ? {} : { reasoningEffort: effort }),
+          },
+          resume: true,
+        }),
+        (answer, observation) => {
+          if (!answer.ok) {
+            applySummaryAction(sessionId, 'switch', answer, observation)
+            return
+          }
+          applySummaryAction(sessionId, 'switch', answer, observation)
+          setSwitchTarget('')
+          setSwitchEffort('')
+        })
+    }
+
+    const breatheSupervisorRun = (): void => {
+      if (summary === null || sessionId === '' || mergeActionBusyOf(sessionId)) return
+      if (summary.agentLive === false) return
+      if (!breatheArmed) {
+        resetArmed()
+        setBreatheArmed(true)
+        return
+      }
+      resetArmed()
+      const runId = summary.runId
+      const ownerSession = sessionId
+      runDockWrite('breathe', runId, () => runBreatheSupervisor(ownerSession, runId), (answer, observation) => {
+        if (!answer.ok) {
+          setSupervisorError({ action: 'breathe', message: answer.message, code: answer.code })
+          return
+        }
+        // The answer's session owns the run now. Clearing the old card prevents a
+        // stale 3-second poll from repainting a run this session no longer owns.
+        openSession?.(answer.value.sessionId)
+        applySnapshot(ownerSession, null, observation)
+      })
+    }
+
+    const actOnSupervisorBlock = (actionId: string): void => {
+      switch (actionId) {
+        case 'switch-evaluator': switchSupervisorModel('evaluator'); break
+        case 'switch-executor': switchSupervisorModel('executor'); break
+        case 'resume':
+        case 'review': resumeSupervisorRun(); break
+        case 'rollback': rollbackSupervisorRun(); break
+        default: break
+      }
+    }
 
     useEffect(() => {
       pollGenRef.current += 1
+      catalogGenRef.current += 1
+      catalogOwnerKeyRef.current = null
       summaryRunIdRef.current = null
       prevAutoExpandRef.current = null
+      lastProgressRef.current = null
       setSummary(null)
       setExpanded(false)
       setOverrideArmed(false)
       setRollbackArmed(false)
-      setActionError(null)
+      setBreatheArmed(false)
+      setSupervisorError(null)
+      setGoalResumeHint(false)
+      setResumeRefused(null)
+      setSwitchModels([])
+      setSwitchTarget('')
+      setSwitchEffort('')
       if (sessionId === '') return undefined
       let cancelled = false
       let inFlight = false
@@ -349,6 +576,13 @@ export function makeSupervisorDock(
           if (!claimSummaryObservation(sessionId, observation)) return
           if (!answer.ok) return
           const value = answer.value
+          const expiry = expireActionNoticesOf(lastProgressRef.current, value)
+          if (expiry.stale) {
+            setGoalResumeHint(false)
+            setResumeRefused(null)
+          }
+          if (expiry.unblocked) setResumeRefused(null)
+          lastProgressRef.current = value === null ? null : { status: value.status, done: value.done }
           if (value !== null && value.status === 'completed') stopPolling()
           const serialized = JSON.stringify(value)
           if (serialized !== lastSerialized) {
@@ -370,18 +604,80 @@ export function makeSupervisorDock(
         stopPolling()
         if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
       }
-    }, [sessionId, applySnapshot])
+    }, [sessionId, applySnapshot, fetchSupervisor, pollMs])
+
+    const blockedRun = summary !== null && supervisorBlockedRunOf(summary)
+    const supervisorAgentDown = summary !== null && summary.agentLive === false
+    const blockedRunId = summary?.runId
+    useEffect(() => {
+      // 旧状态卡等价行为：只在阻塞时读取目录，阻塞解除不清空，目录保留到会话/run 真正切换
+      // （会话由上方 sessionId effect 清空，run 由 applySnapshot 在 runId 变化时清空）。
+      if (!blockedRun || supervisorAgentDown || sessionId === '') return undefined
+      const ownerKey = catalogOwnerKeyOf(sessionId, summary)
+      // 目录请求只属于 applySnapshot 已登记的当前会话/run；刚切会话但旧摘要尚未清掉的窗口不发请求。
+      if (ownerKey === null || catalogOwnerKeyRef.current !== ownerKey) return undefined
+      const generation = ++catalogGenRef.current
+      const ownerSession = sessionId
+      const ownerRunId = blockedRunId ?? null
+      let cancelled = false
+      void fetchCarrierModels().then((answer) => {
+        if (cancelled || !answer.ok) return
+        // 迟到回包必须仍属于发起请求时的代次、会话与 run；passive cleanup 之前到达的旧包同样丢弃。
+        if (!mountedRef.current || catalogGenRef.current !== generation) return
+        if (sessionIdRef.current !== ownerSession || summaryRunIdRef.current !== ownerRunId) return
+        if (catalogOwnerKeyRef.current !== ownerKey) return
+        setSwitchModels(answer.value.models.map(model => ({
+          provider: model.provider,
+          model: model.model,
+          label: `${model.provider}/${model.model}`,
+          efforts: model.efforts,
+        })))
+      })
+      return () => {
+        cancelled = true
+        if (catalogGenRef.current === generation) catalogGenRef.current += 1
+      }
+    }, [blockedRun, blockedRunId, supervisorAgentDown, sessionId, fetchCarrierModels])
+
+
+    // 目录刷新后旧目标/等级可能已不存在：校正选择并让应用按钮禁用，避免干净点击后静默 no-op。
+    // 空目录（宿主所有 provider 列举失败或无 provider 时仍返回 ok:true + models:[]）同样必须清零，
+    // 否则同一 run 的目录恢复后旧目标/等级会复活并可被直接提交（review-fix4 P2）。
+    useEffect(() => {
+      if (switchModels.length === 0) {
+        if (switchTarget !== '' || switchEffort !== '') {
+          setSwitchTarget('')
+          setSwitchEffort('')
+        }
+        return
+      }
+      if (switchTarget === '') return
+      const picked = switchModels.find(model => `${model.provider}/${model.model}` === switchTarget)
+      if (picked === undefined) {
+        setSwitchTarget('')
+        setSwitchEffort('')
+        return
+      }
+      if (switchEffort !== '' && !picked.efforts.some(level => level.id === switchEffort)) {
+        setSwitchEffort('')
+      }
+    }, [switchModels, switchTarget, switchEffort])
 
     if (sessionId === '' || summary === null) return null
 
     const currentTask = summary.tasks.find(task => task.id === summary.currentTaskId)
     const blockedTask = summary.tasks.find(task => task.status === 'BLOCKED')
-    // 停机块是更具体的说法：同一句原因不再用旧的两行重复一遍；
-    // 运行级原因与任务级原因不同（里程碑 + 任务阻塞）时两行都留。
     const stopNotice = supervisorStopNoticeOf(summary)
     const stopped = stopNotice !== undefined
-    // 里程碑/最终审阅阻塞才需要「回退重开 / 人工放行」这两类选择；普通熔断或
-    // 任务级阻塞照旧只读，不能把普通停机误画成可一键放行。
+    const l1Card = supervisorL1CardOf(summary)
+    const hostGoal = supervisorHostGoalOf(summary)
+    const hostStopped = supervisorHostStoppedOf(summary, hostGoal)
+    const ledgerPaused = summary.status === 'paused'
+    const recoverable = blockedRun || hostStopped || ledgerPaused
+    const effectiveStatus = supervisorEffectiveStatusOf(summary, hostGoal)
+    const turnOpen = summary.turnOpen === true
+    const writeBlocked = mergeActionBusy || summary.agentLive === false || turnOpen
+    const { reviewRetryable, milestoneBlocked } = supervisorReviewGateStateOf(summary)
     const reviewBlocked = stopped && (
       summary.blockingReview !== undefined
       || summary.goalBlockKind === 'milestone'
@@ -389,8 +685,8 @@ export function makeSupervisorDock(
       || summary.blockedReason?.includes('里程碑审阅未通过') === true
       || summary.blockedReason?.includes('最终验收未通过') === true
     )
-    const reviewRetryable = summary.reviewGate?.outcome === 'insufficient'
     const actionsDisabled = mergeActionBusy || summary.agentLive === false || summary.turnOpen === true
+    const errorText = supervisorError === null ? undefined : errorTextOf(supervisorError)
     const stopActions = reviewBlocked
       ? {
         busy: mergeActionBusy,
@@ -401,7 +697,7 @@ export function makeSupervisorDock(
         overrideArmed,
         rollbackArmed,
         showRollback: summary.worktreeMissing !== true,
-        error: actionError ?? undefined,
+        ...(errorText === undefined ? {} : { error: errorText }),
         disabled: actionsDisabled,
         ...(summary.agentLive === false
           ? { disabledNote: t('supervisor.agentDown') }
@@ -413,7 +709,92 @@ export function makeSupervisorDock(
       : undefined
     const chip = stopped
       ? 'redline-guard-chip redline-guard-chip-blocked'
-      : `redline-guard-chip redline-guard-chip-${summary.status}`
+      : `redline-guard-chip redline-guard-chip-${effectiveStatus}`
+    const chipLabel = stopped ? t('supervisor.stopped') : t(`supervisor.status.${effectiveStatus}`)
+    const hostGoalRow = hostGoal === undefined || !hostStopped
+      || (stopNotice !== undefined && hostGoal.phase === 'blocked')
+      ? null
+      : h('div', {
+        className: hostGoal.phase === 'blocked'
+          ? 'redline-guard-alert redline-guard-alert-error'
+          : 'redline-guard-alert redline-guard-alert-warn',
+        role: 'alert',
+        'data-redline-supervisor-host-goal': hostGoal.phase,
+      },
+      hostGoal.phase === 'blocked'
+        ? t('supervisor.hostGoalBlocked', {
+          code: hostGoal.blockedCode ?? hostGoal.phase,
+          reason: hostGoal.blockedMessage ?? '',
+        })
+        : t('supervisor.hostGoalStopped', {
+          rounds: hostGoal.roundsStarted === undefined || hostGoal.maxGoalRounds === undefined
+            ? ''
+            : `（${hostGoal.roundsStarted}/${hostGoal.maxGoalRounds}）`,
+        }))
+    const executorOnFallback = summary.activeExecutorModel !== undefined
+      && summary.activeExecutorModel === summary.executorFallbackModel
+    const evaluatorOnFallback = summary.evaluatorModel !== undefined
+      && summary.evaluatorModel === summary.evaluatorFallbackModel
+    const pickedSwitch = switchModels.find(model => `${model.provider}/${model.model}` === switchTarget)
+    const topLevelError = errorText === undefined || stopActions !== undefined
+      ? null
+      : h('div', {
+        className: 'redline-guard-alert redline-guard-alert-error',
+        role: 'alert',
+        'data-redline-supervisor-error': '1',
+      }, errorText)
+    // 非审阅停机（熔断/花费/任务级 BLOCKED 等，无 reviewBlocked）没有 stopActions，
+    // 这些状态下照常渲染通用「继续/回退」；只有审阅停机由 stopActions
+    // 独占续跑/放行/回退，避免两排按钮重复冲突。
+    const genericRecoveryRow = recoverable && !l1Card && !reviewBlocked
+      ? h('div', { className: 'redline-guard-actions' },
+        h('button', {
+          type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-resume': '1',
+          ...(milestoneBlocked ? { 'data-redline-supervisor-override': '1' } : {}),
+          disabled: writeBlocked, onClick: resumeSupervisorRun,
+        }, milestoneBlocked
+          ? (overrideArmed ? t('supervisor.stopped.review.overrideArmed') : t('supervisor.stopped.review.override'))
+          : reviewRetryable ? t('supervisor.stopped.review.retry') : t('supervisor.resume')),
+        // insufficient 的第二条动作：显式「人工放行本轮」（二次确认，发送
+        // overrideMilestone: true）；普通「继续运行（重试审阅）」仍走上面的一次点击按钮。
+        reviewRetryable && summary.status === 'blocked'
+          ? h('button', {
+            type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok',
+            'data-redline-supervisor-override': '1',
+            disabled: writeBlocked, onClick: overrideSupervisorRun,
+          }, overrideArmed
+            ? t('supervisor.stopped.review.overrideArmed')
+            : t('supervisor.stopped.review.override'))
+          : null)
+      : null
+    const fallbackSwitchRow = recoverable && !l1Card
+      && ((summary.executorFallbackModel !== undefined && !executorOnFallback)
+        || (summary.evaluatorFallbackModel !== undefined && !evaluatorOnFallback))
+      ? h('div', { className: 'redline-guard-actions' },
+        summary.executorFallbackModel === undefined || executorOnFallback
+          ? null
+          : h('button', {
+            type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', 'data-redline-supervisor-switch-executor': '1',
+            disabled: writeBlocked,
+            onClick: () => { switchSupervisorModel('executor') },
+          }, t('supervisor.switchExecutor')),
+        summary.evaluatorFallbackModel === undefined || evaluatorOnFallback
+          ? null
+          : h('button', {
+            type: 'button', className: 'redline-confirm-btn redline-confirm-btn-cancel', 'data-redline-supervisor-switch-evaluator': '1',
+            disabled: writeBlocked,
+            onClick: () => { switchSupervisorModel('evaluator') },
+          }, t('supervisor.switchEvaluator')))
+      : null
+    const genericRollbackRow = !l1Card && !reviewBlocked
+      && summary.tasks.some(task => task.status !== 'TODO')
+      && summary.worktreeMissing !== true
+      ? h('div', { className: 'redline-guard-actions' },
+        h('button', {
+          type: 'button', className: 'redline-confirm-btn redline-confirm-btn-danger', 'data-redline-supervisor-rollback': '1',
+          disabled: writeBlocked, onClick: rollbackSupervisorRun,
+        }, rollbackArmed ? t('supervisor.rollbackArmed') : t('supervisor.rollback')))
+      : null
 
     return h('div', {
       className: expanded ? 'redline-supervisor-dock redline-supervisor-dock-open' : 'redline-supervisor-dock',
@@ -425,7 +806,8 @@ export function makeSupervisorDock(
       h('span', {
         className: chip,
         ...(stopped ? { 'data-redline-supervisor-dock-stopped': '1' } : {}),
-      }, t(stopped ? 'supervisor.stopped' : `supervisor.status.${summary.status}`)),
+        ...(hostStopped && !stopped ? { 'data-redline-supervisor-dock-host-stopped': '1' } : {}),
+      }, chipLabel),
       h('span', { className: 'redline-guard-progress' }, `${summary.done}/${summary.total}`),
       !expanded && currentTask !== undefined
         ? h('span', { className: 'redline-supervisor-dock-brief', title: `${currentTask.id} ${currentTask.title}` },
@@ -460,6 +842,15 @@ export function makeSupervisorDock(
         }, summary.guardTier === undefined
           ? t('supervisor.tier.unknown')
           : t('supervisor.tier', { tier: t('guard.tier.' + summary.guardTier + '.label') })),
+        // 「为什么停了」：六类固定文案 + 按 suggestedActionId 绑定的唯一按钮。
+        h(SupervisorBlockRow, {
+          ...(summary.blockCategory === undefined ? {} : { category: summary.blockCategory }),
+          ...(summary.suggestedAction === undefined ? {} : { suggestedAction: summary.suggestedAction }),
+          ...(summary.suggestedActionId === undefined ? {} : { suggestedActionId: summary.suggestedActionId }),
+          t,
+          disabled: writeBlocked || l1Card,
+          onAct: actOnSupervisorBlock,
+        }),
         currentTask === undefined
           ? null
           : h('div', { className: 'redline-guard-task' },
@@ -480,6 +871,23 @@ export function makeSupervisorDock(
           ? null
           : h('div', { className: 'redline-guard-alert redline-guard-alert-warn', role: 'alert' },
             t('supervisor.setupError', { reason: summary.setupError })),
+        hostGoalRow,
+        ledgerPaused
+          ? h('div', {
+            className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-ledger-paused': '1',
+          }, t('supervisor.pausedNote'))
+          : null,
+        topLevelError,
+        goalResumeHint
+          ? h('div', {
+            className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-goal-resume': '1',
+          }, t('supervisor.goalNotResumed'))
+          : null,
+        resumeRefused === null
+          ? null
+          : h('div', {
+            className: 'redline-guard-alert redline-guard-alert-error', role: 'alert', 'data-redline-supervisor-resume-refused': '1',
+          }, t('supervisor.resumeRefused', { reason: resumeRefused })),
         summary.mirror?.issueUrl === undefined
           ? null
           : h('div', { className: 'redline-guard-eval' },
@@ -495,7 +903,7 @@ export function makeSupervisorDock(
           previewMerge: fetchPreviewMerge,
           applyMerge: runApplyMerge,
           cleanup: runCleanup,
-          // 成功刷新走共享总线通知（Dock 与状态卡两侧都会重读摘要）；
+          // 成功刷新走共享总线通知（所有订阅本会话摘要的挂载面都会重读摘要）；
           // 确认态清理由 onActionStart 与同步 action-start 订阅共同保证。
           onActionStart: () => { resetArmed() },
           portalDialog: true,
@@ -503,16 +911,24 @@ export function makeSupervisorDock(
         summary.evaluatorModel === undefined
           ? null
           : h('div', { className: 'redline-guard-eval' }, t('supervisor.evaluator', { model: summary.evaluatorModel })),
+        summary.evaluatorFallbackModel === undefined
+          ? null
+          : h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-dock-evaluator-fallback': '1' },
+            t('supervisor.evaluatorFallback', { model: summary.evaluatorFallbackModel })),
         summary.executorModel === undefined
           ? null
           : h('div', { className: 'redline-guard-eval' }, t('supervisor.executor', { model: summary.executorModel })),
         // 切换过执行模型之后，真正在跑的不是冻结值。只显示 executorModel 会让卡片
-        // 说出一个已经不存在的路由；两值相同就不重复画，旧摘要（没有 active 值）
-        // 的渲染逐字不变。两处标签都带推理等级（`status.routeLabel`），不是第二套字段。
+        // 说出一个已经不存在的路由；两值相同就不重复画，旧摘要的渲染逐字不变。
         summary.activeExecutorModel === undefined || summary.activeExecutorModel === summary.executorModel
           ? null
           : h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-dock-active-executor': '1' },
             t('supervisor.activeExecutor', { model: summary.activeExecutorModel })),
+        summary.executorModel?.startsWith('antigravity/') === true
+          ? h('div', {
+            className: 'redline-guard-note', 'data-redline-supervisor-executor-bridge': '1',
+          }, t('supervisor.executorBridgeWarn'))
+          : null,
         summary.visualWitness === true
           ? h('div', { className: 'redline-guard-eval', 'data-redline-supervisor-dock-visual': '1' },
             summary.visualWitnessCount === undefined
@@ -520,6 +936,61 @@ export function makeSupervisorDock(
               : summary.visualWitnessCount === 0
                 ? t('supervisor.visual.none')
                 : t('supervisor.visual.count', { count: summary.visualWitnessCount }))
-          : null))
+          : null,
+        summary.agentLive === false
+          ? h('div', { className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-down': '1' },
+            t('supervisor.agentDown'))
+          : null,
+        turnOpen
+          ? h('div', {
+            className: 'redline-guard-note', role: 'status', 'data-redline-supervisor-turn-open': '1',
+          }, t('supervisor.turnOpenNote'))
+          : null,
+        genericRecoveryRow,
+        fallbackSwitchRow,
+        genericRollbackRow,
+        // 长跑换气：只对进行中的 L2 运行开放；两次点击确认，成功后跳到新会话。
+        canBreatheSupervisor(summary, l1Card)
+          ? h('div', { className: 'redline-guard-actions' },
+            h(SupervisorBreatheButton, {
+              t,
+              armed: breatheArmed,
+              busy: mergeActionBusy,
+              disabled: summary.agentLive === false,
+              onClick: breatheSupervisorRun,
+            }))
+          : null,
+        switchModels.length === 0
+          ? null
+          : h('div', { className: 'redline-guard-switch' },
+            h('select', {
+              className: 'redline-guard-select', 'data-redline-supervisor-switch-target': '1',
+              value: pickedSwitch === undefined ? '' : switchTarget, 'aria-label': t('supervisor.switchEvaluatorPick'),
+              disabled: writeBlocked || l1Card,
+              onChange: (event: ChangeEvent<HTMLSelectElement>) => {
+                setSwitchTarget(event.target.value)
+                setSwitchEffort('')
+              },
+            },
+            h('option', { value: '' }, t('supervisor.switchEvaluatorPick')),
+            ...switchModels.map(model => h('option', {
+              key: `${model.provider}/${model.model}`, value: `${model.provider}/${model.model}`,
+            }, model.label))),
+            pickedSwitch === undefined || pickedSwitch.efforts.length === 0
+              ? null
+              : h('select', {
+                className: 'redline-guard-select', 'data-redline-supervisor-switch-effort': '1',
+                value: switchEffort, 'aria-label': t('supervisor.switchEffortPick'),
+                disabled: writeBlocked || l1Card,
+                onChange: (event: ChangeEvent<HTMLSelectElement>) => { setSwitchEffort(event.target.value) },
+              },
+              h('option', { value: '' }, t('supervisor.switchEffortDefault')),
+              ...pickedSwitch.efforts.map(level => h('option', { key: level.id, value: level.id }, level.name))),
+            h('button', {
+              type: 'button', className: 'redline-confirm-btn redline-confirm-btn-ok', 'data-redline-supervisor-switch-apply': '1',
+              disabled: writeBlocked || l1Card || pickedSwitch === undefined,
+              onClick: switchEvaluatorTo,
+            }, t('supervisor.switchApply')))),
+    )
   }
 }

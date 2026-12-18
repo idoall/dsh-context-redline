@@ -15,7 +15,7 @@
 | 超过 8192 字符应裁剪 | 8192 仅作为大块文本提示阈值，按 Unicode 码点；不是 token、错误或无用判定，更不是调用官方 pruner 的授权 |
 | 压缩后残留工具结果是问题 | 只展示“当前工具结果占用”和已观察到的压缩事件，不推断历史残留应删除或压缩失败 |
 | 预计能节省多少 token | 未决定去留不能算节省。只展示已接受方案的文本字符/UTF-8 字节变化；token 仅有可靠同口径估算时标 ≈，不承诺账单节省 |
-| 最近增长速度 | V1 展示现有趋势入口；不增加新增长预测算法，不用累积计费量冒充当前占用 |
+| 最近增长速度 | 旧面板（含趋势/洞察入口）已于 2026-12-18 正式下线；诊断不依赖该入口，也不增加新增长预测算法，不用累积计费量冒充当前占用 |
 | 无发现等于健康 | 必须写“在已检查范围内未发现这些结构性信号”，显示覆盖与未知；不提供健康评分 |
 | 自动裁剪优先级 | 只有人明确接受才进入 trimmed；未处理建议不能改变 delivery |
 | 一次确认跑到完成 | 授权本地实现、TDD、构建及隔离 fixture 验证；生产重启/人工视觉验收若缺失必须如实待验，不能伪造完成或轮询用户 |
@@ -29,9 +29,9 @@
 - 通过公开 Session Query 读取当前选中会话的稳定 surface；全文不能来自 80 字列表预览。
 - 显示现有占用/组成数据及其估算、来源、时间/游标和覆盖限制；缺失用 unknown，不用 0。
 - 检查当前 surface 的大块文本、保守的完全重复材料、工具占比、媒体遗漏、迁移阻断、测量缺口。
-- 用户主动运行/刷新体检；定位和展开现有浏览器条目；使用现有本地编辑/删除入口。
+- 用户主动运行/刷新体检；定位并展开证据（没有定位桥时直接按身份读取全文）；在体检卡内逐项选择保留 / 忽略 / 撤销。
 - 用户逐项选择“本次不迁移”“保留，不采纳建议”“撤销决定”；只保存插件本地 JSON。
-- 将有效且已接受的裁剪传入 manifest；最终全文仍可自由编辑，确认后的精确正文才是投递权威。
+- 将有效且已接受的裁剪传入 manifest；投递前的最终正文仍可经 `carrier.start` 的可选 `finalText` 覆盖，最终精确正文才是投递权威（旧面板的最终全文编辑入口已于 2026-12-18 下线，当前没有 L0 迁移界面入口）。
 
 ### 不可以做
 
@@ -56,11 +56,22 @@
 | Host capture | 取得同一次观察的事件、版本、来源/工具配对；区分体检与迁移严格拒绝 | `src/host/redline-diagnostics.ts`（新增），复用/提取 `redline-channel.ts` 捕获逻辑 |
 | Host 本地存储 | 决定文件、串行 mutation、CAS revision、原子写、损坏拒绝 | `src/host/redline-diagnostic-store.ts`（新增） |
 | manifest | 删除/保留/编辑/裁剪的唯一合并算法 | [manifest.ts](<../src/redline/manifest.ts>) |
-| carrier | 冻结决定版本、重验来源、保证最终文本与恢复字节一致 | [redline-channel.ts](<../src/host/redline-channel.ts>) 及现有 carrier 类型 |
-| Client | 只显示 Host 证据、调 API、定位；不读日志计算另一份结论 | `src/client/redlineDiagnostics.ts`、`src/client/components/diagnostics.tsx`（新增） |
-| 集成 | 卡片放浏览器与承载会话卡之间，深浅主题/窄屏/键盘 | [contextView.tsx](<../src/client/components/contextView.tsx>)、现有 styles/i18n |
+| carrier | 冻结决定版本、重验来源、保证最终文本与恢复字节一致 | [redline-channel.ts](<../src/host/redline-channel.ts>)（op 表与路由，182 行）+ [redline-carrier-ops.ts](<../src/host/redline-carrier-ops.ts>)（`planCarrier` / `startCarrier` / 诊断决定读取与折算）及现有 carrier 类型 |
+| Client | 只显示 Host 证据、调 API、定位；不读日志计算另一份结论；不依赖旧面板/草稿表/轮次读取 | `src/client/redlineDiagnostics.ts`、`src/client/components/diagnostics.tsx`（独立模块；[diagnostics.tsx](<../src/client/components/diagnostics.tsx>)） |
+| 集成 | 旧面板与旧确认框已于 2026-12-18 下线，旧入口全部移除；本轮**不注册新的诊断 UI 入口**（无临时入口），诊断卡等待后续独立入口挂载；诊断样式表保留并随客户端入口引入 | [diagnostics.css](<../src/client/styles/diagnostics.css>)、现有 styles/i18n（`src/client/index.ts` 不 import/注册诊断卡） |
 
 Client 不得 runtime-import `src/redline/**` 或 Host。不修改第三方插件和 DSH 源码。Host API 与 Session 格式以当前 Inspect 和实际包为准；已知 API 是起点，不是跨版本保证。
+
+### 3.1 旧面板下线后的诊断解耦契约（2026-12-18 落地）
+
+- **宿主 `diagnostic.read` 契约（additive，老宿主兼容）**：回答 `value` 为 `{ report, decisions, overriddenKeys?, turnOpen? }`。
+  - `overriddenKeys` 可选：被本地编辑覆盖（编辑正文胜过裁剪建议）的完整 `sourceKey` 列表，由宿主在同一次捕获中用与 carrier manifest 同一份判据计算（`hasEditBody`：正文或思考文本非空；删除墓碑/已删除编辑不算覆盖）；身份与结构核验（key 一致性、事件 type 一致、合法 sourceRole、有限 order、非负整数 imageBlocks，及撞 key 拒绝）与 D06 共用 `diagnose.ts` 导出的 `verifyDiagnosticEntries`，非法/撞 key 的条目既不进入列表，也如实进入 D06/incomplete，只读无副作用。
+  - `turnOpen` 可选布尔：本次读取时的轮次开启状态，必须与 `report.turnOpen` 一致（同一次捕获的单一真相源）；宿主在轮次不可读时省略，不伪造「已闭合」。
+  - 共享严格解析器 `parseDiagnosticReadValue`：省略字段合法且不猜测（不把缺失 `overriddenKeys` 猜成空列表、不伪造 `turnOpen`）；`overriddenKeys` 必须是去重的非空字符串数组，`turnOpen` 必须是布尔且与 `report.turnOpen` 一致，畸形回答返回明确解析码（`read-overridden-keys` / `read-turn-open`）并保留字段级原因。客户端把这两个附加字段的形状失败映射为共享码表 `src/shared/redline-errors.ts` 的 `diagnostic-read-invalid`（专用双语文案：不是本地决定文件损坏，不要删除决定文件）；报告/决定文件本身解析失败仍走 `diagnostic-corrupt` 既有文案。
+- **客户端 Hook / 卡片独立**：`redlineDiagnostics.ts` 的 `useDiagnostics` 不再 import `DraftTable` / `LocalEdit` / `useRedlineDrafts` / `readTurnState`；覆盖标记读 `read.overriddenKeys`（缺省为 `null` = 老宿主未提供），门禁用 `read.turnOpen ?? read.report.turnOpen`。`diagnostics.tsx` 不再声明或消费 `drafts` prop，诊断模块/Hook 对 `contextView` / `browser` / `redlineDrafts` / `childCard` 零 import（含 type import，测试源码守卫固化）。
+- **定位与全文**：`onLocate` 保持纯可选。未传 `onLocate` 时点击定位不再停在失败态，而是直接按身份读取全文（默认走 `readRow` / `node.read`）并展示完整正文；传了 `onLocate` 时保留原定位语义，定位失败才显示原因与按身份读全文入口。
+- **确认框隔离（P2 修复）**：诊断卡使用行内确认框（嵌在该条 finding 下方、`role="dialog"` 且 `aria-modal="false"`，见 [diagnostics.tsx](<../src/client/components/diagnostics.tsx>) 的 `trimConfirm`），不是旧面板的弹窗确认框；每条 finding 的「本次不迁移」行内确认框只在 `confirm.findingId === finding.id && confirm.key === key` 时显示；多个 finding 共享同一 `sourceKey` 时互不串框，确认提交仍携带 `{ findingId, key }`。
+- **入口边界**：本轮不新建临时诊断 UI 入口；`src/client/index.ts` 只保留词典 / viewKit / `SupervisorDock` / Action Card 四件事，不注册诊断卡或任何旧面板 slot；宿主诊断/督导/载体兼容 RPC 全部保留。
 
 ## 4. 事实模型与一致性
 
@@ -68,7 +79,7 @@ Client 不得 runtime-import `src/redline/**` 或 Host。不修改第三方插�
 
 1. **来源当前上下文**：真实 current surface，尚未应用本地草稿；容量/工具占比描述这一层。
 2. **拟迁移副本**：应用本地编辑/删除后的候选；大块和重复检测针对此层，不能建议删除已经不迁移的条目。
-3. **最终全文**：用户在确认框任意编辑后的权威文本。与默认 manifest 不同后，不能继续声称条目计数/token 节省准确描述最终正文；显示“已手工调整，条目统计仅针对默认方案”。
+3. **最终全文**：最终确认的精确正文是唯一投递权威（`carrier.start` 仍接受可选 `finalText`，未传时沿用默认 manifest 正文；见 [redline-carrier-ops.ts](<../src/host/redline-carrier-ops.ts#L877-L909>)）。旧面板里的最终全文确认框已于 2026-12-18 下线，当前没有 L0 迁移界面入口可编辑最终全文。与默认 manifest 不同后，不能继续声称条目计数/token 节省准确描述最终正文；显示“已手工调整，条目统计仅针对默认方案”。
 
 ### 4.2 报告最小结构
 
@@ -137,7 +148,7 @@ source/draft/rulesVersion 任一变化后旧决定整体 stale，不自动迁移
 - `diagnostic.decide`：sessionId、reportRevision、expectedDecisionRevision、目标 finding/sourceKey、action=`trim|keep|dismiss|clear`；这是用户操作的本地写，严格白名单/重验/同会话锁。
 - `diagnostic.clear`：sessionId、expectedDecisionRevision；用户明确清除该会话所有体检决定，不改普通草稿。
 
-本地写沿用现有 live + turn closed 门禁；读取空闲/运行/冷会话的能力如实显示，运行中报告只读且不能用于随后无重验写入。使用现有认证 connection channel，不新开端口、不新增全局 route。稳定错误码至少区分 unavailable/changed/conflict/incomplete/corrupt/invalid-target；保留可操作错误细节。
+本地写沿用现有 live + turn closed 门禁；读取空闲/运行/冷会话的能力如实显示，运行中报告只读且不能用于随后无重验写入。使用现有认证 connection channel，不新开端口、不新增全局 route。稳定错误码至少区分 unavailable/changed/conflict/incomplete/corrupt/invalid-target；`diagnostic.read` 的附加字段 `overriddenKeys`/`turnOpen` 形状非法走共享码表 `src/shared/redline-errors.ts` 的 `diagnostic-read-invalid`（保留字段级解析码与原因，不误导为决定文件损坏），报告/决定文件损坏仍走 `diagnostic-corrupt`；保留可操作错误细节。
 
 ### 6.4 carrier 接线
 
@@ -150,28 +161,28 @@ source 观察与决定 mutation/plan/start 使用统一的 session 级序列化�
 默认方案显示 carried/deleted/effective trimmed/explicit kept 数量；counts 不包括被人工编辑覆盖的 trim。
 
 **实施补充（2026-10-20，条目级审计）**：确认时额外把**逐条去向清单**（每条来源身份 + 动作 + 裁剪理由，**不含正文**）连同指纹一起冻结进台账，
-并在确认框里以折叠清单呈现"本次没有带进去的条目"。理由：`counts` 只能回答"少了几条"，回答不了"少的是哪条、为什么"；
-而这正是 §4.1 第三层与 §4.2 证据定位要的可复原性。它是可选字段，旧台账原样可读、原样恢复；不改变投递权威与恢复语义。token 缩减不是账单节省。最终文本被改动后以实际文本字节/字符数展示，条目统计明确降级为默认方案参考。
+并由 `carrier.plan` 以 `decisionSnapshot` 随预览返回（见 [redline-carrier-ops.ts](<../src/host/redline-carrier-ops.ts#L593-L629>)）。理由：`counts` 只能回答"少了几条"，回答不了"少的是哪条、为什么"；
+而这正是 §4.1 第三层与 §4.2 证据定位要的可复原性。它是可选字段，旧台账原样可读、原样恢复；不改变投递权威与恢复语义。旧面板确认框（曾在其中以折叠清单呈现"本次没有带进去的条目"）已于 2026-12-18 下线，当前没有 L0 迁移界面入口呈现该清单，宿主返回与冻结字段保留。token 缩减不是账单节省。最终文本被改动后以实际文本字节/字符数展示，条目统计明确降级为默认方案参考。
 
 ## 7. UI 合同
 
-在当前上下文浏览器下、承载会话卡上增加一张“上下文体检”卡；不恢复已删除的洞察页、不改现有卡顺序。
+“上下文体检”卡作为独立模块保留（`src/client/components/diagnostics.tsx` + `src/client/redlineDiagnostics.ts` + `src/client/styles/diagnostics.css`）；旧面板与旧确认框已于 2026-12-18 正式下线，本轮不注册临时 UI 入口，等待后续独立入口挂载。以下为卡片自身行为契约：
 
 - 初始为“运行体检”，用户主动触发；显示 loading/ready/incomplete/error/stale/empty，不自动后台循环。
 - 顶部显示检查范围、版本提示与发现数，不显示神秘分数/未经选择的预计节省。
 - 按 high→notice→info、规则 ID、surface 顺序稳定排序；列表首屏最多 20 组，“显示更多”展开已有结果，不丢 finding。
-- 每项显示证据、原条目定位/全文入口；定位不成功（retention/被移除）明确提示并提供按身份读取全文，不伪造定位成功。
-- “本次不迁移”先展示具体 sourceKey、完整可展开正文及其仅影响迁移副本的说明，由用户确认保存；不是确认创建会话。
-- “保留”“忽略”“撤销”含义明确；原有编辑/删除入口复用，不复制写逻辑。
+- 每项显示证据与定位/全文入口；没有 `onLocate` 时按身份直接读取全文展示；定位不成功（retention/被移除）明确提示并提供按身份读取全文，不伪造定位成功。
+- “本次不迁移”在该条 finding 下方展开行内确认框（非模态，不是旧面板弹窗），展示具体 sourceKey、可展开的完整正文及其仅影响迁移副本的说明，由用户确认后经 `diagnostic.decide` 保存；不是确认创建会话；行内确认框按 `findingId + key` 双匹配隔离。
+- “保留”“忽略”“撤销”含义明确；只通过 `diagnostic.decide` / `diagnostic.clear` 写插件本地决定，不复制迁移写逻辑，不依赖旧面板编辑/删除入口。
 - 显示 stale 决定不生效；禁止沿用旧报告按钮。切会话后旧异步结果不得污染新会话。
 - 独立主题 token、`redline-` 命名空间、双语、键盘可达、焦点/aria、窄屏可用。
 - 取消体检动作不创建会话、不写会话日志、不改变普通草稿；重复点击不重复保存。
 
 ## 8. 证据与不可误读的现状
 
-- [正式 carrier 创建](<../src/host/redline-session-control.ts#L184-L277>) 不传 seed；不得借此任务改造。
-- [manifest](<../src/redline/manifest.ts>) 的 trimmed/kept 是纯函数能力，不等于正式 UI 已启用。
-- [当前 plan](<../src/host/redline-channel.ts#L549-L693>) 尚未接诊断决定；本任务负责接线。
+- [正式 carrier 创建](<../src/host/redline-session-control.ts#L828-L836>) 不传 seed；不得借此任务改造。
+- [manifest](<../src/redline/manifest.ts>) 的 trimmed/kept 是纯函数能力，已由 `carrier.plan` / `carrier.start` 接线有效诊断决定（见 §6.4）；当前没有诊断 UI 入口可供操作，不能从界面读写决定。
+- 当前 plan **已接线**诊断决定（见 §6.4）：[readDiagnosticDecisions](<../src/host/redline-carrier-ops.ts#L150-L166>) 读取决定文件、[appliedDecisionsOf](<../src/host/redline-carrier-ops.ts#L179-L206>) 用同一次体检捕获重验并折算有效 trim/keep，`prepareCarrierPlan`（L548–564）把有效决定传入 `buildManifest`，[planCarrier](<../src/host/redline-carrier-ops.ts#L750-L791>)（L750–791）在同一把会话锁内生成带 `diagnosticRevision` 的确认 token，`startCarrier`（L859–869）拒绝与当前决定版本不符的旧确认；`src/host/redline-channel.ts` 现 182 行，只保留 op 表与路由（诊断 op 注册在 L118–123）。
 - [现有能力表](<../src/shared/redline-ability.ts#L93-L115>) 是迁移副本能力，不是 live replacement 权限表。旧注释不能覆盖实际行为。
 - 研究阶段的 seed spike（`tests/spike/carrier-seed.spec.ts`）已随本线纳入版本库，仅作研究证据，不是范围内实现；保护用户原有未提交内容。
 

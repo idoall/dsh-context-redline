@@ -1,8 +1,8 @@
 /*
  * 共享确认/主操作按钮类（evidence/review-2026-12-17 §6.4）：
- * 原在 childCard.css 中定义，但 supervisorStop.tsx 等保留组件也在使用。
+ * 原在旧面板样式表中定义，但 supervisorStop.tsx 等保留组件也在使用。
  * 迁到独立共享样式表，并在 index.ts 中于 stats.css 之后导入 ——
- * 与迁移前 childCard.css 的层叠位置一致（同优先级规则仍由本表覆盖 stats.css）。
+ * 与迁移前的层叠位置一致（同优先级规则仍由本表覆盖 stats.css）。
  */
 .redline-confirm-btn { min-height: var(--redline-dlg-btn-h); padding: 0 13px; font: inherit; font-size: var(--redline-dlg-btn-font); border: 1px solid var(--redline-dlg-edge); border-radius: 7px; cursor: pointer; }
 .redline-confirm-btn-cancel { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); }

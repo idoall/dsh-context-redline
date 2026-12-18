@@ -34,9 +34,8 @@ const notes = []
  * 布局/外观由 Tailwind 工具类或宿主令牌承担，类名本身只作语义标记（测试/调试也会选它）。
  */
 const MARKER_CLASSES = new Map([
-  ['redline-col-stats', '列身份标记：外观与列宽由同行的 Tailwind 工具类（flex-[3] 等）承担'],
-  ['redline-cols-main', '主列容器标记（`.redline-cols` 已有规则）；有测试按它选元素'],
-  ['redline-down', '与基础色相同（基础色=成功色，只有 `.redline-up` 需要改成告警色）；保留语义标记'],
+  // 旧面板已下线：原白名单 redline-col-stats / redline-cols-main / redline-down 已无使用方，
+  // 不再为它们保留豁免。新增标记类必须写明理由。
 ])
 
 /** 去掉注释与字符串，避免把注释里的选择器当规则。 */
@@ -153,7 +152,8 @@ for (const path of walk(join(ROOT, 'src'))) {
 // 我们的闭包（只动我们自己的包）：
 //   · 色板：普通 CSS 变量 `--redline-color-*`（`base.css` 的 `:root`），不再声明 `--color-*`；
 //   · 间距：`@theme inline` ⟹ 工具类直接写出 px，**我们不再发射 `--spacing`**；
-//   · 通用工具类：编译后用 `:where(.redline-root, …)`（**零特异性**）收缩进我们自己的根，
+//   · 通用工具类：编译后用 `:where(.redline-handoff, .redline-supervisor-dock, .redline-merge-section, .redline-modal-backdrop, .redline-diag)`
+//     （**零特异性**，与 `tsdown.config.ts` 的 `REDLINE_UTILITY_ROOTS` 五个根一致）收缩进我们自己的根，
 //     规则再也匹配不到别人的 DOM。
 // 下面把它变成可机械检验的性质 —— 其中 (a2)/(a3) 正是"自己把色板改坏"能立刻发现的那条。
 const OUR_BUNDLE = join(ROOT, 'lib/client.js')

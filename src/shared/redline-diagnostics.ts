@@ -1012,10 +1012,20 @@ export interface DiagnosticDecisionState {
   }
 }
 
-/** `diagnostic.read` 的回答：只读报告 + 决定状态。 */
+/** `diagnostic.read` 的回答：只读报告 + 决定状态 + 可选的本地覆盖/轮次附加字段。 */
 export interface DiagnosticReadValue {
   readonly report: DiagnosticReport
   readonly decisions: DiagnosticDecisionState
+  /**
+   * 被本地编辑覆盖（编辑正文胜过裁剪建议）的完整 sourceKey 列表。
+   * 省略 = 老宿主未提供（未知，不猜成空列表）；给了就必须是去重的非空字符串数组。
+   */
+  readonly overriddenKeys?: readonly string[]
+  /**
+   * 本次读取时的轮次开启状态。省略 = 老宿主未提供，客户端回退到 `report.turnOpen`；
+   * 给了就必须与 `report.turnOpen` 一致（同一份捕获的单一真相源）。
+   */
+  readonly turnOpen?: boolean
 }
 
 /** `diagnostic.decide` / `diagnostic.clear` 的回答。 */
@@ -1085,7 +1095,44 @@ export function parseDiagnosticReadValue(raw: unknown, expectedSessionId?: strin
   if (!report.ok) return report
   const decisions = parseDiagnosticDecisionState(raw.decisions)
   if (!decisions.ok) return decisions
-  return { ok: true, value: { report: report.value, decisions: decisions.value } }
+  let overriddenKeys: readonly string[] | undefined
+  if (raw.overriddenKeys !== undefined) {
+    if (!Array.isArray(raw.overriddenKeys)) {
+      return { ok: false, code: 'read-overridden-keys', message: 'overriddenKeys is not an array' }
+    }
+    const seen = new Set<string>()
+    const keys: string[] = []
+    for (const item of raw.overriddenKeys) {
+      if (typeof item !== 'string' || item === '') {
+        return { ok: false, code: 'read-overridden-keys', message: 'an overridden key is not a non-empty string' }
+      }
+      if (seen.has(item)) {
+        return { ok: false, code: 'read-overridden-keys', message: `duplicate overridden key: ${item}` }
+      }
+      seen.add(item)
+      keys.push(item)
+    }
+    overriddenKeys = keys
+  }
+  let turnOpen: boolean | undefined
+  if (raw.turnOpen !== undefined) {
+    if (typeof raw.turnOpen !== 'boolean') {
+      return { ok: false, code: 'read-turn-open', message: 'turnOpen is not a boolean' }
+    }
+    if (raw.turnOpen !== report.value.turnOpen) {
+      return { ok: false, code: 'read-turn-open', message: 'the read turnOpen contradicts report.turnOpen' }
+    }
+    turnOpen = raw.turnOpen
+  }
+  return {
+    ok: true,
+    value: {
+      report: report.value,
+      decisions: decisions.value,
+      ...(overriddenKeys === undefined ? {} : { overriddenKeys }),
+      ...(turnOpen === undefined ? {} : { turnOpen }),
+    },
+  }
 }
 
 /** 严格解析 `diagnostic.decide` / `diagnostic.clear` 的回答。 */

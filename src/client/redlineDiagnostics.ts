@@ -25,13 +25,10 @@ import {
   type DiagnosticSourceKey,
 } from '../shared/redline-diagnostics'
 import { REDLINE_ERROR } from '../shared/redline-errors'
-import type { DraftTable, LocalEdit } from '../shared/redline-drafts'
-import type { TurnState } from '../shared/redline-turn'
 import {
   clearDiagnostics,
   decideDiagnostic,
   readDiagnostics,
-  readTurnState,
   type RedlineResult,
 } from './redlineChannel'
 
@@ -115,17 +112,16 @@ export function diagnosticFindingsPage(
 export function diagnosticGateOf(
   report: DiagnosticReport | null,
   decisions: DiagnosticDecisionState | null,
-  turn: TurnState,
+  turnOpen?: boolean,
 ): DiagnosticGate {
   if (report === null) return { allow: [], blockedReason: 'no-report', kind: 'hard' }
-  if (!turn.known) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
-  if (turn.open) return { allow: [], blockedReason: 'turn-open', kind: 'hard' }
+  if (!report.live) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
+  if (report.turnKnown === false) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
+  if (turnOpen ?? report.turnOpen) return { allow: [], blockedReason: 'turn-open', kind: 'hard' }
   // ⚠️ 顺序很重要：宿主的 `readOnly` 是"轮次/存活/覆盖"三件事的**并集**，
   //    所以不能先判 `readOnly` 再判 `incomplete` —— 否则一份"覆盖不完整"的报告会被
   //    说成"会话运行中或未加载"（原因说错），还会把宿主明明允许的"保留/忽略"一起禁掉。
   //    这里按**成因**逐个判，`readOnly` 只作最后的兜底。
-  if (!report.live) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
-  if (report.turnKnown === false) return { allow: [], blockedReason: 'not-live', kind: 'hard' }
   if (decisions !== null && decisions.stale) return { allow: ['clear'], blockedReason: 'stale', kind: 'soft' }
   if (report.incomplete) return { allow: ['keep', 'dismiss', 'clear'], blockedReason: 'incomplete', kind: 'soft' }
   if (report.readOnly) return { allow: ['clear'], blockedReason: 'read-only', kind: 'hard' }
@@ -181,21 +177,6 @@ export function diagnosticSourceKeyFromString(key: string): DiagnosticSourceKey 
   return null
 }
 
-/**
- * 这条裁剪是否**被人工编辑覆盖**（`docs/19` §6.1：编辑优先于已接受裁剪）。
- *
- * 判据是"这条 seq 上真的有一份非空编辑正文" —— 只看插件本地草稿，不读会话日志，
- * 也不算第二份结论。删除优先于编辑，那一类会由删除自己的标签说明。
- */
-export function diagnosticTrimOverriddenByEdit(key: string, drafts: DraftTable): boolean {
-  const event = diagnosticEventSeqOf(key)
-  if (event === null) return false
-  const slot = String(event.seq)
-  if (!Object.prototype.hasOwnProperty.call(drafts, slot)) return false
-  const edit: LocalEdit = drafts[slot]
-  return edit.text.trim() !== '' && edit.deleted !== true && edit.excluded !== true
-}
-
 export interface DiagnosticsController {
   readonly status: DiagnosticsStatus
   readonly report: DiagnosticReport | null
@@ -207,6 +188,10 @@ export interface DiagnosticsController {
   /** 冲突/失效后的提示（已重读过，等人复核）。 */
   readonly notice: { readonly code: string; readonly message: string } | null
   readonly gate: DiagnosticGate
+  /** 宿主 `diagnostic.read` 返回的被本地编辑覆盖的 sourceKey；`null` = 未读或老宿主未提供。 */
+  readonly overriddenKeys: readonly string[] | null
+  /** 有效轮次开启状态（顶层优先、缺省回退报告）；未读为 `undefined`。 */
+  readonly turnOpen: boolean | undefined
   /** 人点「运行体检」——**唯一**发起读的地方。 */
   run(): void
   decide(
@@ -215,8 +200,6 @@ export interface DiagnosticsController {
   ): Promise<boolean>
   clear(): Promise<boolean>
 }
-
-const TURN_UNKNOWN: TurnState = { known: false, open: false }
 
 /**
  * 一个会话的体检控制器（`docs/19` §7）。
@@ -229,7 +212,6 @@ export function useDiagnostics(sessionId: string | undefined): DiagnosticsContro
   const [read, setRead] = useState<DiagnosticReadValue | null>(null)
   const [error, setError] = useState<{ code: string; message: string } | null>(null)
   const [notice, setNotice] = useState<{ code: string; message: string } | null>(null)
-  const [turn, setTurn] = useState<TurnState>({ known: true, open: false })
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const generation = useRef(0)
   const inflight = useRef(new Set<string>())
@@ -241,7 +223,6 @@ export function useDiagnostics(sessionId: string | undefined): DiagnosticsContro
     setRead(null)
     setError(null)
     setNotice(null)
-    setTurn({ known: true, open: false })
     setBusyKey(null)
   }, [sessionId])
 
@@ -266,10 +247,9 @@ export function useDiagnostics(sessionId: string | undefined): DiagnosticsContro
     setNotice(null)
     setStatus('loading')
     void (async () => {
-      // 只读两问：报告/决定状态 + 这台运行的编辑门禁（决定是本地写，门禁要如实显示）。
-      const [answer, turnState] = await Promise.all([readDiagnostics(sessionId), readTurnState(sessionId)])
+      // 只读一问：报告、决定状态、覆盖列表与轮次状态都来自同一次捕获。
+      const answer = await readDiagnostics(sessionId)
       if (generation.current !== mine) return
-      setTurn(turnState.ok ? turnState.value : TURN_UNKNOWN)
       adopt(answer)
     })()
   }, [adopt, sessionId])
@@ -305,9 +285,10 @@ export function useDiagnostics(sessionId: string | undefined): DiagnosticsContro
       })
       if (generation.current !== mine) return false
       if (answer.ok) {
-        setRead({ report: current.report, decisions: answer.value.decisions })
+        const next: DiagnosticReadValue = { ...current, decisions: answer.value.decisions }
+        setRead(next)
         setNotice(null)
-        setStatus(diagnosticsStatusOf({ report: current.report, decisions: answer.value.decisions }))
+        setStatus(diagnosticsStatusOf(next))
         return true
       }
       // CAS 冲突 / 报告已换代：**重读**确认已落地的状态，绝不盲目重发（`docs/19` §6.2）。
@@ -340,9 +321,10 @@ export function useDiagnostics(sessionId: string | undefined): DiagnosticsContro
       const answer = await clearDiagnostics(sessionId, current.decisions.revision)
       if (generation.current !== mine) return false
       if (answer.ok) {
-        setRead({ report: current.report, decisions: answer.value.decisions })
+        const next: DiagnosticReadValue = { ...current, decisions: answer.value.decisions }
+        setRead(next)
         setNotice(null)
-        setStatus(diagnosticsStatusOf({ report: current.report, decisions: answer.value.decisions }))
+        setStatus(diagnosticsStatusOf(next))
         return true
       }
       if (answer.code === REDLINE_ERROR.diagnosticConflict || answer.code === REDLINE_ERROR.diagnosticChanged) {
@@ -362,7 +344,9 @@ export function useDiagnostics(sessionId: string | undefined): DiagnosticsContro
 
   const report = read === null ? null : read.report
   const decisions = read === null ? null : read.decisions
-  const gate = useMemo(() => diagnosticGateOf(report, decisions, turn), [report, decisions, turn])
+  const overriddenKeys = read === null ? null : (read.overriddenKeys ?? null)
+  const turnOpen = read === null ? undefined : (read.turnOpen ?? read.report.turnOpen)
+  const gate = useMemo(() => diagnosticGateOf(report, decisions, turnOpen), [report, decisions, turnOpen])
 
   return useMemo(
     () => ({
@@ -374,10 +358,12 @@ export function useDiagnostics(sessionId: string | undefined): DiagnosticsContro
       busyKey,
       notice,
       gate,
+      overriddenKeys,
+      turnOpen,
       run,
       decide,
       clear,
     }),
-    [status, report, decisions, error, busyKey, notice, gate, run, decide, clear],
+    [status, report, decisions, error, busyKey, notice, gate, overriddenKeys, turnOpen, run, decide, clear],
   )
 }

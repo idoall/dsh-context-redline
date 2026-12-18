@@ -1,5 +1,6 @@
 /**
- * 「上下文体检」卡（`docs/19` §7、`docs/20` C15/C16）—— 浏览器与承载会话卡之间那张只读卡。
+ * 「上下文体检」卡（`docs/19` §7、`docs/20` C15/C16）—— 解耦后独立的上下文体检卡模块，
+ * 不依附旧面板，等待后续独立入口挂载。
  *
  * 这张卡**只显示宿主证据**：报告与决定状态全部来自 `diagnostic.read` 并经共享解析器重新
  * 证明（传输在 `redlineChannel.ts`，状态机在 `redlineDiagnostics.ts`）。它不读会话日志、
@@ -19,13 +20,11 @@
 import { createElement as h, useCallback, useEffect, useRef, useState, type ReactElement } from 'react'
 import type { ViewKit } from '../viewkit'
 import type { DiagnosticDecisionState, DiagnosticFinding, DiagnosticSourceKey } from '../../shared/redline-diagnostics'
-import type { DraftTable } from '../../shared/redline-drafts'
 import { REDLINE_ERROR } from '../../shared/redline-errors'
 import {
   diagnosticEventSeqOf,
   diagnosticFindingsPage,
   diagnosticSourceKeyFromString,
-  diagnosticTrimOverriddenByEdit,
   sortDiagnosticFindings,
   useDiagnostics,
 } from '../redlineDiagnostics'
@@ -34,11 +33,10 @@ import { readRow, type RedlineResult, type RedlineRow } from '../redlineChannel'
 export interface DiagnosticsCardProps {
   /** The session under checkup. */
   readonly sessionId?: string
-  /** 本地草稿：判断"裁剪决定被人工编辑覆盖"（只看插件本地状态，不读会话日志）。 */
-  readonly drafts?: DraftTable
   /**
    * 在上下文浏览器里定位一条来源；返回 `false` = 它不在当前服务窗口里
    * （retention/被移除）⟹ 卡片解释原因并回退到按身份读全文。
+   * 省略时定位能力不可用：点击定位直接按身份读全文，不等用户二次点击。
    */
   readonly onLocate?: (sourceKey: DiagnosticSourceKey) => boolean
   /** 按身份读取完整正文（默认走现有 `node.read`）。 */
@@ -77,6 +75,9 @@ function errorSentence(t: ViewKit['t'], code: string, message: string): string {
   return `${sentence}（${message}）`
 }
 
+/** 确认框正文读取的固定代次槽位：全卡只有一份 confirmBody，所以只有一条读取代次线。 */
+const CONFIRM_GEN_SLOT = 'confirm'
+
 export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps) => ReactElement {
   const { t } = kit
 
@@ -95,7 +96,8 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
 
     // 切会话/重新体检：局部展开状态不跨会话残留。
     useEffect(() => {
-      loadGenRef.current.clear()
+      // 不直接清空槽位：清空后新读取会从 1 重新计数，与在飞旧读取的代次撞号，迟到响应会被误收。
+      for (const [slot, gen] of [...loadGenRef.current]) loadGenRef.current.set(slot, gen + 1)
       setExpanded(false)
       setConfirm(null)
       setConfirmBody(null)
@@ -116,7 +118,8 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
     }, [props.readFullText, props.sessionId])
 
     const loadInto = useCallback(async (
-      slot: string,
+      genSlot: string,
+      storeKey: string,
       seq: number,
       set: (
         value: Partial<Record<string, BodyState | null>>
@@ -124,13 +127,13 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
       ) => void,
       single: ((value: BodyState | null) => void) | null,
     ): Promise<void> => {
-      const gen = (loadGenRef.current.get(slot) ?? 0) + 1
-      loadGenRef.current.set(slot, gen)
+      const gen = (loadGenRef.current.get(genSlot) ?? 0) + 1
+      loadGenRef.current.set(genSlot, gen)
       const sessionAtStart = props.sessionId
       const apply = (value: BodyState | null): void => {
-        if (loadGenRef.current.get(slot) !== gen || sessionRef.current !== sessionAtStart) return
+        if (loadGenRef.current.get(genSlot) !== gen || sessionRef.current !== sessionAtStart) return
         if (single !== null) { single(value); return }
-        set(prev => ({ ...prev, [slot]: value }))
+        set(prev => ({ ...prev, [storeKey]: value }))
       }
       apply({ state: 'loading' })
       const answer = await readFullText(seq)
@@ -140,17 +143,50 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
 
     const runCheckup = useCallback(() => { diagnostics.run() }, [diagnostics])
 
+    // 任何让确认框旧正文读取失效的路径都要递增这一代次（单例正文状态，单一槽位）。
+    const invalidateConfirm = useCallback(() => {
+      loadGenRef.current.set(CONFIRM_GEN_SLOT, (loadGenRef.current.get(CONFIRM_GEN_SLOT) ?? 0) + 1)
+    }, [])
+
     const openConfirm = useCallback((findingId: string, key: string) => {
+      invalidateConfirm()
       setConfirm({ findingId, key })
       setConfirmBody(null)
-    }, [])
+    }, [invalidateConfirm])
 
     const locate = useCallback((key: string) => {
       const sourceKey = diagnosticSourceKeyFromString(key)
-      const found = sourceKey !== null && props.onLocate !== undefined ? props.onLocate(sourceKey) : false
+      if (sourceKey === null) {
+        setLocateFailed(prev => ({ ...prev, [key]: true }))
+        return
+      }
+      if (props.onLocate === undefined) {
+        // 没有定位桥：定位不可用 ⟹ 直接按身份读全文（不伪造定位成功，也不停在失败态）。
+        const event = diagnosticEventSeqOf(key)
+        if (event === null) {
+          setLocateFailed(prev => ({ ...prev, [key]: true }))
+          return
+        }
+        setLocateFailed((prev) => {
+          if (!(key in prev)) return prev
+          const next = { ...prev }
+          Reflect.deleteProperty(next, key)
+          return next
+        })
+        void loadInto(`locate:${key}`, key, event.seq, setTexts, null)
+        return
+      }
+      const found = props.onLocate(sourceKey)
       setLocateFailed(prev => ({ ...prev, [key]: !found }))
-      if (!found) setTexts(prev => ({ ...prev, [key]: null }))
-    }, [props.onLocate])
+      // 定位结果变化（含失败转成功）：旧的按身份全文/错误与仍在飞的读取都失效。
+      loadGenRef.current.set(`locate:${key}`, (loadGenRef.current.get(`locate:${key}`) ?? 0) + 1)
+      setTexts((prev) => {
+        if (!(key in prev)) return prev
+        const next = { ...prev }
+        Reflect.deleteProperty(next, key)
+        return next
+      })
+    }, [props.onLocate, loadInto])
 
     const report = diagnostics.report
     const decisions = diagnostics.decisions
@@ -237,7 +273,12 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
       'aria-modal': 'false',
       'aria-label': t('diag.trim.confirmTitle'),
       'data-redline-diag-trim-confirm': key,
-      onKeyDown: (event: { key: string }) => { if (event.key === 'Escape') setConfirm(null) },
+      onKeyDown: (event: { key: string }) => {
+        if (event.key !== 'Escape') return
+        invalidateConfirm()
+        setConfirm(null)
+        setConfirmBody(null)
+      },
     },
     h('p', { className: 'redline-diag-trim-title' }, t('diag.trim.confirmTitle')),
     h('div', { className: 'redline-diag-trim-keyrow' },
@@ -249,10 +290,14 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
       'data-redline-diag-trim-expand': key,
       'aria-expanded': confirmBody !== null,
       onClick: () => {
-        if (confirmBody !== null) { setConfirmBody(null); return }
+        if (confirmBody !== null) {
+          invalidateConfirm()
+          setConfirmBody(null)
+          return
+        }
         const event = diagnosticEventSeqOf(key)
         if (event === null) { setConfirmBody({ state: 'error', code: REDLINE_ERROR.historyUnavailable, message: '' }); return }
-        void loadInto(key, event.seq, () => {}, setConfirmBody)
+        void loadInto(CONFIRM_GEN_SLOT, key, event.seq, () => {}, setConfirmBody)
       },
     }, t('diag.trim.body')),
     confirmBody !== null && confirmBody.state === 'loading'
@@ -272,7 +317,11 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
         type: 'button',
         className: 'redline-diag-btn',
         'data-redline-diag-trim-cancel': key,
-        onClick: () => { setConfirm(null); setConfirmBody(null) },
+        onClick: () => {
+          invalidateConfirm()
+          setConfirm(null)
+          setConfirmBody(null)
+        },
       }, t('diag.trim.cancel')),
       h('button', {
         type: 'button',
@@ -282,7 +331,11 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
         onClick: () => {
           void (async () => {
             const done = await diagnostics.decide('trim', { findingId: finding.id, key })
-            if (done) { setConfirm(null); setConfirmBody(null) }
+            if (done) {
+              invalidateConfirm()
+              setConfirm(null)
+              setConfirmBody(null)
+            }
           })()
         },
       }, t('diag.trim.ok'))))
@@ -310,7 +363,8 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
       keys.map((key) => {
         const decision = decisionOf(decisions, finding, key)
         const event = key === null ? null : diagnosticEventSeqOf(key)
-        const overridden = key !== null && decision?.action === 'trim' && diagnosticTrimOverriddenByEdit(key, props.drafts ?? {})
+        const overridden = key !== null && decision?.action === 'trim'
+          && (diagnostics.overriddenKeys?.includes(key) ?? false)
         const failed = key !== null && locateFailed[key]
         return h('div', { className: 'redline-diag-keyrow', key: key ?? 'global', 'data-redline-diag-key': key ?? '' },
           key === null
@@ -391,12 +445,13 @@ export function makeDiagnosticsCard(kit: ViewKit): (props: DiagnosticsCardProps)
                   type: 'button',
                   className: 'redline-diag-link',
                   'data-redline-diag-fulltext': key,
-                  onClick: () => { void loadInto(key, event.seq, setTexts, null) },
+                  onClick: () => { void loadInto(`locate:${key}`, key, event.seq, setTexts, null) },
                 }, t('diag.fulltext')),
               h('span', { className: 'redline-diag-cap' }, t('diag.fulltext.hint')),
-              fullTextBlock(key))
+              null)
             : null,
-          confirm !== null && key !== null && confirm.key === key ? trimConfirm(finding, key) : null)
+          key === null ? null : fullTextBlock(key),
+          confirm !== null && key !== null && confirm.findingId === finding.id && confirm.key === key ? trimConfirm(finding, key) : null)
       }))
     }
 

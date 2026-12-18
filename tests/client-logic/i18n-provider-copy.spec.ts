@@ -6,21 +6,22 @@
  * **多模态**子代理。文案写成「多模态子代理」才与具体厂商解耦；写回 `agy` 就是把
  * 某一家实现钉成契约，换 provider 后文案立刻失真。
  *
- * 断言按需求写，不按实现写：两个 key 在 zh / en 双字典都存在、zh 含「多模态子代理」、
- * en 含 `multimodal subagent`，且四条文案都不含 `/agy|antigravity/i`。负例先证明
+ * 断言按需求写，不按实现写：幸存 key `supervisor.executorBridgeWarn`（SupervisorDock
+ * 执行模型提示）在 zh / en 双字典都存在、zh 含「多模态子代理」、
+ * en 含 `multimodal subagent`，且两条文案都不含 `/agy|antigravity/i`。负例先证明
  * 匹配器能命中旧文案样例，再证明字典里零命中，避免「零命中」只是匹配器写错。
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
 
-const KEYS = ['supervisor.executorBridgeWarn', 'anchor.executorBridgeWarn'] as const
+const KEYS = ['supervisor.executorBridgeWarn'] as const
 
 /** 具体厂商名（`agy` 是 antigravity 的 CLI 缩写）——任何用户可见文案都不该出现。 */
 const PROVIDER_NAME = /agy|antigravity/i
 
 describe('CLI 桥接文案（用户可见）', () => {
-  test('两条 key 在 zh / en 双字典中都存在', () => {
+  test('key 在 zh / en 双字典中都存在', () => {
     for (const key of KEYS) {
       assert.equal(typeof DICT_ZH[key], 'string', `DICT_ZH 缺 key：${key}`)
       assert.equal(typeof DICT_EN[key], 'string', `DICT_EN 缺 key：${key}`)
@@ -39,7 +40,7 @@ describe('CLI 桥接文案（用户可见）', () => {
     }
   })
 
-  test('两条文案都不点名 provider', () => {
+  test('zh / en 文案都不点名 provider', () => {
     // 先证明匹配器真的能命中旧文案，再证明字典里零命中。
     const legacy = [
       'CLI 桥接型执行模型……视觉/画面任务再显式派给 agy 子代理。',

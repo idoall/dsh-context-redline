@@ -48,7 +48,9 @@ const REPO_ROOT = resolve(SPEC_DIR, '..', '..')
 const CLI = join(REPO_ROOT, 'scripts', 'symbol-index.mjs')
 
 const REDLINE_CHANNEL = 'src/host/redline-channel.ts'
-const CONTEXT_VIEW = 'src/client/components/contextView.tsx'
+const SUPERVISOR_DOCK = 'src/client/components/supervisorDock.tsx'
+const SUPERVISOR_CONTROLS = 'src/client/components/supervisorControls.tsx'
+const MERGE_ACTION_BUS = 'src/client/components/mergeActionBus.ts'
 const WORKTREE_MERGE = 'src/client/components/worktreeMerge.tsx'
 
 const TMP_DIRS: string[] = []
@@ -218,14 +220,14 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.match(sourceLine(REDLINE_CHANNEL, row.endLine), /^[\s)\]};,]*$/)
   })
 
-  test('src/client/components/contextView.tsx reports viewScroll at 64 as Map-backed shared state', () => {
-    const report = reportOf([CONTEXT_VIEW])
-    assert.equal(report.lineCount, 1648)
+  test('src/client/components/mergeActionBus.ts reports entries at 62 as Map-backed shared state', () => {
+    const report = reportOf([MERGE_ACTION_BUS])
+    assert.equal(report.lineCount, lineCountOf(MERGE_ACTION_BUS))
 
-    const row = symbolNamed(report, 'viewScroll')
+    const row = symbolNamed(report, 'entries')
     assert.equal(row.kind, 'const')
-    assert.equal(row.startLine, 64)
-    assert.equal(row.endLine, 64)
+    assert.equal(row.startLine, 62)
+    assert.equal(row.endLine, 62)
     assert.equal(row.depth, 0)
     assert.equal(row.exported, false)
     assert.equal(row.sharedState, true)
@@ -233,13 +235,16 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(row.initializerKind, 'map')
   })
 
-  test('src/client/components/contextView.tsx reports SUPERVISOR_BLOCK_CATEGORY_SET at 83-90 as Set-backed', () => {
-    const report = reportOf([CONTEXT_VIEW])
+  test('src/client/components/supervisorControls.tsx reports SUPERVISOR_BLOCK_CATEGORY_SET at 23-30 as Set-backed', () => {
+    const report = reportOf([SUPERVISOR_CONTROLS])
+    assert.equal(report.lineCount, lineCountOf(SUPERVISOR_CONTROLS))
+
     const row = symbolNamed(report, 'SUPERVISOR_BLOCK_CATEGORY_SET')
-    assert.equal(row.kind, 'const')
-    assert.equal(row.startLine, 83)
-    assert.equal(row.endLine, 90)
+    assert.equal(row.kind, 'export-const')
+    assert.equal(row.startLine, 23)
+    assert.equal(row.endLine, 30)
     assert.equal(row.depth, 0)
+    assert.equal(row.exported, true)
     assert.equal(row.sharedState, true)
     assert.equal(row.declarationKind, 'const')
     assert.equal(row.initializerKind, 'set')
@@ -269,30 +274,35 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
     assert.equal(row.sharedState, false)
   })
 
-  test('reports depth-2 handlers inside ContextViewBody with the direct container', () => {
-    const report = reportOf([CONTEXT_VIEW])
+  test('reports depth-2 handlers inside makeSupervisorDock with the direct container', () => {
+    const report = reportOf([SUPERVISOR_DOCK])
 
-    const body = symbolNamed(report, 'ContextViewBody')
-    assert.equal(body.kind, 'nested-function')
-    assert.equal(body.depth, 1)
-    assert.equal(body.nested, true)
-    assert.equal(body.container, 'makeContextView')
-    assert.equal(body.startLine, 233)
-    assert.equal(body.endLine, 1641)
+    const top = symbolNamed(report, 'makeSupervisorDock')
+    assert.equal(top.kind, 'export-function')
+    assert.equal(top.depth, 0)
+    assert.equal(top.exported, true)
+    assert.equal(top.container, null)
+    assert.equal(top.startLine, 149)
+    assert.equal(top.endLine, 996)
+
+    const handler = symbolNamed(report, 'runDockWrite')
+    assert.equal(handler.kind, 'nested-const')
+    assert.equal(handler.depth, 1)
+    assert.equal(handler.nested, true)
+    assert.equal(handler.container, 'makeSupervisorDock')
+    assert.equal(handler.startLine, 310)
+    assert.equal(handler.endLine, 371)
 
     const depthTwoAnchors: Array<[string, number, number]> = [
-      ['setDnaMode', 377, 380],
-      ['toggleKind', 390, 396],
-      ['load', 535, 581],
-      ['applySupervisorAnswer', 670, 686],
-      ['refreshSupervisorNow', 692, 725],
+      ['stillOwns', 329, 332],
+      ['fail', 333, 335],
     ]
     for (const [name, startLine, endLine] of depthTwoAnchors) {
       const row = symbolNamed(report, name)
       assert.equal(row.kind, 'nested-const', `${name} kind`)
       assert.equal(row.depth, 2, `${name} depth`)
       assert.equal(row.nested, true, `${name} nested`)
-      assert.equal(row.container, 'ContextViewBody', `${name} container`)
+      assert.equal(row.container, 'runDockWrite', `${name} container`)
       assert.equal(row.startLine, startLine, `${name} startLine`)
       assert.equal(row.endLine, endLine, `${name} endLine`)
     }
@@ -304,8 +314,8 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
       { file: channelFixture, name: 'SampleOpContext', startLine: 3, endLine: 6, isAbsolute: true },
       { file: channelFixture, name: 'SAMPLE_SLOW_ROUTE_MS', startLine: 8, endLine: 8, isAbsolute: true },
       { file: channelFixture, name: 'watchSampleChannel', startLine: 10, endLine: 14, isAbsolute: true },
-      { file: CONTEXT_VIEW, name: 'viewScroll', startLine: 64, endLine: 64 },
-      { file: CONTEXT_VIEW, name: 'SUPERVISOR_BLOCK_CATEGORY_SET', startLine: 83, endLine: 90 },
+      { file: MERGE_ACTION_BUS, name: 'entries', startLine: 62, endLine: 62 },
+      { file: SUPERVISOR_CONTROLS, name: 'SUPERVISOR_BLOCK_CATEGORY_SET', startLine: 23, endLine: 30 },
       { file: WORKTREE_MERGE, name: 'WorktreeMergeArea', startLine: 190, endLine: 770 },
       { file: WORKTREE_MERGE, name: 'confirmMerge', startLine: 497, endLine: 549 },
     ]
@@ -329,7 +339,7 @@ describe('symbol-index: anchored line evidence (1-based, closed interval)', () =
 
 describe('symbol-index: --json and table output', () => {
   test('--json writes parseable JSON to stdout and nothing else', () => {
-    const result = runCli([CONTEXT_VIEW, '--json'])
+    const result = runCli([SUPERVISOR_DOCK, '--json'])
     assert.equal(result.status, 0)
     assert.ok(!result.stdout.includes('symbol-index:'), `stdout must not carry logs, got: ${result.stdout.slice(0, 200)}`)
     assert.ok(!result.stdout.includes('\u001b'), 'stdout must not carry ANSI escapes')
@@ -384,13 +394,14 @@ describe('symbol-index: --json and table output', () => {
     const mergeTopLevel = leading(mergeLines, '*WorktreeMergeArea')
     assert.equal(leading(mergeLines, 'confirmMerge') - mergeTopLevel, 2, 'depth 1 indents two spaces')
 
-    const viewLines = linesOf(CONTEXT_VIEW)
-    const viewTopLevel = leading(viewLines, '*makeContextView')
-    assert.equal(leading(viewLines, 'setDnaMode') - viewTopLevel, 4, 'depth 2 indents four spaces')
+    const dockLines = linesOf(SUPERVISOR_DOCK)
+    const dockTopLevel = leading(dockLines, '*makeSupervisorDock')
+    assert.equal(leading(dockLines, 'runDockWrite') - dockTopLevel, 2, 'depth 1 indents two spaces')
+    assert.equal(leading(dockLines, 'stillOwns') - dockTopLevel, 4, 'depth 2 indents four spaces')
 
-    const depthTwo = tableRowFor(parseTable(runCli([CONTEXT_VIEW]).stdout), 'setDnaMode')
+    const depthTwo = tableRowFor(parseTable(runCli([SUPERVISOR_DOCK]).stdout), 'stillOwns')
     assert.equal(depthTwo.cells[0], 'nested-const')
-    assert.equal(depthTwo.cells[5], 'ContextViewBody')
+    assert.equal(depthTwo.cells[5], 'runDockWrite')
   })
 
   test('repeated runs on the same file are byte-identical (idempotent, cold-start safe)', () => {
@@ -437,7 +448,7 @@ describe('symbol-index: non-zero exit paths', () => {
   })
 
   test('two file arguments exit 2 with usage', () => {
-    const result = runCli([REDLINE_CHANNEL, CONTEXT_VIEW])
+    const result = runCli([REDLINE_CHANNEL, SUPERVISOR_DOCK])
     assert.equal(result.status, 2)
     assert.equal(result.stdout, '')
     assert.match(result.stderr, /usage/i)

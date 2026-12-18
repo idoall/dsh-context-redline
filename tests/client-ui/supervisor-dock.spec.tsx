@@ -9,10 +9,12 @@ import type {
   MergeAppliedSnapshot,
   MergePreviewSnapshot,
   SupervisorStatusSummary,
+  SupervisorSwitchInput,
 } from '../../src/client/redlineChannel'
+import { DICT_EN } from '../../src/client/i18n'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { makeKit, mount, query, until } from '../client/helpers/kit'
+import { makeKit, mount, query, text, until, type Mounted } from '../client/helpers/kit'
 import {
   endMergeAction, mergeActionBusyOf, mergeActionSummaryObservationOf, notifyMergeActionRefresh,
   startMergeAction, subscribeMergeActionRefresh,
@@ -259,6 +261,220 @@ describe('SupervisorDock (conversation.input.dock, R6-R12)', () => {
     await flushMicrotasks()
     assert.equal(m.container.querySelector('[data-redline-supervisor-dock="1"]'), null)
     await m.unmount()
+  })
+})
+
+// WP2：旧状态卡独有的督导能力收口到 Dock —— 阻塞原因行 / hostGoal / 模型切换 /
+// 换气 / 通用回退 / 本地化失败提示 / 共享写锁与武装态清零。断言只取 bool/string。
+describe('WP2 · SupervisorDock 承接旧状态卡督导能力', () => {
+  async function mountWith(
+    summary: SupervisorStatusSummary,
+    deps: Parameters<typeof makeSupervisorDock>[1] = {},
+    sessionId = 'sess-wp2-dock',
+  ): Promise<Mounted> {
+    const Dock = makeSupervisorDock(kit, {
+      readSupervisor: async () => ({ ok: true, value: summary }),
+      pollMs: 0,
+      ...deps,
+    })
+    const m = await mount(h(Dock, { sessionId } as never))
+    await until(() => m.container.querySelector('[data-redline-supervisor-dock="1"]') !== null, 'Dock 没有渲染出来')
+    if (m.container.querySelector('[data-redline-supervisor-dock-body="1"]') === null) {
+      const toggle = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-dock-toggle="1"]')
+      await act(async () => { toggle.click() })
+    }
+    return m
+  }
+
+  test('hostGoal 阻塞显示 blocked 芯片/原因行/继续入口；L1 忽略 hostGoal 且不画回退', async () => {
+    const resumes: (string | undefined)[] = []
+    const blocked = summaryOf({
+      status: 'active', phase: 'running',
+      hostGoal: {
+        phase: 'blocked', activation: 'disarmed', roundsStarted: 256, maxGoalRounds: 256,
+        blockedCode: 'round-limit', blockedMessage: 'Goal reached its configured limit of 256 rounds.',
+      },
+    })
+    const m = await mountWith(blocked, {
+      resumeSupervisor: async (_sid, runId, options) => {
+        resumes.push(`${runId}:${options?.overrideMilestone === true ? 'override' : 'plain'}`)
+        return { ok: true, value: blocked }
+      },
+    })
+    try {
+      const root = m.container.querySelector('[data-redline-supervisor-dock="1"]') as HTMLElement
+      const rootText = text(root)
+      assert.ok(rootText.includes(DICT_EN['supervisor.status.blocked']), '宿主目标阻塞时芯片必须是 blocked')
+      assert.equal(rootText.includes(DICT_EN['supervisor.status.active']), false, '停摆的运行不得仍叫 running')
+      const note = m.container.querySelector('[data-redline-supervisor-host-goal="blocked"]')
+      assert.equal(note !== null, true, 'hostGoal 原因行必须渲染')
+      assert.ok(text(note as HTMLElement).includes('round-limit'))
+      const resume = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-resume]')
+      await act(async () => { resume.click() })
+      await until(() => resumes.length === 1, '继续请求没有发出')
+      assert.deepEqual(resumes, ['20261205-demo-run:plain'])
+    } finally { await m.unmount() }
+
+    const l1 = await mountWith(summaryOf({
+      runId: 'l1:wp2', guardTier: 'side-eval', status: 'completed', phase: 'completed',
+      tasks: [{ id: 'T1', title: '一', status: 'DONE' }],
+      hostGoal: { phase: 'paused', activation: 'disarmed' },
+    }))
+    try {
+      assert.equal(l1.container.querySelector('[data-redline-supervisor-host-goal]') === null, true)
+      assert.equal(l1.container.querySelector('[data-redline-supervisor-rollback]') === null, true)
+      assert.equal(l1.container.querySelector('[data-redline-supervisor-resume]') === null, true)
+    } finally { await l1.unmount() }
+  })
+
+  test('阻塞原因行绑定固定文案与动作 id；未知分类只读；换气两次确认后跳新会话', async () => {
+    const switched: SupervisorSwitchInput[] = []
+    const coder = summaryOf({
+      status: 'active', phase: 'running', blockedReason: '评估器连续 3 次不可用',
+      blockCategory: 'infra-quota' as SupervisorStatusSummary['blockCategory'],
+      suggestedAction: '换执行回退模型并继续', suggestedActionId: 'switch-executor',
+      executorModel: 'p/coder', executorFallbackModel: 'p/coder-fb', activeExecutorModel: 'p/coder',
+      evaluatorModel: 'p/judge', evaluatorFallbackModel: 'p/judge-fb',
+    })
+    const m = await mountWith(coder, {
+      switchSupervisor: async (_sid, input) => { switched.push(input); return { ok: true, value: coder } },
+    })
+    try {
+      const row = m.container.querySelector('[data-redline-supervisor-block-category="infra-quota"]')
+      assert.equal(row !== null, true, '阻塞原因行必须带已知分类')
+      assert.ok(text(row as HTMLElement).includes(DICT_EN['supervisor.block.infra-quota']))
+      assert.ok(text(row as HTMLElement).includes('换执行回退模型并继续'))
+      const action = query<HTMLButtonElement>(m.container, '[data-redline-supervisor-block-action="switch-executor"]')
+      await act(async () => { action.click() })
+      await until(() => switched.length === 1, '阻塞行动作没有派发 guard.switch')
+      assert.deepEqual(switched[0], { runId: '20261205-demo-run', role: 'executor', resume: true })
+    } finally { await m.unmount() }
+
+    const unknown = await mountWith(summaryOf({ blockedReason: '未知', blockCategory: 'mystery' as never, suggestedActionId: 'mystery-action' }))
+    try {
+      assert.equal(unknown.container.querySelector('[data-redline-supervisor-block-unknown="1"]') !== null, true)
+      assert.equal(unknown.container.querySelectorAll('[data-redline-supervisor-block-action]').length, 0, '未知动作不得变成按钮')
+    } finally { await unknown.unmount() }
+
+    const opened: string[] = []
+    const breaths: string[] = []
+    const active = summaryOf({ status: 'active', phase: 'running' })
+    const b = await mountWith(active, {
+      breatheSupervisor: async (_sid, runId) => { breaths.push(runId); return { ok: true, value: { sessionId: 'sess-breathed', runId } } },
+      openSession: (sid: string) => { opened.push(sid) },
+    })
+    try {
+      const btn = (): HTMLButtonElement => query<HTMLButtonElement>(b.container, '[data-redline-supervisor-breathe]')
+      assert.equal(text(btn()), DICT_EN['supervisor.breathe'])
+      await act(async () => { btn().click() })
+      assert.equal(breaths.length, 0, '第一次点击只武装')
+      assert.equal(text(btn()), DICT_EN['supervisor.breatheArmed'])
+      await act(async () => { btn().click() })
+      await until(() => breaths.length === 1, '换气请求没有发出')
+      assert.deepEqual(breaths, ['20261205-demo-run'])
+      await until(() => opened.includes('sess-breathed'), '换气成功后没有跳转新会话')
+      await until(() => b.container.querySelector('[data-redline-supervisor-dock="1"]') === null, '换气成功后旧卡片必须清空')
+    } finally { await b.unmount() }
+  })
+
+  test('通用回退两击确认；失败原因本地化；工作树缺失不误画；非审阅停机保留通用继续/回退', async () => {
+    const rollbacks: string[] = []
+    const completed = summaryOf({
+      status: 'completed', phase: 'completed', done: 4, total: 4,
+      currentTaskId: undefined,
+      tasks: [
+        { id: 'T1', title: '一', status: 'DONE' }, { id: 'T2', title: '二', status: 'DONE' },
+        { id: 'T3', title: '三', status: 'DONE' }, { id: 'T4', title: '四', status: 'DONE' },
+      ],
+    })
+    const m = await mountWith(completed, {
+      rollbackSupervisor: async (_sid, runId) => { rollbacks.push(runId); return { ok: true, value: summaryOf({ status: 'active', phase: 'running', tasks: completed.tasks }) } },
+    })
+    try {
+      const btn = (): HTMLButtonElement => query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback]')
+      assert.equal(text(btn()), DICT_EN['supervisor.rollback'])
+      await act(async () => { btn().click() })
+      assert.equal(rollbacks.length, 0, '第一次点击只武装')
+      assert.equal(text(btn()), DICT_EN['supervisor.rollbackArmed'])
+      await act(async () => { btn().click() })
+      await until(() => rollbacks.length === 1, '通用回退没有发出')
+    } finally { await m.unmount() }
+
+    const failing = await mountWith(completed, {
+      rollbackSupervisor: async () => ({ ok: false, code: 'redline/turn-open', message: 'the session has an open turn' }),
+    })
+    try {
+      const btn = query<HTMLButtonElement>(failing.container, '[data-redline-supervisor-rollback]')
+      await act(async () => { btn.click() })
+      await act(async () => { btn.click() })
+      const expected = DICT_EN['supervisor.actionFailedDetail']
+        .replace('{action}', DICT_EN['supervisor.rollbackFailed'])
+        .replace('{reason}', DICT_EN['redline.err.turn-open'])
+      await until(() => text(failing.container).includes(expected), 'turn-open 拒绝必须本地化')
+      assert.equal(failing.container.querySelector('[data-redline-supervisor-error="1"]') !== null, true)
+    } finally { await failing.unmount() }
+
+    const missing = await mountWith(summaryOf({ status: 'completed', phase: 'completed', worktreeMissing: true }))
+    try {
+      assert.equal(missing.container.querySelector('[data-redline-supervisor-rollback]') === null, true, '工作树缺失时不得出现回退')
+    } finally { await missing.unmount() }
+
+    const fuseCalls: string[] = []
+    const fuse = await mountWith(summaryOf({
+      status: 'blocked', phase: 'blocked', goalBlockKind: undefined, done: 1, total: 3,
+      blockedReason: '连续 2 轮没有产生新东西',
+    }), {
+      resumeSupervisor: async (_sid, runId) => {
+        fuseCalls.push('resume:' + runId)
+        return { ok: true, value: summaryOf({ status: 'active', phase: 'running' }) }
+      },
+      rollbackSupervisor: async (_sid, runId) => {
+        fuseCalls.push('rollback:' + runId)
+        return { ok: true, value: summaryOf({ status: 'active', phase: 'running' }) }
+      },
+    })
+    try {
+      const resume = query<HTMLButtonElement>(fuse.container, '[data-redline-supervisor-resume]')
+      assert.equal(text(resume), DICT_EN['supervisor.resume'], '非审阅停机仍给通用继续')
+      await act(async () => { resume.click() })
+      await until(() => fuseCalls.length === 1, '非审阅停机的继续请求没有发出')
+      assert.deepEqual(fuseCalls, ['resume:20261205-demo-run'])
+      const rollback = (): HTMLButtonElement => query<HTMLButtonElement>(fuse.container, '[data-redline-supervisor-rollback]')
+      assert.equal(text(rollback()), DICT_EN['supervisor.rollback'], '非审阅停机仍给通用回退')
+      await act(async () => { rollback().click() })
+      assert.equal(text(rollback()), DICT_EN['supervisor.rollbackArmed'], '通用回退第一次点击只武装')
+      await act(async () => { rollback().click() })
+      await until(() => fuseCalls.length === 2, '非审阅停机的回退请求没有发出')
+      assert.deepEqual(fuseCalls, ['resume:20261205-demo-run', 'rollback:20261205-demo-run'])
+    } finally { await fuse.unmount() }
+  })
+
+  test('武装清零与并发互斥：外部 action-start 清空回退/换气/放行；忙时绕过 disabled 的点击被入口拒绝', async () => {
+    const sessionId = 'sess-wp2-lock'
+    const active = summaryOf({
+      status: 'active', phase: 'running',
+      hostGoal: { phase: 'active', activation: 'disarmed' },
+    })
+    const m = await mountWith(active, { readSupervisor: async () => ({ ok: true, value: active }) }, sessionId)
+    try {
+      const breathe = (): HTMLButtonElement => query<HTMLButtonElement>(m.container, '[data-redline-supervisor-breathe]')
+      const rollback = (): HTMLButtonElement => query<HTMLButtonElement>(m.container, '[data-redline-supervisor-rollback]')
+      await act(async () => { breathe().click() })
+      assert.equal(text(breathe()), DICT_EN['supervisor.breatheArmed'])
+      await act(async () => { rollback().click() })
+      assert.equal(text(breathe()), DICT_EN['supervisor.breathe'], '回退武装必须清掉换气确认态')
+      assert.equal(text(rollback()), DICT_EN['supervisor.rollbackArmed'])
+      let token: ReturnType<typeof startMergeAction> | null = null
+      await act(async () => { token = startMergeAction(sessionId, active.runId) })
+      await until(() => text(rollback()) === DICT_EN['supervisor.rollback'], '外部 action-start 必须同步清零回退武装态')
+      assert.equal(rollback().disabled, true)
+      assert.equal(breathe().disabled, true)
+      rollback().disabled = false
+      await act(async () => { rollback().click() })
+      assert.equal(text(rollback()), DICT_EN['supervisor.rollback'], '忙时点击不得重新武装')
+      await act(async () => { if (token !== null) endMergeAction(token) })
+      await until(() => rollback().disabled === false && breathe().disabled === false, '结算后解除禁用')
+    } finally { await m.unmount() }
   })
 })
 

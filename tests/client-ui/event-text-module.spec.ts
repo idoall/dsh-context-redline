@@ -1,12 +1,11 @@
 // 共享解耦（evidence/review-2026-12-17 §6.4）：事件文案纯函数拆到 eventText.ts，
-// viewkit 只依赖新模块，events.tsx 保留 re-export 兼容旧调用方。
+// viewkit 只依赖新模块；旧面板 events.tsx 已在 WP3 下线删除。
 // 本文件位于 client-ui 门禁车道（jsdom + React），避免落在非门禁的 tests/client 车道。
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import { makeEventText } from '../../src/client/components/eventText'
-import { makeEventText as makeEventTextFromEvents } from '../../src/client/components/events'
 import { makeViewKit } from '../../src/client/viewkit'
 import { makeTranslate } from '../client/helpers/kit'
 import { definesLocal, importsModule, moduleSpecifiers } from '../helpers/sourceGuard'
@@ -15,16 +14,9 @@ import type { ContextEventRecord } from '../../src/shared/types'
 const EVENTS_PATH = join(process.cwd(), 'src/client/components/events.tsx')
 const EVENT_TEXT_PATH = join(process.cwd(), 'src/client/components/eventText.ts')
 const VIEWKIT_PATH = join(process.cwd(), 'src/client/viewkit.ts')
-const EVENTS_SOURCE = readFileSync(EVENTS_PATH, 'utf8')
 const VIEWKIT_SOURCE = readFileSync(VIEWKIT_PATH, 'utf8')
 
 describe('eventText module decoupling', () => {
-  test('events.tsx re-exports the same makeEventText binding (single implementation)', () => {
-    assert.equal(makeEventTextFromEvents, makeEventText)
-    assert.ok(!definesLocal(EVENTS_SOURCE, ['makeEventText']), 'events.tsx 不得再保留第二份 makeEventText 实现')
-    assert.ok(importsModule(EVENTS_SOURCE, EVENTS_PATH, EVENT_TEXT_PATH), 'events.tsx 必须从 eventText 转出')
-  })
-
   test('viewkit imports makeEventText from eventText, not from events', () => {
     assert.ok(importsModule(VIEWKIT_SOURCE, VIEWKIT_PATH, EVENT_TEXT_PATH), 'viewkit 要从 eventText 导入')
     assert.ok(!importsModule(VIEWKIT_SOURCE, VIEWKIT_PATH, EVENTS_PATH), 'viewkit 不许再依赖 events')
@@ -149,5 +141,68 @@ describe('eventText module decoupling', () => {
     const kit = makeViewKit(t)
     assert.equal(kit.eventLabel(inject), eventLabel(inject))
     assert.equal(kit.eventAt(compact), eventAt(compact))
+  })
+})
+
+// 迁移自基线 tests/client/components/events.spec.ts:22-72（WP3 删除旧组件时丢失的 8 条
+// 行为守卫）：只依赖幸存的 eventText 纯函数与真实词典，不依赖已删面板组件/样式。
+function ev(over: Partial<ContextEventRecord> & { kind: ContextEventRecord['kind'] }): ContextEventRecord {
+  return { seq: 1, time: 0, ...over }
+}
+
+describe('makeEventText.eventLabel', () => {
+  const { eventLabel } = makeEventText(makeTranslate('en'))
+
+  test('compaction counts the replaced messages (absent count folds to 0)', () => {
+    assert.equal(eventLabel(ev({ kind: 'compaction', count: 3 })), 'Context compacted (summary replaced 3 messages)')
+    assert.equal(eventLabel(ev({ kind: 'compaction' })), 'Context compacted (summary replaced 0 messages)')
+  })
+
+  test('prune has a fixed label', () => {
+    assert.equal(eventLabel(ev({ kind: 'prune' })), 'Tool output pruned')
+  })
+
+  test('model switch interpolates from/to, ? for a missing side', () => {
+    assert.equal(eventLabel(ev({ kind: 'model', from: 'a', to: 'b' })), 'Model switched: a → b')
+    assert.equal(eventLabel(ev({ kind: 'model', from: 'a' })), 'Model switched: a → ?')
+    assert.equal(eventLabel(ev({ kind: 'model', to: 'b' })), 'Model switched: ? → b')
+  })
+
+  test('mode labels resolve per name; a missing name resolves to the raw key', () => {
+    assert.equal(eventLabel(ev({ kind: 'mode', name: 'plan.on' })), 'Plan mode on')
+    assert.equal(eventLabel(ev({ kind: 'mode', name: 'plan.off' })), 'Plan mode off')
+    assert.equal(eventLabel(ev({ kind: 'mode' })), 'ev.mode.?')
+  })
+
+  test('skill injects name the skill, ? when missing', () => {
+    assert.equal(eventLabel(ev({ kind: 'inject', sub: 'skill', name: 'code-review' })), 'Skill injected (code-review)')
+    assert.equal(eventLabel(ev({ kind: 'inject', sub: 'skill' })), 'Skill injected (?)')
+  })
+
+  test('plain injects label their form, then append name and detail', () => {
+    assert.equal(eventLabel(ev({ kind: 'inject' })), 'Context Injection')
+    assert.equal(eventLabel(ev({ kind: 'inject', form: 'notice' })), 'Notice')
+    assert.equal(eventLabel(ev({ kind: 'inject', form: 'notice', name: 'hook' })), 'Notice · hook')
+    assert.equal(eventLabel(ev({ kind: 'inject', detail: 'from the producer' })), 'Context Injection · from the producer')
+    assert.equal(eventLabel(ev({ kind: 'inject', form: 'notice', name: 'hook', detail: 'd' })), 'Notice · hook · d')
+  })
+})
+
+describe('makeEventText.eventAt', () => {
+  const { eventAt } = makeEventText(makeTranslate('en'))
+
+  test('boundary events label the gap: same-turn range, cross-turn range, single point', () => {
+    assert.equal(eventAt(ev({ kind: 'compaction', turn: 2, step: 4, fromTurn: 2, fromStep: 3 })), 'Turn 2 · Step 3→4')
+    assert.equal(eventAt(ev({ kind: 'prune', turn: 51, step: 1, fromTurn: 50, fromStep: 8 })), 'Turn 50 · Step 8 → Turn 51 · Step 1')
+    assert.equal(eventAt(ev({ kind: 'compaction', turn: 2, step: 3 })), 'Turn 2 · Step 3')
+    // A partial from-side falls back to the single point.
+    assert.equal(eventAt(ev({ kind: 'compaction', turn: 2, step: 3, fromTurn: 2 })), 'Turn 2 · Step 3')
+  })
+
+  test('missing turn/step yields null; non-boundary kinds keep their single point', () => {
+    assert.equal(eventAt(ev({ kind: 'compaction' })), null)
+    assert.equal(eventAt(ev({ kind: 'prune', turn: 1 })), null)
+    assert.equal(eventAt(ev({ kind: 'inject', turn: 1, step: 2 })), 'Turn 1 · Step 2')
+    assert.equal(eventAt(ev({ kind: 'model' })), null)
   })
 })

@@ -56,7 +56,7 @@ const IMAGE_ACTIONS: readonly DiagnosticAction[] = ['keep', 'dismiss']
 const DUPLICATE_ROLES: readonly DiagnosticSourceRole[] = ['inject', 'skill']
 
 /** 一条条目的身份核验结果。`key === null` ⟹ 不能作为任何决定的目标。 */
-interface VerifiedEntry {
+export interface VerifiedEntry {
   readonly entry: DiagnosticEntry
   readonly key: string | null
   /** 身份不可核验的机器码（`duplicate-identity` / `invalid-identity`）。 */
@@ -157,8 +157,13 @@ function verifyEntry(entry: DiagnosticEntry): VerifiedEntry {
   return { entry, key: entry.key, defect: null }
 }
 
-/** 身份与结构核验 + 撞 key 检测：撞 key 的两条都不可作为目标（不静默挑一条）。 */
-function verifyEntries(entries: readonly DiagnosticEntry[]): VerifiedEntry[] {
+/**
+ * 身份与结构核验 + 撞 key 检测：撞 key 的两条都不可作为目标（不静默挑一条）。
+ *
+ * 单一真相源：D06 的 invalid-identity/duplicate-identity 与宿主 `overriddenKeys`
+ * 都必须走这一份核验，不能在宿主侧另抄一份 parse/key 子集。
+ */
+export function verifyDiagnosticEntries(entries: readonly DiagnosticEntry[]): VerifiedEntry[] {
   const verified = entries.map(verifyEntry)
   const countByKey = new Map<string, number>()
   for (const item of verified) {
@@ -170,6 +175,22 @@ function verifyEntries(entries: readonly DiagnosticEntry[]): VerifiedEntry[] {
     }
     return item
   })
+}
+
+/**
+ * 可被本地编辑覆盖（编辑正文胜过裁剪建议）的已验证唯一身份，按条目顺序。
+ *
+ * 与 {@link verifyDiagnosticEntries}/D06 共用同一份身份与结构核验：任何
+ * invalid-identity / duplicate-identity 条目都不会进入；删除墓碑/已删除编辑不算覆盖。
+ */
+export function overridableDiagnosticKeys(entries: readonly DiagnosticEntry[]): string[] {
+  const keys: string[] = []
+  for (const item of verifyDiagnosticEntries(entries)) {
+    if (item.key === null) continue
+    if (!(item.entry.edited && !item.entry.deleted)) continue
+    keys.push(item.key)
+  }
+  return keys
 }
 
 /** D03 的形状门禁：纯文本 inject/skill user-message（媒体/工具结果/未知 producer 都不参加）。 */
@@ -221,7 +242,7 @@ function unknownFinding(suffix: string, evidence: readonly DiagnosticEvidence[],
 }
 
 function diagnoseRules(input: DiagnosticInput): Diagnosis {
-  const verified = verifyEntries(input.entries)
+  const verified = verifyDiagnosticEntries(input.entries)
   const targeted: Targeted[] = []
   for (const item of verified) {
     if (item.key !== null) targeted.push({ entry: item.entry, key: item.key })

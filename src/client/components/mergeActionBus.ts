@@ -1,9 +1,9 @@
 /**
  * 督导宿主写动作的跨挂载面共享总线（review-execution-r8 P2-2 / P2-3 / P3-2）。
  *
- * 同一个会话可能同时挂着督导 Dock 与状态卡两块界面。所有宿主写动作
- * （合并/清理/回退/放行/继续/换气/切模型）都必须在这里登记一个带代次的 token，
- * 任意一面开始写动作后，另一面必须：
+ * 同一会话可有多个挂载面/组件实例共享总线（当前 UI 入口 SupervisorDock 及其内
+ * 条件挂载的 WorktreeMergeArea 也订阅同一总线）。所有宿主写动作（合并/清理/回退/
+ * 放行/继续/换气/切模型）都必须在这里登记带代次的 token；任一面开始后其他挂载面必须：
  *   1. 立即进入在途禁用（所有写按钮不可再发，handler 入口还会同步复查）；
  *   2. 通过同步 action-start 通知立即清零已武装的二次确认态——不依赖 React
  *      渲染后 effect 观察布尔中间态，所以同一事件批处理里 start→同步 throw→end
@@ -211,8 +211,8 @@ export function claimSummaryObservation(sessionId: string, sequence: number): bo
 }
 
 /**
- * 观察某会话最新摘要的 runId（Dock 的 applySnapshot 与状态卡 applySupervisorSnapshot
- * 共用这一份 per-session 记录，review-execution-r10 P2-2）。
+ * 观察某会话最新摘要的 runId（当前由 SupervisorDock 的 applySnapshot 调用；
+ * 同一会话的多个挂载面共用这一份 per-session 记录，review-execution-r10 P2-2）。
  *
  * 只要同一会话的摘要 runId 与上次观察不同（含 old→null→new），立即作废旧 run 的
  * 在途 token；不依赖条件挂载的 WorktreeMergeArea 是否还在（Dock 折叠会卸载它，

@@ -15,9 +15,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import { PREFLIGHT_FIXABLE, makeChildCard, type ChildCardProps } from '../../src/client/components/childCard'
-import { REDLINE_EXAM_ITEMS, examReportOfItems, type ExamItem } from '../../src/shared/redline-exam'
-import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeSummary } from '../../src/client/components/contextView'
+import { WorktreeMergeArea, WorktreeMissingNotice, type WorktreeMergeSummary } from '../../src/client/components/worktreeMerge'
 import {
   endMergeAction, startMergeAction, type MergeActionToken,
 } from '../../src/client/components/mergeActionBus'
@@ -25,66 +23,12 @@ import {
   DICT_EN, DICT_ZH,
 } from '../../src/client/i18n'
 import type {
-  GuardPrepareInput, GuardPreflightInput, MergeAppliedSnapshot, MergePreviewSnapshot, MergePreviewValue,
-  RepoFacts,
+  MergeAppliedSnapshot, MergePreviewSnapshot, MergePreviewValue,
 } from '../../src/client/redlineChannel'
 import { keydown, makeKit, mount, query, queryAll, text, type Mounted } from '../client/helpers/kit'
 
-/** 全绿体检：客户端只看 level，8 项标题来自共享常量。 */
-const EXAM_GREEN = examReportOfItems(REDLINE_EXAM_ITEMS.map(item => ({
-  id: item.id, level: 'green' as const, title: item.title, detail: '通过',
-} as ExamItem)))
-
 const kit = makeKit()
-const Card = makeChildCard(kit)
 const t = kit.t
-
-const PLAN = {
-  items: [{ label: '从哪儿开始', text: '从最后聊完的那一轮开始。' }],
-  carriedSeqs: [1], excludedSeqs: [], draftRevision: 'd1-w11', prompt: '任务 A',
-  metrics: { bytes: 10, lines: 1, edits: 1 }, refusal: null,
-  config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
-}
-
-const ANCHOR_PLAN = {
-  snapshot: '目标：目标 A\n\n验收：验收 A\n\n纪律：纪律 A',
-  snapshotFingerprint: 'sf-w11', requestFingerprint: 'rf-w11', title: '目标 A', workspaceId: 'workspace',
-  cwd: '/repo',
-  config: { agentPreset: 'standard', provider: 'provider-a', model: 'model-a' },
-}
-
-const MODELS = [{ provider: 'provider-a', providerName: 'A', model: 'model-a', modelName: 'A', efforts: [] }]
-
-async function openCard(props: Partial<ChildCardProps> = {}): Promise<Mounted> {
-  const full = {
-    sessionId: 'session-parent',
-    rows: [],
-    live: true,
-    turnOpen: false,
-    carriedCount: 0,
-    models: MODELS,
-    plan: () => Promise.resolve({ ok: true as const, value: PLAN }),
-    start: () => Promise.resolve({
-      ok: true as const,
-      value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null },
-    }),
-    planAnchor: () => Promise.resolve({ ok: true as const, value: ANCHOR_PLAN }),
-    prepareGuard: () => Promise.resolve({
-      ok: true as const,
-      value: { runId: 'run-w11', root: '/repo/.guard/runs/run-w11', files: ['tasks.json'] },
-    }),
-    startAnchor: () => Promise.resolve({
-      ok: true as const,
-      value: {
-        sessionId: 'session-anchor-w11', title: '目标 A', mode: 'created' as const,
-        delivery: 'sent' as const, messageId: 'm1',
-      },
-    }),
-    openSession: () => {},
-    ...props,
-  } as unknown as ChildCardProps
-  return await mount(h(Card, full))
-}
 
 async function settle(ms = 40): Promise<void> {
   await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
@@ -104,31 +48,7 @@ function allByTestId<T extends Element = HTMLElement>(root: ParentNode, id: stri
   return [...root.querySelectorAll<T>(`[data-testid="${id}"]`)]
 }
 
-async function setArea(root: ParentNode, selector: string, value: string): Promise<void> {
-  const area = query<HTMLTextAreaElement>(root, selector)
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-    setter?.call(area, value)
-    area.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-}
-
-async function openAnchorDialog(m: Mounted): Promise<HTMLElement> {
-  await click(query<HTMLButtonElement>(m.container, '[data-redline-anchor-open]'), 30)
-  return query<HTMLElement>(m.container, '[data-redline-anchor-modal]')
-}
-
-async function openChildDialog(m: Mounted): Promise<HTMLElement> {
-  await click(query<HTMLButtonElement>(m.container, '[data-redline-spawn]'), 30)
-  return query<HTMLElement>(m.container, '[data-redline-confirm]')
-}
-
 // ── 完工合并区的桩数据 ────────────────────────────────────────────────────────
-
-const REPO_WITH_DSH: RepoFacts = {
-  isGit: true, branch: 'dev', defaultBranch: 'main', localBranches: ['main', 'dev'],
-  worktreeServiceAvailable: true,
-}
 
 function summaryOf(extra: Record<string, unknown> = {}): WorktreeMergeSummary {
   return {
@@ -275,310 +195,6 @@ function targetButton(root: ParentNode, branch: string): HTMLElement | null {
 function confirmButton(root: ParentNode): HTMLButtonElement | null {
   return byTestId<HTMLButtonElement>(root, 'merge-confirm')
 }
-
-// ── ① 工作树选项：带规则对话恒为 L2，迁移弹窗仅 L2 渲染 ──────────────────────
-
-describe('W11 · 工作树选项（L0 可选、L2 恒有、无 L1）', () => {
-  test('① 带规则对话（L2）显示可勾选的工作树行，迁移弹窗只有 L2 渲染', async () => {
-    const m = await openCard({
-      readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }),
-    })
-    // 带规则对话恒为 L2：工作树行就在那里，而且默认已按仓库读数勾上。
-    const anchor = await openAnchorDialog(m)
-    assert.ok(byTestId(anchor, 'anchor-worktree-row') !== null, 'L2 必须显示工作树勾选行')
-    const box = query<HTMLInputElement>(anchor, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.checked, true, 'L2 在 git 仓库里默认勾上隔离检出')
-    await click(box)
-    assert.equal(box.checked, false, '这一行真的可点（不是只读展示）')
-    await click(box)
-    assert.equal(box.checked, true)
-    assert.equal(allByTestId(anchor, 'anchor-worktree-row').length, 1, '只有一份控件，不重复渲染')
-    assert.equal(byTestId(anchor, 'merge-section'), null, '创建弹窗永远不出现合并区')
-    await m.unmount()
-
-    // 迁移弹窗：L0 现在**也**渲染这一行（T4-C6：纯净迁移可选用 DSH 工作树，服务可用时
-    // 出现且默认不勾），L1 已经不在可选集合里。L0 与 L2 各只有一份控件，不会叠两行。
-    const m2 = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
-    const childDialog = await openChildDialog(m2)
-    await settle(80)
-    assert.equal(allByTestId(childDialog, 'anchor-worktree-row').length, 1, 'L0 在服务可用时渲染工作树行')
-    assert.equal(
-      query<HTMLInputElement>(childDialog, '[data-redline-anchor-supervisor-worktree]').checked,
-      false,
-      'L0 的开关是可选：默认不勾',
-    )
-    assert.equal(
-      queryAll(childDialog, '[data-redline-guard-tier="side-eval"]').length,
-      0,
-      '迁移弹窗不再提供 L1（所以「迁移 L1 不渲染」这一格无从发生）',
-    )
-    await click(query<HTMLInputElement>(childDialog, '[data-redline-guard-tier="supervised"]'), 60)
-    assert.equal(allByTestId(childDialog, 'anchor-worktree-row').length, 1, '迁移 L2 同样是这一行，只有一份')
-    await m2.unmount()
-  })
-
-  test('①b 迁移弹窗两种档位各渲染一份工作树行：L0 可选且默认不勾，L2 可勾选', async () => {
-    const m = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
-    const dialog = await openChildDialog(m)
-    await settle(80)
-    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, 'L0（默认档位）渲染一份')
-    const l0Box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(l0Box.disabled, false, '服务可用时 L0 的开关真的可用')
-    assert.equal(l0Box.checked, false, 'L0 默认原地跑（纯净迁移是默认行为）')
-    assert.equal(byTestId(dialog, 'anchor-worktree-base'), null, '没勾就没有基础分支行')
-    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="supervised"]'), 60)
-    assert.equal(allByTestId(dialog, 'anchor-worktree-row').length, 1, 'L2 渲染且只有一份（不叠两行）')
-    const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    await click(box)
-    assert.equal(box.checked, true, 'L2 的开关真的可勾选')
-    assert.ok(byTestId(dialog, 'anchor-worktree-base') !== null, '勾选后出现基础分支选择器')
-    await m.unmount()
-  })
-
-  test('①c 迁移弹窗从 L2 切回 L0 后，carrier.plan/start 的参数不含 worktree（老形状逐字节一致）', async () => {
-    const plans: unknown[][] = []
-    const starts: unknown[][] = []
-    const m = await openCard({
-      plan: (...args: unknown[]) => {
-        plans.push(args)
-        return Promise.resolve({ ok: true as const, value: PLAN })
-      },
-      start: (...args: unknown[]) => {
-        starts.push(args)
-        return Promise.resolve({
-          ok: true as const,
-          value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null },
-        })
-      },
-      prepareGuard: () => Promise.resolve({
-        ok: true as const,
-        value: { runId: 'run-l2', root: '/repo/.guard/runs/run-l2', files: ['tasks.json'] },
-      }),
-    })
-    const dialog = await openChildDialog(m)
-
-    // L2：勾工作树 + 准备台账 → 预览真的带上工作树意图（第 6 个参数）。
-    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="supervised"]'), 60)
-    await setArea(dialog, '[data-redline-child-goal]', '目标 A')
-    await setArea(dialog, '[data-redline-child-acceptance]', '验收 A')
-    await setArea(dialog, '[data-redline-child-discipline]', '纪律 A')
-    await setArea(dialog, '[data-redline-child-tasks]', 'T1 | 落盘 | 文件存在 | src/client')
-    await settle(320)
-    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]'))
-    await click(query<HTMLButtonElement>(dialog, '[data-redline-child-prepare]'), 60)
-    await settle(320)
-    assert.ok(plans.length > 0, 'L2 准备后必须重新预览')
-    const l2Plan = plans.at(-1) ?? []
-    assert.equal(l2Plan.length, 6, 'L2 的预览带工作树意图')
-    assert.deepEqual(l2Plan[5], { worktree: true })
-
-    // 切回 L0（迁移弹窗的另一档）。这份夹具**没有**仓库读数（`readRepo` 缺省），
-    // 所以 L0 不画一个措辞都不确定的开关；而"残留勾选必须被清掉"仍可观测：
-    // 预览回到老形状（5 个参数），L2 那一轮勾过的工作树意图没有被偷偷带过来。
-    await click(query<HTMLInputElement>(dialog, '[data-redline-guard-tier="none"]'), 60)
-    await settle(320)
-    assert.equal(byTestId(dialog, 'anchor-worktree-row'), null, '没有仓库读数时 L0 不凭空画开关')
-    const l0Plan = plans.at(-1) ?? []
-    assert.equal(l0Plan.length, 5, 'L0 的预览不带第 6 个参数（老形状）')
-    assert.equal(l0Plan[5], undefined)
-
-    // 发车：L0 的老调用形状（4 个参数、不追加档位），没有任何 worktree 字段。
-    await click(query<HTMLButtonElement>(dialog, '[data-redline-confirm-ok]'), 80)
-    assert.equal(starts.length, 1)
-    const args = starts[0] ?? []
-    assert.equal(args.length, 4, 'L0 发车参数与老版逐字节一致（不追加档位）')
-    assert.equal(args.includes('supervised'), false, '收窄不许把 L0 误升成 L2')
-    assert.equal(
-      args.some(value => typeof value === 'object' && value !== null && 'worktree' in (value as object)),
-      false,
-      'L0 不许再发 worktree / worktreeFrom',
-    )
-    await m.unmount()
-  })
-
-  test('⑨ 文案随 worktreeServiceAvailable 切换：DSH 工作树 / 兼容模式', async () => {
-    assert.ok(DICT_ZH['worktree.dsh'].includes('DSH 工作树'), '中文 DSH 文案含「DSH 工作树」')
-    assert.ok(DICT_ZH['worktree.plugin'].includes('兼容模式'), '中文兼容模式文案含「兼容模式」')
-
-    const dsh = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
-    const dshDialog = await openAnchorDialog(dsh)
-    assert.ok(text(byTestId(dshDialog, 'anchor-worktree-row') ?? dshDialog).includes(DICT_EN['worktree.dsh']))
-    assert.ok(!text(dshDialog).includes(DICT_EN['worktree.plugin']))
-    await dsh.unmount()
-
-    const compat = await openCard({
-      readRepo: () => Promise.resolve({ ok: true as const, value: { isGit: true, branch: 'dev' } }),
-    })
-    const compatDialog = await openAnchorDialog(compat)
-    assert.ok(text(byTestId(compatDialog, 'anchor-worktree-row') ?? compatDialog).includes(DICT_EN['worktree.plugin']))
-    assert.ok(!text(compatDialog).includes(DICT_EN['worktree.dsh']))
-    await compat.unmount()
-  })
-
-  // H5b · 「L1 + 缺原生服务 + worktree」曾是一句假承诺（宿主会硬拒），所以旧界面
-  // 在 L1 上禁用这个开关。L1 从界面移除后这条路径不可达：锚点对话框恒为 L2，它的
-  // `.guard/worktrees` 兼容布局是真的，所以这个开关永远可用、也永远不需要禁用说明。
-  test('⑨b 缺原生工作树服务时锚点（L2）仍可选：走兼容模式，且没有禁用说明', async () => {
-    const noService = { isGit: true, branch: 'dev', localBranches: ['main', 'dev'] }
-
-    const m = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: noService }) })
-    const dialog = await openAnchorDialog(m)
-    await settle(60)
-    const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.disabled, false, 'L2 keeps the real .guard/worktrees fallback')
-    assert.equal(byTestId(dialog, 'anchor-worktree-disabled'), null, '能用就不许挂一条禁用说明')
-    assert.ok(text(dialog).includes(DICT_EN['worktree.plugin']), '文案指向兼容模式')
-    await click(box)
-    assert.equal(box.checked, false, '这一行真的能取消')
-    await m.unmount()
-  })
-
-  test('⑩ 基础分支选择器来自 localBranches 并默认当前分支；缺省只有一个占位选项', async () => {
-    const m = await openCard({ readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }) })
-    const dialog = await openAnchorDialog(m)
-    await settle(60)
-    const picker = byTestId<HTMLSelectElement>(dialog, 'anchor-worktree-from')
-    assert.ok(picker !== null, '勾选后必须出现基础分支选择器')
-    const options = [...picker.querySelectorAll('option')]
-    assert.deepEqual(options.map(option => option.value), ['main', 'dev'], '选项就是 localBranches（不发明分支）')
-    assert.equal(picker.value, 'dev', '默认选中当前分支 repo.branch')
-    await m.unmount()
-
-    const noList = await openCard({
-      readRepo: () => Promise.resolve({ ok: true as const, value: { isGit: true, branch: 'dev', worktreeServiceAvailable: true } }),
-    })
-    const noListDialog = await openAnchorDialog(noList)
-    await settle(60)
-    const placeholder = byTestId<HTMLSelectElement>(noListDialog, 'anchor-worktree-from')
-    assert.ok(placeholder !== null)
-    const placeholderOptions = [...placeholder.querySelectorAll('option')]
-    assert.equal(placeholderOptions.length, 1, 'localBranches 缺省时只有一个占位选项')
-    assert.equal(placeholderOptions[0]?.value, '')
-    assert.ok(text(placeholderOptions[0] as unknown as HTMLElement).includes('dev'), '占位项写明当前分支名')
-    await noList.unmount()
-  })
-
-  test('⑩b 只有显式改基础分支才发送 worktreeFrom；取消工作树时整层意图都不发', async () => {
-    const prepared: GuardPrepareInput[] = []
-    const anchors: unknown[][] = []
-    const stubProps = {
-      readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }),
-      prepareGuard: (input: GuardPrepareInput) => {
-        prepared.push(input)
-        return Promise.resolve({
-          ok: true as const,
-          value: { runId: 'run-w11', root: '/repo/.guard/runs/run-w11', files: ['tasks.json'] },
-        })
-      },
-      startAnchor: (...args: unknown[]) => {
-        anchors.push(args)
-        return Promise.resolve({
-          ok: true as const,
-          value: {
-            sessionId: 'session-anchor-w11', title: '目标 A', mode: 'created' as const,
-            delivery: 'sent' as const, messageId: 'm1',
-          },
-        })
-      },
-    }
-
-    // L2 + 手动取消隔离工作树：原地跑，台账与发车都不带工作树意图。
-    const m = await openCard(stubProps)
-    const dialog = await openAnchorDialog(m)
-    await setArea(dialog, '[data-redline-anchor-task]', '任务 A')
-    await setArea(dialog, '[data-redline-anchor-acceptance]', '验收 A')
-    await setArea(dialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
-    await settle(320)
-    await click(query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]'))
-    await click(query<HTMLButtonElement>(dialog, '[data-redline-anchor-confirm]'), 60)
-    assert.equal(prepared.length, 1, 'L2 发车前准备台账')
-    assert.equal(prepared[0]?.worktree, false, '取消工作树就真的不勾这层意图')
-    assert.equal(anchors.length, 1)
-    const inPlaceInput = anchors[0]?.[1] as { worktree?: boolean; worktreeFrom?: string }
-    assert.equal(inPlaceInput.worktree, undefined, '原地跑不交工作树路径')
-    assert.equal(inPlaceInput.worktreeFrom, undefined, '默认当前分支不显式发送')
-    await m.unmount()
-
-    // L2：显式改基础分支 → worktreeMode + worktreeFrom 一起进台账。
-    const l2 = await openCard(stubProps)
-    const l2Dialog = await openAnchorDialog(l2)
-    await setArea(l2Dialog, '[data-redline-anchor-task]', '任务 A')
-    await setArea(l2Dialog, '[data-redline-anchor-acceptance]', '验收 A')
-    await setArea(l2Dialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
-    await settle(320)
-    const picker = byTestId<HTMLSelectElement>(l2Dialog, 'anchor-worktree-from')
-    assert.ok(picker !== null, 'L2 勾选后有基础分支选择器')
-    await act(async () => {
-      picker.value = 'main'
-      picker.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-    await settle(320)
-    await click(query<HTMLButtonElement>(l2Dialog, '[data-redline-anchor-confirm]'), 80)
-    assert.equal(prepared.length, 2, '改基础分支后重新准备台账')
-    assert.equal(prepared[1]?.worktree, true)
-    assert.equal(prepared[1]?.worktreeMode, 'dsh', '服务可用时走 DSH 工作树')
-    assert.equal(prepared[1]?.worktreeFrom, 'main')
-    assert.equal(anchors.length, 2)
-    const l2Input = anchors[1]?.[1] as { worktree?: boolean; worktreeFrom?: string }
-    assert.equal(l2Input.worktree, true)
-    assert.equal(l2Input.worktreeFrom, 'main')
-    await l2.unmount()
-
-    // L2 默认基础分支（= 当前分支）：worktreeMode 有、worktreeFrom 不发。
-    const dflt = await openCard(stubProps)
-    const dfltDialog = await openAnchorDialog(dflt)
-    await setArea(dfltDialog, '[data-redline-anchor-task]', '任务 A')
-    await setArea(dfltDialog, '[data-redline-anchor-acceptance]', '验收 A')
-    await setArea(dfltDialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
-    await settle(320)
-    await click(query<HTMLButtonElement>(dfltDialog, '[data-redline-anchor-confirm]'), 80)
-    assert.equal(prepared.length, 3)
-    assert.equal(prepared[2]?.worktreeMode, 'dsh')
-    assert.equal(prepared[2]?.worktreeFrom, undefined, '默认当前分支不显式发送')
-    await dflt.unmount()
-  })
-
-  test('⑥b Preflight 的 worktree.service 行有稳定 testid，未知 id 的一键修补不崩', async () => {
-    const preflights: GuardPreflightInput[] = []
-    const m = await openCard({
-      readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }),
-      preflight: (input) => {
-        preflights.push(input)
-        return Promise.resolve({
-          ok: true as const,
-          value: {
-            ok: true as const, elapsedMs: 12, exam: EXAM_GREEN,
-            checks: [{
-              id: 'worktree.service', level: 'yellow', title: '工作树服务', detail: '基础分支不存在',
-              fix: '换一个本地分支',
-            }],
-          },
-        })
-      },
-    })
-    const dialog = await openAnchorDialog(m)
-    await setArea(dialog, '[data-redline-anchor-task]', '任务 A')
-    await setArea(dialog, '[data-redline-anchor-acceptance]', '验收 A')
-    await setArea(dialog, '[data-redline-anchor-supervisor-tasks]', 'T1 | 落盘 | 文件存在')
-    await settle(320)
-    assert.equal(
-      query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]').checked,
-      true,
-      'L2 在 git 仓库里默认勾上工作树（无需点击）',
-    )
-    await click(query<HTMLButtonElement>(dialog, '[data-redline-anchor-confirm]'), 120)
-    assert.equal(preflights.length, 1, '发车前体检')
-    assert.equal(preflights[0]?.worktree, true, '体检要把工作树意图一起送过去')
-    const row = byTestId(dialog, 'preflight-worktree-service')
-    assert.ok(row !== null, 'worktree.service 行有稳定的 data-testid')
-    assert.ok(text(row).includes('基础分支不存在'), '原文细节可见')
-    // 这一行客户端**不能**一键修好：绝不能给一个点了只会返回 null 的假按钮。
-    assert.equal(PREFLIGHT_FIXABLE.includes('worktree.service'), false, '工作树行不提供假的一键修补')
-    await m.unmount()
-  })
-})
-
-// ── ② 完工「合并确认」区 ──────────────────────────────────────────────────────
 
 describe('W11 · 完工合并确认区', () => {
   test('② 完工卡渲染两个目标按钮；点「合并到 dev」只预览，绝不 apply', async () => {
@@ -767,11 +383,9 @@ describe('W11 · 完工合并确认区', () => {
     await m2.unmount()
 
     // 接线证据：状态卡真的挂上了合并区，创建弹窗里没有任何合并区。
-    const view = readFileSync(join(process.cwd(), 'src/client/components/contextView.tsx'), 'utf8')
+    const view = readFileSync(join(process.cwd(), 'src/client/components/supervisorDock.tsx'), 'utf8')
     assert.ok(view.includes('h(WorktreeMergeArea'), '状态卡要接上合并区')
     assert.ok(view.includes('previewMerge') && view.includes('applyMerge'), '两条通道函数都接上')
-    const card = readFileSync(join(process.cwd(), 'src/client/components/childCard.tsx'), 'utf8')
-    assert.ok(!card.includes("'merge-section'"), '创建弹窗不渲染合并区')
   })
 
   test('⑧ already-merged 为灰色状态、确认按钮禁用、文案含「已包含」', async () => {
@@ -1438,50 +1052,11 @@ describe('W11 · 仅复制命令/在途请求的代次与异常（R2 P1-A/P2-D�
   })
 })
 
-// ── T4-C5/C6 · 文案精简 + 迁移弹窗 L0 开放 DSH 工作树 ────────────────────────
-describe('T4-C5 · 工作树文案精简（zh/en 同步，旧冗长片段不残留）', () => {
-  const OLD_ZH = [
-    '在 DSH 工作树中运行（共享 .agents/worktrees 池，归档自动回收）',
-    '由 DSH 的 worktrees 服务创建独立检出：它写在共享池里，会话归档时自动回收。提交不会自动合入，完成后在状态卡里确认合并。',
-    '在当前工作区的 .guard/worktrees/<runId> 建隔离检出与 guard/<runId> 分支（该目录已本地忽略，不会进提交；会话仍归当前工作区，运行目录切到检出），提交不会自动合入，完成后需手动 merge。',
-  ]
-  const OLD_EN = [
-    'Run in a DSH worktree (shared .agents/worktrees pool, auto-reclaimed on archive)',
-    'it lives in the shared pool and is reclaimed when the session is archived',
-    'no new DSH workspace — the session stays grouped under this workspace and its working directory moves to the checkout',
-  ]
-
-  test('C5 zh/en 四段文案都变短，且关键含义（共享池/归档回收/不会自动合入）保留', () => {
-    for (const old of OLD_ZH) assert.equal(Object.values(DICT_ZH).includes(old), false, `旧中文片段必须消失：${old}`)
-    for (const old of OLD_EN) assert.equal(Object.values(DICT_EN).includes(old), false, `旧英文片段必须消失：${old}`)
-
-    const oldZhLengths = [OLD_ZH[0].length, OLD_ZH[1].length, OLD_ZH[2].length]
-    const newZh = [DICT_ZH['worktree.dsh']!, DICT_ZH['worktree.dshHint']!, DICT_ZH['worktree.pluginHint']!]
-    newZh.forEach((copy, index) => {
-      assert.ok(copy.length < oldZhLengths[index]!, `${copy} 必须比旧文案更短`)
-    })
-
-    assert.ok(DICT_ZH['worktree.dsh']!.includes('DSH 工作树'))
-    assert.ok(DICT_ZH['worktree.dshHint']!.includes('共享池'), '保留「共享池」')
-    assert.ok(DICT_ZH['worktree.dshHint']!.includes('归档'), '保留「归档回收」')
-    assert.ok(DICT_ZH['worktree.dshHint']!.includes('不会自动合入'), '保留「不会自动合并」')
-    assert.ok(DICT_ZH['worktree.plugin']!.includes('兼容模式'))
-    assert.ok(DICT_ZH['worktree.pluginHint']!.includes('.guard/worktrees'))
-    assert.ok(DICT_ZH['worktree.pluginHint']!.includes('不会自动合入'))
-
-    assert.ok(DICT_EN['worktree.dshHint']!.includes('shared pool'))
-    assert.ok(DICT_EN['worktree.dshHint']!.toLowerCase().includes('archiv'))
-    assert.ok(DICT_EN['worktree.dshHint']!.includes('not merged back'))
-    assert.ok(DICT_EN['worktree.pluginHint']!.includes('not merged back'))
-  })
-
-  test('E1 新增 key 同时写进 zh/en 字典（SSOT 是 i18n.ts，不是 locale/*.json）', () => {
-    const added = [
-      'worktree.dirtyTitle', 'worktree.dirtyHint', 'worktree.dirtyMore', 'worktree.dirtyNoList',
-      'worktree.recheck', 'worktree.rechecking', 'worktree.dirtyBlocked', 'worktree.l0NeedsService',
-      'merge.targetOrigin',
-    ]
-    for (const key of added) {
+// ── T4 · 幸存合并文案的 zh/en 双语键守卫（旧工作树选项文案已随旧面板退役删除）──
+describe('T4 · 合并确认文案 key 同时写进 zh/en 字典', () => {
+  test('E1 幸存合并文案 key 同时写进 zh/en 字典（SSOT 是 i18n.ts，不是 locale/*.json）', () => {
+    const keys = ['merge.targetOrigin']
+    for (const key of keys) {
       assert.equal(typeof DICT_ZH[key], 'string', `${key} 缺中文`)
       assert.equal(typeof DICT_EN[key], 'string', `${key} 缺英文`)
       assert.ok((DICT_ZH[key] ?? '').length > 0 && (DICT_EN[key] ?? '').length > 0, `${key} 不许空文案`)
@@ -1490,102 +1065,6 @@ describe('T4-C5 · 工作树文案精简（zh/en 同步，旧冗长片段不残�
   })
 })
 
-describe('T4-C6 · 迁移弹窗 L0 可选 DSH 工作树', () => {
-  async function pickBase(root: ParentNode, branch: string): Promise<void> {
-    const select = query<HTMLSelectElement>(root, '[data-redline-anchor-worktree-from]')
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
-      setter?.call(select, branch)
-      select.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-  }
-
-  test('C6 服务可用 → L0 显示 DSH 工作树开关与基础分支；plan/start/preflight 都带 worktree+worktreeFrom', async () => {
-    const plans: unknown[][] = []
-    const starts: unknown[][] = []
-    const preflights: GuardPreflightInput[] = []
-    const m = await openCard({
-      readRepo: () => Promise.resolve({ ok: true as const, value: REPO_WITH_DSH }),
-      plan: (...args: unknown[]) => {
-        plans.push(args)
-        return Promise.resolve({ ok: true as const, value: PLAN })
-      },
-      start: (...args: unknown[]) => {
-        starts.push(args)
-        return Promise.resolve({
-          ok: true as const,
-          value: { label: 'x', prompt: 'p', carriedSeqs: [], started: null },
-        })
-      },
-      preflight: (input: GuardPreflightInput) => {
-        preflights.push(input)
-        return Promise.resolve({ ok: true as const, value: { ok: true as const, checks: [], elapsedMs: 3, exam: EXAM_GREEN } })
-      },
-    })
-    const dialog = await openChildDialog(m)
-    await settle(80)
-
-    const row = byTestId(dialog, 'anchor-worktree-row')
-    assert.ok(row !== null, 'L0 在服务可用时必须显示工作树开关')
-    assert.ok(text(row).includes(DICT_EN['worktree.dsh']), 'L0 只能走 DSH 原生池，文案必须是 DSH 那份')
-    const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.disabled, false)
-    assert.equal(box.checked, false, 'L0 的开关是**可选**，默认不勾')
-    await click(box)
-    assert.equal(box.checked, true)
-    assert.ok(byTestId(dialog, 'anchor-worktree-base') !== null, '勾选后出现基础分支选择器')
-    await pickBase(dialog, 'main')
-    await settle(320)
-
-    const latestPlan = plans.at(-1) ?? []
-    assert.equal(latestPlan.length, 6, 'L0 预览要把工作树意图作为第 6 个参数发出去')
-    assert.deepEqual(latestPlan[5], { worktree: true, worktreeFrom: 'main' })
-    assert.equal(latestPlan[3], undefined, 'L0 不许被误升成 L1/L2')
-    assert.equal(latestPlan[4], undefined, 'L0 没有 guardRunId')
-
-    await click(query<HTMLButtonElement>(dialog, '[data-redline-confirm-ok]'), 120)
-    assert.equal(preflights.length, 1, 'L0 勾了工作树也必须跑 worktree.service 体检')
-    assert.equal(preflights[0]?.worktree, true)
-    assert.equal(preflights[0]?.worktreeFrom, 'main')
-    assert.equal(starts.length, 1)
-    const args = starts[0] ?? []
-    assert.equal(args.length, 9, '意图走最后一个位置参数，中间只放 undefined')
-    assert.deepEqual(args[8], { worktree: true, worktreeFrom: 'main' })
-    assert.equal(args[6], undefined, 'L0 不带档位')
-    assert.equal(args[7], undefined, 'L0 不带 guardRunId')
-    await m.unmount()
-  })
-
-  test('C6b 服务不可用 → L0 开关禁用并说明原因，绝不发工作树意图', async () => {
-    const plans: unknown[][] = []
-    const m = await openCard({
-      readRepo: () => Promise.resolve({
-        ok: true as const,
-        value: { isGit: true, branch: 'dev', localBranches: ['main', 'dev'], worktreeServiceAvailable: false },
-      }),
-      plan: (...args: unknown[]) => {
-        plans.push(args)
-        return Promise.resolve({ ok: true as const, value: PLAN })
-      },
-    })
-    const dialog = await openChildDialog(m)
-    await settle(80)
-    const box = query<HTMLInputElement>(dialog, '[data-redline-anchor-supervisor-worktree]')
-    assert.equal(box.disabled, true, 'L0 没有兼容回落，缺服务就必须禁用')
-    const reason = byTestId(dialog, 'anchor-worktree-disabled')
-    assert.ok(reason !== null, '禁用必须说明原因')
-    assert.ok(text(reason).includes(DICT_EN['worktree.l0NeedsService']))
-    await click(box)
-    assert.equal(box.checked, false, '禁用的开关不能被勾上')
-    await settle(320)
-    const latestPlan = plans.at(-1) ?? []
-    assert.equal(latestPlan.length, 5, '不许发出工作树意图')
-    assert.equal(latestPlan[3], undefined)
-    await m.unmount()
-  })
-})
-
-// ── T4-D · 完工合并卡「合并回原分支」置顶 ────────────────────────────────────
 describe('T4-D · 完工合并卡的 originBranch 强调', () => {
   test('D1 首目标 === originBranch → 「合并回原分支」+ 强调 class/data，其余目标保持旧文案', async () => {
     const stubs = mergeHarness()

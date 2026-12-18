@@ -1,51 +1,11 @@
 /*
- * The head band's stat cards — the context row's three-cell grid and the
- * cards' shared anatomy (section heading, count, sub-line).
- * ⛔ 三批费用/上游卡时代的样式都在 2026-10-06 清掉了（`docs/10` M6-17/18）：
- *    `.redline-stat-q`（右上角小问号）、`.redline-stat-tip*` / `.redline-stat-tipped`（费用气泡）、
- *    以及**已删的上游五卡**那一族 —— `.redline-donut*`（环形图）、`.redline-sl*`（图例行）、
- *    `.redline-pi-*`（插件信息行）、`.redline-timing-tps`（耗时吞吐片）、`.redline-stat-head`。
- *    判据是「从插件入口出发可不可达」＋「有没有 TSX 引用」，两边都为空才删（见 `docs/11` D42/D43）。
+ * 幸存 UI 的共享样式：诊断卡标题里的规模读数（`.redline-card-scale`）、
+ * 督导卡片/停机的 guard 族、输入区 Dock（`redline-supervisor-dock*`）
+ * 与任务完成汇总卡（`redline-completion-*`）。
+ * 旧面板统计/趋势/浏览器/总览卡的规则已在 WP3 删除旧面板时移除。
  */
-.redline-stat { background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; padding: 6px 6px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-/*
- * ⚠️ **2026-10-08 真机修**：这一行原来是 Tailwind 任意值类
- * `grid-cols-[repeat(auto-fit,minmax(108px,1fr))]`，而该候选**没有被生成**（真机实测：
- * `.redline-stats` 的 `grid-template-columns` 只剩一列 451.5px）⟹ 三格竖着堆满整宽，
- * 与 demo 的紧凑三格完全不同。布局不能押在"扫描器一定会发出这个任意值"上：
- * 网格写在**我们自己的样式表**里（与 demo 的 `.stats` 同一份口径），并由
- * `tests/client-ui/panel-cards.spec.ts` 钉住"TSX 里不再用 Tailwind 网格类"。
- */
-.redline-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(108px, 100%), 1fr)); gap: 6px; }
-/* The 3-cell stats grid is a half-width column card, so its cells are moderate: tighter padding keeps the longest labels on one line. */
-.redline-stats .redline-stat { padding: 6px 3px; }
-.redline-stat-label { color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.redline-stat-value { color: var(--dsw-alias-label-primary); font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
-.redline-stat-sub { color: var(--dsw-alias-label-secondary); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.redline-card-sub { font-weight: 400; color: var(--dsw-alias-label-secondary); font-size: 12px; margin-left: auto; }
-/* 规模读数（docs/03 R1.5）：与副标题同一套字色字号，但**不是**副标题（左贴标题，不吃掉右侧空间） */
 .redline-card-scale { font-weight: 400; color: var(--dsw-alias-label-secondary); font-size: 12px; margin-left: 8px; }
-/* `currentComposition.tsx` 的组成总览（还在渲染的那张卡）：大数字 + 百分比。 */
-.redline-overview-num { display: flex; align-items: baseline; gap: 6px; margin-bottom: 8px; }
-.redline-overview-num > b { font-size: 20px; }
-.redline-overview-num span { color: var(--dsw-alias-label-secondary); }
-.redline-overview-pct { margin-left: auto; font-size: 11px; }
-.redline-overview-pct b { font-size: 20px; color: var(--dsw-alias-label-primary); margin-right: 4px; }
 
-/*
- * 卡片标题里的两段读数（`docs/10` M4-07，跟 demo）：
- *   · `.redline-stat-hint` —— 当前视图（第 t 轮 · 第 s 步 / 当前），次要文字；
- *   · `.redline-bmeta`     —— 本步可见 N 条 · ≈X tokens，等宽数字，靠右。
- * 两者都只在统计卡的标题行里出现，样式一律带 `redline-` 前缀（闭包门禁要求自足）。
- */
-.redline-stat-hint { margin-left: 6px; font-size: 11px; font-weight: 400; opacity: 0.72; }
-.redline-bmeta { margin-left: auto; font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; opacity: 0.72; }
-
-/* Supervisor card: per-session run status, models, and recovery controls.
-   Same anatomy as the creation dialog (title row, callouts, picker, buttons) so
-   the run reads the same before and after it starts. */
-.redline-guard-card { border-color: var(--dsw-alias-border-l1); display: flex; flex-direction: column; gap: 8px; }
-.redline-guard-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .redline-guard-title { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .redline-guard-chip { flex: none; font-size: 10px; font-weight: 600; line-height: 16px; padding: 0 7px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); }
 .redline-guard-chip-active { color: var(--dsw-alias-brand-primary); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent); }

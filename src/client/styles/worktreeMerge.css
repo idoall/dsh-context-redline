@@ -1,0 +1,48 @@
+/*
+ * 工作树合并区与合并确认弹窗（WP2 从旧面板样式迁出）：
+ * 完整声明 27 个 .redline-merge-* 类（29 条规则，含 files ul/li 后代规则）、
+ * .redline-confirm-body 与 .redline-modal-foot，供 SupervisorDock 独立使用。
+ */
+.redline-merge-section { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; padding: var(--redline-dlg-pad-panel); border: 0; border-radius: var(--redline-dlg-radius); background: var(--redline-dlg-card); }
+/* 弹窗外壳：只是定位/布局容器，语义与样式都属于里面那一层 `.redline-merge-section`。 */
+.redline-merge-section-dialog-shell { display: block; }
+.redline-merge-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+.redline-merge-title { font-size: 12px; font-weight: 650; line-height: 1.4; color: var(--dsw-alias-label-primary); }
+.redline-merge-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.redline-merge-target { flex: 0 0 auto; }
+/* 「合并回原分支」：强调只用既有状态色令牌 + 加粗，不写死颜色。 */
+.redline-merge-target-origin { border-color: var(--dsw-alias-state-success-primary, var(--dsw-alias-border-l4)); box-shadow: inset 0 0 0 1px var(--dsw-alias-state-success-primary, var(--dsw-alias-border-l4)); font-weight: 650; }
+.redline-merge-note { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+.redline-merge-lib { margin-top: 2px; padding: 5px 8px; border-left: 3px solid var(--dsw-alias-state-warn-primary); border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 7%, transparent); color: var(--dsw-alias-label-primary); }
+.redline-merge-applied { display: inline-flex; align-self: flex-start; padding: 4px 9px; font-size: 11px; font-weight: 650; line-height: 1.4; color: var(--dsw-alias-label-primary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-interactive-bg-hover-solid); }
+.redline-merge-error { font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover-solid); border: 1px solid var(--dsw-alias-border-l2); border-left-width: 3px; border-radius: 6px; padding: 6px 8px; overflow-wrap: anywhere; }
+.redline-merge-missing { margin-top: 4px; }
+
+/* 二次确认对话框：复用仓库既有的 modal 骨架与确认按钮，只补内容排版。 */
+.redline-merge-dialog { width: min(620px, calc(100vw - 48px)); }
+.redline-merge-line { font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-merge-status { display: inline-flex; flex-wrap: wrap; align-items: center; align-self: flex-start; gap: 4px; padding: 3px 9px; font-size: 11px; font-weight: 650; line-height: 1.45; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover-solid); }
+.redline-merge-status-ok { border-color: var(--dsw-alias-state-success-primary, var(--dsw-alias-label-secondary)); }
+.redline-merge-status-warn { border-color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-border-l4)); }
+.redline-merge-status-bad { border-color: var(--dsw-alias-state-error-primary, var(--dsw-alias-border-l4)); }
+.redline-merge-status-muted { opacity: 0.78; font-weight: 600; }
+.redline-merge-reason { font-weight: 500; color: var(--dsw-alias-label-tertiary); }
+.redline-merge-files { display: flex; flex-direction: column; gap: 3px; font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }
+.redline-merge-files-title { font-weight: 650; color: var(--dsw-alias-label-primary); }
+.redline-merge-files ul { margin: 0; padding-left: 18px; }
+.redline-merge-files li { overflow-wrap: anywhere; }
+.redline-merge-command-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.redline-merge-command-label { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.redline-merge-command { flex: 1 1 220px; min-width: 0; padding: 4px 8px; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; line-height: 1.6; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; overflow-wrap: anywhere; }
+.redline-merge-copy-fallback-text { width: 100%; box-sizing: border-box; min-height: 54px; padding: 6px 8px; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; }
+.redline-merge-declare { font-size: 11px; line-height: 1.55; color: var(--dsw-alias-label-secondary); padding: 6px 8px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 6px; }
+@media (max-width: 420px) {
+  .redline-merge-actions { flex-direction: column; align-items: stretch; }
+  .redline-merge-command { flex: 1 1 100%; }
+}
+
+/* worktreeMerge.tsx 合并弹窗的内容区与底栏。
+ * 底栏必须按真实作用域绑定到合并弹窗卡：合并弹窗根是 .redline-modal-card.redline-merge-dialog；
+ * 不写无条件 .redline-modal-foot，避免影响其他挂载面或全局样式。 */
+.redline-confirm-body { flex: 1 1 auto; min-height: 0; padding: var(--redline-dlg-pad-body); overflow: auto; overscroll-behavior: contain; }
+.redline-modal-card.redline-merge-dialog .redline-modal-foot { display: flex; flex: 0 0 auto; justify-content: flex-end; align-items: center; gap: 10px; margin: 0; padding: var(--redline-dlg-foot-top) var(--redline-dlg-pad-x) calc(var(--redline-dlg-foot-bottom) + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--redline-dlg-line); background: var(--redline-dlg-face); }

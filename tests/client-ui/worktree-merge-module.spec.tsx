@@ -1,13 +1,12 @@
 // 共享解耦（evidence/review-2026-12-17 §6.4）：工作树合并区拆到独立模块，
-// 旧入口 contextView 保留 re-export，Dock 不再依赖 contextView。
+// 待下线的旧入口 contextView 只从 worktreeMerge 导入复用、不再 re-export；Dock 不再依赖 contextView。
 import { Suspense, act, createElement as h, startTransition } from 'react'
 import { createRoot } from 'react-dom/client'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
 import * as worktreeMerge from '../../src/client/components/worktreeMerge'
-import * as contextView from '../../src/client/components/contextView'
 import {
   beginSummaryObservation, claimSummaryObservation, endMergeAction, invalidateMergeActionScope,
   mergeActionBusyOf, mergeActionEntryCount, mergeActionSummaryObservationOf,
@@ -22,11 +21,12 @@ import { definesLocal, importsModule, moduleSpecifiers } from '../helpers/source
 const DOCK_PATH = join(process.cwd(), 'src/client/components/supervisorDock.tsx')
 const WORKTREE_MERGE_PATH = join(process.cwd(), 'src/client/components/worktreeMerge.tsx')
 const CONTEXT_VIEW_PATH = join(process.cwd(), 'src/client/components/contextView.tsx')
+const CONTROLS_PATH = join(process.cwd(), 'src/client/components/supervisorControls.tsx')
 const DOCK = readFileSync(DOCK_PATH, 'utf8')
 const WORKTREE_MERGE_SOURCE = readFileSync(WORKTREE_MERGE_PATH, 'utf8')
-const CONTEXT_VIEW_SOURCE = readFileSync(CONTEXT_VIEW_PATH, 'utf8')
-// 方向守卫：旧入口 contextView 只能从 worktreeMerge 导入/转出，且不得保留任何一份实现。
-// 否则把实现搬回 contextView、让 worktreeMerge 反向转出时，行为与身份断言仍会全绿。
+const CONTROLS_SOURCE = readFileSync(CONTROLS_PATH, 'utf8')
+// 方向守卫：共享模块（工作树合并 / 督导控件 / Dock）不得依赖待删的旧面板 contextView。
+// 否则把实现搬回 contextView、让新模块反向转出时，行为与身份断言仍会全绿。
 const WORKTREE_MERGE_NAMES = ['WorktreeMergeArea', 'WorktreeMissingNotice', 'mergeSectionOf'] as const
 
 describe('worktreeMerge module decoupling', () => {
@@ -37,12 +37,17 @@ describe('worktreeMerge module decoupling', () => {
     assert.ok(!importsModule(WORKTREE_MERGE_SOURCE, WORKTREE_MERGE_PATH, CONTEXT_VIEW_PATH), 'worktreeMerge 不得 import/re-export contextView（否则 Dock→worktreeMerge→contextView 传递依赖回归）')
   })
 
-  test('contextView re-exports the same functions so existing callers do not break', () => {
-    assert.equal(contextView.WorktreeMergeArea, worktreeMerge.WorktreeMergeArea)
-    assert.equal(contextView.WorktreeMissingNotice, worktreeMerge.WorktreeMissingNotice)
-    assert.equal(contextView.mergeSectionOf, worktreeMerge.mergeSectionOf)
-    assert.ok(!definesLocal(CONTEXT_VIEW_SOURCE, WORKTREE_MERGE_NAMES), 'contextView 不得再保留 WorktreeMergeArea / WorktreeMissingNotice / mergeSectionOf 的第二份定义')
-    assert.ok(importsModule(CONTEXT_VIEW_SOURCE, CONTEXT_VIEW_PATH, WORKTREE_MERGE_PATH), 'contextView 只能从 worktreeMerge 导入/转出')
+  test('shared modules do not depend on the retiring contextView and keep one implementation', () => {
+    assert.ok(importsModule(DOCK, DOCK_PATH, WORKTREE_MERGE_PATH), 'Dock 必须从 worktreeMerge 导入合并区')
+    assert.ok(!importsModule(DOCK, DOCK_PATH, CONTEXT_VIEW_PATH), 'Dock 不得依赖 contextView')
+    assert.ok(!importsModule(CONTROLS_SOURCE, CONTROLS_PATH, CONTEXT_VIEW_PATH), '督导共享控件不得依赖 contextView')
+    assert.ok(!importsModule(WORKTREE_MERGE_SOURCE, WORKTREE_MERGE_PATH, CONTEXT_VIEW_PATH), 'worktreeMerge 不得依赖 contextView')
+    const contextViewPath = join(process.cwd(), 'src/client/components/contextView.tsx')
+    if (existsSync(contextViewPath)) {
+      const contextViewSource = readFileSync(contextViewPath, 'utf8')
+      assert.ok(!definesLocal(contextViewSource, WORKTREE_MERGE_NAMES), 'contextView 不得保留合并区组件的第二份定义')
+      assert.ok(importsModule(contextViewSource, contextViewPath, WORKTREE_MERGE_PATH), 'contextView 如仍存在只能从 worktreeMerge 复用')
+    }
   })
 
   test('supervisorDock imports the worktree components from the new module, never from contextView', () => {
@@ -51,58 +56,59 @@ describe('worktreeMerge module decoupling', () => {
   })
 
   test('source guard covers compact/options/template specifier variants, regex/JSX text, and ignores comments', () => {
+    const retiredPath = join(process.cwd(), 'src/client/components/retiredPanel.tsx')
     const variants = [
-      "import { WorktreeMergeArea } from './contextView'",
-      'import { WorktreeMergeArea } from "./contextView"',
-      "import{WorktreeMergeArea}from'./contextView'",
-      'import{WorktreeMergeArea}from"./contextView"',
-      "export { WorktreeMergeArea } from '../components/contextView'",
-      "export*from'./contextView'",
-      "export * from '../components/contextView.tsx'",
-      "import('../components/contextView')",
-      "import('./contextView', { with: { type: 'json' } })",
-      "import('./contextView', {})",
-      "import('../components/contextView',)",
-      "import(`./${'contextView'}`)",
-      "import(`./contextView`, { with: { type: 'json' } })",
-      "import(`./contextView`)",
-      "require('../components/contextView')",
-      "require(`./contextView`,)",
-      "import x = require('./contextView')",
-      "import './contextView'",
+      "import { WorktreeMergeArea } from './retiredPanel'",
+      'import { WorktreeMergeArea } from "./retiredPanel"',
+      "import{WorktreeMergeArea}from'./retiredPanel'",
+      'import{WorktreeMergeArea}from"./retiredPanel"',
+      "export { WorktreeMergeArea } from '../components/retiredPanel'",
+      "export*from'./retiredPanel'",
+      "export * from '../components/retiredPanel.tsx'",
+      "import('../components/retiredPanel')",
+      "import('./retiredPanel', { with: { type: 'json' } })",
+      "import('./retiredPanel', {})",
+      "import('../components/retiredPanel',)",
+      "import(`./${'retiredPanel'}`)",
+      "import(`./retiredPanel`, { with: { type: 'json' } })",
+      "import(`./retiredPanel`)",
+      "require('../components/retiredPanel')",
+      "require(`./retiredPanel`,)",
+      "import x = require('./retiredPanel')",
+      "import './retiredPanel'",
     ]
     for (const variant of variants) {
-      assert.ok(importsModule(variant, DOCK_PATH, CONTEXT_VIEW_PATH), `变体必须被拦截: ${variant}`)
+      assert.ok(importsModule(variant, DOCK_PATH, retiredPath), `变体必须被拦截: ${variant}`)
     }
     // 字符串内的 // 不是注释，真正的 import 仍要被看见。
-    assert.ok(importsModule("const url = 'http://example.com'\nimport { X } from './contextView'", DOCK_PATH, CONTEXT_VIEW_PATH))
+    assert.ok(importsModule("const url = 'http://example.com'\nimport { X } from './retiredPanel'", DOCK_PATH, retiredPath))
     // 正则字面量里的 //、/*、引号不是注释/字符串边界，后续真实 import 仍要被看见。
-    assert.ok(importsModule(String.raw`const u = /https?:\/\//; import { X } from './contextView'`, DOCK_PATH, CONTEXT_VIEW_PATH), '正则里的 // 不得吞掉同一行的真实 import')
-    assert.ok(importsModule("const r = /[/*]/; import { X } from './contextView'", DOCK_PATH, CONTEXT_VIEW_PATH), '正则里的 /* 不得开启块注释')
-    assert.ok(importsModule("const q = /'/; import { X } from './contextView'", DOCK_PATH, CONTEXT_VIEW_PATH), '正则里的引号不得吞掉真实 import')
+    assert.ok(importsModule(String.raw`const u = /https?:\/\//; import { X } from './retiredPanel'`, DOCK_PATH, retiredPath), '正则里的 // 不得吞掉同一行的真实 import')
+    assert.ok(importsModule("const r = /[/*]/; import { X } from './retiredPanel'", DOCK_PATH, retiredPath), '正则里的 /* 不得开启块注释')
+    assert.ok(importsModule("const q = /'/; import { X } from './retiredPanel'", DOCK_PATH, retiredPath), '正则里的引号不得吞掉真实 import')
     // JSX 文本里的 URL、撇号、注释符号不是 JS/注释状态。
     const jsxWithImport = [
       "const view = <p>it's https://example.com // not a comment /* still text */</p>",
-      "import { X } from './contextView'",
+      "import { X } from './retiredPanel'",
     ].join('\n')
-    assert.ok(importsModule(jsxWithImport, DOCK_PATH, CONTEXT_VIEW_PATH), 'JSX 文本里的撇号/URL 不得破坏后续 import 解析')
-    assert.ok(importsModule("const view = <p>https://example.com</p>; import { X } from './contextView'", DOCK_PATH, CONTEXT_VIEW_PATH), 'JSX 文本里的 URL 不得吞掉同一行的真实 import')
-    assert.ok(importsModule("const view = <p>it's</p>; import { X } from './contextView'", DOCK_PATH, CONTEXT_VIEW_PATH), 'JSX 文本里的撇号不得破坏同一行的真实 import')
+    assert.ok(importsModule(jsxWithImport, DOCK_PATH, retiredPath), 'JSX 文本里的撇号/URL 不得破坏后续 import 解析')
+    assert.ok(importsModule("const view = <p>https://example.com</p>; import { X } from './retiredPanel'", DOCK_PATH, retiredPath), 'JSX 文本里的 URL 不得吞掉同一行的真实 import')
+    assert.ok(importsModule("const view = <p>it's</p>; import { X } from './retiredPanel'", DOCK_PATH, retiredPath), 'JSX 文本里的撇号不得破坏同一行的真实 import')
     const commented = [
-      "// import { WorktreeMergeArea } from './contextView'",
-      "/* export * from '../components/contextView' */",
+      "// import { WorktreeMergeArea } from './retiredPanel'",
+      "/* export * from '../components/retiredPanel' */",
       "const url = 'http://example.com'",
-      "const q = /'/; // import { X } from './contextView'",
-      "const note = `// import { X } from './contextView' /*`",
-      String.raw`const re = /import\(.*contextView.*\)/`,
-      "const view = <p>import { X } from './contextView'</p>",
+      "const q = /'/; // import { X } from './retiredPanel'",
+      "const note = `// import { X } from './retiredPanel' /*`",
+      String.raw`const re = /import\(.*retiredPanel.*\)/`,
+      "const view = <p>import { X } from './retiredPanel'</p>",
       "export { WorktreeMergeArea, WorktreeMissingNotice, mergeSectionOf } from './worktreeMerge'",
     ].join('\n')
-    assert.ok(!importsModule(commented, DOCK_PATH, CONTEXT_VIEW_PATH), '注释里的路径不算依赖')
-    assert.ok(!importsModule("const q = /'/; // import { X } from './contextView'", DOCK_PATH, CONTEXT_VIEW_PATH), '正则里的引号加注释不得造成假依赖')
+    assert.ok(!importsModule(commented, DOCK_PATH, retiredPath), '注释里的路径不算依赖')
+    assert.ok(!importsModule("const q = /'/; // import { X } from './retiredPanel'", DOCK_PATH, retiredPath), '正则里的引号加注释不得造成假依赖')
     assert.ok(importsModule(commented, DOCK_PATH, WORKTREE_MERGE_PATH), '剥注释后仍要识别真实转出')
     assert.equal(moduleSpecifiers(commented, DOCK_PATH).length, 1)
-    const jsxOnly = "const view = <p>import { X } from './contextView'</p>"
+    const jsxOnly = "const view = <p>import { X } from './retiredPanel'</p>"
     assert.equal(moduleSpecifiers(jsxOnly, DOCK_PATH).length, 0, 'JSX 文本里的 import 字样不算依赖')
   })
 
