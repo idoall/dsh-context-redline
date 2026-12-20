@@ -11,6 +11,7 @@
 <p align="center"><a href="https://github.com/idoall/dsh-context-redline/blob/main/README.md">English</a> | 中文</p>
 
 <p align="center">
+  <a href="#维护状态">维护状态</a> ·
   <a href="#能做什么">能做什么</a> ·
   <a href="#当前状态2026-12-18">当前状态</a> ·
   <a href="#安装">安装</a> ·
@@ -19,9 +20,47 @@
   <a href="https://github.com/idoall/dsh-context-redline/blob/main/CHANGELOG.md">更新记录</a>
 </p>
 
+> **⏸ 本插件已暂停更新（2026-12-20）。** `dsh-context-redline` 不再接收功能更新或修复。后续开发已转向 **[Oath · 守约（`dsh-oath`）](https://github.com/idoall/dsh-oath)**；原因、两个插件的对比与迁移方法见[维护状态](#维护状态)。
+
 > DeepSeek Harness 社区插件。它不修改 DSH 源码，也不改写来源会话日志。
 >
 > **版本 `0.10.1` — 支持 DSH <!-- dsh-range:start -->`>=0.2.3-alpha.4 <0.4.0-0`<!-- dsh-range:end -->。** 使用 <!-- dsh-baseline:start -->`0.2.3-alpha.4`<!-- dsh-baseline:end --> 完成构建与回归测试；自 `0.10.1` 起支持 DSH `0.3.0` 的预发布版本；要求 Node.js `^24.22.3 || >=26.13.1`。
+
+## 维护状态
+
+**暂停更新，已迁往 [Oath · 守约](https://github.com/idoall/dsh-oath)。** 从 2026-12-20 起，本仓库不再更新，包括功能、修复和兼容性维护。这个插件以新的名称 **Oath · 守约** 继续开发：新仓库是 [idoall/dsh-oath](https://github.com/idoall/dsh-oath)，npm 上是 [`dsh-oath`](https://www.npmjs.com/package/dsh-oath)。
+
+### 为什么搬家
+
+这个插件最初是「上下文批改」：查看、编辑、删除和迁移会话上下文。后来产品主线变成了 L2 长跑督导：交接 Action Card 冻结目标、验收标准和写域（允许改动的文件范围），插件自己跑探针和六项确定性验收，SupervisorDock 让你在输入框上方暂停、继续或切换模型。旧 Context 面板已于 2026-12-18 下线。「上下文批改」这个名字已经不能概括它今天在做的事，所以同一个插件改名为 **Oath · 守约**，换了新仓库和新 npm 包；后续只在那边更新。
+
+### 两个插件对比
+
+`dsh-oath` 是同一个插件的新名字和新仓库，不是另一个 fork，也不是要二选一的竞品。它保留了本仓库最后源码版本（`0.10.1`）的全部能力，并在此基础上继续维护；当前 npm 版本是 `0.10.2`。
+
+| | 上下文批改（`dsh-context-redline`） | Oath · 守约（`dsh-oath`） |
+| --- | --- | --- |
+| 状态 | 暂停更新，源码停在 `0.10.1` | 当前维护版本，npm 为 `0.10.2` |
+| 关系 | 旧名称、旧仓库 | 同一插件的新名称、新仓库 |
+| 能力 | 交接 Action Card、SupervisorDock、确定性 L2 验收、本地工作树合并、已解耦的上下文体检模块 | 保留以上全部能力，并继续更新 |
+| 运行时技能 | `context-redline-handoff`、`context-redline-execution` | `oath-handoff`、`oath-execution` |
+| Action Card 动作 | `dsh-context-redline:supervised-handoff` | `dsh-oath:supervised-handoff` |
+| 数据目录 | `$DSH_HOME/dsh-context-redline/` | `$DSH_HOME/dsh-oath/`（旧数据可用符号链接继续访问） |
+| 长跑中的「换个新会话」 | 旧称「换气」 | 「会话接力」 |
+| 安装包 | `dsh-context-redline`（npm 最后发布 `0.9.4`，不再更新） | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath)（当前版本 `0.10.2`） |
+
+本仓库的 `0.10.1` 源码版本从未发布到 npm。
+
+### 换到 Oath
+
+```sh
+dsh plugin --profile web remove dsh-context-redline
+dsh plugin --profile web add dsh-oath@0.10.2
+```
+
+安装或升级后，由你本人重启 `dsh web`。出卡时改用 `oath-handoff` 技能；Action Card 动作 ID 和运行时技能名都换成上表里的 `dsh-oath` 名称。Oath 的数据目录是 `$DSH_HOME/dsh-oath/`；要用回旧数据，可按 [Oath 0.10.1 更新记录](https://github.com/idoall/dsh-oath/blob/main/CHANGELOG.md) 用符号链接把旧目录接过去（本仓库不会自动迁移）。
+
+[Oath 的 README](https://github.com/idoall/dsh-oath/blob/main/README.zh.md) 有完整的功能、截图与使用说明。
 
 ## 能做什么
 
