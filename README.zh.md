@@ -36,20 +36,20 @@
 
 ### 两个插件对比
 
-`dsh-oath` 是同一个插件的新名字和新仓库，不是另一个 fork，也不是要二选一的竞品。它保留了本仓库最后源码版本（`0.10.1`）的全部能力，并在此基础上继续维护；当前 npm 版本是 `0.10.2`。
+`dsh-oath` 是同一个插件的新名字和新仓库，不是另一个 fork，也不是要二选一的竞品。它保留了本仓库最终发布版本（`0.10.1`）的全部能力，并在此基础上继续维护；当前 npm 版本是 `0.10.2`。
 
 | | 上下文批改（`dsh-context-redline`） | Oath · 守约（`dsh-oath`） |
 | --- | --- | --- |
-| 状态 | 暂停更新，源码停在 `0.10.1` | 当前维护版本，npm 为 `0.10.2` |
+| 状态 | 暂停更新，最终版本 `0.10.1` | 当前维护版本，npm 为 `0.10.2` |
 | 关系 | 旧名称、旧仓库 | 同一插件的新名称、新仓库 |
 | 能力 | 交接 Action Card、SupervisorDock、确定性 L2 验收、本地工作树合并、已解耦的上下文体检模块 | 保留以上全部能力，并继续更新 |
 | 运行时技能 | `context-redline-handoff`、`context-redline-execution` | `oath-handoff`、`oath-execution` |
 | Action Card 动作 | `dsh-context-redline:supervised-handoff` | `dsh-oath:supervised-handoff` |
 | 数据目录 | `$DSH_HOME/dsh-context-redline/` | `$DSH_HOME/dsh-oath/`（旧数据可用符号链接继续访问） |
 | 长跑中的「换个新会话」 | 旧称「换气」 | 「会话接力」 |
-| 安装包 | `dsh-context-redline`（npm 最后发布 `0.9.4`，不再更新） | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath)（当前版本 `0.10.2`） |
+| 安装包 | `dsh-context-redline`（最终版本 `0.10.1`，不再更新） | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath)（当前版本 `0.10.2`） |
 
-本仓库的 `0.10.1` 源码版本从未发布到 npm。
+`0.10.1` 是 `dsh-context-redline` 的最后一个版本，已包含本停更说明。
 
 ### 换到 Oath
 

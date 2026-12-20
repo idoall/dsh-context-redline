@@ -36,20 +36,20 @@ The plugin started out as Context Redline: review, edit, delete and migrate the 
 
 ### The two plugins compared
 
-`dsh-oath` is the same plugin under a new name and in a new repository — not a separate fork and not a competing alternative. It keeps every capability of this repository's final source version (`0.10.1`) and continues from there; its current npm version is `0.10.2`.
+`dsh-oath` is the same plugin under a new name and in a new repository — not a separate fork and not a competing alternative. It keeps every capability of this repository's final release (`0.10.1`) and continues from there; its current npm version is `0.10.2`.
 
 | | Context Redline (`dsh-context-redline`) | Oath · 守约 (`dsh-oath`) |
 | --- | --- | --- |
-| Status | Paused; source stops at `0.10.1` | Actively maintained; npm version `0.10.2` |
+| Status | Paused; final release `0.10.1` | Actively maintained; npm version `0.10.2` |
 | Relationship | Old name and repository | New name and repository for the same plugin |
 | Capabilities | Action Card handoff, SupervisorDock, deterministic L2 acceptance, local worktree merge, decoupled context diagnostics module | All of the above, and continues to receive updates |
 | Runtime skills | `context-redline-handoff`, `context-redline-execution` | `oath-handoff`, `oath-execution` |
 | Action Card action | `dsh-context-redline:supervised-handoff` | `dsh-oath:supervised-handoff` |
 | Data directory | `$DSH_HOME/dsh-context-redline/` | `$DSH_HOME/dsh-oath/` (legacy data can stay reachable through a symlink) |
 | Continuing in a fresh session | Formerly called "breathe" | Called "session relay" |
-| npm package | `dsh-context-redline` (last npm release `0.9.4`; no longer updated) | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath) (current version `0.10.2`) |
+| npm package | `dsh-context-redline` (final release `0.10.1`; no longer updated) | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath) (current version `0.10.2`) |
 
-The `0.10.1` source version in this repository was never published to npm.
+`0.10.1` is the final release of `dsh-context-redline` and includes this maintenance notice.
 
 ### Switching to Oath
 
