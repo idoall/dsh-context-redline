@@ -22,6 +22,13 @@ trap 'rm -rf "$TMP"' EXIT
 SRC="$TMP/src"; REPO="$TMP/repo"; NOGIT="$TMP/nogit"; CARDS="$TMP/cards"
 mkdir -p "$SRC" "$REPO/scripts" "$NOGIT" "$CARDS"
 
+# The spelling-mismatch case only exists on a case-insensitive filesystem; on a
+# case-sensitive Linux runner `verify-web.mjs` and `Verify-Web.mjs` are two files.
+CASE_INSENSITIVE=0
+: > "$REPO/.case-probe"
+if [ -e "$REPO/.CASE-PROBE" ]; then CASE_INSENSITIVE=1; fi
+rm -f "$REPO/.case-probe"
+
 # ── 夹具：基线仓（main + release 两个分支）、来源目录、非 git 目录 ──
 printf 'console.log("different")\n' > "$SRC/diff.mjs"
 printf 'console.log("same")\n' > "$SRC/same.mjs"
@@ -114,7 +121,11 @@ check c  0 ''                        "$REPO"  ''
 check d  1 '引入两次'                "$REPO"  ''
 check e  1 '在基线里已存在且内容不同' "$REPO"  'release'
 check e0 0 ''                        "$REPO"  ''
-check f  1 '基线里的拼写是'          "$REPO"  ''
+if [ "$CASE_INSENSITIVE" -eq 1 ]; then
+  check f  1 '基线里的拼写是'        "$REPO"  ''
+else
+  check f  0 ''                      "$REPO"  ''
+fi
 check g  1 '在基线里已存在且内容不同' "$NOGIT" ''
 check h  1 '不存在或不可读'          "$REPO"  ''
 

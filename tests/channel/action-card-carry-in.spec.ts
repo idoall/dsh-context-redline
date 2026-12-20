@@ -948,12 +948,14 @@ describe('docs/26 F19/F20 · 落点冲突的唯一纯函数（跨条目、大小
       { taskId: 'T1', from: first, path: 'scripts/A.mjs' },
       { taskId: 'T2', from: second, path: 'scripts/a.mjs' },
     ] as const
-    // 不传选项 = 用唯一辅助函数的取值；macOS / Windows 上必须拒绝。
-    await assert.rejects(
-      landCarryIn({ runCwd: run, ledgerRoot: join(run, 'ledger'), entries }),
-      /被两条引入声明指向同一个位置/,
-    )
-    assert.equal(existsSync(join(run, 'scripts')), false, '被拒绝的落地一个文件都不写')
+    // 不传选项 = 用唯一辅助函数的取值；在大小写不敏感的磁盘上必须拒绝。
+    if (await caseInsensitiveFactsAt(run)) {
+      await assert.rejects(
+        landCarryIn({ runCwd: run, ledgerRoot: join(run, 'ledger'), entries }),
+        /被两条引入声明指向同一个位置/,
+      )
+      assert.equal(existsSync(join(run, 'scripts')), false, '被拒绝的落地一个文件都不写')
+    }
     // 反例：显式按大小写敏感比较（Linux 语义）→ 两个落点是两个文件，必须都能落地。
     const landed = await landCarryIn({
       runCwd: run,
