@@ -11,12 +11,15 @@
 <p align="center">English | <a href="https://github.com/idoall/dsh-context-redline/blob/main/README.zh.md">中文</a></p>
 
 <p align="center">
+  <a href="#maintenance-status">Maintenance status</a> ·
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#boundaries">Boundaries</a> ·
   <a href="https://github.com/idoall/dsh-context-redline/blob/main/CHANGELOG.md">Changelog</a>
 </p>
+
+> **⏸ This plugin is paused (2026-12-20).** `dsh-context-redline` no longer receives feature updates or fixes. Development has moved to **[Oath · 守约 (`dsh-oath`)](https://github.com/idoall/dsh-oath)**; see [Maintenance status](#maintenance-status) for the reason, a comparison of the two plugins and how to switch.
 
 > A DeepSeek Harness community plugin. It does not modify DSH source or rewrite the source session log.
 >
@@ -29,6 +32,42 @@ Edits stay local until confirmation. The plugin then opens a zero-history ordina
 </p>
 
 <p align="center"><sub>Current interactive demo, desktop: context scale and events on the left; review, edit, delete, and carrier controls on the right.</sub></p>
+
+## Maintenance status
+
+**Paused — moved to [Oath · 守约](https://github.com/idoall/dsh-oath).** Since 2026-12-20 this repository receives no updates, including features, fixes and compatibility maintenance. The plugin continues under a new name, **Oath · 守约**, in the new repository [idoall/dsh-oath](https://github.com/idoall/dsh-oath), published on npm as [`dsh-oath`](https://www.npmjs.com/package/dsh-oath).
+
+### Why the move
+
+The plugin started out as Context Redline: review, edit, delete and migrate the context a session receives. Its main path later became L2 supervised long-running work: an Action Card freezes the goal, acceptance criteria and write scope, the plugin runs the probes and six deterministic acceptance checks itself, and SupervisorDock lets you pause, resume or switch models above the composer. The old Context panel was retired on 2026-12-18. "Context Redline" no longer describes what the plugin does, so the same plugin was renamed **Oath · 守约** and given a new repository and npm package. Future updates happen only there.
+
+### The two plugins compared
+
+`dsh-oath` is the same plugin under a new name and in a new repository — not a separate fork and not a competing alternative. It keeps every capability of this repository's final source version (`0.10.1`, on the `dev` branch) and continues from there; its current npm version is `0.10.2`.
+
+| | Context Redline (`dsh-context-redline`) | Oath · 守约 (`dsh-oath`) |
+| --- | --- | --- |
+| Status | Paused; source stops at `0.10.1` | Actively maintained; npm version `0.10.2` |
+| Relationship | Old name and repository | New name and repository for the same plugin |
+| Capabilities | Action Card handoff, SupervisorDock, deterministic L2 acceptance, local worktree merge, decoupled context diagnostics module | All of the above, and continues to receive updates |
+| Runtime skills | `context-redline-handoff`, `context-redline-execution` | `oath-handoff`, `oath-execution` |
+| Action Card action | `dsh-context-redline:supervised-handoff` | `dsh-oath:supervised-handoff` |
+| Data directory | `$DSH_HOME/dsh-context-redline/` | `$DSH_HOME/dsh-oath/` (legacy data can stay reachable through a symlink) |
+| Continuing in a fresh session | Formerly called "breathe" | Called "session relay" |
+| npm package | `dsh-context-redline` (last npm release `0.9.4`; no longer updated) | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath) (current version `0.10.2`) |
+
+The `0.10.1` source version in this repository was never published to npm.
+
+### Switching to Oath
+
+```sh
+dsh plugin --profile web remove dsh-context-redline
+dsh plugin --profile web add dsh-oath@0.10.2
+```
+
+Restart `dsh web` yourself after installing or upgrading. When you ask for a handoff card, use the `oath-handoff` skill; the Action Card action ID and runtime skill names are the `dsh-oath` ones in the table above. Oath keeps its data under `$DSH_HOME/dsh-oath/`; to reuse the old data, link the old directory as described in the [Oath 0.10.1 changelog](https://github.com/idoall/dsh-oath/blob/main/CHANGELOG.md) (this repository does not migrate it automatically).
+
+The [Oath README](https://github.com/idoall/dsh-oath/blob/main/README.md) has the full feature list, screenshots and usage guide.
 
 ## Features
 
