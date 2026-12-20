@@ -84,6 +84,7 @@ function verifyTree() {
   const raw = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
     cwd: ROOT,
     encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const parsed = parseJson(raw, 'npm pack --json output')
@@ -100,12 +101,14 @@ function verifyTree() {
 }
 
 function tarRead(tarball, path) {
-  return execFileSync('tar', ['-xOzf', tarball, `package/${path}`], { encoding: 'utf8' })
+  // lib/index.js is > 1 MiB; Node's default 1 MiB execFileSync maxBuffer hits
+  // ENOBUFS on the Linux CI runner even though the tarball is small.
+  return execFileSync('tar', ['-xOzf', tarball, `package/${path}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
 function verifyTarball(input) {
   const tarball = resolve(input)
-  const listing = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' })
+  const listing = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
     .split('\n').filter(Boolean)
   const files = listing.filter(path => !path.endsWith('/')).map(path => path.replace(/^package\//, ''))
   const sizes = new Map(files.map(path => [path, Buffer.byteLength(tarRead(tarball, path))]))
