@@ -689,7 +689,12 @@ describe('goal-supervisor git surface', () => {
     // The alias pair only exists on a case-insensitive checkout (APFS/Windows).
     // On a case-sensitive filesystem `a.ts` and `A.ts` are different files and
     // committing only the declared destination must not take the other one over.
-    const ignoreCase = (await run('git', ['config', '--get', 'core.ignorecase'], { cwd })).stdout.trim()
+    let ignoreCase = ''
+    try {
+      ignoreCase = (await run('git', ['config', '--get', 'core.ignorecase'], { cwd })).stdout.trim()
+    } catch {
+      // `git config --get` exits 1 when the key is absent (case-sensitive Linux).
+    }
     if (ignoreCase !== 'true') return
     await writeFile(join(cwd, 'a.ts'), 'same content')
     await run('git', ['add', '.'], { cwd })
