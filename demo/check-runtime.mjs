@@ -94,7 +94,8 @@ const window = { __trendSeries: [], matchMedia: (q) => ({ matches: /max-width:\s
 const exposed = `;return { S:()=>S, setS:(v)=>{S=v}, initial, REQUESTS, NODES, TOTAL_TURNS, CATS,
   render, selectReq, trendCellAct, trendItems, applyTrendScale, doApply, submitEditor, rowAct, familyOf, versionsOf,
   trendTipRows, showTrendTip, hideTrendTip, EVENTS, markersOfReq, markersOfBar, firstReqAtOrAfter, openDrawer, closeDrawer,
-  nodesOfReq, markerOf, metricOf, reqsOfTurn, lastOfTurn, turnSteps, goneMapOf, ability, isReplacement, EXPLAIN, CATS, applyTheme, editorHtml, orchAct, nodeOf, rowHtml, BAR_W, BAR_GAP, spanW, chartW, focusCellOf, turnOfEl, deltaRefReq, SEQ_IX, TURN_IX, reqBySeq, reqsOfTurn, reqOf };`;
+  nodesOfReq, markerOf, metricOf, reqsOfTurn, lastOfTurn, turnSteps, goneMapOf, ability, isReplacement, EXPLAIN, CATS, applyTheme, editorHtml, orchAct, nodeOf, rowHtml, BAR_W, BAR_GAP, spanW, chartW, focusCellOf, turnOfEl, deltaRefReq, SEQ_IX, TURN_IX, reqBySeq, reqsOfTurn, reqOf,
+  DIAG_FIXTURES, DIAG_SESSION, diagFixture, diagAct, setDiagFixture, diagCountsOf, diagDecisionKeyOf, applyDiagDecision, renderDiagnostics };`;
 
 /**
  * ⚠️ rAF 必须**后置**（排队，手动 flush），不能同步执行。
@@ -1182,6 +1183,162 @@ check('切换粒度/模式/轮/步/状态开关时 render() 不抛错', threw ==
 /* ---------------- 钉住的职责划分（用户 2026-10-01 问：能不能只在「固定块」模块里管） ----------------
  * 结论：**创建留在行上**（要选"钉哪一段原文"），**管理在模块里**（查看/漂移/重注入/退休），
  * 且同一条原文只钉一次（幂等：已钉住的行显示 `已钉住 · vN`，不再给创建按钮）。 */
+
+/* ================= 上下文体检 V1（`docs/19` §7，`docs/20` C18）=================
+ * 全部由**合成会话夹具**驱动：不读真实会话、不写真实 Session、不启动任何服务器、不碰 tests/spike/。
+ * 目标：把 empty / error / stale / incomplete / duplicate / trim 六种状态在隔离环境里各走一遍，
+ * 并把四条边界变成可执行断言：
+ *   ① 体检只读（决定只落插件本地决定集，不建会话、不动普通草稿 / 删除）；
+ *   ② 未接受的建议不改变投递，最终全文才是唯一投递权威；
+ *   ③ 覆盖不完整 / 已过期 ⟹ 只读，禁止接受新的裁剪；
+ *   ④ 没有健康分、不承诺账单节省；unknown ≠ 0；8192 只是码点提示。 */
+{
+  const diagHtml = () => registry.get('cardDiagnostics').innerHTML;
+  const diagFindCount = (h) => (h.match(/class="diagfind"/g) || []).length;
+  const setDiag = (name) => { api.setDiagFixture(name); return diagHtml(); };
+  const DKEY_LARGE = `event:${api.DIAG_SESSION}:1174:user/message`;
+  const DKEY_INCOMPLETE_LARGE = `event:${api.DIAG_SESSION}:1996:user/message`;
+
+  /* —— ready：D01–D06 各一条、稳定排序、口径文案 —— */
+  let H = setDiag('ready');
+  check('体检 ready：渲染出 6 组发现', diagFindCount(H) === 6, `findings=${diagFindCount(H)}`);
+  const diagOrder = ['D06', 'D01', 'D02', 'D03', 'D05', 'D04'].map((r) => H.indexOf('>' + r + '<'));
+  check('体检 ready：按 high→notice→info 稳定排序', diagOrder.every((v, i) => v >= 0 && (i === 0 || v > diagOrder[i - 1])), JSON.stringify(diagOrder));
+  check('体检 ready：容量提醒给 82% 并写明只是容量提醒、不是健康分', H.includes('82%') && H.includes('容量提醒，不是健康分'));
+  check('体检 ready：大块文本给 8193 码点，并写明不是 token 判定', H.includes('8193') && H.includes('码点') && H.includes('不是 token'));
+  check('体检 ready：完整来源身份（会话 + seq + 类型）可见', H.includes(DKEY_LARGE));
+  check('体检 ready：全局发现（D01/D04）标注"没有条目身份"', (H.match(/全局发现（没有条目身份）/g) || []).length === 2);
+  check('体检 ready：没有健康分数字、没有预计节省', !/健康分\s*[:：]\s*\d/.test(H) && !/预计节省/.test(H));
+  check('体检 ready：估算测量带 ≈ 标记（估算不当承诺）', H.includes('≈ 估算'));
+  check('体检 ready：定位失败说明与全文入口都在', H.includes('定位不可用') && H.includes('查看全文'));
+  check('体检 ready：边界逐字在卡上（只读 / 未接受不改投递 / 无账单节省）',
+    H.includes('体检只读') && H.includes('未接受的建议不改变投递') && H.includes('最终确认的全文仍是唯一投递权威') && H.includes('不承诺账单节省'));
+
+  /* —— empty：范围内无信号 + unknown ≠ 0 —— */
+  H = setDiag('empty');
+  check('体检 empty：明说"在已检查范围内未发现这些结构性信号"', H.includes('在已检查范围内未发现这些结构性信号'));
+  check('体检 empty：没有发现组', diagFindCount(H) === 0, `findings=${diagFindCount(H)}`);
+  check('体检 empty：未知占用显示"未知"而不是 0', H.includes('当前占用') && H.includes('未知') && !H.includes('0%'));
+  check('体检 empty：明说未知不是 0、也不等于健康', H.includes('不是 0') && H.includes('不等于健康'));
+  check('体检 empty：仍如实显示覆盖范围', H.includes('覆盖完整'));
+
+  /* —— error：可操作错误码 + 重试，且没有假发现 —— */
+  H = setDiag('error');
+  check('体检 error：显示可操作错误码与原因', H.includes('unavailable') && H.includes('读不到稳定的 surface'));
+  check('体检 error：有重试按钮但没有发现列表', H.includes('data-act="diagRun"') && diagFindCount(H) === 0);
+  check('体检 error：写明这次读取没有写入任何东西', H.includes('没有写入任何东西'));
+  check('体检 error：覆盖显示"未知"而不是 0 条', H.includes('覆盖：未知') && !H.includes('已检查 0 条'));
+
+  /* —— stale：旧决定不生效、不给"沿用旧报告" —— */
+  H = setDiag('stale');
+  check('体检 stale：明说决定已过期且不生效', H.includes('这些决定已过期') && H.includes('不生效'));
+  check('体检 stale：禁止"沿用旧报告"（文案 + 确实没有这种按钮）',
+    H.includes('没有"沿用旧报告"这个按钮') && !/>沿用[^<]*<\/button>/.test(H));
+  check('体检 stale：过期报告不给决定按钮（只读）', !/data-act="diagDecide"/.test(H));
+  check('体检 stale：旧决定仍可查看（已接受裁剪 / 已保留）', H.includes('已接受裁剪') && H.includes('已保留'));
+
+  /* —— incomplete：覆盖不完整 ⟹ 只读、禁止新的裁剪 —— */
+  H = setDiag('incomplete');
+  check('体检 incomplete：写明覆盖不完整且报告只读', H.includes('覆盖不完整：报告只读') && H.includes('不能接受新的裁剪决定'));
+  check('体检 incomplete：给出已检查 2000 / 未检查 37', H.includes('已检查 2000 条') && H.includes('未检查 37 条'));
+  check('体检 incomplete：大块文本不提供"本次不迁移"这个动作', !/data-decision="trim"/.test(H));
+  check('体检 incomplete：未知原因译成句子', H.includes('事件数超过上限 2000') && H.includes('迁移可行性无法判断'));
+  check('体检 incomplete：仍保留"查看全文"入口（只读不等于看不到）', H.includes('查看全文'));
+
+  /* —— duplicate：列全部身份、不预选、不批量、不自动去重 —— */
+  H = setDiag('duplicate');
+  check('体检 duplicate：列出全部 3 条完整身份', (H.match(/<code>event:[^<]*request\/injection<\/code>/g) || []).length === 3, `keys=${(H.match(/<code>event:[^<]*request\/injection<\/code>/g) || []).length}`);
+  check('体检 duplicate：producer 证据可见', H.includes('skill:review'));
+  check('体检 duplicate：明说"不提供一键保留最新 / 全部接受"', H.includes('不提供') && H.includes('一键保留最新 / 全部接受'));
+  check('体检 duplicate：逐条三个动作都在（本次不迁移 / 保留，不采纳 / 忽略）',
+    H.includes('本次不迁移') && H.includes('保留，不采纳') && H.includes('忽略'));
+  check('体检 duplicate：没有批量接受动作', !/data-act="diagBatch"/.test(H));
+
+  /* —— trim：已接受裁剪 + 人工编辑覆盖不计入 —— */
+  H = setDiag('trim');
+  check('体检 trim：显示已接受裁剪', H.includes('已接受裁剪'));
+  check('体检 trim：人工编辑覆盖裁剪时明说，且不计入生效裁剪',
+    H.includes('裁剪被人工编辑覆盖') && H.includes('被人工编辑覆盖的裁剪 1（不计入裁剪数）'));
+  check('体检 trim：默认方案计数含携带 / 已删除 / 生效裁剪 / 明确保留',
+    H.includes('默认方案：携带') && H.includes('生效裁剪 1') && H.includes('明确保留 0'));
+  check('体检 trim：撤销入口在（可退回未处理）', H.includes('data-act="diagUndo"'));
+
+  /* —— many：首屏 20 组上限 + 显示更多 —— */
+  H = setDiag('many');
+  check('体检 many：首屏最多渲染 20 组', diagFindCount(H) === 20, `findings=${diagFindCount(H)}`);
+  check('体检 many：给出剩余数与"显示更多"按钮', H.includes('还有 4 组未显示') && H.includes('显示更多'));
+  api.diagAct({ dataset: { act: 'diagMore' } });
+  H = diagHtml();
+  check('体检 many：显示更多展开全部 24 组、不丢条目', diagFindCount(H) === 24 && H.includes('收起到前 20 组'), `findings=${diagFindCount(H)}`);
+  api.diagAct({ dataset: { act: 'diagLess' } });
+  check('体检 many：可收回前 20 组', diagFindCount(diagHtml()) === 20);
+
+  /* —— 决定交互：只写插件本地决定集；trim 要二次确认；幂等；撤销 —— */
+  api.setDiagFixture('ready');
+  const Sdiag = api.S();
+  const drafts0 = Object.keys(Sdiag.drafts).length;
+  const excluded0 = Object.keys(Sdiag.excluded).length;
+  const children0 = Sdiag.children.length;
+  const extraNodes0 = Sdiag.extraNodes.length;
+  const writes0 = Sdiag.diag.writeCount;
+  api.diagAct({ dataset: { act: 'diagDecide', key: DKEY_LARGE, decision: 'trim' } });
+  check('体检决定：点"本次不迁移"先弹二次确认，而不是直接保存',
+    registry.get('modalWrap').hidden === false && api.S().diag.writeCount === writes0);
+  check('体检决定：二次确认里给出具体 sourceKey 与"只影响迁移副本"',
+    registry.get('modalList').innerHTML.includes(DKEY_LARGE) && registry.get('modalWarn').textContent.includes('只影响这次迁移副本'));
+  check('体检决定：这个框不是"创建会话"框（载体选项隐藏）', registry.get('modalCarrierOptions').hidden === true);
+  registry.get('modalOk').onclick();
+  check('体检决定：确认后落成"已接受裁剪"', diagHtml().includes('已接受裁剪'));
+  check('体检决定：一次确认正好产生一次本地写', api.S().diag.writeCount === writes0 + 1, `writes=${api.S().diag.writeCount}`);
+  check('体检决定：不创建会话、不动普通草稿与删除标记',
+    api.S().children.length === children0 && api.S().extraNodes.length === extraNodes0
+    && Object.keys(api.S().drafts).length === drafts0 && Object.keys(api.S().excluded).length === excluded0);
+  check('体检决定：接受裁剪后默认方案计数生效', diagHtml().includes('生效裁剪 1'));
+  api.diagAct({ dataset: { act: 'diagDecide', key: DKEY_LARGE, decision: 'trim' } });
+  registry.get('modalOk').onclick();
+  check('体检决定：同一条重复提交是幂等的（不产生新版本）', api.S().diag.writeCount === writes0 + 1, `writes=${api.S().diag.writeCount}`);
+  api.diagAct({ dataset: { act: 'diagDecide', key: DKEY_LARGE, decision: 'keep' } });
+  check('体检决定：改成"保留，不采纳"后显示已保留、生效裁剪回到 0',
+    diagHtml().includes('已保留') && diagHtml().includes('生效裁剪 0'));
+  api.diagAct({ dataset: { act: 'diagDecide', key: DKEY_LARGE, decision: 'dismiss' } });
+  check('体检决定：dismiss 只隐藏发现（显示已忽略，不进保留集）',
+    diagHtml().includes('已忽略') && !diagHtml().includes('已保留'));
+  check('体检决定：dismiss 不改变投递计数', diagHtml().includes('生效裁剪 0') && diagHtml().includes('明确保留 0'));
+  api.diagAct({ dataset: { act: 'diagUndo', key: DKEY_LARGE } });
+  check('体检决定：撤销把这条退回未处理', !diagHtml().includes('已忽略') && diagHtml().includes('生效裁剪 0'));
+
+  /* —— 只读态拒绝决定（不完整 / 已过期）—— */
+  api.setDiagFixture('incomplete');
+  const writes1 = api.S().diag.writeCount;
+  api.diagAct({ dataset: { act: 'diagDecide', key: DKEY_INCOMPLETE_LARGE, decision: 'keep' } });
+  check('体检 incomplete：只读态拒绝新的裁剪决定，且不产生写入', api.S().diag.writeCount === writes1);
+  api.setDiagFixture('stale');
+  const writes2 = api.S().diag.writeCount;
+  api.diagAct({ dataset: { act: 'diagDecide', key: DKEY_LARGE, decision: 'keep' } });
+  check('体检 stale：过期态拒绝新的裁剪决定，且不产生写入', api.S().diag.writeCount === writes2);
+
+  /* —— 定位与全文（只做视图定位；展开完整正文）—— */
+  api.setDiagFixture('ready');
+  const writes3 = api.S().diag.writeCount;
+  api.diagAct({ dataset: { act: 'diagLocate', key: DKEY_LARGE } });
+  check('体检定位：只做视图定位（记录目标，不产生决定写入）',
+    api.S().diag.located === DKEY_LARGE && api.S().diag.writeCount === writes3);
+  api.diagAct({ dataset: { act: 'diagExpand', key: DKEY_LARGE } });
+  check('体检全文：就地展开完整正文（不是 80 字预览）', diagHtml().includes('8193 个 Unicode 码点'));
+  api.diagAct({ dataset: { act: 'diagExpand', key: DKEY_LARGE } });
+  check('体检全文：再点一次收起', !/class="dbody"/.test(diagHtml()));
+
+  /* —— 重新运行：只合并读取，不重复保存决定 —— */
+  api.setDiagFixture('ready');
+  const writes4 = api.S().diag.writeCount;
+  api.diagAct({ dataset: { act: 'diagRun' } });
+  api.diagAct({ dataset: { act: 'diagRun' } });
+  check('体检运行：重复点击不重复保存决定（本地写次数不变）', api.S().diag.writeCount === writes4, `writes=${api.S().diag.writeCount}`);
+  check('体检运行：error 态重试后回到就绪', (() => { api.setDiagFixture('error'); api.diagAct({ dataset: { act: 'diagRun' } }); return diagFindCount(diagHtml()) === 6; })());
+
+  /* 收尾：把夹具复位，避免影响后面的既有断言。 */
+  api.setDiagFixture('ready');
+}
 
 /* ---------------- 汇报 ---------------- */
 const bad = results.filter((r) => !r.ok);

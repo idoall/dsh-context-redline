@@ -31,7 +31,7 @@
 // block).
 
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -39,6 +39,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { detectHarnessVersion } from '../../src/host/version'
+import { BASELINE_DSH_VERSION } from '../../src/shared/version'
 
 const HOMES = fileURLToPath(new URL('./fixtures/version/homes', import.meta.url))
 
@@ -228,20 +229,20 @@ describe('detectHarnessVersion — running anchor', () => {
     // The library resolves, so the witness is trusted, but its manifest name
     // never matches: the anchor yields nothing and home answers.
     const ctx = ctxWithHome(homeResolver('future'))
-    assert.equal(detectHarnessVersion(ctx, runningResolver('running-decoy', scratch), ELSEWHERE), '0.2.3-alpha.3')
+    assert.equal(detectHarnessVersion(ctx, runningResolver('running-decoy', scratch), ELSEWHERE), '0.2.3-alpha.5')
   })
 
   test('a non-file running URL is no answer', () => {
     const ctx = ctxWithHome(homeResolver('future'))
-    assert.equal(detectHarnessVersion(ctx, fixedUrl('data:text/javascript,'), ELSEWHERE), '0.2.3-alpha.3')
+    assert.equal(detectHarnessVersion(ctx, fixedUrl('data:text/javascript,'), ELSEWHERE), '0.2.3-alpha.5')
   })
 
   test('classifies the plugin root and its parent correctly', () => {
     // A witness equal to the plugin root is inside it (the `relative` result is
     // empty); a witness one level above is reached through `..`.
     const ctx = ctxWithHome(homeResolver('future'))
-    assert.equal(detectHarnessVersion(ctx, fixedUrl(pathToFileURL(ELSEWHERE).href), ELSEWHERE), '0.2.3-alpha.3')
-    assert.equal(detectHarnessVersion(ctx, fixedUrl(pathToFileURL(ELSEWHERE).href), join(ELSEWHERE, 'inner')), '0.2.3-alpha.3')
+    assert.equal(detectHarnessVersion(ctx, fixedUrl(pathToFileURL(ELSEWHERE).href), ELSEWHERE), '0.2.3-alpha.5')
+    assert.equal(detectHarnessVersion(ctx, fixedUrl(pathToFileURL(ELSEWHERE).href), join(ELSEWHERE, 'inner')), '0.2.3-alpha.5')
   })
 })
 
@@ -249,8 +250,8 @@ describe('detectHarnessVersion — home anchor', () => {
   test('reads the CLI package manifest of the running installation', () => {
     const ctx = (home: string) => ctxWithHome(homeResolver(home))
     assert.equal(detectHarnessVersion(ctx('old'), NO_RUNNING), '0.1.1-rc.2')
-    assert.equal(detectHarnessVersion(ctx('baseline'), NO_RUNNING), '0.2.3-alpha.2')
-    assert.equal(detectHarnessVersion(ctx('future'), NO_RUNNING), '0.2.3-alpha.3')
+    assert.equal(detectHarnessVersion(ctx('baseline'), NO_RUNNING), BASELINE_DSH_VERSION)
+    assert.equal(detectHarnessVersion(ctx('future'), NO_RUNNING), '0.2.3-alpha.5')
     assert.equal(detectHarnessVersion(ctx('dev'), NO_RUNNING), '0.0.0-dev')
   })
 
@@ -317,6 +318,82 @@ describe('detectHarnessVersion — degradation arms (fail open)', () => {
     for (const home of ['nonstring-version', 'empty-version', 'empty']) {
       const ctx = ctxWithHome(scratchResolver(home))
       assert.equal(detectHarnessVersion(ctx, NO_RUNNING), undefined, home)
+    }
+  })
+})
+describe('detectHarnessVersion — own closure across symlinked roots (worktree warm-up)', () => {
+  /**
+   * A warmed worktree keeps its own path while `node_modules` is a symlink to the
+   * source checkout, so Node realpaths every witness into that checkout. A
+   * `link:`-installed root has the same shape from the other side: the root is a
+   * symlink and the witness carries the real path. Both must still read as this
+   * package's dependency closure, or the pinned devDependencies are mistaken for
+   * the running harness.
+   */
+  function writeClosureTree(real: string): void {
+    const pkg = join(real, 'node_modules', '@deepseek-ai', 'dsh-session')
+    mkdirSync(join(pkg, 'lib'), { recursive: true })
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-session', version: '0.9.9-closure', exports: { '.': './lib/index.js' },
+    }))
+    writeFileSync(join(pkg, 'lib', 'index.js'), '')
+    // Shadow the sibling so an ambient NODE_PATH walk-up cannot answer in its
+    // place: it resolves, but carries no version.
+    const projection = join(real, 'node_modules', '@deepseek-ai', 'dsh-session-projection')
+    mkdirSync(join(projection, 'lib'), { recursive: true })
+    writeFileSync(join(projection, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-session-projection', exports: { '.': './lib/index.js' },
+    }))
+    writeFileSync(join(projection, 'lib', 'index.js'), '')
+    mkdirSync(join(real, 'profiles'), { recursive: true })
+  }
+
+  /** The running anchor as a real install sees it: resolution from the real tree. */
+  function resolverFrom(real: string): (specifier: string) => string {
+    const anchor = join(real, 'profiles', 'running-probe.cjs')
+    return specifier => pathToFileURL(createRequire(anchor).resolve(specifier)).href
+  }
+
+  test('V1 a symlinked plugin root still discards the witness it really contains', () => {
+    // Real path, because on macOS os.tmpdir() is itself under the /var → /private
+    // symlink: a raw-path root would make the control case exercise the fix too.
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-closure-')))
+    try {
+      const real = join(base, 'real')
+      const link = join(base, 'link')
+      writeClosureTree(real)
+      symlinkSync(real, link, 'dir')
+      // The un-symlinked control answers the same way: the rule is about the
+      // tree, not about the spelling of its root (V2).
+      assert.equal(detectHarnessVersion(ctxWithHome(homeResolver('old')), resolverFrom(real), real), '0.1.1-rc.2')
+      assert.equal(detectHarnessVersion(ctxWithHome(homeResolver('old')), resolverFrom(real), link), '0.1.1-rc.2')
+      // The reverse spelling: the root is real while the loader hands back the
+      // link path (a `--preserve-symlinks` loader). Same tree, so still discarded.
+      const throughLink = (specifier: string): string => {
+        const resolved = createRequire(join(real, 'profiles', 'running-probe.cjs')).resolve(specifier)
+        return pathToFileURL(resolved.replace(real, link)).href
+      }
+      assert.equal(detectHarnessVersion(ctxWithHome(homeResolver('old')), throughLink, real), '0.1.1-rc.2')
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('V3 an unresolvable plugin root degrades to the raw judgment (no throw, no new verdict)', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-closure-')))
+    try {
+      const real = join(base, 'real')
+      const gone = join(base, 'gone')
+      writeClosureTree(real)
+      // The root does not exist, so neither it nor its dependency directory can be
+      // realpathed. The degraded answer is the pre-existing raw comparison: this
+      // witness is outside the (nonexistent) root, so the trusted version answers
+      // instead of the probe throwing.
+      assert.equal(detectHarnessVersion(ctxWithHome(homeResolver('old')), resolverFrom(real), gone), '0.9.9-closure')
+      // And the literal rule still discards a witness written under the root.
+      assert.equal(detectHarnessVersion(ctxWithHome(homeResolver('old')), resolverFrom(real), real), '0.1.1-rc.2')
+    } finally {
+      rmSync(base, { recursive: true, force: true })
     }
   })
 })

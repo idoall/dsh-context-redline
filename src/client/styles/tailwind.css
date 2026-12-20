@@ -52,7 +52,7 @@
  *   ② 色板改成 `base.css` 里的普通变量 `--redline-color-*`：
  *      ⚠️ **不能**放在 `@theme` 里改名 —— Tailwind 的 theme 命名空间是固定的，
  *      改名后整块**不再发射**（实测过：产物里声明 0 次 ⟹ 颜色全失效）；
- *   ③ 通用工具类编译后用 `:where(.redline-root, …)`（零特异性）收缩进我们自己的根
+ *   ③ 通用工具类编译后用 `:where(.redline-handoff, .redline-supervisor-dock, .redline-merge-section, .redline-modal-backdrop, .redline-diag)`（零特异性）收缩进我们自己的幸存根
  *      （见 `tsdown.config.ts`），规则再也匹配不到别人的 DOM；
  *   ④ `--animate-*` 本来就是我们的前缀，留在 `@theme` 里正常发射。
  * ⟹ 我们的样式不依赖任何与别人同名的东西；**别人删了/改了自己的样式也影响不到我们**。
@@ -66,10 +66,8 @@
  * 色板**不在**这里 —— 见 `base.css` 的 `:root`（改名后 Tailwind 不会发射）。
  */
 @theme static {
-  --animate-redline-donut-in: redline-donut-in 0.45s cubic-bezier(0.4, 0, 0.2, 1) calc(var(--redline-i, 0) * 50ms) backwards;
   --animate-redline-stacked-in: redline-stacked-in 0.4s cubic-bezier(0.4, 0, 0.2, 1) calc(var(--redline-i, 0) * 40ms) backwards;
   --animate-redline-bar-in: redline-bar-in 0.35s cubic-bezier(0.4, 0, 0.2, 1) calc(var(--redline-i, 0) * 15ms) backwards;
-  @keyframes redline-donut-in { from { stroke-dasharray: 0 100; } }
   @keyframes redline-stacked-in { from { transform: scaleX(0); } }
   @keyframes redline-bar-in { from { transform: scaleY(0); } }
 }

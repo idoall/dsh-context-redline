@@ -5,6 +5,7 @@
 
 import { act, type ReactElement, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { scaledTimeout } from '../../shared/test-budget'
 import { DICT_EN, DICT_ZH } from '../../../src/client/i18n'
 import type { Translate } from '../../../src/client/i18n'
 import { makeViewKit, type ViewKit } from '../../../src/client/viewkit'
@@ -73,7 +74,12 @@ export async function flush(): Promise<void> {
  * timers ride the store's own debounce; `message` labels the give-up failure.
  */
 export async function until(fn: () => boolean, message: string): Promise<void> {
-  for (let i = 0; i < 400; i++) {
+  // The budget used to be a fixed 400 ticks (~2s). Ticks are a copy of a time
+  // budget that drifts with machine speed: on a loaded or CI runner the loop
+  // gave up while `testTimeout` still had room. Now the 2s base is scaled by the
+  // same SSOT as every other wait, so "slow machine" is one decision, not two.
+  const deadline = Date.now() + scaledTimeout(2_000)
+  while (Date.now() < deadline) {
     await act(async () => {
       if (fn()) return
       await new Promise(resolve => setTimeout(resolve, 5))
@@ -81,19 +87,6 @@ export async function until(fn: () => boolean, message: string): Promise<void> {
     if (fn()) return
   }
   throw new Error(message)
-}
-
-/**
- * Silence a deliberately-thrown render error: React 18 dev replays a failed
- * render through a fake DOM event, which jsdom reports as an uncaught window
- * error and vitest forwards to an uncaughtException — a user error listener
- * that prevents the default keeps the throw inside the test. Returns the
- * cleanup that restores normal error reporting.
- */
-export function silenceWindowErrors(): () => void {
-  const onError = (e: Event) => { e.preventDefault() }
-  window.addEventListener('error', onError)
-  return () => { window.removeEventListener('error', onError) }
 }
 
 export function text(container: HTMLElement): string {
@@ -117,23 +110,6 @@ export async function click(el: HTMLElement): Promise<void> {
   })
 }
 
-/**
- * Pointer hover. React 18 synthesizes onMouseEnter/onMouseLeave from the
- * BUBBLING mouseover/mouseout pair — dispatching raw mouseenter/leave (they
- * do not bubble) never reaches React's handlers.
- */
-export async function hover(el: Element): Promise<void> {
-  await act(async () => {
-    el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-  })
-}
-
-export async function unhover(el: Element): Promise<void> {
-  await act(async () => {
-    el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }))
-  })
-}
-
 /** Dispatch a real keydown (Escape etc.) on window, act-wrapped. */
 export async function keydown(key: string, target: HTMLElement | Window = window): Promise<void> {
   await act(async () => {
@@ -141,55 +117,4 @@ export async function keydown(key: string, target: HTMLElement | Window = window
   })
 }
 
-/** Dispatch a real wheel gesture on an element and report whether a listener canceled it. */
-export function wheel(el: Element, deltaX: number, deltaY: number): boolean {
-  const event = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaX, deltaY })
-  el.dispatchEvent(event)
-  return event.defaultPrevented
-}
-
 export type { ReactElement, ReactNode }
-
-/**
- * Drive the browser's TWO-LEVEL picker to one step (or `live`).
- *
- * The single dropdown the reference plugin shipped was replaced on purpose
- * (`docs/03` R1.13, `docs/05` §1.5): the step list holds only the SHOWN turn's
- * steps, so a caller must name the turn first. This helper finds the owning turn
- * by trying each one — which also means a spec cannot accidentally "pass" by
- * relying on a step being visible from wherever the picker happened to be.
- *
- * @param value - a step's seq (`data-redline-seq`) or `'live'`.
- */
-export async function pickStep(m: Mounted, value: string): Promise<void> {
-  const setValue = async (sel: HTMLSelectElement, next: string): Promise<void> => {
-    await act(async () => {
-      sel.value = next
-      sel.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-  }
-  const step = query<HTMLSelectElement>(m.container, '[data-redline-step-pick]')
-  const turn = query<HTMLSelectElement>(m.container, '[data-redline-turn-pick]')
-  if (value === 'live') {
-    // A no-op change would still fire the component's handler (and its outward
-    // report), so only touch the select when it actually moves.
-    if (step.value !== 'live') await setValue(step, 'live')
-    return
-  }
-  // Each turn option carries its last step's seq, so the owning turn is found in
-  // one move instead of by trial-selecting turns (which fired extra change events
-  // and made callers observe reports for turns they never asked for).
-  const owner = queryAll<HTMLOptionElement>(m.container, '[data-redline-turn-pick] option')
-    .find(o => Number(o.dataset.lastSeq ?? 'NaN') >= Number(value))
-  if (owner !== undefined && turn.value !== owner.value) await setValue(turn, owner.value)
-  const fresh = query<HTMLSelectElement>(m.container, '[data-redline-step-pick]')
-  if (!queryAll<HTMLOptionElement>(fresh, 'option').some(o => o.value === value)) {
-    throw new Error(`no turn owns step ${value}`)
-  }
-  await setValue(fresh, value)
-}
-
-/** The step dropdown (`[data-redline-step-pick]`) — the one that names a step. */
-export function stepPickOf(m: Mounted): HTMLSelectElement {
-  return query<HTMLSelectElement>(m.container, '[data-redline-step-pick]')
-}

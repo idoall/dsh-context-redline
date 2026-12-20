@@ -1,5 +1,7 @@
 /** Pure durable carrier-operation state and result attribution. No I/O, no node:* imports. */
 
+import { isGuardTier, type GuardTier } from './redline-guard-tier'
+
 export const CARRIER_LEDGER_SCHEMA_VERSION = 1
 
 /** Runtime-context identity used when the anchor is delivered as a per-request rule. */
@@ -22,6 +24,22 @@ export interface CarrierConfirmedConfig {
   readonly inheritedFrom: string
 }
 
+/**
+ * 一条来源在**这次投递**里的最终去向（`docs/16` §4.1/§6.4 的条目级审计）。
+ *
+ * 为什么必须冻结它：确认之后，台账只留下"最终正文 + 指纹"，于是"某一条为什么没进新会话"
+ * 只能去翻会过期、会被清除的本地决定文件。有了这份快照，事后可以只凭台账逐条回答
+ * "带上了 / 被人工改了 / 被删了 / 被体检裁剪了（理由是什么）"。
+ *
+ * ⚠️ 只存**身份 + 动作 + 理由**，不存正文：正文已经在 deliveryContent 里，
+ *    多存一份既没必要，也会把审计字段变成第二个正文来源。
+ */
+export interface CarrierDecisionSnapshotEntry {
+  readonly key: string
+  readonly action: 'keep' | 'edited' | 'deleted' | 'trimmed'
+  readonly reason?: string
+}
+
 export interface CarrierExecutionInput {
   readonly deliveryContent: string
   readonly contentFingerprint: string
@@ -35,6 +53,40 @@ export interface CarrierExecutionInput {
   /** Opt-in runtime rule: provided to every model request instead of the first message. */
   readonly runtimeAnchor?: string
   readonly runtimeAnchorFingerprint?: string
+  /**
+   * 护栏档位（docs/21 §4.1）：none = 纯净新会话，side-eval/supervised = 带规则护航。
+   * 可选：没有档位概念之前落盘的旧台账不带这个字段，必须原样可读。
+   * 一旦冻结就必须与 `runtimeAnchor` 的注册一致，恢复路径只重放这份台账。
+   */
+  readonly guardTier?: GuardTier
+  /**
+   * 迁移路径选到 L2 时要挂载的督导 run id（`docs/21` §4.11.1）。
+   * 与 guardTier 同源冻结：恢复只重放台账，丢了它就等于把 L2 降级成一次普通迁移。
+   */
+  readonly guardRunId?: string
+  /**
+   * 会话 header 记录的项目根（工作树 run 的源项目，`docs/23` §4.4.3）。
+   * ⚠️ 可选：没有 DSH 工作树之前落盘的旧台账不带这个字段，必须原样可读。
+   */
+  readonly projectCwd?: string
+  /**
+   * 冻结的 DSH 工作树意图（存在时恢复路径也要重放它，`docs/23` §4.4.3）。
+   * 幂等地重放：`control.start` 先查台账/会话日志，绝不二次建树。
+   */
+  readonly dshWorktree?: { readonly name?: string; readonly from?: string }
+  /**
+   * 本次授权所审的**体检决定**版本（`docs/19` §6.4）。
+   * ⚠️ 可选：没有这项功能之前落盘的旧 ledger 不带这个字段，必须原样可读、原样恢复。
+   * 恢复只重放这份 `executionInput`，**绝不重跑诊断**。
+   */
+  readonly diagnosticRevision?: string
+  /**
+   * 这次投递的**逐条决策快照**（可选，旧台账没有它）。
+   * 顺序 = manifest 的稳定顺序；内容被改会被 `decisionSnapshotFingerprint` 抓出来。
+   */
+  readonly decisionSnapshot?: readonly CarrierDecisionSnapshotEntry[]
+  /** 上面那份快照的确定性指纹；两者必须同时存在或同时缺席。 */
+  readonly decisionSnapshotFingerprint?: string
   readonly attachments: readonly { readonly id: string; readonly fingerprint: string }[]
 }
 
@@ -58,6 +110,8 @@ export interface CarrierPreviewInput {
   readonly returnRequestId: string
   readonly previewExecutionInput?: CarrierExecutionInput
   readonly previewDraftRevision?: string
+  /** 预览时所审的体检决定版本；无有效决定时为 `''`。 */
+  readonly previewDiagnosticRevision?: string
 }
 
 export interface CarrierOperation extends CarrierPreviewInput {
@@ -146,6 +200,21 @@ export function carrierContentFingerprint(content: string): string {
 
 export function carrierConfigFingerprint(config: CarrierConfirmedConfig): string {
   return stableHash(JSON.stringify(config))
+}
+
+/**
+ * 决策快照的确定性指纹。
+ *
+ * ⚠️ 逐条按固定字段顺序重建再序列化：`reason` 缺席时**不写这个键**（不是写 `undefined`），
+ * 这样"内存里的快照"与"从磁盘读回来的快照"算出同一个指纹。
+ */
+export function carrierDecisionSnapshotFingerprint(snapshot: readonly CarrierDecisionSnapshotEntry[]): string {
+  const canonical = snapshot.map(entry => ({
+    key: entry.key,
+    action: entry.action,
+    ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+  }))
+  return stableHash(JSON.stringify(canonical))
 }
 
 function next(op: CarrierOperation, patch: Partial<CarrierOperation>): CarrierOperation {
@@ -258,10 +327,39 @@ function validExecutionInput(value: unknown, configFingerprint?: unknown): value
   if (input === null || !validConfig(input.confirmedConfig) || !isString(input.deliveryContent) || !isString(input.contentFingerprint)
     || !isString(input.workspaceId) || !Array.isArray(input.attachments) || input.attachments.length !== 0) return false
   if (input.contentFingerprint !== carrierContentFingerprint(input.deliveryContent)) return false
+  // 体检决定版本是**可选**字段：旧 ledger 没有它，必须继续可读；有它时必须是字符串。
+  // ⚠️ 空串是合法值（"本次预览没有任何有效决定"），所以这里不能用 `isString`（它拒绝空串）。
+  if (input.diagnosticRevision !== undefined && typeof input.diagnosticRevision !== 'string') return false
+  // 决策快照同样是可选字段；有就必须自洽（逐条形状 + 指纹逐字对上），否则按损坏拒绝。
+  if (input.decisionSnapshot !== undefined) {
+    if (!Array.isArray(input.decisionSnapshot)) return false
+    for (const entry of input.decisionSnapshot) {
+      const item = record(entry)
+      if (item === null || !isString(item.key)) return false
+      if (item.action !== 'keep' && item.action !== 'edited' && item.action !== 'deleted' && item.action !== 'trimmed') return false
+      if (item.reason !== undefined && typeof item.reason !== 'string') return false
+    }
+    if (!isString(input.decisionSnapshotFingerprint)) return false
+    const snapshot = input.decisionSnapshot as readonly CarrierDecisionSnapshotEntry[]
+    if (input.decisionSnapshotFingerprint !== carrierDecisionSnapshotFingerprint(snapshot)) return false
+  } else if (input.decisionSnapshotFingerprint !== undefined) {
+    return false
+  }
   if (input.returnConfig !== undefined && (!validConfig(input.returnConfig)
     || input.returnConfigFingerprint !== carrierConfigFingerprint(input.returnConfig))) return false
   if (input.runtimeAnchor !== undefined
     && (!isString(input.runtimeAnchor) || input.runtimeAnchorFingerprint !== carrierContentFingerprint(input.runtimeAnchor))) return false
+  // 可选且必须是我们唯一那套词表：非法档位是损坏，不是“当成 L0”。
+  if (input.guardTier !== undefined && !isGuardTier(input.guardTier)) return false
+  // A run id becomes a path segment on replay, so a ledger must not smuggle an
+  // empty value, a separator or a control character through the optional field.
+  // The authoritative spelling is `SAFE_RUN_ID` (host side); this is only the
+  // corruption guard that keeps a replayed request from escaping a directory.
+  if (input.guardRunId !== undefined
+    && (typeof input.guardRunId !== 'string'
+      || input.guardRunId.trim() === ''
+      || input.guardRunId.length > 50
+      || /[\\/\u0000-\u001f]/.test(input.guardRunId))) return false
   return configFingerprint === undefined || configFingerprint === carrierConfigFingerprint(input.confirmedConfig)
 }
 

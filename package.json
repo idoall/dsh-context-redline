@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-redline",
-  "version": "0.9.5",
+  "version": "0.10.1",
   "description": "上下文批改 (Context Redline) — review, edit, or delete the context a model will receive; open a zero-history ordinary session with the confirmed content; and return its bound result verbatim to the source session. Independent fork of dsh-context (Apache-2.0 portions; provenance in UPSTREAM.md).",
   "icon": "icon.svg",
   "repository": {
@@ -17,10 +17,13 @@
   "type": "module",
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": ">=0.2.3-alpha.2 <0.3.0-0"
+    "dsh": ">=0.2.3-alpha.4 <0.4.0-0"
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": {
+    "dsh-context-redline": "lib/cli/doctor.js"
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -36,6 +39,8 @@
     "lib/client.js",
     "lib/client.js.map",
     "lib/index.js",
+    "lib/cli/guard-card-lint.js",
+    "lib/cli/doctor.js",
     "lib/index.d.ts",
     "cordis.patch.yml",
     "README.md",
@@ -48,14 +53,19 @@
   ],
   "scripts": {
     "build": "tsdown",
+    "prepare": "pnpm run build",
     "prepack": "pnpm run build",
     "pack:check": "pnpm pack --dry-run",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
+    "check:lib-stale": "node scripts/check-lib-stale.mjs",
+    "check:version-ssot": "node scripts/check-version-ssot.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "sync:version-ssot": "node scripts/sync-version-ssot.mjs",
     "namespace-contract": "node scripts/namespace-contract.mjs",
     "test": "vitest run --project edit --project channel --project client-logic --project client-ui",
-    "test:upstream": "vitest run --project host --project client",
-    "verify": "pnpm run typecheck && pnpm run lint && node scripts/check-docs.mjs && pnpm run namespace-contract && node scripts/css-closure.mjs && node scripts/i18n-orphans.mjs && pnpm run build && pnpm run test"
+    "test:non-gate": "vitest run --project host --project client --project spike",
+    "verify": "pnpm run typecheck && pnpm run lint && node scripts/check-docs.mjs && node scripts/check-version-ssot.mjs && pnpm run namespace-contract && node scripts/css-closure.mjs && node scripts/i18n-orphans.mjs && pnpm run build && pnpm run test"
   },
   "dsh": {
     "manifestVersion": 1,
@@ -68,9 +78,7 @@
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-sidebar-right"
+        "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
   },
@@ -89,14 +97,15 @@
     "zod": "4.6.6"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.2.0-alpha.1 <5.0.0",
-    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/dsh-session": ">=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/dsh-settings": ">=0.2.3-alpha.2 <0.3.0-0",
-    "@deepseek-ai/schemastery": ">=3.20.0-alpha.1 <4.0.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "@deepseek-ai/cordis": ">=4.2.0-alpha.3 <5.0.0",
+    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.3-alpha.4 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.3-alpha.4 <0.4.0-0",
+    "@deepseek-ai/dsh-session": ">=0.2.3-alpha.4 <0.4.0-0",
+    "@deepseek-ai/dsh-session-projection": ">=0.2.3-alpha.4 <0.4.0-0",
+    "@deepseek-ai/dsh-settings": ">=0.2.3-alpha.4 <0.4.0-0",
+    "@deepseek-ai/schemastery": ">=3.20.0-alpha.3 <4.0.0",
+    "react": "^18.3.1 || ^19.0.0",
+    "react-dom": "^18.3.1 || ^19.0.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-client-ui-primitives": {
@@ -110,26 +119,28 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0-alpha.1",
-    "@deepseek-ai/dsh-client-store": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-primitives": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-error": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-llm": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-scope": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-session": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-session-projection": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-settings": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-util-code-language": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-util-workspace-path": "0.2.3-alpha.2",
-    "@deepseek-ai/schemastery": "3.20.0-alpha.1",
+    "@deepseek-ai/cordis": "4.2.0-alpha.3",
+    "@deepseek-ai/dsh-client-store": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-error": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-scope": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-session": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-session-data": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-session-projection": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-session-store": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-settings": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-util-code-language": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-util-workspace-path": "0.2.3-alpha.4",
+    "@deepseek-ai/schemastery": "3.20.0-alpha.3",
     "@opencode-ai/models": "^0.0.93",
     "@shikijs/langs": "^4.3.1",
     "@stylistic/eslint-plugin": "^5.10.0",
     "@tailwindcss/node": "4.3.3",
     "@tailwindcss/oxide": "4.3.3",
     "@types/node": "^26.6.3",
-    "@types/react": "^18.3.31",
-    "@types/react-dom": "^18.3.7",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "anser": "^2.3.5",
     "clsx": "^2.1.0",
     "diff": "^9.0.0",
@@ -151,8 +162,8 @@
     "micromark-util-symbol": "^2.0.1",
     "oxlint": "1.85.0",
     "oxlint-tsgolint": "7.0.2003",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "shiki": "^4.3.1",
     "simple-icons": "16.32.0",
     "tailwindcss": "4.3.3",

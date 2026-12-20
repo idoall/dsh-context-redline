@@ -5,8 +5,10 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadSupport } from './version-ssot.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const support = await loadSupport(ROOT)
 const EXPECTED_FILES = [
   'CHANGELOG.md',
   'LICENSE',
@@ -19,6 +21,8 @@ const EXPECTED_FILES = [
   'icon.svg',
   'lib/client.js',
   'lib/client.js.map',
+  'lib/cli/doctor.js',
+  'lib/cli/guard-card-lint.js',
   'lib/index.d.ts',
   'lib/index.js',
   'locale/en.json',
@@ -47,7 +51,7 @@ function validateManifest(pkg, label) {
   if (pkg.exports?.['./client'] !== './lib/client.js') fail(`${label} has wrong Client export`)
   if (pkg.exports?.['./package.json'] !== './package.json') fail(`${label} does not export package.json`)
   if (pkg.dsh?.bundle?.patch !== './cordis.patch.yml') fail(`${label} has wrong DSH bundle patch`)
-  if (pkg.engines?.dsh !== '>=0.2.3-alpha.2 <0.3.0-0') fail(`${label} has wrong DSH compatibility range`)
+  if (pkg.engines?.dsh !== support.range) fail(`${label} has wrong DSH compatibility range: ${String(pkg.engines?.dsh)} (expected ${support.range})`)
   if (pkg.publishConfig?.access !== 'public') fail(`${label} is not configured for public publishing`)
   if (pkg.publishConfig?.provenance !== undefined) fail(`${label} forces provenance outside supported CI providers`)
   if (pkg.license !== 'MIT AND Apache-2.0') fail(`${label} has wrong license expression`)

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Context Redline",
-    "description": "Context Redline (dsh-context-redline): the context browser made editable — read the full text, edit one item, save locally only, and carry it into a child session verbatim. Coexists with the upstream context plugin; neither overrides the other."
+    "description": "Context Redline (dsh-context-redline): the context browser made editable — read the full text, edit one item, save locally only, and carry it into a child session verbatim. Supports an optional DSH worktree (including the L0 migration path) and, once a run is complete, a confirmed merge back into the branch it started from. Coexists with the upstream context plugin; neither overrides the other."
   }
 }

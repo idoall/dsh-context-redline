@@ -5,7 +5,8 @@
  * 存在理由（Code Review P1-5）：M4.5 期间加过两个**临时只读探针**，两条独立审阅线都
  * 指出"发布前必须删"却**没有任何机械门禁**：
  *   ① 宿主侧只读 op `probe.services`（`src/host/redline-channel.ts` 的 op 表）；
- *   ② 客户端 `?redline-probe=1`（`src/client/components/contextView.tsx` 里写 DOM 的那段）。
+ *   ② 客户端 `?redline-probe=1`（旧面板里写 DOM 的那段；旧面板已下线，探针仍按
+ *      `src/client` 目录下全部 .ts/.tsx 递归扫描，改名/搬家也漏不掉）。
  * 它们不是未授权面（在认证边界之后），但它们是**临时诊断能力**：带进发布包就等于把
  * "内部服务面 + 诊断输出"当成产品能力长期保留。
  *
@@ -14,9 +15,10 @@
  *
  * 只读；退出码 0/1。用法：node scripts/check-release-ready.mjs
  */
-import { readFileSync, existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { readFileSync, existsSync, readdirSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkVersionSsot } from './version-ssot.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (p) => (existsSync(join(ROOT, p)) ? readFileSync(join(ROOT, p), 'utf8') : '')
@@ -31,9 +33,29 @@ if (opDef || opImpl) {
     + `（op 表命中=${String(opDef)} · 实现命中=${String(opImpl)}）—— 发布前必须整段删除`)
 }
 
-/** ② 客户端一次性探针 */
-const view = read('src/client/components/contextView.tsx')
-if (/redline-probe=1/.test(view) || /redline-probe-out/.test(view)) problems.push('src/client/components/contextView.tsx 仍有 `?redline-probe=1` 的临时探针（写 DOM 那段）—— 发布前必须删除')
+/** ② 客户端一次性探针：递归遍历 src/client 全部 .ts/.tsx，不写死旧文件名 */
+function walkClientTs(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, entry.name)
+    if (entry.isDirectory()) walkClientTs(abs, out)
+    else if (/\.(?:ts|tsx)$/.test(entry.name)) out.push(abs)
+  }
+  return out
+}
+const clientRoot = join(ROOT, 'src/client')
+const clientSources = existsSync(clientRoot) ? walkClientTs(clientRoot).sort() : []
+if (clientSources.length === 0) {
+  problems.push('src/client 下没有找到任何 .ts/.tsx 源码：客户端探针扫描没有覆盖面（遍历逻辑可能失效）')
+} else {
+  const probeFiles = []
+  for (const file of clientSources) {
+    const text = readFileSync(file, 'utf8')
+    if (/redline-probe=1/.test(text) || /redline-probe-out/.test(text)) probeFiles.push(relative(ROOT, file))
+  }
+  if (probeFiles.length > 0) {
+    problems.push(`src/client 仍有临时探针（?redline-probe=1 / redline-probe-out），命中文件：${probeFiles.join(', ')} —— 发布前必须删除`)
+  }
+}
 
 /** ③ 发布包的最小前提（顺手把 Code Review P2 的几条一起机械检查） */
 const pkgText = read('package.json')
@@ -65,6 +87,11 @@ for (const doc of ['README.md', 'README.zh.md']) {
       + `${[...new Set(relative)].slice(0, 3).join(', ')} … —— 改成绝对仓库 URL`
       + `（图片用 raw.githubusercontent.com，其余用 github.com/.../blob/main/...）`)
   }
+}
+
+/** ⑤ 支持区间只有一个真相源；package.json / README / PRODUCT 的派生副本必须一致。 */
+for (const problem of await checkVersionSsot(ROOT)) {
+  problems.push(`${problem.file}:${problem.line} — ${problem.message}`)
 }
 
 if (problems.length === 0) {

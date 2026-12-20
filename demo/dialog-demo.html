@@ -1,0 +1,953 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>弹窗设计 Demo · Context Redline</title>
+<style>
+/* ============================================================================
+ * Context Redline — 弹窗设计 Demo（只用于评审，不是生产代码）
+ * 令牌与 DESIGN.md 的弹窗面一致；独立运行时全部带字面兜底。
+ * 两条“已确认但未落地”的方向在这里被做出来：内层卡片轻阴影、双密度。
+ * 主操作改为品牌色（DESIGN.md 的 Confirmed direction）。
+ * ==========================================================================*/
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; }
+
+:root {
+  /* 宿主别名（浅色实测值） */
+  --paper: #ffffff;
+  --paper-raise: #ffffff;   /* 内层卡片：亮色与纸同色，靠描边+轻阴影分层 */
+  --face: #f4f4f5;          /* 色调分层时，弹窗底退一级 */
+  --sunken: #f4f4f5;
+  --tint: #f1f3f5;
+  --ink: #18181b;
+  --ink-2: #52525b;
+  --ink-3: #6b7280;      /* 11px 提示色：为 4.5:1 从 #81858c 提深 */
+  --ink-4: #8b8b93;
+  --line: #e4e4e7;
+  --line-2: #d4d4d8;
+  --line-3: rgba(0, 0, 0, .16);
+  --brand: #4f46e5;
+  --brand-hover: #4338ca;
+  --brand-ink: #ffffff;
+  --ok: #15803d;
+  --warn: #b45309;
+  --bad: #b42318;
+  --ok-tint: rgba(21, 128, 61, .08);
+  --warn-tint: rgba(180, 83, 9, .07);
+  --bad-tint: rgba(180, 35, 24, .07);
+  --lift: 0 1px 2px rgba(16, 18, 23, .08), 0 4px 12px rgba(16, 18, 23, .07);
+  --shell-shadow: 0 12px 32px rgba(16, 18, 23, .22), 0 2px 8px rgba(16, 18, 23, .10);
+  --mask: rgba(24, 24, 27, .45);
+
+  /* 密度：舒适（默认）。行高与字号一起抬，不只是加 padding */
+  --pad-head: 17px 19px 15px;
+  --pad-body: 18px 19px 20px;
+  --pad-x: 19px;
+  --foot-top: 14px;
+  --foot-bottom: 14px;
+  --gap-section: 20px;
+  --gap-row: 13px;
+  --gap-field: 6px;
+  --pad-panel: 15px 15px;
+  --pad-field: 9px 11px;
+  --pad-tier: 12px 13px;
+  --pad-check: 10px 12px;
+  --font-title: 16px;
+  --font-prose: 13px;
+  --font-body: 13.5px;
+  --font-label: 12.5px;
+  --font-hint: 12px;
+  --font-input: 13px;
+  --font-mono: 12px;
+  --line-h: 1.65;
+  --btn-h: 38px;
+  --btn-font: 12.5px;
+  --radius-panel: 9px;
+  --ta-min-rows: 2;
+  --ta-max-rows: 4;
+  --ta-max-rows-multi: 5;
+  --ta-pad-y: 20px;
+}
+
+body[data-theme="dark"] {
+  --paper: #232324;
+  --paper-raise: #2b2b2d;   /* 暗色下内层卡片提亮半级，阴影在深底上看不见 */
+  --face: #1c1c1e;          /* 暗色下弹窗底压暗，卡片才浮得起来 */
+  --sunken: #2c2c2e;
+  --tint: #353638;
+  --ink: #f4f4f5;
+  --ink-2: #b9b9c0;
+  --ink-3: #9ca3af;
+  --ink-4: #8b8b93;
+  --line: #3a3a3d;
+  --line-2: #4a4a4e;
+  --line-3: rgba(255, 255, 255, .2);
+  --brand: #8b8bf5;
+  --brand-hover: #a5a5f7;
+  --brand-ink: #16161a;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --bad: #f97066;
+  --ok-tint: rgba(74, 222, 128, .12);
+  --warn-tint: rgba(251, 191, 36, .1);
+  --bad-tint: rgba(249, 112, 102, .1);
+  --lift: 0 1px 2px rgba(0, 0, 0, .45), 0 4px 14px rgba(0, 0, 0, .35);
+  --shell-shadow: 0 16px 44px rgba(0, 0, 0, .6), 0 2px 10px rgba(0, 0, 0, .4);
+  --mask: rgba(0, 0, 0, .6);
+}
+
+body[data-density="compact"] {
+  --pad-head: 14px 16px 12px;
+  --pad-body: 12px 14px 14px;
+  --pad-x: 16px;
+  --foot-top: 10px;
+  --foot-bottom: 11px;
+  --gap-section: 12px;
+  --gap-row: 9px;
+  --gap-field: 4px;
+  --pad-panel: 11px 12px;
+  --pad-field: 7px 9px;
+  --pad-tier: 8px 10px;
+  --pad-check: 7px 9px;
+  --font-title: 15px;
+  --font-prose: 12.5px;
+  --font-body: 13px;
+  --font-label: 12px;
+  --font-hint: 11px;
+  --font-input: 12.5px;
+  --font-mono: 11.5px;
+  --line-h: 1.55;
+  --btn-h: 35px;
+  --btn-font: 12px;
+  --radius-panel: 8px;
+  --ta-min-rows: 2;
+  --ta-max-rows: 4;
+  --ta-max-rows-multi: 5;
+  --ta-pad-y: 16px;
+}
+
+/* 分层三选一：edge（纯描边）/ shadow（轻阴影）/ tone（色调分层） */
+body[data-layer="edge"] { --paper-raise: var(--paper); }
+body[data-layer="edge"] .panel,
+body[data-layer="edge"] .check,
+body[data-layer="edge"] .tier { box-shadow: none; }
+body[data-layer="shadow"] .panel,
+body[data-layer="shadow"] .check,
+body[data-layer="shadow"] .tier { box-shadow: var(--lift); }
+body[data-layer="tone"] .dialog,
+body[data-layer="tone"] .dialog-head,
+body[data-layer="tone"] .dialog-foot { background: var(--face); }
+body[data-layer="tone"] .panel { box-shadow: none; border-color: transparent; }
+/* 档位卡是可点选项，保留一条发丝边，别让它读成纯装饰块 */
+body[data-layer="tone"] .tier { box-shadow: none; border-color: var(--line); }
+body[data-layer="tone"] .check { box-shadow: none; }
+body[data-layer="tone"] .dialog { border-color: var(--line-2); }
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: var(--font-body);
+  line-height: var(--line-h);
+  color: var(--ink);
+  background: var(--sunken);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+
+::selection { background: color-mix(in srgb, var(--brand) 28%, transparent); }
+textarea, input { caret-color: var(--brand); }
+
+/* ── Demo 控制条（评审用，不属于产品界面）───────────────────────────── */
+.harness {
+  position: sticky; top: 0; z-index: 40;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+  padding: 8px 14px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+  font-size: 11px; color: var(--ink-2);
+}
+.harness-brand { font-weight: 700; color: var(--ink); letter-spacing: .01em; }
+.harness-note { color: var(--ink-3); }
+.harness-spacer { margin-left: auto; }
+.harness-group { display: inline-flex; align-items: center; gap: 6px; }
+.harness-label { color: var(--ink-3); }
+.seg {
+  display: inline-flex; gap: 2px; padding: 1px;
+  background: var(--sunken); border: 1px solid var(--line-2); border-radius: 6px;
+}
+.seg button {
+  border: 0; background: transparent; color: var(--ink-2);
+  font: inherit; font-size: 11px; line-height: 1; padding: 4px 8px;
+  border-radius: 5px; cursor: pointer;
+}
+.seg button:hover { color: var(--ink); }
+.seg button[aria-pressed="true"] { background: var(--brand); color: var(--brand-ink); }
+
+/* ── 幕布：模拟宿主应用（被遮罩压暗）─────────────────────────────── */
+.stage { position: relative; min-height: calc(100vh - 45px); overflow: hidden; }
+.app-backdrop {
+  position: absolute; inset: 0;
+  display: grid; grid-template-columns: 216px 1fr;
+  background: var(--paper);
+}
+.app-rail {
+  border-right: 1px solid var(--line);
+  padding: 14px 12px;
+  display: flex; flex-direction: column; gap: 9px;
+  background: var(--sunken);
+}
+.rail-title { font-size: 11px; font-weight: 600; color: var(--ink-3); }
+.rail-item { font-size: 12px; color: var(--ink-2); padding: 5px 7px; border-radius: 6px; }
+.rail-item[data-on] { background: var(--paper); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line); }
+.app-main { padding: 16px 22px; display: flex; flex-direction: column; gap: 12px; }
+.app-head { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--ink-2); }
+.app-kbd {
+  font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 3px 6px; border: 1px solid var(--line-2); border-radius: 5px; color: var(--ink-3);
+}
+.prose-mock { display: flex; flex-direction: column; gap: 8px; max-width: 62ch; }
+.prose-mock span {
+  height: 9px; border-radius: 3px;
+  background: linear-gradient(90deg, var(--sunken), color-mix(in srgb, var(--sunken) 40%, transparent));
+}
+.prose-mock span:nth-child(1) { width: 92%; }
+.prose-mock span:nth-child(2) { width: 84%; }
+.prose-mock span:nth-child(3) { width: 63%; }
+.prose-mock span:nth-child(5) { width: 71%; }
+.prose-mock span:nth-child(4) { width: 88%; }
+
+.scrim {
+  position: fixed; top: var(--harness-h, 45px); left: 0; right: 0; bottom: 0; z-index: 20;
+  background: var(--mask);
+  -webkit-backdrop-filter: saturate(.9);
+  backdrop-filter: saturate(.9);
+}
+
+/* ── 弹窗外壳 ──────────────────────────────────────────────────── */
+.dialog-layer {
+  position: fixed; top: var(--harness-h, 45px); left: 0; right: 0; bottom: 0; z-index: 30;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+}
+.dialog {
+  display: flex; flex-direction: column;
+  width: min(720px, calc(100vw - 48px));
+  max-height: min(740px, calc(100dvh - var(--harness-h, 45px) - 48px));
+  overflow: hidden;
+  background: var(--paper); color: var(--ink);
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  box-shadow: var(--shell-shadow);
+  animation: dialog-in .18s cubic-bezier(.16, 1, .3, 1);
+}
+@keyframes dialog-in {
+  from { opacity: 0; transform: translateY(6px) scale(.994); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dialog { animation: none; }
+}
+
+.dialog-head {
+  flex: 0 0 auto;
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: var(--pad-head);
+  border-bottom: 1px solid var(--line);
+}
+.dialog-title { margin: 0; font-size: var(--font-title); font-weight: 650; line-height: 1.35; letter-spacing: -.006em; }
+.dialog-sub { margin: 3px 0 0; font-size: 12px; color: var(--ink-3); line-height: 1.45; }
+.head-side { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+.icon-btn {
+  width: 28px; height: 28px; display: grid; place-items: center;
+  border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: var(--ink-2); cursor: pointer;
+}
+.icon-btn:hover { background: var(--sunken); color: var(--ink); }
+
+.dialog-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--pad-body);
+  display: flex; flex-direction: column; gap: var(--gap-section);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-2) transparent;
+}
+.dialog-body::-webkit-scrollbar { width: 10px; }
+.dialog-body::-webkit-scrollbar-thumb {
+  background: var(--line-2); border-radius: 99px;
+  border: 3px solid var(--paper);
+}
+
+.dialog-foot {
+  flex: 0 0 auto;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 var(--pad-x);
+  padding-top: var(--foot-top);
+  padding-bottom: calc(var(--foot-bottom) + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+}
+.foot-note { font-size: 11.5px; color: var(--ink-3); }
+.foot-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+/* ── 通用：标签 / 字段 ────────────────────────────────────────── */
+.intro { margin: 0; font-size: var(--font-prose); line-height: var(--line-h); color: var(--ink-2); }
+.field { display: flex; flex-direction: column; gap: var(--gap-field); }
+.field-label { font-size: var(--font-label); font-weight: 650; line-height: 1.45; color: var(--ink); }
+.field-hint { margin: 0; font-size: var(--font-hint); line-height: 1.55; color: var(--ink-3); }
+.input {
+  width: 100%; box-sizing: border-box; min-width: 0;
+  padding: var(--pad-field);
+  font: inherit; font-size: var(--font-input); line-height: var(--line-h);
+  color: var(--ink); background: var(--paper);
+  border: 1px solid var(--line-3); border-radius: 6px;
+  outline: none; resize: vertical;
+}
+.input::placeholder { color: var(--ink-4); }
+.input:focus-visible { border-color: var(--ink-3); box-shadow: none; outline: none; }
+.input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--font-mono); line-height: 1.7; }
+/* 输入框高度规则（两档密度共用）：
+   最少两行高；内容变多自动长到上限行数；到上限后在框内滚动，并保留拖拽改高手柄。 */
+textarea.input {
+  field-sizing: content;
+  min-height: calc(var(--ta-min-rows) * var(--line-h) * 1em + var(--ta-pad-y));
+  max-height: calc(var(--ta-max-rows) * var(--line-h) * 1em + var(--ta-pad-y));
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-2) transparent;
+}
+textarea.input::-webkit-scrollbar { width: 9px; }
+textarea.input::-webkit-scrollbar-thumb {
+  background: var(--line-2); border-radius: 99px; border: 2px solid var(--paper);
+}
+textarea.input.input-multi { --ta-max-rows: var(--ta-max-rows-multi); }
+
+/* ── 面板（已确认方向：内层卡片轻阴影）────────────────────────── */
+.panel {
+  display: flex; flex-direction: column; gap: var(--gap-row);
+  padding: var(--pad-panel);
+  border: 1px solid var(--line); border-radius: var(--radius-panel);
+  background: var(--paper-raise);
+  box-shadow: var(--lift);
+}
+.panel-head { display: flex; align-items: baseline; gap: 8px; }
+.panel-title { font-size: var(--font-label); font-weight: 650; }
+.panel-meta { margin-left: auto; font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.panel-note { margin: 0; font-size: 11px; line-height: 1.5; color: var(--ink-3); }
+.panel-sep { height: 0; margin: 2px 0; border-top: 1px dashed var(--line); }
+
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+.row-meta { display: flex; flex-direction: column; gap: 2px; flex: 1 1 200px; min-width: 0; }
+.row-title { font-size: var(--font-label); font-weight: 600; line-height: 1.4; color: var(--ink); }
+.row-hint { font-size: var(--font-hint); line-height: 1.55; color: var(--ink-3); overflow-wrap: anywhere; }
+.row-ctl { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.row-ctl-block { flex: 1 1 100%; }
+
+/* 提示胶囊（模式/状态） */
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 22px; padding: 0 8px;
+  font-size: 10px; font-weight: 600; line-height: 1;
+  color: var(--ink-2); background: var(--tint);
+  border: 1px solid var(--line-2); border-radius: 999px;
+  white-space: nowrap;
+}
+.pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill-brand { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 45%, transparent); background: color-mix(in srgb, var(--brand) 10%, transparent); }
+.pill-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: var(--ok-tint); }
+.pill-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: var(--warn-tint); }
+.pill-muted { font-weight: 500; color: var(--ink-3); }
+
+/* ── 档位卡 ──────────────────────────────────────────────────── */
+.tiers { display: flex; flex-wrap: wrap; gap: 6px; }
+.tier {
+  position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px;
+  flex: 1 1 200px; min-width: 0;
+  padding: var(--pad-tier);
+  border: 1px solid var(--line-2); border-radius: var(--radius-panel);
+  background: var(--paper-raise); cursor: pointer;
+  transition: border-color .16s ease, background-color .16s ease;
+}
+.tier:hover { border-color: var(--ink-3); }
+.tier input { position: absolute; opacity: 0; pointer-events: none; }
+.tier-name { font-size: var(--font-label); font-weight: 600; color: var(--ink); }
+.tier-hint { flex: 1 1 100%; font-size: var(--font-hint); line-height: 1.55; color: var(--ink-3); }
+.tier[data-on] { border-color: var(--brand); background: color-mix(in srgb, var(--brand) 9%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--brand) 45%, transparent); }
+.tier[data-on] .tier-name { color: var(--ink); }
+.tier-check {
+  position: absolute; top: 8px; right: 9px;
+  width: 14px; height: 14px; border-radius: 50%;
+  display: grid; place-items: center;
+  border: 1.5px solid var(--line-2); color: transparent;
+}
+.tier[data-on] .tier-check { border-color: var(--brand); background: var(--brand); color: var(--brand-ink); }
+.tier:has(input:focus-visible) { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+.current-strip {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px;
+  padding: 6px 9px;
+  border: 1px dashed var(--line-2); border-radius: 7px;
+  font-size: 11px; line-height: 1.5; color: var(--ink-2);
+}
+.current-strip b { color: var(--ink); font-weight: 600; }
+
+/* ── 控件 ───────────────────────────────────────────────────── */
+.select, .picker-trigger {
+  display: inline-flex; align-items: center; gap: 5px;
+  min-height: 28px; padding: 0 8px;
+  font: inherit; font-size: 11.5px; color: var(--ink);
+  background: var(--paper); border: 1px solid var(--line-2);
+  border-radius: 7px; cursor: pointer; white-space: nowrap;
+}
+.select:hover, .picker-trigger:hover { border-color: var(--ink-3); }
+.select { padding-right: 24px; background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238b8b8b' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 8px center; }
+.picker-trigger .effort { color: var(--ink-3); }
+.picker-trigger .sep { width: 1px; height: 13px; background: var(--line-2); margin: 0 2px; }
+
+.switch { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.switch input { position: absolute; opacity: 0; pointer-events: none; }
+.switch-track {
+  position: relative; width: 34px; height: 20px; border-radius: 999px;
+  background: var(--line-2); transition: background-color .16s ease;
+}
+.switch-track::after {
+  content: ""; position: absolute; top: 2px; left: 2px;
+  width: 16px; height: 16px; border-radius: 50%;
+  background: var(--paper); box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
+  transition: transform .16s cubic-bezier(.16, 1, .3, 1);
+}
+.switch input:checked + .switch-track { background: var(--brand); }
+.switch input:checked + .switch-track::after { transform: translateX(14px); }
+.switch input:focus-visible + .switch-track { outline: 2px solid var(--brand); outline-offset: 2px; }
+.switch-text { font-size: 11.5px; color: var(--ink-2); }
+
+/* 按钮 */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: var(--btn-h); padding: 0 13px;
+  font: inherit; font-size: var(--btn-font); font-weight: 500;
+  color: var(--ink); background: var(--paper);
+  border: 1px solid var(--line-2); border-radius: 7px;
+  cursor: pointer; white-space: nowrap;
+  transition: background-color .16s ease, border-color .16s ease;
+}
+.btn:hover:not(:disabled) { background: var(--sunken); border-color: var(--ink-3); }
+.btn:disabled { opacity: .56; cursor: not-allowed; }
+.btn-sm { min-height: 26px; padding: 0 9px; font-size: 11px; border-radius: 6px; }
+.btn-primary {
+  color: var(--brand-ink); background: var(--brand); border-color: transparent;
+  font-weight: 600;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--brand) 40%, transparent);
+}
+.btn-primary:hover:not(:disabled) { background: var(--brand-hover); border-color: transparent; }
+.btn:focus-visible, .icon-btn:focus-visible, .select:focus-visible,
+.picker-trigger:focus-visible, .seg button:focus-visible {
+  outline: 2px solid var(--brand); outline-offset: 2px;
+}
+
+/* ── 体检 ───────────────────────────────────────────────────── */
+.checks { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.check {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 4px 8px; align-items: start;
+  padding: var(--pad-check);
+  border: 1px solid var(--line); border-radius: 7px;
+  background: var(--paper-raise);
+}
+.check[data-level="yellow"] { background: var(--warn-tint); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
+.check[data-level="red"] { background: var(--bad-tint); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
+.check[data-level="gray"] { background: transparent; border-style: dashed; }
+.level {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 7px; border-radius: 999px;
+  font-size: 10px; font-weight: 600; line-height: 16px;
+  border: 1px solid var(--line-2); color: var(--ink-2);
+  white-space: nowrap;
+}
+.level::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.check[data-level="green"] .level { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+.check[data-level="yellow"] .level { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.check[data-level="red"] .level { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
+.check[data-level="gray"] .level { color: var(--ink-3); }
+.check-title { font-size: var(--font-label); font-weight: 600; line-height: 1.45; }
+.check-detail { font-size: var(--font-hint); line-height: 1.55; color: var(--ink-2); overflow-wrap: anywhere; }
+.check-fix { align-self: center; }
+.preflight-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.preflight-foot .panel-note { flex: 1 1 200px; }
+
+/* 运行目录 */
+.mono-chip {
+  padding: 3px 8px; border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; line-height: 1.5; color: var(--ink-2);
+  background: var(--sunken); overflow-wrap: anywhere; max-width: 100%;
+}
+
+/* 快捷模板 */
+.templates { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.templates span { font-size: 11px; color: var(--ink-3); }
+
+/* 选择器菜单 */
+.menu {
+  position: absolute; z-index: 60;
+  min-width: 240px; max-width: min(360px, calc(100vw - 32px));
+  padding: 4px; margin: 0; list-style: none;
+  background: var(--paper); border: 1px solid var(--line);
+  border-radius: 8px; box-shadow: 0 10px 30px rgba(0, 0, 0, .18);
+}
+.menu li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+.menu li:hover { background: var(--sunken); }
+.menu li small { margin-left: auto; color: var(--ink-3); font-size: 11px; }
+.menu li[aria-checked="true"] { font-weight: 600; }
+.menu li[aria-checked="true"]::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+
+/* 真触屏：可点目标一律 ≥44px（指针类型判断，不看窗口宽度） */
+@media (pointer: coarse) {
+  .btn { min-height: 44px; }
+  .btn-sm { min-height: 38px; }
+  .select, .picker-trigger { min-height: 40px; }
+  .tier { padding: 12px 12px; }
+  .switch-track { width: 40px; height: 24px; }
+  .switch-track::after { width: 20px; height: 20px; }
+  .switch input:checked + .switch-track::after { transform: translateX(16px); }
+}
+
+/* 关闭后重新打开 */
+.reopen {
+  position: fixed; inset: 0; z-index: 25;
+  display: none; align-items: center; justify-content: center;
+}
+body[data-closed="true"] .reopen { display: flex; }
+body[data-closed="true"] .dialog-layer { display: none; }
+
+/* ── 窄屏：单列流式 ─────────────────────────────────────────── */
+@media (max-width: 720px) {
+  .harness-note { display: none; }
+  .app-backdrop { grid-template-columns: 1fr; }
+  .app-rail { display: none; }
+  .dialog-layer { padding: 14px; }
+  .dialog { width: calc(100vw - 28px); max-height: calc(100dvh - var(--harness-h, 45px) - 28px); }
+  .check { grid-template-columns: minmax(0, 1fr) auto; }
+  .check .level { grid-column: 1 / -1; justify-self: start; }
+}
+@media (max-width: 460px) {
+  .row-meta { flex: 1 1 100%; }
+  .row-ctl { width: 100%; justify-content: flex-start; }
+  .tier { flex: 1 1 100%; }
+  .foot-note { display: none; }
+  .dialog-foot { gap: 8px; }
+  .foot-actions { margin-left: auto; }
+  .btn { flex: 1 1 auto; }
+}
+</style>
+</head>
+<body data-theme="light" data-density="comfortable" data-layer="tone">
+
+<header class="harness">
+  <span class="harness-brand">Demo</span>
+  <span class="harness-note">弹窗面设计稿 · 非生产代码</span>
+  <span class="harness-spacer"></span>
+  <span class="harness-group"><span class="harness-label">主题</span>
+    <span class="seg" role="group" aria-label="主题">
+      <button data-theme-set="light" aria-pressed="true">亮</button>
+      <button data-theme-set="dark" aria-pressed="false">暗</button>
+    </span>
+  </span>
+  <span class="harness-group"><span class="harness-label">分层</span>
+    <span class="seg" role="group" aria-label="分层">
+      <button data-layer-set="tone" aria-pressed="true">色调</button>
+      <button data-layer-set="edge" aria-pressed="false">描边</button>
+      <button data-layer-set="shadow" aria-pressed="false">阴影</button>
+    </span>
+  </span>
+  <span class="harness-group"><span class="harness-label">密度</span>
+    <span class="seg" role="group" aria-label="密度">
+      <button data-density-set="compact" aria-pressed="false">紧凑</button>
+      <button data-density-set="comfortable" aria-pressed="true">舒适</button>
+    </span>
+  </span>
+</header>
+
+<div class="stage">
+  <div class="app-backdrop" aria-hidden="true">
+    <div class="app-rail">
+      <span class="rail-title">会话</span>
+      <span class="rail-item" data-on>v4.3 文件拆分与防漂移收口</span>
+      <span class="rail-item">README 双语校对</span>
+      <span class="rail-item">合并确认 · 本地</span>
+    </div>
+    <div class="app-main">
+      <div class="app-head"><span>v4.3 文件拆分与防漂移收口</span><span class="app-kbd">⌘K</span></div>
+      <div class="prose-mock"><span></span><span></span><span></span><span></span><span></span></div>
+      <div class="prose-mock"><span></span><span></span><span></span></div>
+    </div>
+  </div>
+  <div class="scrim"></div>
+</div>
+
+<div class="reopen"><button class="btn" data-reopen>重新打开弹窗</button></div>
+
+<div class="dialog-layer">
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+
+    <header class="dialog-head">
+      <div>
+        <h1 class="dialog-title" id="dlg-title">新建带运行时规则的对话</h1>
+        <p class="dialog-sub">不迁移当前上下文；只带走目标、验收标准和执行纪律。</p>
+      </div>
+      <div class="head-side">
+        <span class="pill pill-brand"><i></i>L2 · 全托管督导</span>
+        <button class="icon-btn" data-close aria-label="关闭">
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="dialog-body">
+
+      <section class="field">
+        <label class="field-label" for="task">首条任务</label>
+        <p class="field-hint">会成为新对话的第一句话；后续不再重复。</p>
+        <textarea class="input" id="task" rows="2">按 docs/25 的域边界把 src/client/styles 拆到每个 sheet ≤300 行，跑通全部门禁，不新增任何行为。</textarea>
+      </section>
+
+      <section class="field">
+        <label class="field-label" for="tasks">任务表</label>
+        <p class="field-hint">每行一个任务：任务 ID | 标题 | 验收 | scope（scope 必填）；可选第 5 列依赖。插件按这个表逐项提交。</p>
+        <textarea class="input mono input-multi" id="tasks" rows="5">T1 | 拆分 browser 相关样式表 | 每个 sheet ≤300 行且 css-closure 通过 | src/client/styles/browser.css
+T2 | 抽出共享的选项行样式 | 只被 childCard 引用，旧声明删除 | src/client/components/childCard.tsx
+T3 | 门禁全绿 | typecheck、oxlint、vitest、css-closure 全通过 | .</textarea>
+      </section>
+
+      <section class="field">
+        <label class="field-label" for="probes">探针命令</label>
+        <p class="field-hint">一行一条：任务 ID | 命令。插件自己执行，退出码 0 才算通过；不填也照样按六项确定性核对收尾（插件自己判，不看模型）。</p>
+        <textarea class="input mono" id="probes" rows="2">T1 | node scripts/css-closure.mjs
+T3 | pnpm test</textarea>
+        <div class="templates">
+          <span>快捷模板：</span>
+          <button class="btn btn-sm" data-template="T1 | pnpm exec tsc --noEmit">tsc 类型检查</button>
+          <button class="btn btn-sm" data-template="T1 | pnpm exec oxlint">oxlint 静态检查</button>
+          <button class="btn btn-sm" data-template="T1 | pnpm exec vitest run tests/client-ui/dialog.spec.ts">vitest 单文件</button>
+        </div>
+      </section>
+
+      <section class="field">
+        <span class="field-label">护栏档位</span>
+        <div class="tiers" role="radiogroup" aria-label="护栏档位">
+          <label class="tier">
+            <input type="radio" name="tier" value="l0" />
+            <span class="tier-check">
+              <svg width="9" height="9" viewBox="0 0 9 9" fill="none" aria-hidden="true">
+                <path d="M1.5 4.8l2 2L7.5 2.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <span class="tier-name">L0 · 纯净新会话</span>
+            <span class="tier-hint">不注册任何护栏规则，迁移内容照旧逐字带走。</span>
+          </label>
+          <label class="tier" data-on>
+            <input type="radio" name="tier" value="l2" checked />
+            <span class="tier-check">
+              <svg width="9" height="9" viewBox="0 0 9 9" fill="none" aria-hidden="true">
+                <path d="M1.5 4.8l2 2L7.5 2.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <span class="tier-name">L2 · 全托管督导运行</span>
+            <span class="tier-hint">插件自己跑任务表、探针与验收，按任务提交并打 tag。</span>
+          </label>
+        </div>
+        <div class="current-strip">
+          <b>本次护栏：L2 · 全托管督导运行</b>
+          <span>档位随确认一起冻结；换档必须重新做一次发车前体检。</span>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <span class="panel-title">新对话执行配置</span>
+          <span class="panel-meta">只影响这个新对话</span>
+        </div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">对话执行模型</span>
+            <span class="row-hint">新对话主会话实际执行任务所用的模型与推理等级。</span>
+          </div>
+          <div class="row-ctl">
+            <button class="picker-trigger" data-picker aria-haspopup="listbox" aria-expanded="false">
+              <span>gpt-5.6-sol</span><span class="sep"></span><span class="effort">模型默认值</span>
+              <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">独立评估模型</span>
+            <span class="row-hint">用于任务验收审计与里程碑审阅；默认跟随主会话。</span>
+          </div>
+          <div class="row-ctl"><button class="picker-trigger">跟随主会话 <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></div>
+        </div>
+
+        <div class="panel-sep"></div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">执行回退模型</span>
+            <span class="row-hint">主执行模型不可用时改用它；留空则不自动切换。</span>
+          </div>
+          <div class="row-ctl"><button class="select">未设置</button></div>
+        </div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">评估回退模型</span>
+            <span class="row-hint">评估主模型返回空文本、超时或限流时改用它。</span>
+          </div>
+          <div class="row-ctl"><button class="select">claude-sonnet-4.5</button></div>
+        </div>
+
+        <div class="panel-sep"></div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">视觉取证</span>
+            <span class="row-hint">把本任务新增/修改的截图交给视觉模型做“观察”，只列发现，不参与裁决。</span>
+          </div>
+          <div class="row-ctl">
+            <label class="switch">
+              <input type="checkbox" data-visual />
+              <span class="switch-track"></span>
+              <span class="switch-text">关闭</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">严格模式</span>
+            <span class="row-hint">硬拦截主会话的越界写入与命令执行，强制交由子会话和任务 scope 收口。</span>
+          </div>
+          <div class="row-ctl">
+            <label class="switch">
+              <input type="checkbox" />
+              <span class="switch-track"></span>
+              <span class="switch-text">关闭</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="panel-sep"></div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">在 DSH 工作树中运行</span>
+            <span class="row-hint">独立检出写在共享池里，归档自动回收；提交落在隔离分支，不自动合入。</span>
+          </div>
+          <div class="row-ctl">
+            <label class="switch">
+              <input type="checkbox" checked />
+              <span class="switch-track"></span>
+              <span class="switch-text">开启</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">基础分支</span>
+            <span class="row-hint">工作树从这个本地分支创建；改它会重新准备督导台账。</span>
+          </div>
+          <div class="row-ctl"><button class="select">当前分支（dev）</button></div>
+        </div>
+
+        <div class="row">
+          <div class="row-meta">
+            <span class="row-title">运行目录</span>
+            <span class="row-hint">新会话就在这里运行：探针与任务 scope 的相对路径都以它为根。</span>
+          </div>
+          <div class="row-ctl row-ctl-block"><span class="mono-chip">~/.dsh/dsh-context-redline/runs/20261201-dlg-8f3a2c</span></div>
+        </div>
+      </section>
+
+      <section class="panel" id="preflight">
+        <div class="panel-head">
+          <span class="panel-title">发车前体检</span>
+          <span class="pill pill-muted">只读 · 不写文件</span>
+          <span class="panel-meta">实测 412 ms</span>
+        </div>
+
+        <ul class="checks">
+          <li class="check" data-level="green">
+            <span class="level">绿</span>
+            <div>
+              <div class="check-title">评估模型可用</div>
+              <div class="check-detail">gpt-5.6-sol 应答 380 ms；回退模型 claude-sonnet-4.5 可用。</div>
+            </div>
+          </li>
+          <li class="check" data-level="green">
+            <span class="level">绿</span>
+            <div>
+              <div class="check-title">探针命令可解析</div>
+              <div class="check-detail">2 条命令，相对路径都落在运行目录内。</div>
+            </div>
+          </li>
+          <li class="check" data-level="yellow" id="check-yellow">
+            <span class="level">黄</span>
+            <div>
+              <div class="check-title">工作树基础分支</div>
+              <div class="check-detail">dev 上有 3 个未提交文件；建议先提交或切到干净分支再发车。</div>
+            </div>
+            <button class="btn btn-sm check-fix" data-fix>一键修补</button>
+          </li>
+          <li class="check" data-level="gray">
+            <span class="level">跳过</span>
+            <div>
+              <div class="check-title">视觉取证</div>
+              <div class="check-detail">未启用；这一项不算通过，也不计入绿。</div>
+            </div>
+          </li>
+        </ul>
+
+        <div class="preflight-foot">
+          <p class="panel-note">有黄灯：建议先按建议修补再发车。红灯会默认拦下这次启动。</p>
+          <button class="btn btn-sm" data-proceed>忽略黄灯，继续发车</button>
+        </div>
+      </section>
+
+    </div>
+
+    <footer class="dialog-foot">
+      <span class="foot-note">仅影响这个新对话 · 现有会话不受影响</span>
+      <div class="foot-actions">
+        <button class="btn" data-close>取消</button>
+        <button class="btn btn-primary" id="confirm">确认创建</button>
+      </div>
+    </footer>
+  </div>
+</div>
+
+<script>
+(() => {
+  const body = document.body
+
+  // 演示条高度是变量：窄屏会换行，对话框层要停在它下面
+  const harness = document.querySelector('.harness')
+  const syncHarness = () => body.style.setProperty('--harness-h', harness.offsetHeight + 'px')
+  new ResizeObserver(syncHarness).observe(harness)
+  syncHarness()
+
+  // 主题
+  for (const b of document.querySelectorAll('[data-theme-set]')) {
+    b.addEventListener('click', () => {
+      body.dataset.theme = b.dataset.themeSet
+      document.querySelectorAll('[data-theme-set]').forEach(x => x.setAttribute('aria-pressed', String(x === b)))
+    })
+  }
+
+  // 分层
+  for (const b of document.querySelectorAll('[data-layer-set]')) {
+    b.addEventListener('click', () => {
+      body.dataset.layer = b.dataset.layerSet
+      document.querySelectorAll('[data-layer-set]').forEach(x => x.setAttribute('aria-pressed', String(x === b)))
+    })
+  }
+
+  // 密度
+  for (const b of document.querySelectorAll('[data-density-set]')) {
+    b.addEventListener('click', () => {
+      body.dataset.density = b.dataset.densitySet
+      document.querySelectorAll('[data-density-set]').forEach(x => x.setAttribute('aria-pressed', String(x === b)))
+    })
+  }
+
+  // 档位
+  for (const t of document.querySelectorAll('.tier')) {
+    const input = t.querySelector('input')
+    input.addEventListener('change', () => {
+      document.querySelectorAll('.tier').forEach(x => { if (x !== t) x.removeAttribute('data-on') })
+      t.setAttribute('data-on', '')
+      const strip = document.querySelector('.current-strip')
+      const name = t.querySelector('.tier-name').textContent
+      strip.innerHTML = '<b>本次护栏：' + name + '</b><span>档位随确认一起冻结；换档必须重新做一次发车前体检。</span>'
+      const head = document.querySelector('.head-side .pill')
+      head.innerHTML = '<i></i>' + name.split(' · ')[0] + ' · ' + (name.split(' · ')[1] || '')
+    })
+  }
+
+  // 开关文案
+  for (const sw of document.querySelectorAll('.switch')) {
+    const input = sw.querySelector('input')
+    const text = sw.querySelector('.switch-text')
+    input.addEventListener('change', () => { text.textContent = input.checked ? '开启' : '关闭' })
+  }
+
+  // 模型选择菜单（演示浮层阴影与键盘）
+  const trigger = document.querySelector('[data-picker]')
+  let menu = null
+  const closeMenu = () => {
+    if (!menu) return
+    menu.remove(); menu = null
+    trigger.setAttribute('aria-expanded', 'false')
+  }
+  trigger.addEventListener('click', () => {
+    if (menu) return closeMenu()
+    trigger.setAttribute('aria-expanded', 'true')
+    menu = document.createElement('ul')
+    menu.className = 'menu'
+    menu.setAttribute('role', 'listbox')
+    menu.innerHTML = [
+      ['gpt-5.6-sol', '当前', true],
+      ['claude-sonnet-4.5', '', false],
+      ['deepseek-v4.1', '', false],
+    ].map(([name, meta, on]) => '<li role="option" aria-checked="' + on + '" tabindex="0">' + name + '<small>' + meta + '</small></li>').join('')
+    const r = trigger.getBoundingClientRect()
+    menu.style.left = Math.max(12, Math.min(r.left, window.innerWidth - 372)) + 'px'
+    menu.style.top = (r.bottom + 6) + 'px'
+    document.body.appendChild(menu)
+    menu.addEventListener('click', (e) => {
+      const li = e.target.closest('li'); if (!li) return
+      trigger.querySelector('span').textContent = li.textContent.replace('当前', '').trim()
+      closeMenu()
+    })
+  })
+  document.addEventListener('click', (e) => {
+    if (menu && !menu.contains(e.target) && !trigger.contains(e.target)) closeMenu()
+  })
+
+  // 一键修补：黄灯 → 绿灯
+  const fixBtn = document.querySelector('[data-fix]')
+  fixBtn.addEventListener('click', () => {
+    const c = document.getElementById('check-yellow')
+    c.dataset.level = 'green'
+    c.querySelector('.level').textContent = '绿'
+    c.querySelector('.check-title').textContent = '工作树基础分支'
+    c.querySelector('.check-detail').textContent = '已切到干净的 base 分支；3 个未提交文件留在原工作区。'
+    fixBtn.remove()
+  })
+
+  // 模板按钮写入探针
+  for (const b of document.querySelectorAll('[data-template]')) {
+    b.addEventListener('click', () => {
+      const ta = document.getElementById('probes')
+      ta.value = ta.value.trim() ? ta.value.replace(/\s*$/, '\n') + b.dataset.template : b.dataset.template
+      ta.focus()
+    })
+  }
+
+  // 关闭 / 重新打开
+  const closeAll = () => { body.dataset.closed = 'true'; closeMenu() }
+  for (const c of document.querySelectorAll('[data-close]')) c.addEventListener('click', closeAll)
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeAll()
+  })
+  document.querySelector('[data-reopen]').addEventListener('click', () => { body.dataset.closed = 'false' })
+})()
+</script>
+</body>
+</html>

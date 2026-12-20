@@ -22,6 +22,7 @@ const PLATFORM_MODULES = [
   '@deepseek-ai/dsh-client-store',
   '@deepseek-ai/dsh-client-ui-slots',
   '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-primitives/client',
 ]
 
 // Mirrors the purity-gate allowances in packages/client/tsdown.client.ts:
@@ -73,12 +74,15 @@ function styleInjectionModule(
   const source = [
     `const css = ${JSON.stringify(css)};`,
     `const tagId = ${JSON.stringify(`${id}/${basename(fileId)}`)};`,
-    'if (typeof document !== \'undefined\' && document.querySelector(\'style[data-plugin-css=\' + JSON.stringify(tagId) + \']\') === null) {',
-    '  const tag = document.createElement(\'style\');',
-    `  tag.dataset.plugin = ${JSON.stringify(id)};`,
-    '  tag.dataset.pluginCss = tagId;',
-    '  tag.textContent = css;',
-    '  document.head.appendChild(tag);',
+    'if (typeof document !== \'undefined\') {',
+    '  let tag = document.querySelector(\'style[data-plugin-css=\' + JSON.stringify(tagId) + \']\');',
+    '  if (tag === null) {',
+    '    tag = document.createElement(\'style\');',
+    `    tag.dataset.plugin = ${JSON.stringify(id)};`,
+    '    tag.dataset.pluginCss = tagId;',
+    '    document.head.appendChild(tag);',
+    '  }',
+    '  if (tag.textContent !== css) tag.textContent = css;',
     '}',
   ]
   source.push(classMap === undefined ? 'export {};' : `export default ${JSON.stringify(classMap)};`)
@@ -103,7 +107,7 @@ const TAILWIND_ENTRY = 'tailwind.css'
  * `:where()` 的特异性为 **0** ⟹ 选择器的特异性与收缩前**完全一样**（不会翻转级联顺序），
  * 但规则**再也匹配不到别人的 DOM**。
  */
-const REDLINE_UTILITY_ROOTS = ['.redline-root', '.redline-modal-backdrop', '.redline-jump']
+const REDLINE_UTILITY_ROOTS = ['.redline-handoff', '.redline-supervisor-dock', '.redline-merge-section', '.redline-modal-backdrop', '.redline-diag']
 
 /** 把工具类表里每条规则的每个选择器，包进我们的根（后代 + 自身两种形态）。 */
 function scopeUtilitiesToRedline(css: string): string {
@@ -314,6 +318,41 @@ export default defineConfig([
       banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(pkg.name)}, factory: (require) => {`,
       intro: 'var module = { exports: {} }; var exports = module.exports;',
       footer: 'return module.exports; } });',
+    },
+  },
+  {
+    // 自检 CLI：**随插件一起构建**，这样一张写给目标仓库的卡也能被同一套规则检查
+    // （docs/26 R4）。独立配置而不是并进 Host 入口，是因为它要一个可被 `node`
+    // 直接执行的独立文件，且不需要 dts；`clean:false` 保证它不会删掉 Host 产物。
+    name: `${pkg.name}/guard-card-lint`,
+    entry: { 'cli/guard-card-lint': 'src/cli/guard-card-lint.ts' },
+    outDir: 'lib',
+    format: ['esm'],
+    platform: 'node',
+    target: 'es2024',
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+    deps: {
+      neverBundle: isProductionDependency,
+      alwaysBundle: (specifier: string) => !isBuiltin(specifier) && !isProductionDependency(specifier),
+    },
+  },
+  {
+    // 发车前体检 CLI（doctor）：与 guard-card-lint 同样随插件发布、单独成一个
+    // 可被 `node` 直接执行的文件。`clean:false` 保证它不删掉 Host 与 client 产物。
+    name: `${pkg.name}/doctor`,
+    entry: { 'cli/doctor': 'src/cli/doctor.ts' },
+    outDir: 'lib',
+    format: ['esm'],
+    platform: 'node',
+    target: 'es2024',
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+    deps: {
+      neverBundle: isProductionDependency,
+      alwaysBundle: (specifier: string) => !isBuiltin(specifier) && !isProductionDependency(specifier),
     },
   },
 ])

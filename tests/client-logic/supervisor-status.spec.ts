@@ -1,0 +1,475 @@
+// U17 · M5 状态摘要与通道协议（guardTier / blockCategory）
+//
+// 这张卡的断言跨两半：
+//  1. 宿主 `status.ts` 的 summary：新字段、阻塞分类映射；
+//  2. 客户端 `redlineChannel.ts` 的摘要解析；「迟到回答不污染当前会话」的防线
+//     在 Dock 的观察代次/会话校验（见 tests/client-ui/supervisor-dock.spec.tsx）。
+//
+// 宿主那一半直接在真实台账目录上跑（和 tests/channel/goal-supervisor-status.spec.ts
+// 同一套写法：写 docs/guard/<id>/{tasks.json,run.json,state.jsonl}，再读回 summary），
+// 只接触 `node:fs` 与台账文件，不启动任何宿主运行时；客户端那一半用 stubbed `fetch`
+// 走真实的传输代码。两条都必须在 node 里跑，所以这份 spec 放在 client-logic lane。
+//
+// 红灯（写这份文件的当天实跑）：status summary 里没有 guardTier/blockCategory；
+// 调用超时/额度/漂移/scope/缺证据五类文案拿不到分类；客户端把非法
+// guardTier 与未知分类原样透传（等于替宿主编造档位与分类）。
+
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, test } from 'vitest'
+import { breatheSupervisor, readSupervisor } from '../../src/client/redlineChannel'
+import { prepareGuardRun } from '../../src/host/goal-supervisor/create'
+import {
+  BLOCK_CATEGORIES,
+  classifyBlockText,
+  findSupervisorRun,
+  suggestedActionOf,
+} from '../../src/host/goal-supervisor/status'
+import { GUARD_SCHEMA_VERSION, type GuardState, type GuardTask } from '../../src/host/goal-supervisor/schema'
+
+// ── 台账 fixture ────────────────────────────────────────────────────────────
+
+const roots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
+  // The stub belongs to one test; a leaked fetch would make the next one lie.
+  Reflect.deleteProperty(globalThis, 'fetch')
+})
+
+async function freshRoot(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'u17-status-'))
+  roots.push(dir)
+  return dir
+}
+
+function task(id: string, status: GuardTask['status'], reason?: string): GuardTask {
+  return {
+    id, title: id, status, scope: [], dependsOn: [], acceptance: [], probes: [], requiredProbes: [],
+    probeResults: {}, evidence: [], attempts: [], scopeApprovedCount: 0, baselineDirty: {},
+    ...(reason === undefined
+      ? {}
+      : { blocked: { reason, next: '按提示处理', remainingCandidates: [], at: 1 } }),
+  }
+}
+
+function state(runId: string, tasks: readonly GuardTask[], extra: Partial<GuardState> = {}): GuardState {
+  return {
+    version: GUARD_SCHEMA_VERSION, runId, goal: '目标', acceptance: '验收', discipline: '纪律', goalHash: 'h',
+    tasks, activeTaskIds: [], parallel: 1, enforcement: 'warn-only',
+    worktree: { enabled: false }, milestoneEvery: 3, status: 'active', createdAt: 1, updatedAt: 1,
+    ...extra,
+  }
+}
+
+interface RunOptions {
+  readonly guardTier?: string
+  readonly events?: readonly unknown[]
+}
+
+/** One run in the historical `docs/guard` layout the scan still reads. */
+async function writeRun(
+  cwd: string,
+  runId: string,
+  sessionId: string,
+  ledger: GuardState,
+  options: RunOptions = {},
+): Promise<void> {
+  const dir = join(cwd, 'docs', 'guard', runId)
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'tasks.json'), JSON.stringify(ledger), 'utf8')
+  await writeFile(join(dir, 'run.json'), JSON.stringify({
+    version: GUARD_SCHEMA_VERSION, runId, sessionId, epoch: 1, goalHash: 'h', phase: 'running',
+    setup: { goal: true, anchors: true, guard: true, firstMessage: true },
+    mirror: { mode: 'auto' }, createdAt: 1, updatedAt: 1,
+    ...(options.guardTier === undefined ? {} : { guardTier: options.guardTier }),
+  }), 'utf8')
+  const lines = (options.events ?? []).map(event => JSON.stringify(event))
+  await writeFile(join(dir, 'state.jsonl'), lines.length === 0 ? '' : lines.join('\n') + '\n', 'utf8')
+}
+
+/** The summary as a plain bag: the fields this card adds do not exist on the
+ * old type yet, and a test must be able to read them before the implementation. */
+interface StatusView {
+  readonly guardTier?: unknown
+  readonly blockCategory?: unknown
+  readonly suggestedAction?: unknown
+  readonly suggestedActionId?: unknown
+  readonly turnOpen?: unknown
+  readonly reviewGate?: {
+    readonly outcome?: unknown
+    readonly round?: unknown
+    readonly final?: unknown
+    readonly retryable?: unknown
+  }
+}
+
+function viewOf(value: unknown): StatusView {
+  return (value === null || typeof value !== 'object' ? {} : value) as StatusView
+}
+
+async function summaryFor(options: {
+  readonly guardTier?: string
+  readonly tasks?: readonly GuardTask[]
+  readonly events?: readonly unknown[]
+  readonly extra?: Partial<GuardState>
+} = {}): Promise<StatusView> {
+  const cwd = await freshRoot()
+  const runId = 'run-u17'
+  await writeRun(cwd, runId, 'session-u17', state(runId, options.tasks ?? [task('T1', 'DONE')], options.extra), {
+    ...(options.guardTier === undefined ? {} : { guardTier: options.guardTier }),
+    ...(options.events === undefined ? {} : { events: options.events }),
+  })
+  const summary = await findSupervisorRun(cwd, 'session-u17', join(cwd, 'home'))
+  assert.ok(summary !== null, 'the run must be found')
+  return viewOf(summary)
+}
+
+// ── 客户端 fixture ─────────────────────────────────────────────────────────
+
+function stubFetch(responder: (body: Record<string, unknown>) => Response | Promise<Response>): void {
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+    return await responder(body)
+  }) as typeof fetch
+}
+
+const envelope = (value: unknown): Response => Response.json({ ok: true, value })
+
+function payload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    runId: 'r1', phase: 'running', status: 'blocked', goal: '目标', parallel: 1, enforcement: 'enforce',
+    done: 1, total: 2, tasks: [], pendingRequests: 0, updatedAt: 5,
+    ...overrides,
+  }
+}
+
+async function readViaChannel(value: unknown): Promise<StatusView | null> {
+  stubFetch(() => envelope(value))
+  const answer = await readSupervisor('session-u17')
+  assert.equal(answer.ok, true, 'the transport must not turn a shape problem into a throw')
+  if (!answer.ok) return null
+  return answer.value === null ? null : viewOf(answer.value)
+}
+
+// ── 宿主：护栏档位 ─────────────────────────────────────────────────────────
+
+describe('U17 · guardTier 落库并透出（旧台账不猜档位）', () => {
+  test('run.json 记的 guardTier 原样出现在 summary 里', async () => {
+    for (const tier of ['none', 'side-eval', 'supervised']) {
+      const summary = await summaryFor({ guardTier: tier })
+      assert.equal(summary.guardTier, tier, tier)
+    }
+  })
+
+  test('旧台账没有 guardTier：不猜 L0/L2，字段保持缺省', async () => {
+    const summary = await summaryFor()
+    assert.equal(summary.guardTier, undefined, '未分级就是未分级，不能默认成 L2')
+  })
+
+  test('换气通道：发 guard.breathe、回执绑定新会话、缺 sessionId 不假装成功', async () => {
+    const calls: Record<string, unknown>[] = []
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      calls.push(body)
+      if (body.runId === 'run-empty') return envelope({ runId: 'run-empty' })
+      return envelope({ sessionId: 'session-new', runId: body.runId, reused: true })
+    }) as typeof fetch
+
+    const answer = await breatheSupervisor('session-old', 'run-1')
+    assert.equal(answer.ok, true)
+    assert.deepEqual(calls[0], { op: 'guard.breathe', sessionId: 'session-old', runId: 'run-1' })
+    if (answer.ok) {
+      assert.equal(answer.value.sessionId, 'session-new')
+      assert.equal(answer.value.runId, 'run-1')
+      assert.equal(answer.value.reused, true)
+    }
+    // A reply without a session id is a failed handoff, never a silent no-op.
+    const empty = await breatheSupervisor('session-old', 'run-empty')
+    assert.equal(empty.ok, false)
+    if (!empty.ok) assert.match(empty.message, /no session id/)
+  })
+})
+
+// ── 宿主：阻塞分类 ─────────────────────────────────────────────────────────
+
+describe('U17 · blockCategory 由阻塞原因稳定映射（六类 + 建议动作）', () => {
+  test('调用超时（60s×2）→ infra-timeout，且带一个可执行的建议动作', async () => {
+    const summary = await summaryFor({ tasks: [task('T1', 'BLOCKED', '调用超时（60s×2）')] })
+    assert.equal(summary.blockCategory, 'infra-timeout')
+    assert.equal(typeof summary.suggestedAction, 'string')
+    assert.ok((summary.suggestedAction as string).length > 0, '分类必须给出下一步，而不是只贴标签')
+    assert.equal(typeof summary.suggestedActionId, 'string')
+  })
+
+  test('额度/QUOTA → infra-quota', async () => {
+    for (const reason of ['额度/余额不足（QUOTA）', '被限流（RATE_LIMIT）']) {
+      const summary = await summaryFor({ tasks: [task('T1', 'BLOCKED', reason)] })
+      assert.equal(summary.blockCategory, 'infra-quota', reason)
+    }
+  })
+
+  test('证据不足 / insufficient → evidence-gap', async () => {
+    for (const reason of ['证据不足：缺少探针输出', '评估结论 insufficient']) {
+      const summary = await summaryFor({ tasks: [task('T1', 'BLOCKED', reason)] })
+      assert.equal(summary.blockCategory, 'evidence-gap', reason)
+    }
+  })
+
+  test('目标漂移 drifted / goal_alignment → drift-detected', async () => {
+    for (const reason of ['目标漂移（drifted）', 'goal_alignment 缺失']) {
+      const summary = await summaryFor({ tasks: [task('T1', 'BLOCKED', reason)] })
+      assert.equal(summary.blockCategory, 'drift-detected', reason)
+    }
+  })
+
+  test('scope 外改动 → scope-violation', async () => {
+    for (const reason of ['scope 外改动', '改动超出任务写域']) {
+      const summary = await summaryFor({ tasks: [task('T1', 'BLOCKED', reason)] })
+      assert.equal(summary.blockCategory, 'scope-violation', reason)
+    }
+  })
+
+  test('未知阻塞文案 → human-gate（兜底，不崩）', async () => {
+    const summary = await summaryFor({ tasks: [task('T1', 'BLOCKED', '卡住了，等你决定')] })
+    assert.equal(summary.blockCategory, 'human-gate')
+    assert.equal(typeof summary.suggestedAction, 'string')
+  })
+
+  test('没有阻塞：不输出分类，也不编造建议动作', async () => {
+    const summary = await summaryFor({ tasks: [task('T1', 'DONE'), task('T2', 'TODO')] })
+    assert.equal(summary.blockCategory, undefined)
+    assert.equal(summary.suggestedAction, undefined)
+  })
+})
+
+// ── 客户端：透传与不伪造 ───────────────────────────────────────────────────
+
+describe('U17 · client 通道透传新字段（解析后可用）', () => {
+  test('guardTier / blockCategory / suggestedAction 解析后字段可用', async () => {
+    const view = await readViaChannel(payload({
+      guardTier: 'supervised',
+      blockCategory: 'infra-timeout',
+      suggestedAction: '切换评估模型后继续',
+      suggestedActionId: 'switch-evaluator',
+    }))
+    assert.equal(view?.guardTier, 'supervised')
+    assert.equal(view?.blockCategory, 'infra-timeout')
+    assert.equal(view?.suggestedAction, '切换评估模型后继续')
+    assert.equal(view?.suggestedActionId, 'switch-evaluator')
+  })
+
+  test('非法 guardTier（L1）不被伪造成任何档位', async () => {
+    for (const bogus of ['L1', 'L2', 'SUPERVISED', 2, null]) {
+      const view = await readViaChannel(payload({ guardTier: bogus }))
+      assert.equal(view?.guardTier, undefined, String(bogus))
+    }
+  })
+
+  test('未知 blockCategory 不被透传（客户端不替宿主造分类）', async () => {
+    const view = await readViaChannel(payload({ blockCategory: 'mystery', suggestedAction: 42 }))
+    assert.equal(view?.blockCategory, undefined)
+    assert.equal(view?.suggestedAction, undefined, '非字符串建议动作必须剔除')
+  })
+
+  test('老 payload 没有新字段：其余字段照旧，新字段缺省', async () => {
+    const view = await readViaChannel(payload({ done: 2 }))
+    assert.equal(view?.guardTier, undefined)
+    assert.equal(view?.blockCategory, undefined)
+    assert.equal((view as Record<string, unknown>).done, 2)
+  })
+
+  test('非摘要 payload 仍然降级为 value=null（既有机制不变）', async () => {
+    assert.equal(await readViaChannel({ runId: 42 }), null)
+  })
+})
+
+// ── 建台：guardTier 真的落进 run.json ──────────────────────────────────────
+
+describe('U17 · guard.prepare 建的是 L2，档位写进 run.json', () => {
+  async function tierOf(input: Parameters<typeof prepareGuardRun>[1]): Promise<unknown> {
+    const cwd = await freshRoot()
+    const prepared = await prepareGuardRun(cwd, input)
+    const meta = JSON.parse(await readFile(join(prepared.root, 'run.json'), 'utf8')) as { guardTier?: unknown }
+    return meta.guardTier
+  }
+
+  const card = { goal: '目标', acceptance: '验收', discipline: '纪律', tasks: 'T1 | 任务 | 验收点 | src/a.ts' }
+
+  test('缺省就是 supervised（这个入口只建全托管运行）', async () => {
+    assert.equal(await tierOf(card), 'supervised')
+  })
+
+  test('显式档位原样写入（L1 的 side-eval / L0 的 none）', async () => {
+    assert.equal(await tierOf({ ...card, guardTier: 'side-eval' }), 'side-eval')
+    assert.equal(await tierOf({ ...card, guardTier: 'none' }), 'none')
+  })
+
+  test('非法档位建台失败，不静默降级成 L0', async () => {
+    const cwd = await freshRoot()
+    await assert.rejects(
+      () => prepareGuardRun(cwd, { ...card, guardTier: 'L1' as never }),
+      /unknown guard tier/,
+    )
+  })
+})
+
+// ── 分类词表与纯投影 ───────────────────────────────────────────────────────
+
+describe('U17 · 六类词表与建议动作是封闭集合', () => {
+  test('六个分类都存在，且每个都有非空建议动作与稳定 id', () => {
+    assert.deepEqual([...BLOCK_CATEGORIES], [
+      'infra-timeout', 'infra-quota', 'evidence-gap', 'drift-detected', 'scope-violation', 'human-gate',
+    ])
+    for (const category of BLOCK_CATEGORIES) {
+      const action = suggestedActionOf(category)
+      assert.ok(action.label.trim().length > 0, category)
+      assert.ok(['switch-evaluator', 'switch-executor', 'resume', 'rollback', 'review'].includes(action.id), category)
+    }
+    // 超时要能一键换评估模型；人工红线不能假装自动可修。
+    assert.equal(suggestedActionOf('infra-timeout').id, 'switch-evaluator')
+    assert.equal(suggestedActionOf('human-gate').id, 'review')
+  })
+
+  test('映射的先后顺序是合同：insufficient_quota 是额度，范围变更等人工批准不是越界', () => {
+    assert.equal(classifyBlockText('insufficient_quota'), 'infra-quota')
+    assert.equal(classifyBlockText('insufficient evidence'), 'evidence-gap')
+    assert.equal(classifyBlockText('范围变更等待人工批准'), 'human-gate')
+    assert.equal(classifyBlockText(''), 'human-gate', '空文案也只能兜底，不能抛')
+  })
+})
+
+// ── 运行级阻塞与非摘要台账 ────────────────────────────────────────────────
+
+describe('U17 · 运行级阻塞与残缺台账', () => {
+  test('goalBlocked 的运行级阻塞同样分类', async () => {
+    const summary = await summaryFor({
+      tasks: [task('T1', 'TODO')],
+      extra: { status: 'blocked', goalBlocked: '评估调用超时：降低评估等级后继续' },
+    })
+    assert.equal(summary.blockCategory, 'infra-timeout')
+  })
+
+  test('台账只剩事件解释阻塞时用最后一条：events 兜底', async () => {
+    const summary = await summaryFor({
+      tasks: [task('T1', 'BLOCKED')],
+      // A live event type: `eval.unavailable` was removed from the block-event
+      // set with the v2 evaluator, so the fallback must read a real one.
+      events: [{ type: 'task.blocked', at: 1, taskId: 'T1', reason: 'QUOTA' }],
+    })
+    assert.equal(summary.blockCategory, 'infra-quota')
+  })
+
+  test('旧台账带非法 guardTier：summary 不猜档位，阻塞分类照常', async () => {
+    const summary = await summaryFor({
+      guardTier: 'L2',
+      tasks: [task('T1', 'BLOCKED', 'scope 外改动')],
+    })
+    assert.equal(summary.guardTier, undefined, 'L2 不是合法 wire 值，不许照收')
+    assert.equal(summary.blockCategory, 'scope-violation')
+  })
+})
+
+// ── U35 · 回合边界：卡片必须知道「这一轮还没结束」─────────────────────────
+//
+// 宿主把 turnOpen 放进摘要后，客户端只认一个 boolean：字符串 "true"、数字 1、
+// null 都不是回合状态，猜一个就会让本该禁用的回退按钮重新可点；老宿主没有这个
+// 键时保持缺省，不倒退成"永远禁用"。
+describe('U35 · turnOpen 只认 boolean 事实', () => {
+  test('true / false 原样到达卡片', async () => {
+    assert.equal((await readViaChannel(payload({ turnOpen: true })))?.turnOpen, true)
+    assert.equal((await readViaChannel(payload({ turnOpen: false })))?.turnOpen, false)
+  })
+
+  test('非 boolean 一律丢弃（"true" / 1 / null 都不猜）', async () => {
+    for (const raw of ['true', 1, null] as const) {
+      assert.equal((await readViaChannel(payload({ turnOpen: raw })))?.turnOpen, undefined, String(raw))
+    }
+  })
+
+  test('老宿主没有这个键：缺省而不是 false，卡片不因此禁用任何按钮', async () => {
+    assert.equal((await readViaChannel(payload()))?.turnOpen, undefined)
+  })
+})
+
+// ── review-execution P2-2 · 审阅闸门结论透出（insufficient 可重试 / fail 需人工放行）──
+describe('P2-2 · reviewGate 摘要与线协议', () => {
+  test('宿主摘要透出 insufficient + retryable=true，fail 则 retryable=false', async () => {
+    const insufficient = await summaryFor({
+      tasks: [task('T1', 'DONE')],
+      extra: {
+        status: 'blocked',
+        goalBlockKind: 'milestone',
+        reviewGate: { round: 1, final: false, outcome: 'insufficient', at: 1 },
+      },
+    })
+    assert.deepEqual(insufficient.reviewGate, {
+      outcome: 'insufficient', round: 1, final: false, retryable: true,
+    })
+    const failed = await summaryFor({
+      tasks: [task('T1', 'DONE')],
+      extra: {
+        status: 'blocked',
+        goalBlockKind: 'milestone',
+        reviewGate: { round: 2, final: true, outcome: 'fail', at: 2 },
+      },
+    })
+    assert.deepEqual(failed.reviewGate, {
+      outcome: 'fail', round: 2, final: true, retryable: false,
+    })
+  })
+
+  test('旧台账没有 reviewGate：摘要键集不增长', async () => {
+    const legacy = await summaryFor({ tasks: [task('T1', 'DONE')], extra: { status: 'blocked' } })
+    assert.equal('reviewGate' in legacy, false)
+  })
+
+  test('客户端线协议原样保留 reviewGate，让继续按钮能区分 insufficient 与 fail', async () => {
+    const view = await readViaChannel(payload({
+      goalBlockKind: 'milestone',
+      reviewGate: { outcome: 'insufficient', round: 1, final: false, retryable: true },
+    }))
+    assert.deepEqual(view?.reviewGate, {
+      outcome: 'insufficient', round: 1, final: false, retryable: true,
+    })
+  })
+
+  test('P3-1 畸形 reviewGate 整块丢弃：不会把 fail 闸门伪装成普通继续', async () => {
+    // 每个坏形状都必须让 reviewGate 键整个缺席（客户端退回旧的安全语义），
+    // 而不是带着残缺字段进入卡片。尤其只有 retryable:true 没有 outcome 的形状。
+    const bads: readonly unknown[] = [
+      { retryable: true },
+      { outcome: 'fail', round: 1, final: false },
+      { outcome: 'pass', round: 1, final: false, retryable: false },
+      { outcome: 'insufficient', round: 0, final: false, retryable: true },
+      { outcome: 'insufficient', round: -1, final: false, retryable: true },
+      { outcome: 'insufficient', round: 1.5, final: false, retryable: true },
+      { outcome: 'insufficient', round: '1', final: false, retryable: true },
+      { outcome: 'insufficient', round: 1, final: 'false', retryable: true },
+      { outcome: 'insufficient', round: 1, final: false, retryable: 'true' },
+      // outcome 与 retryable 自相矛盾：fail 闸门带着 retryable:true 也不能被当普通继续。
+      { outcome: 'fail', round: 1, final: false, retryable: true },
+      { outcome: 'insufficient', round: 1, final: false, retryable: false },
+      null, [], 'fail',
+    ]
+    for (const bad of bads) {
+      const view = await readViaChannel(payload({ goalBlockKind: 'milestone', reviewGate: bad }))
+      assert.equal(view !== null && 'reviewGate' in view, false, JSON.stringify(bad))
+    }
+  })
+
+  test('P3-1 合法 reviewGate 逐字段透传且多余字段不搭车', async () => {
+    for (const [raw, expected] of [
+      [{ outcome: 'fail', round: 2, final: true, retryable: false, at: 99, extra: 'x' },
+        { outcome: 'fail', round: 2, final: true, retryable: false }],
+      [{ outcome: 'insufficient', round: 1, final: false, retryable: true },
+        { outcome: 'insufficient', round: 1, final: false, retryable: true }],
+    ] as const) {
+      const view = await readViaChannel(payload({ goalBlockKind: 'milestone', reviewGate: raw }))
+      assert.deepEqual(view?.reviewGate, expected)
+      assert.equal(Object.keys(view?.reviewGate ?? {}).includes('at'), false)
+    }
+  })
+})

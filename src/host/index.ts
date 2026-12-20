@@ -34,11 +34,15 @@ import { createFallbackActivityDefinition, createFallbackHeadersDefinition, crea
 import { createContextHeadersDefinition } from './headers'
 import { watchRedlineChannel } from './redline-channel'
 import { registerHandoffSkill } from './handoff-skill'
-import { watchGoalGuards } from './goal-guard'
+import { registerSupervisedHandoffActionCard } from './redline-action-card'
+import { watchCardSchedules } from './redline-card-schedule'
+import { registerExecutionSkill } from './execution-skill'
+import { watchGoalSupervisors } from './goal-supervisor/attach'
 import { watchCarrierRecovery } from './redline-carrier-recovery'
 import { watchStepIdentity } from './stepIdentity'
 import { createContextTimelineDefinition } from './timeline'
 import { detectHarnessVersion } from './version'
+import { versionNoticeOf } from './version-notice'
 import { meetsBaseline } from '../shared/version'
 
 export const name = 'dsh-context-redline'
@@ -56,12 +60,24 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // arm it before the baseline gate so even a below-baseline harness whose
   // skills registry exists still gets the guidance.
   registerHandoffSkill(ctx)
+  registerExecutionSkill(ctx)
+  // 方案 A 的极简主入口：宿主支持 Action Cards 时注册「一键预检并创建」卡片。
+  // 走防御式可选注入（`ctx.inject(['actionCards'])`），**不**进模块级 inject，
+  // 所以不支持卡片的宿主照旧启动、面板零影响。同样在 baseline gate 之前武装：
+  // 它只依赖自己的 route 与可选卡片服务，与投影代际无关。
+  registerSupervisedHandoffActionCard(ctx)
+  // 一次性排期的时钟（`docs/29`）：等待期只有插件自己的 `setTimeout`（unref）+ 启动
+  // 补扫，**零模型调用**；到点才走与点击同一条 `anchor.start`。没有插件数据目录的
+  // 组合里它什么也不 arm，插件照常工作。
+  watchCardSchedules(ctx)
   // OUR edit-surface channel (redline-channel.ts — the single file of ours that
   // upstream's host entry wires). Armed BEFORE the baseline gate and therefore
   // on BOTH sides of it: it owns its own namespaced route and depends on no
   // projection generation, so a below-baseline harness must not lose it.
   watchCarrierRecovery(ctx)
-  watchGoalGuards(ctx)
+  // Cold start for supervised sessions: re-arm the anchors, the tool guard and
+  // the turn-stopping audit when a run's session is reopened in a new process.
+  watchGoalSupervisors(ctx as never)
   watchRedlineChannel(ctx)
   // The DeepSeek platform balance route (balance.ts): independent of the
   // projection generations, so it arms on either side of the baseline gate —
@@ -75,6 +91,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // UNDETECTABLE version is not a gate: detection failure fails open into
   // the normal composition below.
   const harnessVersion = detectHarnessVersion(ctx)
+  // 加载时的软提示（只有一条，且只在高于支持上限时）：DSH 已经允许本插件
+  // 加载，所以这里**不**抛错、**不**改行为；说的是「版本越界、重启后可能整个
+  // 插件被跳过、界面不会有提示」，以及去哪看解法。
+  const versionNotice = versionNoticeOf(harnessVersion)
+  if (versionNotice !== undefined) console.warn(versionNotice)
   if (harnessVersion !== undefined && !meetsBaseline(harnessVersion)) {
     // Even fallback projections must finish registering before activation.
     await ctx.sessionProjections.register(createFallbackTimelineDefinition(harnessVersion) as never)

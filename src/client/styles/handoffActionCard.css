@@ -1,0 +1,158 @@
+/*
+ * The supervised-handoff Action Card body (方案 A).
+ *
+ * DSH's outer `.feqWlG_card` frame owns only the rounded border and background
+ * (`padding: 0`); custom bodies MUST supply their own inset padding (the
+ * official creation-recommendations card uses `12px 20px 20px`). Giving
+ * `.redline-handoff` `16px 20px 20px` keeps all copy and controls well clear of
+ * the rounded border.
+ *
+ * Model and reasoning-effort selectors follow DSH's conversation picker pattern
+ * (`dsh-client-ui-model-selection`): borderless/soft trigger pills showing the
+ * active model name + chevron, opening an elevated popover grouped by provider
+ * with live search and checkmarks, paired with a matching effort pill.
+ *
+ * CSS closure rules:
+ *   · every selector carries a `redline-` class (no bare element selectors);
+ *   · every class defined here is referenced by `handoffActionCard.tsx`;
+ *   · colours use `--dsw-alias-*` and `--redline-*` tokens for light/dark parity.
+ */
+
+.redline-handoff { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 20px; min-width: 0; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.55; }
+
+.redline-handoff-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; }
+.redline-handoff-frame-summary { min-width: 0; flex: 1 1 240px; }
+.redline-handoff-phase { flex: 0 0 auto; padding: 2px 10px; font-size: 11px; font-weight: 500; line-height: 1.5; white-space: nowrap; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-module-platform); border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; }
+.redline-handoff[data-redline-handoff-phase='launched'] .redline-handoff-phase { color: var(--dsw-alias-state-success-primary, var(--dsw-alias-label-primary)); }
+.redline-handoff[data-redline-handoff-phase='failed'] .redline-handoff-phase,
+.redline-handoff[data-redline-handoff-phase='preflight-failed'] .redline-handoff-phase { color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-primary)); }
+
+/* Facts: goal summary + task/probe counts in a soft recessed surface. */
+.redline-handoff-facts { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: start; gap: 8px 18px; margin: 0; padding: 11px 14px; background: var(--dsw-alias-bg-module-platform); border-radius: var(--dsw-radius-md, 10px); }
+.redline-handoff-fact { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.redline-handoff-fact-label { margin: 0; font-size: 11px; line-height: 1.4; color: var(--dsw-alias-label-tertiary); }
+.redline-handoff-fact-value { margin: 0; font-size: 13px; line-height: 1.5; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+
+/* Model rows: label + hint on the left, DSH-style model + effort pickers on the right. */
+.redline-handoff-models { display: flex; flex-direction: column; gap: 10px; }
+.redline-handoff-model { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
+.redline-handoff-model-meta { display: flex; flex-direction: column; gap: 2px; flex: 1 1 180px; min-width: 0; }
+.redline-handoff-model-label { font-size: 12.5px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); }
+.redline-handoff-model-hint { font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+.redline-handoff-model-controls { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+
+/* Conversation-style model & reasoning effort pickers. */
+.redline-handoff-picker { position: relative; min-width: 0; }
+.redline-handoff-picker-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 240px; min-width: 0; height: 30px; padding: 0 8px 0 10px; font: inherit; font-size: 12.5px; line-height: 20px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-module-platform); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm, 8px); cursor: pointer; transition: background-color 0.12s ease, border-color 0.12s ease; }
+.redline-handoff-picker-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l3); }
+.redline-handoff-picker-trigger:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); }
+.redline-handoff-picker-trigger:disabled { color: var(--dsw-alias-label-dimmed); cursor: not-allowed; opacity: 0.56; }
+.redline-handoff-picker-trigger-effort { max-width: 120px; color: var(--dsw-alias-label-secondary); }
+.redline-handoff-picker-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.redline-handoff-picker-chevron { flex: 0 0 auto; font-size: 10px; line-height: 1; color: var(--dsw-alias-label-tertiary); transition: transform 0.12s ease; }
+.redline-handoff-picker-chevron-open { transform: rotate(180deg); }
+
+.redline-handoff-picker-menu { position: fixed; z-index: 1100; display: flex; flex-direction: column; min-width: 232px; max-width: min(320px, calc(100vw - 16px)); max-height: 280px; padding: 5px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 12px); box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.14)); overflow: hidden; }
+.redline-handoff-picker-menu-effort { min-width: 144px; max-width: 200px; }
+.redline-handoff-picker-search-wrap { flex: 0 0 auto; padding: 2px 2px 5px; }
+.redline-handoff-picker-search { box-sizing: border-box; width: 100%; height: 28px; padding: 0 9px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-module-platform); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm, 7px); outline: none; }
+.redline-handoff-picker-search:focus { border-color: var(--dsw-alias-border-l4); }
+.redline-handoff-picker-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.redline-handoff-picker-group { padding: 6px 8px 3px; font-size: 11px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-tertiary); }
+.redline-handoff-picker-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 32px; padding: 5px 8px; font: inherit; font-size: 12.5px; line-height: 1.4; color: var(--dsw-alias-label-primary); text-align: left; background: transparent; border: none; border-radius: var(--dsw-radius-md, 8px); cursor: pointer; }
+.redline-handoff-picker-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.redline-handoff-picker-item-active { font-weight: 500; background: var(--dsw-alias-bg-module-platform); }
+.redline-handoff-picker-item-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.redline-handoff-picker-item-sub { display: block; font-size: 11px; font-weight: 400; color: var(--dsw-alias-label-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.redline-handoff-picker-check { flex: 0 0 auto; font-size: 12px; color: var(--dsw-alias-state-business-primary, var(--dsw-alias-label-primary)); }
+.redline-handoff-picker-empty { padding: 10px 8px; font-size: 12px; color: var(--dsw-alias-label-tertiary); text-align: center; }
+
+/* 三个开关：一行一个，留足呼吸感，复选框与首行文字基线对齐。 */
+.redline-handoff-switches { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding-top: 2px; }
+.redline-handoff-switch { display: flex; align-items: flex-start; gap: 9px; min-width: 0; padding: 4px 2px; cursor: pointer; }
+.redline-handoff-checkbox { flex: 0 0 auto; width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--dsw-alias-state-business-primary, currentColor); }
+.redline-handoff-switch-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.redline-handoff-switch-label { font-size: 12.5px; font-weight: 500; line-height: 1.4; }
+.redline-handoff-switch-hint { font-size: 11.5px; line-height: 1.45; color: var(--dsw-alias-label-tertiary); }
+
+/* 排期：二选一之下的日期 / 时间输入与只读时区行（`docs/29` R2），以及「已排期」面板（R6）。 */
+.redline-handoff-schedule { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+.redline-handoff-schedule-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.redline-handoff-schedule-label { font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.redline-handoff-schedule-input { box-sizing: border-box; height: 28px; padding: 0 8px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; }
+.redline-handoff-schedule-input:disabled { opacity: 0.56; }
+.redline-handoff-schedule-zone { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }
+.redline-handoff-schedule-panel { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1); }
+/* 「任务已改成定时启动…」是这张卡唯一的状态突变：加重、底色、左侧强调条，
+   折叠时也能一眼看出它已经排上了（`docs/29` R3）。颜色全部走既有 token，
+   与浅色/深色主题一起变。 */
+.redline-handoff-schedule-status { align-self: stretch; padding: 8px 11px; font-size: 12.5px; font-weight: 600; line-height: 1.5; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-module-platform); border-left: 3px solid var(--redline-dlg-accent, #4f46e5); border-radius: 6px; }
+
+/* Status lines. */
+.redline-handoff-note { margin: 0; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-handoff-error { margin: 0; padding: 8px 11px; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover-solid); border-left: 2px solid var(--dsw-alias-state-warning-primary, var(--dsw-alias-border-l4)); border-radius: 6px; overflow-wrap: anywhere; }
+
+/* The read-only pre-flight report: dot + title + detail (+ fix). */
+.redline-handoff-checks { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.redline-handoff-check { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.redline-handoff-check-dot { flex: 0 0 auto; width: 7px; height: 7px; margin-top: 6px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); }
+.redline-handoff-check-dot[data-redline-handoff-level='green'] { background: var(--redline-color-green-500); }
+.redline-handoff-check-dot[data-redline-handoff-level='yellow'] { background: var(--redline-color-amber-500); }
+.redline-handoff-check-dot[data-redline-handoff-level='red'] { background: var(--redline-color-red-500); }
+.redline-handoff-check-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.redline-handoff-check-title { font-size: 12px; font-weight: 600; line-height: 1.4; }
+.redline-handoff-check-detail { font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-handoff-check-fix { font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+
+/* Expanded detail. */
+.redline-handoff-detail { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.redline-handoff-section-title { margin-top: 2px; font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--dsw-alias-label-tertiary); }
+.redline-handoff-frozen { font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.redline-handoff-tasks { display: flex; flex-direction: column; gap: 4px; }
+.redline-handoff-task-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) minmax(0, 148px); gap: 8px; align-items: start; padding: 6px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.redline-handoff-task-head { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.redline-handoff-cell { min-width: 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.redline-handoff-cell-id { font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); }
+.redline-handoff-cell-scope { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.redline-handoff-task-title { display: block; font-weight: 600; }
+.redline-handoff-task-acceptance { display: block; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
+.redline-handoff-probes { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.redline-handoff-probe { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.redline-handoff-probe-task { flex: 0 0 auto; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.redline-handoff-probe-input { flex: 1 1 auto; min-width: 0; height: 28px; padding: 0 9px; font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 11.5px; line-height: 1.5; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; }
+.redline-handoff-probe-input:disabled { opacity: 0.56; }
+.redline-handoff-probe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.redline-handoff-probe-reset { padding: 0 4px; font: inherit; font-size: 11px; color: var(--dsw-alias-label-tertiary); background: transparent; border: none; cursor: pointer; }
+.redline-handoff-probe-reset:hover:not(:disabled) { color: var(--dsw-alias-label-secondary); text-decoration: underline; }
+.redline-handoff-probe-reset:disabled { cursor: not-allowed; opacity: 0.56; }
+
+/* 收起态：本会话已有「已完成并合并」的督导运行时，只留一行标题 + 一行事实，同样保留外框内边距。 */
+.redline-handoff-collapsed { gap: 8px; padding: 14px 20px; }
+.redline-handoff-collapsed-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.redline-handoff-collapsed-head > .redline-handoff-frame-summary { flex: 1 1 auto; min-width: 0; }
+.redline-handoff-collapsed-note { margin: 0; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+
+/* The launched receipt. */
+.redline-handoff-launched { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.redline-handoff-launched-line { margin: 0; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+
+/* Actions. */
+.redline-handoff-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 6px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.redline-handoff-primary { display: inline-flex; flex: 0 0 auto; white-space: nowrap; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 14px; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--redline-dlg-accent-ink, #fff); background: var(--redline-dlg-accent, #4f46e5); border: 1px solid transparent; border-radius: var(--dsw-radius-sm, 8px); cursor: pointer; }
+.redline-handoff-primary:hover:not(:disabled) { background: var(--redline-dlg-accent-hover, #4338ca); }
+.redline-handoff-secondary { display: inline-flex; flex: 0 0 auto; white-space: nowrap; align-items: center; justify-content: center; min-height: 32px; padding: 0 12px; font: inherit; font-size: 12.5px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm, 8px); cursor: pointer; }
+.redline-handoff-secondary:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.redline-handoff-ghost { display: inline-flex; flex: 0 0 auto; white-space: nowrap; align-items: center; justify-content: center; min-height: 32px; padding: 0 10px; font: inherit; font-size: 12.5px; color: var(--dsw-alias-label-tertiary); background: transparent; border: 1px solid transparent; border-radius: var(--dsw-radius-sm, 8px); cursor: pointer; }
+.redline-handoff-ghost:hover:not(:disabled) { color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-interactive-bg-hover); }
+.redline-handoff-primary:disabled,
+.redline-handoff-secondary:disabled,
+.redline-handoff-ghost:disabled { cursor: not-allowed; opacity: 0.56; }
+.redline-handoff-footnote { margin: 0; font-size: 11px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }
+
+@media (max-width: 560px) {
+  .redline-handoff { padding: 14px 16px 16px; }
+  .redline-handoff-collapsed { padding: 12px 16px; }
+  .redline-handoff-facts { grid-template-columns: minmax(0, 1fr) auto; }
+  .redline-handoff-task-row { grid-template-columns: 40px minmax(0, 1fr); }
+  .redline-handoff-cell-scope { grid-column: 2; }
+}

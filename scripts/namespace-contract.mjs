@@ -22,13 +22,15 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadSupport } from './version-ssot.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const support = await loadSupport(ROOT)
 const PKG_NAME = 'dsh-context-redline'
 const API_PREFIX = '/api/dsh-context-redline'
 const DATA_DIR = 'dsh-context-redline'
-const DSH_ENGINES = '>=0.2.3-alpha.2 <0.3.0-0'
-const BASELINE = '0.2.3-alpha.2'
+const DSH_ENGINES = support.range
+const BASELINE = support.baseline
 
 /** Upstream identities that must not leak into this fork. */
 const UPSTREAM_PREFIX = /\/api\/dsh-context\/(?!redline)/
@@ -268,35 +270,34 @@ check('3 投影', '三个投影 key 恰好是 redlineTimeline/Headers/Activity',
 })
 
 // ── Face 4: client slot ids ────────────────────────────────────────────────
-check('4 插槽', 'src/client/index.ts 注册的 slot id 全部是 redline*', () => {
-  const ids = matches(codeOf('src/client/index.ts'), /\bid:\s*'([^']+)'/g)
+/** 已正式下线的旧面板入口：必须保持零注册，防止回流。 */
+const RETIRED_PANEL_SLOTS = [
+  'conversation.view',
+  'sidebar.right.pane.tab',
+  'conversation.chat.assistant-actions',
+  'conversation.input.overlay',
+]
+
+check('4 插槽', 'src/client/index.ts 注册的 slot id 全部是 redline*，且旧面板入口不再注册', () => {
+  const text = codeOf('src/client/index.ts')
+  const ids = matches(text, /\bid:\s*'([^']+)'/g)
   assert(ids.length > 0, '没有解析到 slot id')
   const bad = ids.filter(id => UPSTREAM_SLOT_IDS.includes(id))
   assert(bad.length === 0, `仍是上游 slot id：${bad.join(', ')}`)
   const notOurs = ids.filter(id => !id.startsWith('redline'))
   assert(notOurs.length === 0, `slot id 不是 redline*：${notOurs.join(', ')}`)
-  assert(ids.includes('redline'), "conversation.view 的 id 必须是 'redline'")
-  return [...new Set(ids)].join(' · ')
-})
-
-check('4 插槽', 'sidebar 的 tab 身份/kind 是我们的命名空间', () => {
-  const text = codeOf('src/client/sidebar.ts')
-  assert(
-    text.includes(`export const SIDEBAR_CONTEXT_ID = '${PKG_NAME}'`),
-    'SIDEBAR_CONTEXT_ID 不是我们的命名空间',
-  )
-  assert(
-    text.includes(`export const SIDEBAR_CONTEXT_KIND = '${PKG_NAME}'`),
-    'SIDEBAR_CONTEXT_KIND 不是我们的命名空间',
-  )
-  return PKG_NAME
-})
-
-check('4 插槽', '客户端斜杠命令不占用上游的 /context', () => {
-  const text = codeOf('src/client/command.ts')
-  assert(text.includes("const COMMAND = 'redline'"), "COMMAND 不是 'redline'")
-  assert(!/const COMMAND = 'context'/.test(text), "COMMAND 仍是 'context'")
-  return '/redline'
+  // 下线负向守卫：旧面板的四个入口既不能出现在注册里，也不能以 inject 形式回挂。
+  const registered = [...text.matchAll(/ctx\.slots\.register\(\s*\{([\s\S]*?)\}/g)].map(m => m[1])
+  const injections = matches(text, /ctx\.slots\.inject\(\s*'([^']+)'/g)
+  const slotNames = registered.flatMap(block => matches(block, /\bname:\s*'([^']+)'/g))
+  assert(registered.length > 0, '没有解析到 slot 注册块')
+  assert(slotNames.length === registered.length, `每个 slot 注册都要带 name（解析到 ${slotNames.length}/${registered.length}）`)
+  const retiredHits = RETIRED_PANEL_SLOTS.filter(slot => text.includes(`'${slot}'`) || text.includes(`"${slot}"`))
+  assert(retiredHits.length === 0, `旧面板入口被重新注册（必须保持下线）：${retiredHits.join(', ')}`)
+  for (const slot of [...slotNames, ...injections]) {
+    assert(!RETIRED_PANEL_SLOTS.includes(slot), `旧面板 slot 仍被 inject/register：${slot}`)
+  }
+  return `${[...new Set(ids)].join(' · ')} · 退役槽位 0（${RETIRED_PANEL_SLOTS.length} 项）`
 })
 
 // ── Face 5: locale namespace ───────────────────────────────────────────────
@@ -334,31 +335,6 @@ check('5 文案', 'locale 命名空间 = 包名，且注册/绑定都用它', ()
   assert(/locale\.register\(NS,/.test(text), 'locale.register 没用 NS')
   assert(/locale\.bind\(NS\)/.test(text), 'locale.bind 没用 NS')
   return PKG_NAME
-})
-
-check('5 文案', '入口标签不与上游同名（用户 2026-10-04：对话轨迹/上下文那里要叫「上下文批改」）', () => {
-  // The conversation-view tab, the right Sidebar's chip and the panel's own title
-  // all read ONE label (`i18n` key `tab`). If any of them is the bare upstream word
-  // the two plugins look like the same thing in the UI — which is exactly what the
-  // user asked us to stop doing. The upstream words are banned OUTRIGHT; the label
-  // must carry our product name.
-  const text = read('src/client/i18n.ts')
-  // Every label the USER sees as "this plugin's entry" —— the conversation tab, the
-  // sidebar entry button, the overview panel title and the setting that toggles it.
-  const entryKeys = ['tab', 'ov.entry', 'ov.title']
-  const missing = entryKeys.filter((k) => !new RegExp(`'${k.replace('.', '\\.')}':`).test(text))
-  assert(missing.length === 0, `入口标签的键丢了：${missing.join(', ')}`)
-  const labels = []
-  for (const k of entryKeys) {
-    for (const v of matches(text, new RegExp(`'${k.replace('.', '\\.')}':\\s*'([^']+)'`, 'g'))) labels.push(v)
-  }
-  assert(labels.length >= 2, `expected a zh + en label, found ${labels.length}`)
-  const banned = ['上下文', 'Context']
-  for (const label of labels) {
-    assert(!banned.includes(label), `入口标签 "${label}" 与上游同名 —— 必须写成「上下文批改」/「Context Redline」`)
-    assert(/批改|Redline/.test(label), `入口标签 "${label}" 没带我们的产品名`)
-  }
-  return labels.join(' / ')
 })
 
 check('5 文案', 'locale/*.json 的展示名带我们的包名', () => {
@@ -497,10 +473,11 @@ check('11 版本', `engines.dsh = ${DSH_ENGINES}`, () => {
 })
 
 check('11 版本', `版本闸的基线 = ${BASELINE}`, () => {
-  const found = /BASELINE_DSH_VERSION = '([^']+)'/.exec(codeOf('src/shared/version.ts'))
-  assert(found !== null, '没找到 BASELINE_DSH_VERSION')
-  assert(found[1] === BASELINE, `BASELINE_DSH_VERSION = ${found[1]}`)
-  return found[1]
+  assert(
+    support.range.startsWith(`>=${support.baseline} `),
+    `BASELINE_DSH_VERSION = ${support.baseline} 不是 ${support.range} 的下界`,
+  )
+  return support.baseline
 })
 
 // ── Report ─────────────────────────────────────────────────────────────────

@@ -111,6 +111,8 @@ const fileOpSchema = z.object({
   parent: z.number().int().nonnegative().optional(),
   program: z.string().optional(),
   pattern: z.literal(true).optional(),
+  // 宿主拥有的截断标记：结果期从 callNames.truncated 透传到记录。
+  truncated: z.literal(true).optional(),
   gone: z.number().int().nonnegative().optional(),
 }).strict()
 
@@ -146,6 +148,35 @@ const toolTimingSchema = z.object({
   ms: z.number().nonnegative(),
 }).strict()
 
+/**
+ * 字符串键的严格记录 schema：不能直接用 z.record —— zod 的 record 解析把条目
+ * 写进普通对象，键为 `__proto__` 时会触发原型 setter 而被静默丢弃（计时统计
+ * 在冷读/wire 校验后丢失）。这里逐键用值 schema 严格校验，并以
+ * Object.defineProperty 写自有可枚举数据属性：与普通 JSON 对象/现有 schema
+ * 兼容，保留 `__proto__`/`constructor` 等工具名统计行，且只复制自有键（不把
+ * 继承的原型污染带进结果）。
+ */
+function ownKeyRecordSchema<T>(valueSchema: z.ZodType<T>): z.ZodType<Record<string, T>> {
+  return z.custom<Record<string, unknown>>((value) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+    for (const key of Object.keys(value)) {
+      if (!valueSchema.safeParse((value as Record<string, unknown>)[key]).success) return false
+    }
+    return true
+  }).transform((value) => {
+    const out: Record<string, T> = {}
+    for (const key of Object.keys(value)) {
+      Object.defineProperty(out, key, {
+        value: valueSchema.parse(value[key]),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    }
+    return out
+  })
+}
+
 const timingTotalsSchema = z.object({
   wallMs: z.number().nonnegative(),
   ttftMs: z.number().nonnegative(),
@@ -165,7 +196,7 @@ const timingTotalsSchema = z.object({
   calls: z.number().int().nonnegative(),
   toolsMs: z.number().nonnegative(),
   toolCalls: z.number().int().nonnegative(),
-  tools: z.record(z.string(), toolTimingSchema),
+  tools: ownKeyRecordSchema(toolTimingSchema),
 }).strict()
 
 /** The baseline-gate record the fallback unit serves (see fallback.ts). */
@@ -265,7 +296,20 @@ const timelineStateSchema = z.object({
   stepWaits: z.array(z.object({ start: z.number(), end: z.number() }).strict()).optional(),
   stepApprovals: z.record(z.string(), z.number()).optional(),
   stepRequestSeq: z.number().optional(),
-  callNames: z.record(z.string(), z.object({ name: z.string(), start: z.number(), argsRaw: z.string().optional() }).strict()),
+  callNames: z.record(z.string(), z.object({
+    name: z.string(),
+    start: z.number(),
+    argsRaw: z.string().optional(),
+    // 宿主拥有的派生行增量（折叠期从完整参数算出），与模型可写的 argsRaw 隔离。
+    derived: z.object({
+      added: z.number().int().nonnegative(),
+      removed: z.number().int().nonnegative(),
+    }).strict().optional(),
+    // 宿主拥有的截断标记：白名单字段确实被截断/舍弃时才写入。
+    truncated: z.literal(true).optional(),
+    // 宿主拥有的被截断字段名清单；记录侧据此只标实际输出的字段。
+    truncatedFields: z.array(z.string()).optional(),
+  }).strict()),
   pendingShadowedSeqs: z.array(z.number()).optional(),
   pendingShadowEventSeq: z.number().optional(),
   detailRev: z.number().int().nonnegative().optional(),
@@ -440,7 +484,18 @@ export function createContextTimelineDefinition(config: Config, slim: () => bool
     // system nodes it shadows. A row folded under the old "last nonempty
     // node" rule keeps a wrong figure until it refolds, so cached rows are
     // invalidated here.
-    stateVersion: 25,
+    // 26（2026-12-17）：文件操作折叠语义变化——>16KB 调用参数由 compactCallArgs
+    // 投影为有界、可解析的派生 JSON：先按完整白名单字段序列化，仅在超过 16_384 时
+    // 收缩（优先保留 file_path/path/pattern/command 等关键字段，按 code point 安全
+    // 切片），确实截断时在投影 argsRaw 与宿主拥有的 callNames.truncated 显式标记；
+    // 宿主拥有的 callNames.derived 记录从完整原始参数算出的行增量（不再信任模型可写
+    // argsRaw 里的 `__redlineDerived`）。若不 bump，旧版本 25 缓存不会重折，>16KB
+    // 文件操作在旧会话上继续缺失/可被伪造，因此必须 bump 让缓存行失效重折。
+    // 27（2026-12-17）：文件操作记录 FileOpRecord 增加可选的 truncated 标记（宿主
+    // callNames.truncated 在结果期透传到 state.fileOps/wire/detail），且 >16KB 参数
+    // 改为按工具字段白名单与贪心预算投影；旧缓存行缺少截断标记与正确的字段保留
+    // 语义，按版本失效并从日志重折。
+    stateVersion: 27,
   }
   return definition
 }

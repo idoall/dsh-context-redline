@@ -10,7 +10,7 @@
 //   · 来源身份的**捕获**属 C3 ⟹ 本模块只接收已捕获的候选与版本。
 
 import type { RowClass } from '../shared/redline-ability'
-import type { DraftTable } from '../shared/redline-drafts'
+import { hasEditBody, type DraftTable } from '../shared/redline-drafts'
 
 /** 一条候选在决策后的去留动作（`docs/13` §2 的 `action`）。 */
 export type ManifestAction = 'keep' | 'edited' | 'deleted' | 'trimmed'
@@ -245,7 +245,15 @@ export function buildManifest(input: ManifestInput): ManifestDecision {
     seen.add(key)
 
     // 编辑只可能命中事件型（草稿表按 seq 存）；请求材料型没有草稿。
-    const edit = candidate.sourceKey.kind === 'event' ? input.edits[String(candidate.sourceKey.seq)] : undefined
+    //
+    // ⚠️ 判据是「**有没有编辑正文**」，不是「有没有草稿记录」（`docs/19` §6.1）：
+    // 删除墓碑（只有 `deleted` 标记、`text`/`reasoning` 都为空）**不是**编辑正文，
+    // 它的空串绝不能覆盖 candidate 的正文/reasoning/isError —— 否则"明确保留"或
+    // 取消删除会把原文显示成空白，决策清单里也看不见被删条目原本是什么。
+    // 判据复用 `src/shared/redline-drafts.ts` 的 `hasEditBody`（保存路径拒绝空正文，
+    // 所以空正文只可能来自墓碑），不在这里另写一份。
+    const draft = candidate.sourceKey.kind === 'event' ? input.edits[String(candidate.sourceKey.seq)] : undefined
+    const edit = draft !== undefined && hasEditBody(draft) ? draft : undefined
     const reasoning = edit?.reasoning ?? candidate.reasoning
     const isError = edit?.isError ?? candidate.isError
     const trimReason = trims.get(key)

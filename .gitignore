@@ -1,4 +1,7 @@
 node_modules/
+# 工作树预热会用软链把源检出的 node_modules 挂进来；带斜杠的规则匹配不到软链，
+# 于是它在每个 guard worktree 的 git status 里都是 `?? node_modules`，一次 `git add -A` 就进仓。
+node_modules
 # The version-probe host fixtures deliberately contain node_modules trees that
 # Node resolution must see. Without this exception a clean clone has no fixture
 # manifests and the probe walks up into the repository's real dependencies, so
@@ -9,7 +12,16 @@ lib/
 *.tgz
 .playwright-cli/
 .playwright-mcp/
+# Accessibility-tree dumps (browser_snapshot output) are scratch captures, not
+# documentation: one landed in the repo root and must not be recommitted.
+/sidebar.md
 .dsh-code-index/
+# Serena's local project state (LSP config + onboarding memories). Machine-local:
+# `serena` regenerates it on first activation, and the memories are notes for one
+# developer's agent, not deliverables of this package.
+.serena/
 coverage/
+# Local pnpm content-addressable store (opt-in --store-dir); machine cache, never source.
+.pnpm-store/
 .DS_Store
 *.log

@@ -42,8 +42,18 @@ jobs:
       - run: node scripts/check-workflows.mjs
       - run: pnpm run build
       - run: pnpm run test
-      - run: ./node_modules/.bin/vitest run
+      # 非门禁 lane（host / client / spike）：与上面 4 条门禁 lane 互补，
+      # 7 个 project 各跑一次。以前这里再跑一遍全量 `vitest run`，把最重的
+      # 真实 git 测试原封不动跑第二遍。
+      - run: pnpm run test:non-gate
       - run: node scripts/check-package.mjs
       - run: node demo/check-static.mjs
       - run: node demo/check-runtime.mjs
       - run: node scripts/check-release-ready.mjs
+      # carryIn 八方向预检：脚本自带临时真实 git 仓夹具、跑 lib/ 产物（<1s）。
+      # 以前它只在本地跑，CI 从没接过线——「预检全绿、发车才炸」就是这样漏出去的。
+      - run: bash scripts/verify-carryin.sh
+      # 文档里的发布命令本身：pnpm 打包路径。
+      # npm 打包路径与精确白名单已由 scripts/check-package.mjs 覆盖，这里补的是 pnpm 这一半。
+      # prepack 会再跑一次 tsdown；这一次重建正好证明发布路径本身能出包。
+      - run: pnpm pack --dry-run

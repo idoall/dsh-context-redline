@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import { REDLINE_ERROR } from '../../src/shared/redline-errors'
+import { REDLINE_ERROR, REDLINE_ERROR_MESSAGE, isRedlineErrorCode } from '../../src/shared/redline-errors'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
 
 const codes = Object.values(REDLINE_ERROR)
@@ -35,5 +35,12 @@ describe('every error code has a sentence in both languages', () => {
     assert.equal(REDLINE_ERROR.draftCorrupt, 'redline/draft-corrupt')
     assert.equal(REDLINE_ERROR.draftSchema, 'redline/draft-schema')
     assert.equal(REDLINE_ERROR.notFound, 'redline/not-found')
+  })
+
+  test('diagnostic-read-invalid is in the shared stable table, has a wire message, and passes the guard', () => {
+    assert.equal(REDLINE_ERROR.diagnosticReadInvalid, 'redline/diagnostic-read-invalid')
+    assert.equal(isRedlineErrorCode('redline/diagnostic-read-invalid'), true)
+    assert.equal(typeof REDLINE_ERROR_MESSAGE[REDLINE_ERROR.diagnosticReadInvalid], 'string')
+    assert.ok(REDLINE_ERROR_MESSAGE[REDLINE_ERROR.diagnosticReadInvalid].length > 0)
   })
 })

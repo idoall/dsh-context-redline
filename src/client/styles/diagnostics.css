@@ -1,0 +1,124 @@
+/*
+ * 「上下文体检」卡（`docs/19` §7）—— 自有 `redline-` 命名空间与自有主题令牌。
+ *
+ * 两条闭包规矩（`scripts/css-closure.mjs`）：
+ *   · 出不去：每条选择器都只命中 `.redline-diag*`；
+ *   · 进不来：颜色只在**这里**定义 —— `--redline-diag-*` 令牌挂在卡片根上，
+ *     不声明 `--color-*` / `--spacing`，也不读别人的色板（宿主 `--dsw-alias-*`
+ *     只作为浅色基准，深色在下面的 media 里换成我们自己的值）。
+ * 深浅、窄屏都靠这里，不在 TSX 里写死颜色。
+ */
+
+.redline-diag {
+  --redline-diag-fg: var(--dsw-alias-label-primary);
+  --redline-diag-fg-soft: var(--dsw-alias-label-tertiary);
+  --redline-diag-line: var(--dsw-alias-border-l2);
+  --redline-diag-bg-soft: var(--dsw-alias-interactive-bg-hover-solid);
+  --redline-diag-high: #b42318;
+  --redline-diag-notice: #b54708;
+  --redline-diag-info: #175cd3;
+  --redline-diag-danger: #b42318;
+  --redline-diag-body-bg: #f6f7f9;
+}
+
+@media (prefers-color-scheme: dark) {
+  .redline-diag {
+    --redline-diag-high: #f97066;
+    --redline-diag-notice: #fdb022;
+    --redline-diag-info: #84caff;
+    --redline-diag-danger: #f97066;
+    --redline-diag-body-bg: #1b1d21;
+  }
+}
+
+.redline-diag { padding: 11px 12px; color: var(--redline-diag-fg); }
+.redline-diag > .redline-card-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 9px; margin: 0 0 9px; border-bottom: 1px solid var(--redline-diag-line); }
+
+.redline-diag-idle,
+.redline-diag-loading,
+.redline-diag-error,
+.redline-diag-stale,
+.redline-diag-incomplete,
+.redline-diag-gate,
+.redline-diag-notice { margin: 0 0 9px; padding: 8px 10px; font-size: 11px; line-height: 1.5; border: 1px solid var(--redline-diag-line); border-radius: 7px; background: var(--redline-diag-bg-soft); }
+.redline-diag-idle > p { margin: 0 0 8px; color: var(--redline-diag-fg-soft); }
+.redline-diag-error { color: var(--redline-diag-danger); border-color: var(--redline-diag-danger); }
+.redline-diag-gate { color: var(--redline-diag-fg-soft); }
+
+.redline-diag-coverage { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 8px; font-size: 10px; line-height: 1.5; color: var(--redline-diag-fg-soft); }
+.redline-diag-unknown { padding: 1px 6px; border: 1px solid var(--redline-diag-line); border-radius: 999px; }
+.redline-diag-empty { margin: 0; padding: 8px 10px; font-size: 11px; line-height: 1.6; color: var(--redline-diag-fg-soft); border: 1px dashed var(--redline-diag-line); border-radius: 7px; }
+.redline-diag-unknown-none { color: var(--redline-diag-fg-soft); }
+
+.redline-diag-counts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 9px; }
+.redline-diag-count { padding: 2px 8px; font-size: 10px; line-height: 1.4; border: 1px solid var(--redline-diag-line); border-radius: 999px; }
+.redline-diag-count-high { color: var(--redline-diag-high); border-color: var(--redline-diag-high); }
+.redline-diag-count-notice { color: var(--redline-diag-notice); border-color: var(--redline-diag-notice); }
+.redline-diag-count-info { color: var(--redline-diag-info); border-color: var(--redline-diag-info); }
+
+.redline-diag-blockers { margin: 0 0 9px; padding: 8px 10px; border: 1px solid var(--redline-diag-line); border-radius: 7px; }
+.redline-diag-blocker { font-size: 11px; line-height: 1.5; }
+.redline-diag-blocker-keys { display: block; font-size: 10px; overflow-wrap: anywhere; color: var(--redline-diag-fg-soft); }
+.redline-diag-cap { font-size: 10px; line-height: 1.5; color: var(--redline-diag-fg-soft); }
+.redline-diag-version { font-size: 10px; line-height: 1.5; color: var(--redline-diag-fg-soft); }
+
+.redline-diag-list { display: flex; flex-direction: column; gap: 9px; }
+.redline-diag-item { padding: 8px 10px; border: 1px solid var(--redline-diag-line); border-radius: 7px; }
+.redline-diag-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 5px; }
+.redline-diag-sev { padding: 1px 6px; font-size: 10px; border-radius: 999px; border: 1px solid var(--redline-diag-line); }
+.redline-diag-sev-high { color: var(--redline-diag-high); border-color: var(--redline-diag-high); }
+.redline-diag-sev-notice { color: var(--redline-diag-notice); border-color: var(--redline-diag-notice); }
+.redline-diag-sev-info { color: var(--redline-diag-info); border-color: var(--redline-diag-info); }
+.redline-diag-rule { font-size: 10px; color: var(--redline-diag-fg-soft); }
+.redline-diag-label { font-size: 12px; font-weight: 600; }
+.redline-diag-evidence { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 10px; }
+.redline-diag-ev { padding: 1px 5px; border: 1px solid var(--redline-diag-line); border-radius: 4px; }
+
+.redline-diag-keyrow { margin: 6px 0 0; }
+.redline-diag-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; }
+.redline-diag-key { font-size: 10px; overflow-wrap: anywhere; }
+.redline-diag-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.redline-diag-decided { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; font-size: 10px; color: var(--redline-diag-fg-soft); }
+.redline-diag-reason { overflow-wrap: anywhere; }
+.redline-diag-overridden { margin-top: 4px; font-size: 10px; color: var(--redline-diag-notice); }
+.redline-diag-locate-failed { margin-top: 6px; padding: 7px 9px; font-size: 10px; line-height: 1.5; border: 1px solid var(--redline-diag-line); border-radius: 7px; background: var(--redline-diag-bg-soft); }
+.redline-diag-locate-failed > p { margin: 0 0 5px; }
+
+.redline-diag-body { max-height: 220px; margin: 6px 0 0; padding: 7px 9px; overflow: auto; font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--redline-diag-body-bg); border: 1px solid var(--redline-diag-line); border-radius: 6px; }
+.redline-diag-body-error { color: var(--redline-diag-danger); border-color: var(--redline-diag-danger); }
+
+.redline-diag-trim-confirm { margin-top: 7px; padding: 9px 10px; border: 1px solid var(--redline-diag-notice); border-radius: 7px; background: var(--redline-diag-bg-soft); }
+.redline-diag-trim-title { margin: 0 0 6px; font-size: 11px; font-weight: 600; }
+.redline-diag-trim-keyrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; }
+.redline-diag-trim-scope { margin: 7px 0 0; font-size: 10px; line-height: 1.5; color: var(--redline-diag-fg-soft); }
+.redline-diag-trim-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+
+.redline-diag-btn { min-height: 27px; padding: 0 9px; font: inherit; font-size: 11px; color: var(--redline-diag-fg); background: transparent; border: 1px solid var(--redline-diag-line); border-radius: 6px; cursor: pointer; }
+.redline-diag-btn:hover:not(:disabled) { background: var(--redline-diag-bg-soft); }
+.redline-diag-btn:disabled { cursor: not-allowed; opacity: 0.56; }
+.redline-diag-btn-primary { border-color: var(--redline-diag-info); color: var(--redline-diag-info); }
+.redline-diag-btn-danger { border-color: var(--redline-diag-danger); color: var(--redline-diag-danger); }
+.redline-diag-link { padding: 0; font: inherit; font-size: 10px; color: var(--redline-diag-info); background: none; border: none; cursor: pointer; text-decoration: underline; }
+.redline-diag-link:disabled { cursor: not-allowed; opacity: 0.56; }
+.redline-diag-more { margin-top: 9px; }
+.redline-diag-clear-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--redline-diag-line); }
+
+/* 承载会话卡确认框里的"默认方案统计"（C16）。类名落在本表，因为它是体检决定的下游读数。 */
+.redline-plan-counts { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; font-size: 10px; line-height: 1.5; }
+.redline-plan-counts-legacy { color: var(--dsw-alias-label-tertiary); }
+.redline-plan-excluded { margin-top: 6px; font-size: 10px; line-height: 1.5; color: var(--dsw-alias-label-tertiary); }
+.redline-plan-excluded > summary { cursor: pointer; }
+.redline-plan-excluded > ul { display: flex; flex-direction: column; gap: 2px; margin: 6px 0 0; padding-left: 16px; }
+.redline-plan-excluded code { font-size: 10px; }
+
+/* 键盘焦点：整卡可见的焦点环（默认 outline 在暗底上偏弱）。 */
+.redline-diag button:focus-visible { outline: 2px solid var(--redline-diag-info); outline-offset: 1px; }
+
+/* 窄屏：身份与动作各自占满一行，读数不挤成一条。 */
+@media (max-width: 520px) {
+  .redline-diag > .redline-card-title { align-items: flex-start; }
+  .redline-diag-counts { gap: 4px; }
+  .redline-diag-actions { flex-direction: column; align-items: stretch; }
+  .redline-diag-trim-foot { flex-direction: column-reverse; align-items: stretch; }
+  .redline-diag-key { font-size: 9px; }
+}

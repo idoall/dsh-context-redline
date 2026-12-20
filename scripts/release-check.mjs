@@ -30,6 +30,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
  */
 export const REQUIRED_GATES = [
   { gate: 'check-docs', why: '当前文档完整、本地链接有效、历史设计档案清零' },
+  { gate: 'version-ssot', why: '支持区间只在 src/shared/version.ts 定义，package.json / README / PRODUCT 的派生副本一致' },
   { gate: 'workflow-contract', why: 'CI/Release 固定 SHA、最小权限、OIDC、哈希、SBOM 与并发规则' },
   { gate: 'namespace-contract', why: '命名空间契约 11 个面（与参考插件并存的机械保障）' },
   { gate: 'tsc', why: '类型检查（exit 0 是底线，含 tests/**）' },
@@ -37,7 +38,7 @@ export const REQUIRED_GATES = [
   { gate: 'tsdown', why: '构建 lib/（宿主半边 + 客户端半边）' },
   { gate: 'package-contract', why: 'npm tarball 精确白名单、元数据、入口与 bundle 身份' },
   { gate: 'lanes', why: '4 个自有门禁 lane（edit / channel / client-logic / client-ui）' },
-  { gate: 'suite', why: '全量 vitest（含上游 lane，防止我改坏复制基线）' },
+  { gate: 'non-gate-lanes', why: 'host / client / spike 三条非门禁 lane：与 4 条门禁 lane 严格互补，7 个 project 零重复零漏测' },
   { gate: 'css-closure', why: 'CSS 闭包：我们的样式出不去、别人的样式删了也影响不到我们（用户 2026-10-05）' },
   { gate: 'i18n-orphans', why: 'i18n 里没有孤儿键（删卡/删功能留下的死文案，用户 2026-10-06 三轮清掉 145 个）' },
   { gate: 'demo-static', why: '交互 demo 的静态契约（id/class/讲解词）' },
@@ -53,6 +54,7 @@ export const REQUIRED_GATES = [
 export function planSteps(opts = {}) {
   const steps = [
     { label: '当前文档完整性', gate: 'check-docs', command: 'node scripts/check-docs.mjs', expect: '文档一致性检查通过' },
+    { label: '版本单一真相源', gate: 'version-ssot', command: 'node scripts/check-version-ssot.mjs', expect: '版本单一真相源检查通过' },
     { label: '工作流供应链契约', gate: 'workflow-contract', command: 'node scripts/check-workflows.mjs', expect: 'workflow security contract passed' },
     { label: '命名空间契约', gate: 'namespace-contract', command: 'node scripts/namespace-contract.mjs', expect: '命名空间契约检查通过' },
     { label: '类型检查', gate: 'tsc', command: './node_modules/.bin/tsc --noEmit', expect: '__NO_OUTPUT__' },
@@ -62,10 +64,13 @@ export function planSteps(opts = {}) {
     {
       label: '门禁 lane ×4',
       gate: 'lanes',
-      command: './node_modules/.bin/vitest run --project edit --project channel --project client-logic --project client-ui',
+      command: 'pnpm run test',
       expect: 'Test Files',
     },
-    { label: '全量 vitest', gate: 'suite', command: './node_modules/.bin/vitest run', expect: 'Test Files' },
+    // 以前这一步跑全量 `vitest run`，把上面 4 条门禁 lane 原封不动又跑一遍：总耗时
+    // 与 flake 概率翻倍。现在两条步骤**严格互补**（4 门禁 + 3 非门禁 = 7 个 project，
+    // 各跑一次）。project 清单只有一份，在 package.json 的 `test` / `test:non-gate`。
+    { label: '非门禁 lane（host / client / spike）', gate: 'non-gate-lanes', command: 'pnpm run test:non-gate', expect: 'Test Files' },
     { label: 'CSS 闭包（出不去/进不来/自足）', gate: 'css-closure', command: 'node scripts/css-closure.mjs', expect: '✅ 通过' },
     { label: '孤儿 i18n 键（死文案）', gate: 'i18n-orphans', command: 'node scripts/i18n-orphans.mjs', expect: '✅ 通过' },
     { label: 'demo 静态契约', gate: 'demo-static', command: 'node demo/check-static.mjs', expect: '__EXIT0__' },

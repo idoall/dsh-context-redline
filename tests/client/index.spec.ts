@@ -1,16 +1,15 @@
-// Client entry (src/client/index.ts): the plugin's apply() wiring asserted
-// through the faithful harness-context seams — dictionaries, slots, the
-// /redline trigger source, and the deferred settingsScope inject — plus real
-// renders of the registered components.
+// Client entry (src/client/index.ts): the surviving apply() wiring asserted
+// through the faithful harness-context seams — dictionaries, the supervisor
+// Dock slot, and the optional actionCards registration — plus negative guards
+// that the retired panel slots / settings cards are no longer registered.
 
-import { createElement as h, type ReactElement } from 'react'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, test } from 'vitest'
 import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
-import { modalStoreOf, type ModalStore } from '../../src/client/modalStore'
-import type { SettingsField, SettingsScopeLike, SettingsState } from '../../src/client/settings'
-import { TestClientCtx, TestSessions, asClientCtx } from './helpers/harness'
-import { click, mount, query, queryAll } from './helpers/kit'
+import { SUPERVISED_HANDOFF_ACTION } from '../../src/shared/redline-action-card'
+import { TestClientCtx, asClientCtx } from './helpers/harness'
 
 // The entry ships via `module.exports` (bundle handoff shape); its runtime
 // exports are the plugin triple, opaque to the static import type.
@@ -22,25 +21,6 @@ const { name, inject, apply } = (await import('../../src/client/index')) as unkn
 
 function applyTo(ctx: TestClientCtx): void {
   apply(asClientCtx(ctx))
-}
-
-function makeScope(snapshot: { status: string; value: unknown; writable: boolean }): SettingsScopeLike & {
-  subscribes: number
-  sets: { field: string; value: unknown }[]
-} {
-  const rec = {
-    subscribes: 0,
-    sets: [] as { field: string; value: unknown }[],
-    getSnapshot: () => snapshot,
-    subscribe: (_listener: () => void) => {
-      rec.subscribes += 1
-      return () => {}
-    },
-    set: async (field: string, value: unknown) => {
-      rec.sets.push({ field, value })
-    },
-  }
-  return rec
 }
 
 describe('client entry: constants', () => {
@@ -59,7 +39,7 @@ describe('client entry: dictionaries', () => {
     assert.equal(dicts.zh, DICT_ZH)
     assert.equal(dicts.en, DICT_EN)
     // The bound translate resolves through the active-locale → en chain.
-    assert.equal(ctx.locale.bind('dsh-context-redline')('tab'), 'Context Redline')
+    assert.equal(ctx.locale.bind('dsh-context-redline')('supervisor.title'), 'Supervisor run')
     ctx.dispose()
     assert.equal(ctx.locale.namespaces.has('dsh-context-redline'), false)
   })
@@ -67,458 +47,83 @@ describe('client entry: dictionaries', () => {
   test('the zh active locale binds the zh dictionary arm', () => {
     const ctx = new TestClientCtx({ locale: 'zh' })
     applyTo(ctx)
-    assert.equal(ctx.locale.bind('dsh-context-redline')('tab'), '上下文批改')
+    assert.equal(ctx.locale.bind('dsh-context-redline')('supervisor.title'), '督导运行')
     ctx.dispose()
   })
 })
 
-describe('client entry: conversation.view slot', () => {
-  test('registers the Context tab whose label follows the locale and whose component renders', async () => {
+describe('client entry: conversation.input.dock slot', () => {
+  test('registers the supervisor dock above the composer input (order 20)', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
-    const entries = ctx.slots.of('conversation.view')
+    const entries = ctx.slots.of('conversation.input.dock')
     assert.equal(entries.length, 1)
     const { registration, component } = entries[0]
-    assert.equal(registration.name, 'conversation.view')
-    assert.equal(registration.id, 'redline')
+    assert.equal(registration.name, 'conversation.input.dock')
+    assert.equal(registration.id, 'redline-supervisor')
     assert.equal(registration.order, 20)
     assert.equal(registration.locale, 'dsh-context-redline')
-    assert.equal(registration.label?.(), 'Context Redline')
-
-    const el = component({ sessionId: 's1', useProjection: () => undefined }) as ReactElement
+    const el = component({ sessionId: 'sess-1' }) as { type?: unknown }
     assert.equal(typeof el.type, 'function')
-    assert.equal((el.type as { name: string }).name, 'ContextView')
-    const m = await mount(el)
-    assert.equal(query(m.container, '.redline-empty').textContent, 'Reading the session log…')
-    await m.unmount()
     ctx.dispose()
   })
 
-  test('the tab label translates to zh under an zh locale', () => {
-    const ctx = new TestClientCtx({ locale: 'zh' })
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('conversation.view')[0].registration.label?.(), '上下文批改')
-    ctx.dispose()
-  })
-})
-
-describe('client entry: assistant-actions seat', () => {
-  test('registers the chat→Context jump entry whose component renders the labelled icon button', async () => {
+  test('the retired panel slots and settings cards are never registered', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
-    const entries = ctx.slots.of('conversation.chat.assistant-actions')
-    assert.equal(entries.length, 1)
-    const { registration, component } = entries[0]
-    assert.equal(registration.name, 'conversation.chat.assistant-actions')
-    assert.equal(registration.id, 'redline-jump')
-    assert.equal(registration.order, 20, 'right of the shipped feedback entry')
-    assert.equal(registration.locale, 'dsh-context-redline')
-
-    const el = component({ messageId: 'm1' }) as ReactElement
-    const m = await mount(el)
-    assert.equal(query(m.container, 'button.redline-jump').getAttribute('aria-label'), 'View this turn in the Context view')
-    await m.unmount()
-
-    // Interruption-frozen partials address no durable message: nothing renders.
-    const nil = await mount(component({ messageId: 7 }) as ReactElement)
-    assert.equal(queryAll(nil.container, 'button').length, 0)
-    await nil.unmount()
-    ctx.dispose()
-  })
-})
-
-describe('client entry: sessions scope seam', () => {
-  test('absent sessions service: apply is a noop for the sessions seams', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    ctx.dispose()
-  })
-
-  test('sessions present: apply wires through and disposes cleanly', () => {
-    const sessions = new TestSessions()
-    const ctx = new TestClientCtx({ services: { sessions } })
-    applyTo(ctx)
-    ctx.dispose()
-  })
-})
-
-describe('client entry: /redline command effect', () => {
-  test('absent inputTriggers service: no source, nothing thrown', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    ctx.dispose()
-  })
-
-  test('inputTriggers present: the source registers and dispose unregisters it', () => {
-    const sources: { trigger: string; name: string }[] = []
-    const inputTriggers = {
-      registerSource(src: { trigger: string; name: string }): () => void {
-        sources.push(src)
-        return () => {
-          const i = sources.indexOf(src)
-          if (i >= 0) sources.splice(i, 1)
-        }
-      },
+    for (const slot of [
+      'conversation.view',
+      'sidebar.right.pane.tab',
+      'sidebar.right.pane.tab.title',
+      'conversation.chat.assistant-actions',
+      'conversation.input.overlay',
+      'settings.plugin.item',
+      'plugins.bundle.config',
+      'sidebar.footer.action',
+      'shell.overlay',
+    ]) {
+      assert.equal(ctx.slots.of(slot).length, 0, slot + ' 不得再注册')
     }
-    const ctx = new TestClientCtx({ services: { inputTriggers } })
-    applyTo(ctx)
-    assert.equal(sources.length, 1)
-    assert.equal(sources[0].trigger, '/')
-    assert.equal(sources[0].name, 'redline')
-    ctx.dispose()
-    assert.equal(sources.length, 0)
-  })
-})
-
-describe('client entry: conversation.input.overlay slot', () => {
-  test('registers the modal overlay; inject binds the per-session modal store; closed renders null', async () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    const entries = ctx.slots.of('conversation.input.overlay')
-    assert.equal(entries.length, 1)
-    const { registration, component } = entries[0]
-    assert.equal(registration.name, 'conversation.input.overlay')
-    assert.equal(registration.id, 'redline-modal')
-    assert.equal(registration.order, 10)
-    assert.equal(registration.locale, 'dsh-context-redline')
-
-    const face = registration.inject?.('sess-1') as { hooks: { contextModal: ModalStore } }
-    assert.equal(face.hooks.contextModal, modalStoreOf('sess-1'))
-
-    const el = component({
-      sessionId: 'sess-1',
-      useContextModal: (sel: (open: boolean) => boolean) => sel(modalStoreOf('sess-1').getSnapshot()),
-    }) as ReactElement
-    assert.equal(typeof el.type, 'function')
-    assert.equal((el.type as { name: string }).name, 'ContextModal')
-    const m = await mount(el)
-    assert.equal(m.container.textContent, '')
-    await m.unmount()
-    ctx.dispose()
-  })
-})
-
-describe('client entry: the Context Dashboard (洞察面) seats', () => {
-  test('the whole insights surface is REMOVED — no footer entry, no overlay seat', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-
-    // 用户 2026-10-05：「我推荐选二」+ 界线上"只改我们自己的"。洞察面是参考插件 dsh-context 的功能，
-    // 我们的 demo 里没有 ⟹ 它那一整块（面板 / 入口 / 模块 store / insightsEntry 设置）已从**我们自己的包**里删掉。
-    // 这条钉住"删干净"：两个座位都不再注册 —— 将来若要重现它，按用户口径"自己做、自己重现"，
-    // 而不是留着半死的旧代码。
-    assert.equal(ctx.slots.of('sidebar.footer.action').length, 0, '底部入口不注册')
-    assert.equal(ctx.slots.of('shell.overlay').length, 0, '洞察面板的 overlay 座位也不注册')
-    ctx.dispose()
-  })
-})
-
-describe('client entry: settingsScope inject', () => {
-  test('absent at apply time: the inject stays pending — no settings.plugin.item slot', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('settings.plugin.item').length, 0)
-    ctx.dispose()
-  })
-
-  test('armed later: the pending inject runs — scope attached and card slot registered', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    const scope = makeScope({ status: 'ready', value: {}, writable: true })
-    const specs: { namespace: string }[] = []
-    ctx.setService('settingsScope', {
-      bind: (spec: { namespace: string }) => {
-        specs.push(spec)
-        return scope
-      },
-    })
-    assert.deepEqual(specs, [{ namespace: 'dsh-context-redline' }])
-    assert.equal(scope.subscribes, 1)
-    assert.equal(ctx.slots.of('settings.plugin.item').length, 1)
-    ctx.dispose()
-  })
-
-  test('defensive arm: service key present but undefined — early return, no slot, no throw', () => {
-    const ctx = new TestClientCtx()
-    ctx.setService('settingsScope', undefined)
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('settings.plugin.item').length, 0)
-    ctx.dispose()
-  })
-})
-
-describe('client entry: configForms inject (the Config-form generation)', () => {
-  /** A configForms stand-in capturing the whileServed registration. */
-  function fakeConfigForms(form: SettingsScopeLike): {
-    gets: string[]
-    whileServedCalls: string[][]
-    register: () => () => void
-    whileServed(namespaces: readonly string[], register: () => () => void): () => void
-  } {
-    const rec = {
-      gets: [] as string[],
-      whileServedCalls: [] as string[][],
-      register: (): (() => void) => () => {},
-      get(namespace: string): SettingsScopeLike {
-        rec.gets.push(namespace)
-        return form
-      },
-      whileServed(namespaces: string[], register: () => () => void): () => void {
-        rec.whileServedCalls.push(namespaces)
-        rec.register = register
-        return () => {}
-      },
+    for (const entry of ctx.slots.entries) {
+      assert.ok((entry.registration.id ?? '').startsWith('redline'), `只注册 redline* 身份：${entry.registration.id}`)
     }
-    return rec
-  }
-
-  test('absent at apply time: the inject stays pending — no plugins.bundle.config slot', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('plugins.bundle.config').length, 0)
+    assert.equal(ctx.slots.entries.length, 1, '只注册 Dock 一个 slot')
     ctx.dispose()
   })
 
-  test('defensive arm: a service without the consumed faces — early return, no slot, no throw', () => {
-    const ctx = new TestClientCtx()
-    ctx.setService('configForms', { get: () => makeScope({ status: 'ready', value: {}, writable: true }) })
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('plugins.bundle.config').length, 0)
-    ctx.dispose()
-    const ctx2 = new TestClientCtx()
-    ctx2.setService('configForms', undefined)
-    applyTo(ctx2)
-    assert.equal(ctx2.slots.of('plugins.bundle.config').length, 0)
-    ctx2.dispose()
-  })
-
-  test('armed later: the form binds the namespace and the served registration claims the Plugins-page seat', async () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    const scope = makeScope({ status: 'ready', value: { defaultTrendMode: 'delta' }, writable: true })
-    const forms = fakeConfigForms(scope)
-    ctx.setService('configForms', forms)
-    // The namespace follows the settingsScope generation's join key.
-    assert.deepEqual(forms.gets, ['dsh-context-redline'])
-    assert.equal(scope.subscribes, 1, 'the settings store attached to the form')
-    assert.deepEqual(forms.whileServedCalls, [['dsh-context-redline']])
-    // Nothing registers until the Host serves the namespace.
-    assert.equal(ctx.slots.of('plugins.bundle.config').length, 0)
-    // The Host serves: the register claims the keyed seat.
-    const disposeRegistration = forms.register()
-    const entries = ctx.slots.of('plugins.bundle.config')
-    assert.equal(entries.length, 1)
-    const registration = entries[0].registration as never as {
-      name: string
-      key?: string
-      locale?: string
-      inject?: () => unknown
-    }
-    assert.equal(registration.name, 'plugins.bundle.config')
-    assert.equal(registration.key, 'dsh-context-redline')
-    assert.equal(registration.locale, 'dsh-context-redline')
-    const face = registration.inject?.() as {
-      hooks: { contextSettings: { getSnapshot(): SettingsState } }
-      set: (field: SettingsField, value: string) => void
-    }
-    assert.equal(face.hooks.contextSettings.getSnapshot().mode, 'delta', 'the card reads the form snapshot')
-    face.set('defaultToolSort', 'name')
-    assert.deepEqual(scope.sets, [{ field: 'defaultToolSort', value: 'name' }])
-    // The seat's component renders the flat Plugins-page card.
-    const el = entries[0].component({}) as ReactElement
-    assert.equal((el.type as { name: string }).name, 'PluginConfigCard')
-    const store = face.hooks.contextSettings
-    const m = await mount(h(el.type as never, {
-      useContextSettings: <T,>(sel: (state: SettingsState) => T): T => sel(store.getSnapshot()),
-    }))
-    assert.equal(queryAll(m.container, '.redline-settings-select').length, 5)
-    assert.equal(m.container.querySelector('.redline-settings-head'), null, 'no settings-section chrome on this seat')
-    await m.unmount()
-    disposeRegistration()
-    assert.deepEqual(ctx.slots.of('plugins.bundle.config'), [], 'the registration disposer withdraws the seat')
-    ctx.dispose()
+  test('the entry does not mount the diagnostics card (no temporary diagnostic UI entry)', () => {
+    const source = readFileSync(join(process.cwd(), 'src/client/index.ts'), 'utf8')
+    assert.equal(/makeDiagnosticsCard|components\/diagnostics|redlineDiagnostics/.test(source), false)
   })
 })
 
-describe('client entry: right Sidebar Context tab', () => {
-  test('absent sidebar registry at apply time: no tab, no body seat, no throw', () => {
+describe('client entry: actionCards registration (optional service)', () => {
+  test('absent actionCards service: nothing registered and nothing thrown', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
+    assert.equal(ctx.slots.entries.length, 1)
     ctx.dispose()
   })
 
-  test('armed later: the pending inject registers the Context tab type and body', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    const definitions: { id?: string; kind?: string; title?: () => string }[] = []
-    ctx.setService('sidebarRightTabs', {
-      register: (definition: { id?: string; kind?: string; title?: () => string }) => {
-        definitions.push(definition)
-        return () => {}
-      },
-    })
-    assert.equal(definitions.length, 1)
-    assert.equal(definitions[0].id, 'dsh-context-redline')
-    assert.equal(definitions[0].kind, 'dsh-context-redline')
-    assert.equal(definitions[0].title?.(), 'Context Redline')
-    const bodies = ctx.slots.of('sidebar.right.pane.tab')
-    assert.equal(bodies.length, 1)
-    assert.equal(bodies[0].registration.key, 'dsh-context-redline')
-    ctx.dispose()
-  })
-})
-
-describe('client entry: settings card slot', () => {
-  function setup(): {
-    ctx: TestClientCtx
-    scope: ReturnType<typeof makeScope>
-    registration: { name: string; key?: string; locale?: string; inject?: () => unknown }
-    component: (props: Record<string, unknown>) => unknown
-  } {
-    const scope = makeScope({ status: 'loading', value: null, writable: false })
+  test('present actionCards service: the supervised handoff card body registers and disposes', () => {
+    const registered: { action: string; locale: string; Body: unknown }[] = []
+    let disposed = 0
     const ctx = new TestClientCtx({
-      services: { settingsScope: { bind: () => scope } },
+      services: {
+        actionCards: {
+          register(descriptor: { action: string; locale: string; Body: unknown }): () => void {
+            registered.push(descriptor)
+            return () => { disposed += 1 }
+          },
+        },
+      },
     })
     applyTo(ctx)
-    const entry = ctx.slots.of('settings.plugin.item')[0]
-    return {
-      ctx,
-      scope,
-      registration: entry.registration as never,
-      component: entry.component as never,
-    }
-  }
-
-  test('registers the keyed card; inject exposes the settings store and a set verb', () => {
-    const { ctx, scope, registration } = setup()
-    assert.equal(registration.name, 'settings.plugin.item')
-    assert.equal(registration.key, 'dsh-context-redline')
-    assert.equal(registration.locale, 'dsh-context-redline')
-
-    const face = registration.inject?.() as {
-      hooks: { contextSettings: { getSnapshot(): SettingsState } }
-      set: (field: SettingsField, value: string) => void
-    }
-    assert.equal(face.hooks.contextSettings.getSnapshot().granularity, 'turn')
-    face.set('defaultGranularity', 'turn')
-    assert.equal(face.hooks.contextSettings.getSnapshot().granularity, 'turn')
-    assert.deepEqual(scope.sets, [{ field: 'defaultGranularity', value: 'turn' }])
+    assert.equal(registered.length, 1)
+    assert.equal(registered[0].action, SUPERVISED_HANDOFF_ACTION)
+    assert.equal(registered[0].locale, 'dsh-context-redline')
+    assert.equal(typeof registered[0].Body, 'function')
     ctx.dispose()
-  })
-
-  test('the component renders the card DOM (loading status → disabled selects)', async () => {
-    const { ctx, component } = setup()
-    const el = component({}) as ReactElement
-    assert.equal(typeof el.type, 'function')
-    assert.equal((el.type as { name: string }).name, 'SettingsCard')
-    const store = (ctx.slots.of('settings.plugin.item')[0].registration.inject?.() as {
-      hooks: { contextSettings: { getSnapshot(): SettingsState } }
-    }).hooks.contextSettings
-    const m = await mount(h(el.type as never, {
-      useContextSettings: <T,>(sel: (state: SettingsState) => T): T => sel(store.getSnapshot()),
-    }))
-    assert.ok(query(m.container, '.redline-settings-card'))
-    await click(query(m.container, '.redline-settings-head'))
-    const selects = queryAll(m.container, '.redline-settings-select')
-    assert.equal(selects.length, 5)
-    for (const s of selects) assert.ok((s as HTMLButtonElement).disabled)
-    await m.unmount()
-    ctx.dispose()
-  })
-})
-
-describe('client entry: placement gating', () => {
-  /** A settings scope whose snapshot the test drives (the emit path). */
-  function scopeWith(snapshot: { status: string; value: unknown; writable: boolean }): SettingsScopeLike & {
-    emit(next: { status: string; value: unknown; writable: boolean }): void
-  } {
-    let current = snapshot
-    const listeners = new Set<() => void>()
-    return {
-      getSnapshot: () => current,
-      subscribe(listener) {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-      set: () => Promise.resolve(),
-      emit(next) {
-        current = next
-        for (const listener of listeners) listener()
-      },
-    }
-  }
-
-  /** The sidebar registry stand-in counting registrations and disposer calls. */
-  function registry(): { definitions: unknown[]; disposed: number; register(d: unknown): () => void } {
-    const rec = {
-      definitions: [] as unknown[],
-      disposed: 0,
-      register(d: unknown): () => void {
-        rec.definitions.push(d)
-        return () => { rec.disposed += 1 }
-      },
-    }
-    return rec
-  }
-
-  test("the persisted 'sidebar' placement skips the conversation tab and keeps the sidebar", () => {
-    const scope = scopeWith({ status: 'ready', value: { defaultPlacement: 'sidebar' }, writable: true })
-    const ctx = new TestClientCtx({ services: { settingsScope: { bind: () => scope } } })
-    applyTo(ctx)
-    assert.deepEqual(ctx.slots.of('conversation.view'), [], 'the dropped tab never registered')
-    const tabs = registry()
-    ctx.setService('sidebarRightTabs', tabs)
-    assert.equal(tabs.definitions.length, 1, 'the kept sidebar still registers')
-    assert.equal(ctx.slots.of('sidebar.right.pane.tab').length, 1)
-    ctx.dispose()
-    assert.equal(tabs.disposed, 1)
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
-  })
-
-  test('a preference flip moves the registrations live; disposal unwinds everything', () => {
-    const scope = scopeWith({ status: 'ready', value: {}, writable: true })
-    const ctx = new TestClientCtx({ services: { settingsScope: { bind: () => scope } } })
-    applyTo(ctx)
-    const tabs = registry()
-    ctx.setService('sidebarRightTabs', tabs)
-    assert.equal(ctx.slots.of('conversation.view').length, 1, "the default 'all' carries both")
-
-    scope.emit({ status: 'ready', value: { defaultPlacement: 'tab' }, writable: true })
-    assert.equal(tabs.disposed, 1, 'the sidebar registration unwound')
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab.title'), [])
-    assert.equal(ctx.slots.of('conversation.view').length, 1)
-
-    scope.emit({ status: 'ready', value: { defaultPlacement: 'all' }, writable: true })
-    assert.equal(tabs.definitions.length, 2, 'the sidebar re-registered')
-    assert.equal(ctx.slots.of('sidebar.right.pane.tab').length, 1)
-    assert.equal(ctx.slots.of('conversation.view').length, 1, 'the kept tab is never churned')
-    ctx.dispose()
-    assert.equal(tabs.disposed, 2)
-    assert.deepEqual(ctx.slots.of('conversation.view'), [])
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
-  })
-})
-
-describe('client entry: dispose', () => {
-  test('a full apply unwinds dictionaries and the command source', () => {
-    const sources: unknown[] = []
-    const inputTriggers = {
-      registerSource(src: unknown): () => void {
-        sources.push(src)
-        return () => {
-          const i = sources.indexOf(src)
-          if (i >= 0) sources.splice(i, 1)
-        }
-      },
-    }
-    const ctx = new TestClientCtx({ services: { inputTriggers } })
-    applyTo(ctx)
-    assert.ok(ctx.locale.namespaces.has('dsh-context-redline'))
-    assert.equal(sources.length, 1)
-    ctx.dispose()
-    assert.equal(ctx.locale.namespaces.has('dsh-context-redline'), false)
-    assert.equal(sources.length, 0)
+    assert.equal(disposed, 1)
   })
 })

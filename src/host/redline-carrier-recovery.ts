@@ -14,7 +14,7 @@ async function advance(store: RedlineCarrierStore, opId: string, target: 'creati
   return await store.mutate(opId, current => current.taskState === target ? current : transitionCarrierTask(current, target))
 }
 
-function requestOf(operation: CarrierOperation): CarrierSessionRequest | null {
+export function requestOf(operation: CarrierOperation): CarrierSessionRequest | null {
   const input = operation.executionInput
   if (input === undefined || input.cwd === undefined || input.cwd === '') return null
   const config = input.confirmedConfig
@@ -31,6 +31,21 @@ function requestOf(operation: CarrierOperation): CarrierSessionRequest | null {
     title: operation.plannedTitle,
     promptRequestId: operation.promptRequestId,
     promptText: input.deliveryContent,
+    // A recovery re-creates the session from the ledger alone. The frozen
+    // runtime rule lives in the execution input, so dropping it here silently
+    // restores a session without its goal card (docs/21 §4.2.1).
+    ...(input.runtimeAnchor === undefined ? {} : { runtimeAnchor: input.runtimeAnchor }),
+    // The tier decides whether that rule is registered at all (L0 skips it), so a
+    // recovery that dropped it would restore the wrong session shape.
+    ...(input.guardTier === undefined ? {} : { guardTier: input.guardTier }),
+    // Without this the recovered session is an ordinary migration: no supervisor,
+    // no sections, and the ledger's L2 selection would be lost silently.
+    ...(input.guardRunId === undefined ? {} : { guardRunId: input.guardRunId }),
+    // A DSH worktree migration freezes its header project and its checkout intent;
+    // step 4 of `control.start` is idempotent, so replaying them never re-creates
+    // a checkout that already exists (`docs/23` §4.4.3).
+    ...(input.projectCwd === undefined ? {} : { projectCwd: input.projectCwd }),
+    ...(input.dshWorktree === undefined ? {} : { dshWorktree: input.dshWorktree }),
   }
 }
 

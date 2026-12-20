@@ -5,144 +5,294 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join, parse } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const HANDOFF_SKILL_NAME = 'context-redline-handoff'
 
-export const HANDOFF_SKILL_DESCRIPTION = 'Build both Context Redline handoff shapes from the current conversation: migration fields (first task + per-request runtime rule) and anchored fields (first task, goal, acceptance criteria, discipline), plus the optional Goal Guard package every time (auditable task list, plan file, evaluator choice) so the user can decide whether to enable it, with mandatory task decomposition and review gates.'
+export const HANDOFF_SKILL_DESCRIPTION = 'Build both Context Redline handoff shapes from the current conversation: migration fields (first task + per-request runtime rule) and anchored fields (first task, goal, acceptance criteria, discipline), plus the optional supervised-run package every time (four-column task table with required scope, probe commands, and an explicit recommendation with a reason for every run option in a decision table) so the user can decide whether to enable it, with mandatory task decomposition and review gates. The recommendation fields are exactly executorEffort, evaluatorEffort, wantVisualWitness, wantWorktree, and notes; strict mode is decided by the host from the card\'s shape, never written into recommendations, and model, fallback and visual-witness choices go only in notes or the decision-table body.'
 
-export const HANDOFF_SKILL_WHEN_TO_USE = 'Use when a conversation is long or drifting, when the user asks how to continue without losing the goal, before opening a fresh anchored conversation with Context Redline, or when the user asks about the Goal Guard, a task list for it, its evaluator, or its plan file.'
+export const HANDOFF_SKILL_WHEN_TO_USE = 'Use when a conversation is long or drifting, when the user asks how to continue without losing the goal, before opening a fresh anchored conversation with Context Redline, or when the user asks about the supervised run, its task table, its probes, or its evaluator model.'
+
+/**
+ * 包根目录：从本模块自己的位置向上找带本包名的 `package.json`。
+ *
+ * 为什么要找而不是猜层级：构建后本文件在 `lib/`、开发时在 `src/host/`，两者的
+ * 相对层级不同；写死 `..` 会在其中一种形态下指到别处——而交接技能注入的必须是
+ * **真实存在**的绝对路径（`docs/26` 第 2 条）。
+ */
+function packageRootOf(): string | null {
+  let current = dirname(fileURLToPath(import.meta.url))
+  const { root } = parse(current)
+  for (;;) {
+    const manifest = join(current, 'package.json')
+    if (existsSync(manifest)) {
+      try {
+        const pkg = JSON.parse(readFileSync(manifest, 'utf8')) as { name?: unknown }
+        if (pkg.name === HANDOFF_SKILL_PACKAGE) return current
+      } catch {
+        // 读不出来的清单不是我们的根，继续向上。
+      }
+    }
+    if (current === root) return null
+    const parent = dirname(current)
+    if (parent === current) return null
+    current = parent
+  }
+}
+
+/** 本包在 npm 上的名字；也是判断“这是不是我的根”的唯一依据。 */
+const HANDOFF_SKILL_PACKAGE = 'dsh-context-redline'
+
+/**
+ * 出卡前自检 CLI 的**真实绝对路径**（`lib/cli/guard-card-lint.js`）。
+ *
+ * 它是随插件构建的产物，所以一张写给目标仓库的卡也能被检查；技能里绝不能写
+ * `scripts/guard-card-lint.mjs` —— 那个文件只存在于插件仓库自己身上。
+ *
+ * 没构建时返回**预期路径**而不是 `null`：提示里同时给出一句“先构建”，比让模型
+ * 面对一个空路径去猜要好。返回值永远是可展示的绝对路径。
+ */
+export function guardCardLintPath(): string {
+  const root = packageRootOf()
+  if (root === null) return join(process.cwd(), 'lib', 'cli', 'guard-card-lint.js')
+  return join(root, 'lib', 'cli', 'guard-card-lint.js')
+}
+
+/** 自检 CLI 是否真的构建出来了（技能提示里的“先构建”只在没构建时出现）。 */
+export function guardCardLintBuilt(): boolean {
+  return existsSync(guardCardLintPath())
+}
+
+// The body is the runtime rule only: it is pasted into `systemPrompt.context`,
+// never into a preset section or a tool definition. No length budget lives here
+// on purpose: what the card must contain is a structure (checklist, domains,
+// task table, probes, decisions, self-check), asserted from the live text.
+//
+// `{{CARD_LINT}}` 是自检 CLI 绝对路径的占位符：注册时用运行时解析出的真实路径
+// 替换（`handoffSkillContentOf`），模板本身不写死任何机器上的路径。
+export const CARD_LINT_PLACEHOLDER = '{{CARD_LINT}}'
+
+/**
+ * 出卡自检 CLI 的零探针边界（技能正文与 CLI note 共用这一句，避免两处各写一份）。
+ *
+ * 事实来源：宿主 `guard.preflight` 目前不传 `dryRun`，体检第 6 项默认灰、不执行探针；
+ * 模型探活只发生在发车预检（CLI 零模型调用）。旧文案「以发车预检为准」会让人以为
+ * 发车预检会自动真跑探针，所以这里把 dryRun:true 的显式条件写死。
+ */
+export const ZERO_PROBE_BOUNDARY_NOTE = '模型探活发生在发车预检；第 6 项真跑需调用方显式传 dryRun:true（默认灰、不执行）'
 
 export const HANDOFF_SKILL_CONTENT = `# 上下文交接卡
 
-当用户说“接下来怎么继续 / 别跑偏 / 帮我把任务拆成目标、验收、纪律 / 我要开新会话”时，用这个技能把当前对话压成一张可直接粘贴的交接卡。
+用户说“接下来怎么继续 / 别跑偏 / 拆成目标、验收、纪律”时，用本卡压成可直接粘贴的交接卡。新建带规则的对话即督导运行。
 
-## 先读再写
+## Step 0 要不要出卡（强制）
 
-1. 读当前对话，找出：
-   - 最初的目标（不是最近一句话）；
-   - 已经验收 / 已完成的；
-   - 还没做的、当前阻塞；
-   - 用户给过的硬约束（路径、技术栈、不能做的事、合规边界）；
-   - 完成标志（可执行的命令、文件、可观察结果）。
-2. 先把目标拆成**任务清单**：至少每个里程碑 / 交付物一个独立任务，写清每个任务的产出与验收；不要把所有工作合成一个“完成整个项目”的任务。
-3. 如果用户指的是另一个 DSH 会话：让对方先打开那个会话再执行，或把目标、最近结论、当前阻塞贴进来。不要猜。
-4. 判断这次改动是否涉及**界面 / 交互 / 视觉（UI）**：
-   - 涉及 → 验收标准必须写“有头 UAT”，执行纪律必须写“用有头模式打开真实界面，修正并复测到无问题才汇报”；
-   - 不涉及（纯后端 / 文档 / 数据）→ 在验收标准里写“无需 UAT”及一句理由，不要硬加。
-5. 在正文第一行给出推荐场景：
-   - **情况 A**：新会话需要旧上下文 / 已确认的证据 → 用「上下文批改」里的「开启普通新会话」；
-   - **情况 B**：新会话不需要旧上下文 → 用「新建带规则的对话」。
+四问：会话能否继续？上下文是否与接下来无关？是否跨目录 / 跨 harness / 换人？能否交给子代理自己做？
 
-推荐行示例：\`推荐：情况 A（这次需要保留已确认的接口证据）。\`
+硬规则：
 
-## 情况 A：开启普通新会话（迁移旧上下文）
+1. 任何一问不是「确定」，必须停下来问人，不许用默认值继续。
+2. 机器建议「其实不用出卡」时必须停下来问，并把成本摆出来（一次会话 + 一次检出 + 一轮评审，对比清一下上下文），用户说了算；机器不许擅自否掉用户的请求。
+3. 建议与用户请求一致时不必重复问，但四问的答案写在卡外面，让人一眼能否掉。
 
-### 首条任务
+Step 0 不能替代 Step 2：四问答「要不要跑这一趟」，Step 2 问「这一趟具体干什么」。
+
+## Step 1 只读实证（强制）
+
+拆卡前先只读实证：读仓库真实文件、跑只读命令，再拆卡；每条现状引用**路径 + 行号 + 退出码**。禁止凭经验或猜需求写卡；没读过的不写，缺证据先补读。
+
+- **代码导航三级降级**：在当前工作目录（含隔离 worktree）查符号、引用、影响面时，优先 \`dsh-code-index\`（\`code_search\` / \`code_refs\` / \`code_change_context\`）；**装了但索引为空，先建一次索引（\`code_index\` action=build）再查**；没有它用 \`rg\`；再没有用 \`grep\` / \`read\`。涉及跨模块共享导出符号的任务，验收里要求汇报引用扇出；三级都不可用时如实写「影响面未算出」，不假装算过，也不阻断。
+
+## Step 2 歧义先问（强制）
+
+出卡前先把没定的事画成一棵树：目标 → 验收 → 每条验收怎么观察。
+一轮只问「前沿」——前提已经定了的那些；依赖未定答案的，留到下一轮。
+每轮把问题编号，每题给一个推荐答案，措辞让「是」就等于采纳建议。
+事实（读文件、跑只读命令）由你自己查，不许拿去问人；只有决定才问人。
+事实调研**派人**：把「查某件事」交给一个**全新上下文的子代理**，它只回**结论 + 证据路径（路径、行号、退出码）**；原始抓取内容留在它那边，主对话只留结论——省 token，也让前缀稳定。
+领域建模四条（问需求时必须做，缺一条等于没问清）：**术语对质**（同一个词在词表里是不是另一个意思）、**锐化词义**（一个模糊词拆成两个准确的名词）、**编场景逼边界**（拿一个具体边界场景问「算哪个」）、**拿代码对质**（用户说的行为与代码实际行为不一致时，把矛盾摆出来让他选）。
+**问不清就不出卡**：上面四条问不下来、或从功能点入口算不出影响面，说明需求还没问清，退回继续问，不许带着模糊开工。
+前沿空了 + 用户点头，才出卡；没点头不出卡。
+不许编造答案，也不许先写一版再问；写域（\`scope\`）不单开一轮——拼任务表时随该任务的验收一起定。
+
+卡冻结后不再改；未确认项标「待确认」，不冒充已确认。
+
+## 用户/产品视角验收清单（开工前必填，冻结进目标卡）
+
+开工前先站到用户和产品经理的位置问一句「这东西怎么用才算成」，把答案写成清单，和 目标 / 验收标准 / 执行纪律 一起**冻结进目标卡**；冻结之后不再改，要改就是新目标，重新走 Step 2。
+
+清单至少四类，缺类不算验收：
+
+1. **正常路径**：用户从入口走到结果，看得到什么、文件是否生成、命令退出码是多少。
+2. **异常输入**：空数据、非法参数、越权、断网时，用户看到什么可读提示，失败命令的退出码是否非 0。
+3. **兼容性**：旧数据、旧模板、缺可选服务、换一套运行配置是否照常可用。
+4. **关键交互**：重复点击、并发、同屏多实例、忽略与撤销之后的按钮状态是否符合预期。
+
+每类都要落到**可观察结果**：用户看得到什么 / 命令退出码 / 文件是否存在。写「体验良好」不算；判不了就改成能判的。清单冻结后不增不减；确实要改，先说明原因并重新确认。
+
+### 机器可判（硬规则：缺锚点就是体检红灯）
+
+每条验收的**每个从句至少一个可复核锚点**：反引号里的代码/路径/文件名、仓库路径、已知命令（pnpm / node / tsc / vitest…）、\`退出码\`、带单位的数字（\`375px\` / \`5 秒\` / \`2 条\` / \`1%\`）。
+
+- ✗ \`服务端有且仅有一行档案\` → ✓ \`psql -c "select count(*) from birth_profiles"\` 输出 = 1，退出码 0
+- ✗ \`要有重试\` → ✓ \`apps/web/src/bazi/birth-profile-client.ts\` 连续 2 次失败后第 3 次成功
+
+体检第 2 项就判这一条（见 \`docs/30-preflight-exam.md\`）：从句里只剩主观词（\`体验流畅\` / \`稳定可靠\`）或一个锚点都没有，贴卡自检直接判红。
+
+**Action Card JSON 的 \`tasks[].acceptance\` 是字符串数组，一个数组元素就是一条验收**：多条验收写成多个数组元素，不要用分号在同一个元素里分条。每个元素**禁止**含 ASCII 的 \`;\`、\`|\`、双引号 \`"\`、反引号与换行（schema 会直接拒绝）。全角 \`；\` 能过 schema，但发车时会按它切分验收（一个元素变两条），所以也不要写；单引号 \`'\` 能过 acceptance schema（只在探针命令里被拒绝）。数组元素里的锚点用路径、已知命令、\`退出码\`、带单位的数字或文件名；Markdown 正文、\`details.acceptance\` 与任务表验收列仍可按 \`；\` 分条并可用反引号锚点。别用 \`，\` 把两件事挤进一句。
+
+## 垂直切片铁律
+
+每个任务是**一条可观察的端到端行为切片**：入口 → 行为 → 可见结果；禁止按层横切。
+
+- **坏拆法（按层横切）**：T1 数据层 → T2 服务层 → T3 界面 → T4 测试；每片不可单独观察。
+- **好拆法（一条薄切片贯通）**：T1 点「导出」→ 服务返回 CSV → 界面下载 → 探针查文件与首行；入口到可见结果一次打通。
+
+## 宽重构例外
+
+**一次编辑会打断很多调用点**的机械扩散（改名、换类型、换接口形状）走例外，不切片。
+
+三步固定：
+
+1. expand：新旧并存，一次加好。
+2. 迁一批任务：每批写域互不重叠，全部 \`dependsOn\` expand。
+3. contract：删旧形态，\`dependsOn\` 所有批次。
+
+必须如实写：contract 早于批次跑，闸机拦不住——写域不重叠就不强制依赖，只能靠 contract 那条探针在执行期变红发现；所以 contract 的验收必须点名「旧形态使用者为 0」。
+
+expand / contract 不是用户可见功能，验收按「非用户可见任务」写：新旧并存 / 旧形态归零 + 探针全绿；不许写「体验良好」这类判不了的话。
+
+## 四个字段（唯一模板，直接粘贴）
 
 \`\`\`text
-（新会话第一句话：先读哪个文件；先建立任务清单并把第一个任务派给子会话；不要直接开始写代码）
+首条任务：（先读计划；建任务清单并把第一个任务派给子会话；不要直接写代码）
+目标：（整个任务完成才算达成的稳定目标，不缩成当前里程碑）
+验收标准：（逐条可查：命令 / 文件 / 输出 / 用户验收；覆盖上面四类验收清单；有 UI 写有头 UAT 复测证据，无 UI 写“无需 UAT”及理由）
+执行纪律：（每里程碑至少一个子会话；主会话只规划/分派/审查，不得自己连续做多个里程碑；即使我说“过程中不用确认”也不取消拆分与审查；出错继续；每轮读计划；证据真实；不扩范围；状态以磁盘为准；大文件先索引再切片；用 Action Card 开发或改功能时，开发、审查、修复都派 fresh 子代理（禁用 fork），审查修复循环到 P0–P3 全归零、最多 5 轮；按需加载 context-redline-execution）
 \`\`\`
 
-### 锚点（可选）· 选择「每轮运行时规则」
+## 首条任务只能写「锚定会话自己干得了的事」
+
+锚定会话是一个**没有界面**的编程会话：它读文件、写文件、跑探针、派子会话，但它**点不了任何按钮**。
+所以首条任务里绝不能出现「点『仅预检』」「勾选某个开关」「在界面上看提示」这类只有人才能做的动作——
+模型读不懂就会去源码里翻这句话，白烧几十步还算轻的。
+
+- **坏例子（本仓库真实事故）**：「先取消勾选权限开关点一次『仅预检』，再勾回去点一次，对比两次报告差异」。
+  锚定会话既没有开关也没有按钮，只能满仓搜文案。
+- **好例子**：「在 evidence/<任务>/ 下写 report.md（记录版本号与日期）与 done.txt（一行 DONE），不要跑命令」。
+- **UI 验收归人**：界面行为写进**验收标准**（「用户勾选后预检出现黄色『会话权限』行：evidence/preflight.md 含 permission.ledger」），由人在发车前自己看；
+  不要把它改写成会话任务。
+- 校验法：写完首条任务，问一句「一个只能读文件、写文件、跑探针的会话，能独立完成它吗？」答不上就重写。
+
+## 落点分工（域 A / 域 B / 域 C）
+
+- **域 A**（仓库内当前任务 scope）：\`src/\`、\`tests/\`、\`docs/<topic>/\`、\`evidence/<主题>/<任务ID>/\`；大文档、扫描与回归报告只落这里，本卡只给路径指针。
+- **域 B**（督导台账 \`\${runDir}\`）：\`review/<任务ID>-review-r<n>.md\` 按轮写、不覆盖；\`notes.md\` / \`tasks.json\` 归插件与主会话，**子会话不写台账**。
+- **域 C**（跨仓 / 外部只读参考）：写绝对路径并标注「只读参考」，不进 scope、不写探针命令。
+
+## 督导运行参数
+
+任务表（\`任务ID | 标题 | 验收 | scope\`；scope 必填、写域互斥、禁顶层通配；第 5 列依赖可选）：
 
 \`\`\`text
-目标：（整个任务完成时才算达成的稳定目标）
-验收：（可逐条检查的命令 / 文件 / 输出 / 用户验收；涉及 UI 时写有头 UAT 与复测证据，不涉及则写“无需 UAT”及理由）
-纪律：（先拆任务：每个里程碑至少一个任务/子会话；主会话只规划/分派/审查，不直接开发；不得单会话连续做多个里程碑；即使我说“过程中不用确认”，拆分与审查不取消；有头 UAT；出错继续；每轮读计划；证据真实）
+T1 | 基线实测 | evidence/baseline/ 有文件且含版本原文；docs/baseline.md 写清基线与命令 | evidence/baseline/,docs/baseline.md
 \`\`\`
 
-### 最终发送全文
+**上一轮已有、这一轮要用的产物**（别的检出/工作树里的脚本、模板、数据）不要写进散文，
+写成该任务的 \`carryIn\`：\`tasks[].carryIn = [{ "from": "<来源文件绝对路径>", "path": "<运行目录内的相对落点>" }]\`。
+落点会自动计入该任务写域、发车后只读复制到运行目录、完工时可随任务提交；
+探针指向它就是「发车后由该任务引入」，不会被判成“脚本不存在”。
+来源必须是绝对路径、常规文件（不是符号链接）；落点不能含 \`..\`、不能是绝对路径、不能进 \`.git/\`。
 
-不用手填：确认框会根据首条任务和你保留 / 删除的迁移条目自动拼接；需要时再在框里微调。
+**引入只做新增**：落点在基线（发车后检出的那个提交）里**已经存在**的文件不能靠 \`carryIn\` 替换——
+落点已存在且内容不同时发车会被直接拒绝。要改基线里已有的文件，就把它写进该任务的 \`scope\` 就地改；
+确实要拿上一轮改过的版本，先把上一轮分支的改动合进基线再发车。
 
-## 情况 B：新建带规则的对话（不迁移上下文）
-
-### 首条任务
+探针（\`任务ID | 命令\`；按空白切分、不经过 shell、逐 token，不写引号 / 管道 / 重定向）：
+中间任务挂轻量探针，收尾挂全量 build/回归。
 
 \`\`\`text
-（新会话第一句话：先读哪个文件；先建立任务清单并把第一个任务派给子会话；不要直接开始写代码）
+T1 | pnpm exec tsc --noEmit
+T2 | pnpm exec oxlint
+T3 | pnpm exec vitest run tests/x.spec.ts
+T4 | node scripts/check-docs.mjs
+T5 | pnpm --filter web run verify:web
 \`\`\`
 
-### 目标
+- \`pnpm --filter <pkg> <script>\`：\`<pkg>\` 是过滤条件，脚本名照常从该子包的 \`package.json\` 核对。
+- 写域重叠的两个任务，如果确实是一前一后，就给后者写 \`dependsOn\`；**没有依赖**的并发写域重叠会被拦下。
 
-\`\`\`text
-（整个任务完成时才算达成的稳定目标；不要把它缩成当前里程碑）
-\`\`\`
+决策表（6 行，每项一句理由；不设置回退 / 不勾选也是结论，同样要写理由）：
 
-### 验收标准
+| 选项 | 结论 | 理由 |
+| --- | --- | --- |
+| 独立评估模型（含推理等级） | 跟随主会话 / 另选文本模型；等级默认值（较低） | CLI 桥接型 provider 回空才另选 |
+| 评估回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 留空则失败判 insufficient，不误判通过 |
+| 对话执行模型（含推理等级） | 保持默认；等级默认值 / 复杂或实验型任务 high 或 max | 主干活模型，故障才回退 |
+| 执行回退模型 | 不设置回退 / 另选跨 provider 文本模型 | 限流时留空会阻塞 |
+| 启用视觉取证 | 不勾选 / 勾选并指定多模态视觉模型 | 仅含截图 / 画面验收时勾 |
+| 独立 worktree | 建议勾选 / 建议不勾选 | 在共享池内建树，不动当前检出 |
 
-\`\`\`text
-（可逐条检查：任务清单 / 每个任务的子会话产物 / 主会话审查记录 / 命令 / 文件 / 输出 / 用户验收；有阶段时写“每个里程碑由用户验收后才进入下一阶段”；涉及 UI 时必须有有头 UAT 的复测证据，不涉及则写“无需 UAT”及理由；不得出现单会话连续完成多个里程碑）
-\`\`\`
+- 推荐 \`executorEffort\` 要与任务难度一致：普通改动跟随模型默认；跨端重构与多轮实验/调优建议 \`high\`，长链路实验或大改建议 \`max\`；目录里没有该等级就不写，绝不发明一个。
+- 任务验收只做确定性核对：① 改动不出本任务声明的 scope；② 验收项点名的证据文件存在且非空（删除类条目不查存在性）；③ 探针由插件自己跑，本轮执行或沿用的最近一次结果全为 0（工作区没变的重复审计沿用上一轮结论，不重跑）；④ 卡上声明的项目冒烟命令在本次审计里通过，退出码为 0；⑤ 冻结卡哈希未变（冻结的探针定义一并核对）；⑥ \`evidence/\` 之外至少一条真实改动，\`kind:'docs'\` 的任务只许 \`.md\` 与 \`evidence/\`；一处也没改、diff 为空时不在这里判红，判定权归探针与验收文件。里程碑与最终收口由强模型从用户视角验收。
+- **必须写 \`costEstimate\`**：\`details.costEstimate\` 写一句量级（例如「约 25 万 tokens / 半天」），最长 200 字。缺它体检第 7 项直接红；它**不设上限、不影响发车预算**，只是让人在发车前判断值不值。
+- 发车前只读预检升级成 **体检 8 项**（清单与判法见 \`docs/30-preflight-exam.md\`）：目标可读 / 验收可机器判 / 写域可写 / 依赖现在就有 / 无人工或 CI 动作 / 自动检查真跑 / 有成本量级 / 判据同源；**有红不发车**，黄与灰不阻塞发车。模型贴卡前必须跑自检 CLI（\`--json-card\`）：它先验 schema，再跑与发车口**同源**的这 8 项 —— 红灯在贴出之前直接点名并退出 1（不许贴），黄灯逐条 ⚠ 提醒但退出 0（黄 = 无法确认，只提醒、不阻断贴卡与发车，与发车门只拦红一致）。
+- 卡里只放摘要 + 改动路径 + 证据指针，不粘贴原始日志；原始输出留 \`evidence/\` 按指针引用。
+- 验收要离开对话也能判：写成文件在不在 / 命令退出码 / 报告含哪个字段，不写“体验良好”。
+- scope 与探针以**发车后的运行目录**为根判定（目标基线 ∪ carryIn 引入 ∪ 前置/本任务新建）；
+  要改另一个仓库先切过去开新会话；要搬另一个检出的既有文件，用 \`carryIn\`。
+- 工作树提交不会自动合回，须人工确认；擅自合并视为越界。
+- 交接卡只是运行时规则（\`systemPrompt.context\`）：不修改宿主系统提示词，也不修改工具定义。
 
-### 执行纪律
+## 附 Action Card
 
-\`\`\`text
-（先拆任务并每任务派子会话；主会话只规划/分派/审查，不直接开发；不得单会话连续做多个里程碑；即使我说“过程中不用确认”，拆分与审查不取消；有头 UAT 到无问题；出错继续；每轮读计划；证据真实；不扩范围）
-\`\`\`
+末尾附 \`\`\`action-card JSON：action="dsh-context-redline:supervised-handoff"，title/brief 一句，details{firstTask,goal,acceptance,discipline,costEstimate,tasks[{id,title,acceptance[],scope[],dependsOn?,kind?,carryIn?[{from,path}]}],probes[{taskId,command}],recommendations{executorEffort,evaluatorEffort,wantWorktree,wantVisualWitness,notes}}（键名严禁缩写）。严格模式由系统按卡片形状判定，不要写进建议；无卡片宿主按文本显示。
 
-### 目标守卫（可选 · 要勾选就先贴这一段）
+\`kind\` 可选：\`behavior\`（缺省）改行为、\`refactor\` 只重构不改行为且至少一条探针、\`docs\` 只出文档与证据（每一处改动只能是 \`.md\` 或落在 \`evidence/\` 里）、\`experiment\` 实验/调优（允许多轮对比调参，每轮把假设与实测记入笔记与证据，且至少一条探针验证）；\`refactor\` 默认不改 \`tests/**\`（非要动就把那些文件写进该任务 \`scope\`，并在验收里写清为什么——典型是改名波及调用点）；声明类型不是放行条。
 
-每次都给这一段，让用户自己决定要不要勾选；不勾选就直接忽略。技能只负责把格式、验收写法和注意事项给全，不替用户做决定，也不催用户开启。
+**贴进回答之前必须自检这一段 JSON**：先写到临时文件，跑 \`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件> --root <目标仓库>\`，退出码 0 才贴。宿主对解析失败的块是**静默丢弃**的（不报错、不通知你），少一个 \`}\` 就等于没出卡 —— 2026-12-09 一张卡因此被同一个会话连写两次都没人知道。
 
-\`\`\`text
-T1 | M0 工具链与骨架 | 断网构建；typecheck；healthz
-T2 | M1 场景与移动 | 60fps；移动端摇杆；缓存纠错
-\`\`\`
+## 出卡前自检
 
-- 每行格式：\`任务ID | 任务标题 | 验收项（用分号分隔）\`；一个里程碑至少一个任务，任务 ID 字母开头、不能重复。
-- 验收必须“离开这段对话也能判”：评估器只看冻结目标卡 + 当前任务 + 该任务开始后的有界产出（最近几条助手正文、工具名、主会话写/执行与子会话计数），看不到完整历史。所以每条验收要写成命令、文件、可观察结果或明确的产物清单；不要写“体验良好”“按预期完成”这类只能由在场的人判断的话。
-- 计划文件：对话里如果已经有明确的计划文件路径，就在交接卡里写出这个相对路径，并说明“守卫会把它的 hash 和目标卡一起冻结；文件改了会被记为阻塞（0.9.0 只记录、不阻断）”。没有就写“不填”加一句理由，不要编一个不存在的路径。
-- 评估模型：默认「跟随主会话」就够；想要第二意见时建议在界面上另选一个模型，但**不要编造 provider/model 名称**，只说“建议另选一个模型”，具体由用户在界面里选。
-- 0.9.0 只观察：判定和纠正建议只写进守卫卡，不拦工具、不 steer、也不替用户结束轮次。不要向用户承诺“会自动拦住”。
-- 用户如果只说“三段”，仍保留四个字段：把「首条任务」和「目标」一起当作“任务目标”给出，方便直接粘贴。
-
-## 两种场景怎么写
-
-- **首条任务**：跨多个里程碑 / 交付物时，第一句必须是“先读计划，建立任务清单，把第一个任务派给子会话”；不要写“完成整个项目”，也不要直接让主会话开始写代码。
-- **任务清单**：每个里程碑 / 交付物一个独立任务；每个任务写清产出、验收、负责的子会话。任务清单不进单独字段时，写进目标或纪律的开头。
-- **目标**：用户最初要的结果，不是当前步骤；写清最终交付物和项目级成功判据。
-- **验收标准**：每条都能执行或观察；区分“已确认 / 未验证”；禁止“体验良好”这类不可验收描述。必须包含任务清单、每个任务的子会话产物、主会话审查记录；不得出现“一个会话连续完成多个里程碑”的路径。**不要把“主会话审查”写成“用户逐任务批准”**：逐任务批准会把 N 个任务变成 N 次打断；需要用户点头的只有里程碑 / 全部完成，以及前提破裂时的路线选择。涉及 UI 时，验收里要有有头 UAT 的操作路径与复测结果；不涉及则写“无需 UAT”及理由。
-- **执行纪律**：至少包含——
-  1. **先拆任务**：每个里程碑 / 交付物一个独立任务，每个任务至少派一个子会话或团队成员；不得把所有工作合成一个连续任务。
-  2. **主会话不直接开发、修改或测试**：只做规划、分派、审查；不得自己连续做多个任务 / 多个里程碑。
-  3. 即使我说“过程中不用确认”，任务拆分与主会话审查也不取消；取消的只是“逐任务向用户请求批准”，不是审查。
-  4. 子会话说“完成”不算通过：主会话必须审查成果，发现问题打回或重新分派，不直接代改。
-  5. **涉及 UI / 交互 / 视觉的改动，必须有头模式做 UAT**：真实打开界面 / 浏览器，修正并复测到无问题才允许汇报；纯后端 / 文档改动写“无需 UAT”及理由。
-  6. 出错时修正、复验、继续原目标；不得因报错 / 依赖失败改目标；
-  7. 汇报节奏：主会话对照验收审查通过一个任务后**直接继续下一个**，不逐任务等用户批准；每完成一个里程碑向用户汇报一次，我明确说“过程中不用确认 / 一路做到底”时改为全部完成后汇报一次。只有这四种情况**必须**停下来问我：目标或验收需要改；实测前提被打破（环境不可用 / 许可缺失 / 需要我本人操作）；出现不可逆或外部副作用；发现安全或合规冲突；
-  8. 每轮开始先读计划文件，完成一项就更新状态与证据；
-  9. 不自行扩范围、不新增需求；计划变更先说明并等用户确认；
-  10. 证据必须是真实命令输出 / 文件 / 截图，不能只写“已完成”；
-  11. 不复制未授权素材、不泄露密钥 / 个人信息。
-
-## 质量检查
-
-- 新会话的模型只看这些字段，能不能知道第一件事做什么？
-- 每条验收能不能被第三个人独立检查？
-- 纪律有没有覆盖这次对话已经出现过的失败模式（跑偏、跳验收、假完成、上下文丢失）？
-- 纪律有没有写明“先拆任务、每个任务派子会话、主会话只规划/分派/审查”？
-- 任务清单的每条验收，评估器只看目标卡、当前任务和有界产出就能判定吗？判不了就改成命令 / 文件 / 可观察结果。
-- 验收 / 纪律有没有把“主会话审查”误写成“用户逐任务批准”？逐任务用户确认会把 6 个任务变成 6 次打断。
-- 计划文件是真的在对话里出现过路径吗？没有就写“不填”，不要编。
-- 有没有一条路径会让一个会话连续做完多个里程碑？有就判不合格。
-- UI 改动有没有有头 UAT 与复测证据；非 UI 改动有没有写“无需 UAT”的理由？
-- 路径、命令、版本是否真实来自对话或用户？不确定就标“未验证”，不要编。
-- 情况 A 的锚点控制在 2000 字符内；情况 B 每段也尽量控制在 2000 字符内（运行时规则每请求可见，越短越稳）。
-
-## 最后一行
-
-- 情况 A：粘贴「首条任务」+「锚点」，锚点模式选「每轮运行时规则」；最终发送全文由插件拼接。
-- 情况 B：把四个字段粘贴到「新建带规则的对话」；要勾选「目标守卫」就把守卫那段的任务清单贴进守卫输入框，并按对话里的实际情况选评估模型 / 填计划文件；不勾选就忽略守卫段。
+- **Action Card 唯一必跑门**：\`node ${CARD_LINT_PLACEHOLDER} --json-card <json文件> --root <目标仓库>\` 退出码必须为 0。
+  报 \`card.json.syntax\` 会给出行号、列号与附近内容，照着补；报 \`card.json.schema\` 是字段形状不对（键名、类型、计划冲突）。
+  schema 过了还会跑**与宿主 \`guard.preflight\` 同源**的判定：体检 8 项 + 计划一致性（写域/依赖/引入来源可读性/引入落点在基线是否已存在且内容不同/本机大小写语义）。红/黄逐条点名（\`cost.estimate\` / \`acceptance.machine\` / \`carryIn.from.missing\` / \`carryIn.landing.conflict\` / \`carryIn.path.conflict\` 这类问题码）并各给一句怎么改：红灯退出码 1；黄灯逐条 ⚠ 提醒、退出码仍是 0（黄 = 无法确认，只提醒、不阻断贴卡与发车，与发车门只拦红一致）。
+  这一步**零模型调用**：不探活模型、不执行探针；${ZERO_PROBE_BOUNDARY_NOTE}。
+  宿主对非法 JSON **静默丢弃整块**，所以这一步不是可选的：不验就等于赌自己没写错括号。
+  发车时在卡上选定基础分支（载荷里的 \`worktreeFrom\`，不是卡片字段：\`details\` 的 strict schema 不接受 \`worktreeFrom\`，它由人在发车时选择，或由人告诉模型基线）后，用同一个分支值重新自检：\`--base <分支>\`。引入落点按**那棵树**核对，不加就是按 \`HEAD\` 核对，两者不是同一份基线。
+- **旧 Markdown 卡兼容路径（可选，不是 Action Card 出卡门）**：只有还在出旧 Markdown 卡（四个字段 + 任务表 + 探针 + \`## 产品场景矩阵\`）时，才用 \`node ${CARD_LINT_PLACEHOLDER} --card <卡文件> --root <目标仓库>\` 自检，红灯按 \`--json\` 逐条改；它不跑体检 8 项（缺成本量级、验收不可机器判这类问题它不报），仍要求旧 Markdown 卡的四个字段 / 任务表 / 探针 / 产品场景矩阵章节。Action Card 出卡不需要、也不要求跑这条命令。
+  （这个路径随插件安装位置解析；若提示文件不存在，说明插件尚未构建，先在插件目录运行 \`pnpm run build\`。也可以从 stdin 读卡，或 \`--tasks\` / \`--probes\`。）
+- 验收里点名的写入路径必须在该任务写域内；「只读参考 / 禁止修改 X」这类约束不算写入，不需要进写域。
+- 清单：正常路径 / 异常输入 / 兼容性 / 关键交互四类齐全，每类都有可观察结果，且已冻结进目标卡；缺类不出卡。
+- 实证：每条现状含路径 + 行号 + 退出码；歧义已问清，未确认项标「待确认」；任何任务都要有 \`evidence/\` 之外的真实改动（diff 为空不算违规：这条挡的是只拿证据冒充产出）。
+- 切片：每片可单独观察，无按层横切；scope 互斥、探针不经 shell。
+- 验收：离开对话也能判；判不了就改成命令 / 文件 / 可观察结果。
 `
 
 export interface HandoffSkillRegistration {
   readonly name: string
   readonly description: string
   readonly whenToUse: string
-  /** Runtime-layer source; the registry fills invocation and provider itself. */
+  /** Runtime-layer source; the registry fills the provider label itself. */
   readonly source: 'runtime'
   readonly content: string
+  /**
+   * 两个入口都开：用户输入 `/` 时先看到交接卡，模型也可以自行按需加载。
+   * 显式声明而不是依赖注册表默认值——默认值一变，用户就找不到交接卡了。
+   */
+  readonly invocation: { readonly modelInvocable: true; readonly userInvocable: true }
+}
+
+/**
+ * 把模板里的占位符换成运行时解析出的 CLI 绝对路径。
+ *
+ * 为什么不直接在模板里拼：模板是“卡应该长什么样”的冻结文案（测试逐条钉住），
+ * 路径是机器事实；两者混在一起，任何一次安装位置变化都会让文案跟着漂移。
+ */
+export function handoffSkillContentOf(lintPath: string): string {
+  return HANDOFF_SKILL_CONTENT.split(CARD_LINT_PLACEHOLDER).join(lintPath)
 }
 
 /** The exact runtime registration; exported so the gate can pin the copy. */
@@ -152,7 +302,8 @@ export function handoffSkillRegistration(): HandoffSkillRegistration {
     description: HANDOFF_SKILL_DESCRIPTION,
     whenToUse: HANDOFF_SKILL_WHEN_TO_USE,
     source: 'runtime',
-    content: HANDOFF_SKILL_CONTENT,
+    content: handoffSkillContentOf(guardCardLintPath()),
+    invocation: { modelInvocable: true, userInvocable: true },
   }
 }
 
@@ -165,15 +316,19 @@ interface SkillsFace {
  * injected fiber owns the disposer: unloading the registry withdraws the skill.
  */
 export function registerHandoffSkill(ctx: Context): void {
-  ctx.inject(['skills'], (c) => {
-    const skills = c.get('skills') as SkillsFace | undefined
-    const register = skills?.register?.bind(skills)
-    if (register === undefined) return
-    try {
-      c.effect(() => register(handoffSkillRegistration()), 'dsh-context-redline: handoff skill')
-    } catch {
-      // Skill registration is optional; a duplicate or a hostile registry must
-      // never take the redline panel down with it.
-    }
-  })
+  try {
+    ctx.inject(['skills'], (c) => {
+      const skills = c.get('skills') as SkillsFace | undefined
+      const register = skills?.register?.bind(skills)
+      if (register === undefined) return
+      try {
+        c.effect(() => register(handoffSkillRegistration()), 'dsh-context-redline: handoff skill')
+      } catch {
+        // Skill registration is optional; a duplicate or a hostile registry must
+        // never take the redline panel down with it.
+      }
+    })
+  } catch {
+    // A harness without an injectable fiber simply never mounts the skill.
+  }
 }

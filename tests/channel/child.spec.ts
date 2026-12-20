@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { createSession } from '../helpers/session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply, inject, name } from '../../src/host/index'
 import { REDLINE_ERROR } from '../../src/shared/redline-errors'
@@ -130,7 +130,7 @@ async function boot(options: {
   }
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  const session = ctx.sessions.create()
+  const session = createSession(ctx, )
   readable = session.id
   const originalAppend = session.append.bind(session)
   session.append = ((...args: unknown[]) => {

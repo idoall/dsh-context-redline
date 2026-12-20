@@ -1,0 +1,554 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T13:47:14.114Z",
+  "title": "Design System: Context Redline — Dialogs",
+  "extensions": {
+    "colorMeta": {
+      "dialog-face": {
+        "role": "neutral",
+        "displayName": "Recessed Page",
+        "canonical": "#f4f4f5",
+        "tonalRamp": [
+          "oklch(22.0% 0 0)",
+          "oklch(36.0% 0 0)",
+          "oklch(50.0% 0 0)",
+          "oklch(64.0% 0 0)",
+          "oklch(74.0% 0 0)",
+          "oklch(82.0% 0 0)",
+          "oklch(89.0% 0 0)",
+          "oklch(95.0% 0 0)"
+        ],
+        "purpose": "The dialog shell, head and foot: one tonal step below its cards (dark #1c1c1e)."
+      },
+      "surface-card": {
+        "role": "neutral",
+        "displayName": "Paper White",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(22.0% 0 0)",
+          "oklch(36.0% 0 0)",
+          "oklch(50.0% 0 0)",
+          "oklch(64.0% 0 0)",
+          "oklch(74.0% 0 0)",
+          "oklch(82.0% 0 0)",
+          "oklch(89.0% 0 0)",
+          "oklch(95.0% 0 0)"
+        ],
+        "purpose": "Every card inside the page: option panels, tier cards, checks, task blocks, inputs (dark #2b2b2d)."
+      },
+      "surface-sunken": {
+        "role": "neutral",
+        "displayName": "Sunken Slate",
+        "canonical": "#f4f4f5",
+        "tonalRamp": [
+          "oklch(22.0% 0 0)",
+          "oklch(36.0% 0 0)",
+          "oklch(50.0% 0 0)",
+          "oklch(64.0% 0 0)",
+          "oklch(74.0% 0 0)",
+          "oklch(82.0% 0 0)",
+          "oklch(89.0% 0 0)",
+          "oklch(95.0% 0 0)"
+        ],
+        "purpose": "Pills and badges that sit on a card; never a card itself."
+      },
+      "surface-tint": {
+        "role": "neutral",
+        "displayName": "Tint Mist",
+        "canonical": "#f1f3f5",
+        "tonalRamp": [
+          "oklch(22.0% 0 0)",
+          "oklch(36.0% 0 0)",
+          "oklch(50.0% 0 0)",
+          "oklch(64.0% 0 0)",
+          "oklch(74.0% 0 0)",
+          "oklch(82.0% 0 0)",
+          "oklch(89.0% 0 0)",
+          "oklch(95.0% 0 0)"
+        ],
+        "purpose": "Status chips and the applied badge."
+      },
+      "ink-primary": {
+        "role": "neutral",
+        "displayName": "Ledger Ink",
+        "canonical": "#18181b",
+        "tonalRamp": [
+          "oklch(22.0% 0 0)",
+          "oklch(36.0% 0 0)",
+          "oklch(50.0% 0 0)",
+          "oklch(64.0% 0 0)",
+          "oklch(74.0% 0 0)",
+          "oklch(82.0% 0 0)",
+          "oklch(89.0% 0 0)",
+          "oklch(95.0% 0 0)"
+        ],
+        "purpose": "Dialog title, labels, values."
+      },
+      "ink-secondary": {
+        "role": "neutral",
+        "displayName": "Secondary Ink",
+        "canonical": "#52525b",
+        "tonalRamp": [
+          "oklch(22.0% 0.007 285.8)",
+          "oklch(36.0% 0.011 285.8)",
+          "oklch(44.2% 0.015 285.8)",
+          "oklch(64.0% 0.015 285.8)",
+          "oklch(74.0% 0.012 285.8)",
+          "oklch(82.0% 0.008 285.8)",
+          "oklch(89.0% 0.005 285.8)",
+          "oklch(95.0% 0.002 285.8)"
+        ],
+        "purpose": "Intro prose, clause detail."
+      },
+      "ink-tertiary": {
+        "role": "neutral",
+        "displayName": "Tertiary Ink",
+        "canonical": "#6b7280",
+        "tonalRamp": [
+          "oklch(22.0% 0.012 264.4)",
+          "oklch(36.0% 0.018 264.4)",
+          "oklch(55.1% 0.023 264.4)",
+          "oklch(64.0% 0.023 264.4)",
+          "oklch(74.0% 0.019 264.4)",
+          "oklch(82.0% 0.014 264.4)",
+          "oklch(89.0% 0.008 264.4)",
+          "oklch(95.0% 0.003 264.4)"
+        ],
+        "purpose": "12px hints; 4.83:1 on white (dark #9ca3af)."
+      },
+      "ink-caption": {
+        "role": "neutral",
+        "displayName": "Caption Ink",
+        "canonical": "#8b8b93",
+        "tonalRamp": [
+          "oklch(22.0% 0.006 286.1)",
+          "oklch(36.0% 0.009 286.1)",
+          "oklch(50.0% 0.011 286.1)",
+          "oklch(63.9% 0.012 286.1)",
+          "oklch(74.0% 0.010 286.1)",
+          "oklch(82.0% 0.007 286.1)",
+          "oklch(89.0% 0.004 286.1)",
+          "oklch(95.0% 0.002 286.1)"
+        ],
+        "purpose": "Placeholders and the smallest meta."
+      },
+      "line-hairline": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#e4e4e7",
+        "tonalRamp": [
+          "oklch(22.0% 0 0)",
+          "oklch(36.0% 0 0)",
+          "oklch(50.0% 0 0)",
+          "oklch(64.0% 0 0)",
+          "oklch(74.0% 0 0)",
+          "oklch(82.0% 0 0)",
+          "oklch(89.0% 0 0)",
+          "oklch(95.0% 0 0)"
+        ],
+        "purpose": "Head and foot separators, clause dividers, inner card edges."
+      },
+      "line-visible": {
+        "role": "neutral",
+        "displayName": "Visible Edge",
+        "canonical": "#d4d4d8",
+        "tonalRamp": [
+          "oklch(22.0% 0 0)",
+          "oklch(36.0% 0 0)",
+          "oklch(50.0% 0 0)",
+          "oklch(64.0% 0 0)",
+          "oklch(74.0% 0 0)",
+          "oklch(82.0% 0 0)",
+          "oklch(89.0% 0 0)",
+          "oklch(95.0% 0 0)"
+        ],
+        "purpose": "The shell edge, tier cards, dialog buttons, pills."
+      },
+      "brand-fill": {
+        "role": "primary",
+        "displayName": "Selection Indigo",
+        "canonical": "#4f46e5",
+        "tonalRamp": [
+          "oklch(22.0% 0.115 277.0)",
+          "oklch(36.0% 0.173 277.0)",
+          "oklch(51.1% 0.230 277.0)",
+          "oklch(64.0% 0.230 277.0)",
+          "oklch(74.0% 0.189 277.0)",
+          "oklch(82.0% 0.133 277.0)",
+          "oklch(89.0% 0.078 277.0)",
+          "oklch(95.0% 0.032 277.0)"
+        ],
+        "purpose": "Plugin-owned accent (light #4f46e5 / dark #8b8bf5): the checked tier and the single primary action. The host brand alias is monochrome."
+      },
+      "state-success": {
+        "role": "secondary",
+        "displayName": "Ledger Green",
+        "canonical": "#22c55e",
+        "tonalRamp": [
+          "oklch(22.0% 0.096 149.6)",
+          "oklch(36.0% 0.144 149.6)",
+          "oklch(50.0% 0.177 149.6)",
+          "oklch(64.0% 0.192 149.6)",
+          "oklch(72.3% 0.192 149.6)",
+          "oklch(82.0% 0.111 149.6)",
+          "oklch(89.0% 0.065 149.6)",
+          "oklch(95.0% 0.027 149.6)"
+        ],
+        "purpose": "A green pre-flight light and the running status pill."
+      },
+      "state-warn": {
+        "role": "secondary",
+        "displayName": "Ledger Amber",
+        "canonical": "#f59e0b",
+        "tonalRamp": [
+          "oklch(22.0% 0.082 70.1)",
+          "oklch(36.0% 0.123 70.1)",
+          "oklch(50.0% 0.151 70.1)",
+          "oklch(64.0% 0.165 70.1)",
+          "oklch(76.9% 0.165 70.1)",
+          "oklch(82.0% 0.096 70.1)",
+          "oklch(89.0% 0.056 70.1)",
+          "oklch(95.0% 0.023 70.1)"
+        ],
+        "purpose": "A yellow light, the blocked pill and the amber worktree note."
+      },
+      "state-error": {
+        "role": "secondary",
+        "displayName": "Ledger Red",
+        "canonical": "#d92d20",
+        "tonalRamp": [
+          "oklch(22.0% 0.104 29.5)",
+          "oklch(36.0% 0.157 29.5)",
+          "oklch(50.0% 0.192 29.5)",
+          "oklch(57.6% 0.209 29.5)",
+          "oklch(74.0% 0.171 29.5)",
+          "oklch(82.0% 0.121 29.5)",
+          "oklch(89.0% 0.071 29.5)",
+          "oklch(95.0% 0.029 29.5)"
+        ],
+        "purpose": "A red light, conflict and dirty statuses, the danger action."
+      },
+      "severity-high": {
+        "role": "tertiary",
+        "displayName": "High Red",
+        "canonical": "#b42318",
+        "tonalRamp": [
+          "oklch(22.0% 0.091 29.5)",
+          "oklch(36.0% 0.137 29.5)",
+          "oklch(50.0% 0.182 29.5)",
+          "oklch(64.0% 0.182 29.5)",
+          "oklch(74.0% 0.149 29.5)",
+          "oklch(82.0% 0.106 29.5)",
+          "oklch(89.0% 0.062 29.5)",
+          "oklch(95.0% 0.025 29.5)"
+        ],
+        "purpose": "Diagnostics findings that block migration."
+      },
+      "severity-notice": {
+        "role": "tertiary",
+        "displayName": "Notice Amber",
+        "canonical": "#b54708",
+        "tonalRamp": [
+          "oklch(22.0% 0.078 43.0)",
+          "oklch(36.0% 0.117 43.0)",
+          "oklch(53.9% 0.156 43.0)",
+          "oklch(64.0% 0.156 43.0)",
+          "oklch(74.0% 0.128 43.0)",
+          "oklch(82.0% 0.091 43.0)",
+          "oklch(89.0% 0.053 43.0)",
+          "oklch(95.0% 0.022 43.0)"
+        ],
+        "purpose": "Diagnostics findings worth a decision."
+      },
+      "severity-info": {
+        "role": "tertiary",
+        "displayName": "Info Blue",
+        "canonical": "#175cd3",
+        "tonalRamp": [
+          "oklch(22.0% 0.098 260.9)",
+          "oklch(36.0% 0.147 260.9)",
+          "oklch(50.9% 0.195 260.9)",
+          "oklch(64.0% 0.195 260.9)",
+          "oklch(74.0% 0.160 260.9)",
+          "oklch(82.0% 0.113 260.9)",
+          "oklch(89.0% 0.066 260.9)",
+          "oklch(95.0% 0.027 260.9)"
+        ],
+        "purpose": "Diagnostics informational findings and their action links."
+      }
+    },
+    "typographyMeta": {
+      "dialog-title": {
+        "displayName": "Dialog Title",
+        "purpose": "The page name at 16px/650; the only display size in the family."
+      },
+      "prose": {
+        "displayName": "Prose",
+        "purpose": "The single intro sentence and long hints at 13px/1.65."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Clause text, option-row titles, input text at 13.5px."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Field labels, option-row titles, clause titles at 12.5px/650."
+      },
+      "hint": {
+        "displayName": "Hint",
+        "purpose": "The 12px line under a label; never a tooltip."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "The exact bytes: final message, task table, probes, run ids, commands."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "The run status card's meta rows and the merge block at 11px."
+      },
+      "micro": {
+        "displayName": "Micro",
+        "purpose": "Status pills, pre-flight level pills and step flags at 10px/600."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shell",
+        "value": "var(--dsw-shadow-lv3, 0 12px 32px rgba(0,0,0,.4))",
+        "purpose": "The dialog card, always over the mask. The only shadow in the family."
+      },
+      {
+        "name": "menu",
+        "value": "var(--dsw-elevation-prominent, 0 10px 30px rgba(0,0,0,.18))",
+        "purpose": "The fixed-positioned model and effort picker menu."
+      },
+      {
+        "name": "mask",
+        "value": "var(--dsw-alias-bg-mask-1, rgba(0,0,0,.45))",
+        "purpose": "The dialog backdrop; the same token the harness modal uses."
+      },
+      {
+        "name": "primary-press",
+        "value": "0 1px 2px color-mix(in srgb, #4f46e5 40%, transparent)",
+        "purpose": "The one interior shadow: under the brand primary button."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-in-out",
+        "value": "cubic-bezier(0.4, 0, 0.2, 1)",
+        "purpose": "Every state transition in the dialog family."
+      },
+      {
+        "name": "dialog-in",
+        "value": "0.18s cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "One authored entrance: opacity plus a 6px rise; removed under prefers-reduced-motion."
+      },
+      {
+        "name": "state-duration",
+        "value": "0.16s",
+        "purpose": "Colour and border transitions on buttons, pills and rows."
+      },
+      {
+        "name": "picker-chevron",
+        "value": "120ms ease",
+        "purpose": "The picker chevron rotates when its menu opens."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "narrow-dialog",
+        "value": "520px",
+        "purpose": "Picker trigger tightens to 58vw."
+      },
+      {
+        "name": "stack",
+        "value": "420px",
+        "purpose": "Tier cards and worktree controls stack; pre-flight drops the elapsed time under the title."
+      },
+      {
+        "name": "shell-cap",
+        "value": "min(740px, calc(100dvh - 28px))",
+        "purpose": "Height ceiling so the footer is always reachable on a phone."
+      },
+      {
+        "name": "safe-area",
+        "value": "env(safe-area-inset-bottom)",
+        "purpose": "Footer padding keeps both buttons above the home indicator."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Dialog Shell",
+      "kind": "custom",
+      "refersTo": "dialog-shell",
+      "description": "The recessed page: face one step below white cards, fixed head, one scrolling body, fixed foot with the single brand action.",
+      "html": "<div class=\"ds-dialog\"><div class=\"ds-dialog-head\"><h2 class=\"ds-dialog-title\">新建带运行时规则的对话</h2></div><div class=\"ds-dialog-body\"><div class=\"ds-card\"><div class=\"ds-row\"><div class=\"ds-row-meta\"><span class=\"ds-row-title\">对话执行模型</span><span class=\"ds-row-hint\">新对话主会话实际执行任务所用的模型与推理等级。</span></div><button class=\"ds-select\">gpt-5.6-sol</button></div></div></div><div class=\"ds-dialog-foot\"><button class=\"ds-btn\">取消</button><button class=\"ds-btn ds-btn-primary\">确认创建</button></div></div>",
+      "css": ".ds-dialog { display: flex; flex-direction: column; width: min(720px, calc(100vw - 48px)); max-height: min(740px, calc(100dvh - 28px)); overflow: hidden; background: var(--dsw-dialog-face, #f4f4f5); color: var(--dsw-alias-label-primary, #18181b); border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); border-radius: 10px; box-shadow: var(--dsw-shadow-lv3, 0 12px 32px rgba(0, 0, 0, .4)); font-size: 13.5px; line-height: 1.65; }\n.ds-dialog-head { flex: 0 0 auto; padding: 17px 19px 15px; border-bottom: 1px solid var(--dsw-alias-border-l1, #e4e4e7); }\n.ds-dialog-title { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; }\n.ds-dialog-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 18px 19px 20px; display: flex; flex-direction: column; gap: 20px; }\n.ds-dialog-foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 14px 19px calc(14px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--dsw-alias-border-l1, #e4e4e7); }\n.ds-card { background: var(--dsw-alias-bg-layer-1, #ffffff); border: 1px solid transparent; border-radius: 9px; padding: 15px; }\n.ds-card { display: flex; flex-direction: column; gap: 13px; padding: 15px; border-radius: 9px; background: var(--dsw-alias-bg-layer-1, #ffffff); }\n.ds-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }\n.ds-row-meta { display: flex; flex-direction: column; gap: 2px; flex: 1 1 200px; min-width: 0; }\n.ds-row-title { font-size: 12.5px; font-weight: 600; line-height: 1.45; color: var(--dsw-alias-label-primary, #18181b); }\n.ds-row-hint { font-size: 12px; line-height: 1.55; color: #6b7280; }\n.ds-select { min-height: 30px; padding: 0 9px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary, #18181b); background: var(--dsw-alias-bg-layer-1, #ffffff); border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); border-radius: 7px; cursor: pointer; }\n.ds-select:hover { border-color: #6b7280; }\n.ds-actions { display: flex; align-items: center; gap: 8px; }\n.ds-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 38px; padding: 0 13px; font: inherit; font-size: 12.5px; border-radius: 7px; cursor: pointer; border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); background: var(--dsw-alias-bg-layer-1, #ffffff); color: var(--dsw-alias-label-primary, #18181b); transition: background-color .2s ease; }\n.ds-btn:hover:not(:disabled) { background: rgba(0, 0, 0, .05); }\n.ds-btn-primary { background: #4f46e5; border-color: transparent; color: #ffffff; font-weight: 600; box-shadow: 0 1px 2px rgba(79, 70, 229, .4); }\n.ds-btn-primary:hover:not(:disabled) { background: #4338ca; }\n.ds-btn:focus-visible { outline: 2px solid #4f46e5; outline-offset: 2px; }\n.ds-btn:disabled { opacity: .56; cursor: not-allowed; }"
+    },
+    {
+      "name": "Card / Option Row",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "Paper card on the recessed face, with label plus 12px hint on the left and the control on the right.",
+      "html": "<div class=\"ds-card\"><div class=\"ds-row\"><div class=\"ds-row-meta\"><span class=\"ds-row-title\">独立评估模型</span><span class=\"ds-row-hint\">用于任务验收审计与里程碑审阅；默认跟随主会话。</span></div><button class=\"ds-select\">跟随主会话</button></div><div class=\"ds-row\"><div class=\"ds-row-meta\"><span class=\"ds-row-title\">严格模式</span><span class=\"ds-row-hint\">硬拦截主会话的越界写入与命令执行。</span></div><button class=\"ds-select\">关闭</button></div></div>",
+      "css": ".ds-card { display: flex; flex-direction: column; gap: 13px; padding: 15px; border-radius: 9px; background: var(--dsw-alias-bg-layer-1, #ffffff); }\n.ds-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }\n.ds-row-meta { display: flex; flex-direction: column; gap: 2px; flex: 1 1 200px; min-width: 0; }\n.ds-row-title { font-size: 12.5px; font-weight: 600; line-height: 1.45; color: var(--dsw-alias-label-primary, #18181b); }\n.ds-row-hint { font-size: 12px; line-height: 1.55; color: #6b7280; }\n.ds-select { min-height: 30px; padding: 0 9px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary, #18181b); background: var(--dsw-alias-bg-layer-1, #ffffff); border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); border-radius: 7px; cursor: pointer; }\n.ds-select:hover { border-color: #6b7280; }"
+    },
+    {
+      "name": "Clause List",
+      "kind": "custom",
+      "refersTo": "clause-list",
+      "description": "The L0 signature: numbered clauses with dashed separators, one bordered document instead of prose.",
+      "html": "<ul class=\"ds-clauses\" style=\"max-width:560px\"><li><p class=\"ds-clause-title\"><span class=\"ds-clause-num\">1</span>从哪儿开始</p><p>本会话「最后聊完的那一轮」为止（第 28 轮末）。</p></li><li><p class=\"ds-clause-title\"><span class=\"ds-clause-num\">2</span>会写进去的改动</p><p>保存过 2 条本地改动；没有保存过任何改动，就照原样带走。</p></li></ul>",
+      "css": ".ds-clauses { margin: 0; padding: 0; list-style: none; border: 1px solid var(--dsw-alias-border-l1, #e4e4e7); border-radius: 8px; overflow: hidden; background: var(--dsw-alias-bg-layer-1, #ffffff); }\n.ds-clauses li { padding: 8px 11px 9px; }\n.ds-clauses li + li { border-top: 1px dashed var(--dsw-alias-border-l1, #e4e4e7); }\n.ds-clause-title { display: flex; align-items: baseline; gap: 5px; margin: 0; font-size: 12.5px; font-weight: 650; line-height: 1.45; color: var(--dsw-alias-label-primary, #18181b); }\n.ds-clause-num { flex: 0 0 auto; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-secondary, #52525b); }\n.ds-clauses li p { margin: 3px 0 0; font-size: 13px; line-height: 1.65; color: var(--dsw-alias-label-secondary, #52525b); overflow-wrap: anywhere; }"
+    },
+    {
+      "name": "Text Area (two rows minimum)",
+      "kind": "input",
+      "refersTo": "input-text",
+      "description": "Starts at two rows, grows to four with content, then scrolls inside; focus is one grey border and nothing else.",
+      "html": "<label class=\"ds-field\" style=\"max-width:560px\"><span class=\"ds-field-label\">首条任务</span><span class=\"ds-field-hint\">会成为新对话的第一句话；后续不再重复。内容超过两行会自动长高，最多四行。</span><textarea class=\"ds-textarea ds-textarea-demo\" rows=\"2\">按 docs/25 的域边界把 src/client/styles 拆到每个 sheet ≤300 行，跑通全部门禁，不新增任何行为。这一段故意写长一点，用来看它长到两行以上之后的样子。</textarea></label>",
+      "css": ".ds-field { display: flex; flex-direction: column; gap: 6px; }\n.ds-field-label { font-size: 12.5px; font-weight: 650; line-height: 1.45; color: var(--dsw-alias-label-primary, #18181b); }\n.ds-field-hint { margin: 0; font-size: 12px; line-height: 1.55; color: #6b7280; }\n.ds-textarea { width: 100%; box-sizing: border-box; min-width: 0; field-sizing: content; min-height: calc(2 * 1.65 * 1em + 20px); max-height: calc(4 * 1.65 * 1em + 20px); overflow-y: auto; padding: 9px 11px; font: inherit; font-size: 13.5px; line-height: 1.65; color: var(--dsw-alias-label-primary, #18181b); background: var(--dsw-alias-bg-layer-1, #ffffff); border: 1px solid var(--dsw-alias-border-l4, rgba(0, 0, 0, .16)); border-radius: 6px; outline: none; resize: vertical; scrollbar-width: thin; scrollbar-color: var(--dsw-alias-border-l2, #d4d4d8) transparent; }\n.ds-textarea::placeholder { color: #8b8b93; }\n.ds-textarea:focus-visible { border-color: #6b7280; box-shadow: none; outline: none; }\n.ds-textarea-demo { max-height: none; }"
+    },
+    {
+      "name": "Model Picker",
+      "kind": "custom",
+      "refersTo": "picker-bar",
+      "description": "A 32px hairline bar holding model and effort behind one trigger, with a fixed-positioned menu.",
+      "html": "<div class=\"ds-picker\"><button class=\"ds-picker-trigger\"><span>gpt-5.6-sol</span><span class=\"ds-picker-sep\"></span><span class=\"ds-picker-effort\">模型默认值</span><svg width=\"10\" height=\"6\" viewBox=\"0 0 10 6\" aria-hidden=\"true\"><path d=\"M1 1l4 4 4-4\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\"/></svg></button></div>",
+      "css": ".ds-picker { display: flex; align-items: center; width: fit-content; max-width: 100%; height: 32px; padding: 2px; border-radius: 6px; background: var(--dsw-alias-bg-layer-1, #ffffff); border: 1px solid var(--dsw-alias-border-l1, #e4e4e7); }\n.ds-picker-trigger { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: min(330px, 52vw); height: 28px; padding: 0 5px 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary, #52525b); font: inherit; font-size: 13px; cursor: pointer; }\n.ds-picker-trigger:hover { background: rgba(0, 0, 0, .05); }\n.ds-picker-sep { width: 1px; height: 14px; margin: 0 3px; background: var(--dsw-alias-border-l1, #e4e4e7); }\n.ds-picker-effort { color: #8b8b93; }"
+    },
+    {
+      "name": "Tier Picker",
+      "kind": "custom",
+      "refersTo": "tier-option",
+      "description": "Radio cards; the checked one is the only brand surface at rest — border, 9% bed and a filled dot.",
+      "html": "<div class=\"ds-tiers\" style=\"max-width:560px\"><label class=\"ds-tier ds-tier-on\"><span class=\"ds-tier-dot\"></span><span class=\"ds-tier-name\">L2 · 全托管督导运行</span><span class=\"ds-tier-hint\">插件自己跑任务表、探针与验收，按任务提交并打 tag。</span></label><label class=\"ds-tier\"><span class=\"ds-tier-dot\"></span><span class=\"ds-tier-name\">L0 · 纯净新会话</span><span class=\"ds-tier-hint\">不注册任何护栏规则，迁移内容照旧逐字带走。</span></label></div>",
+      "css": ".ds-tiers { display: flex; flex-wrap: wrap; gap: 6px; }\n.ds-tier { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; flex: 1 1 200px; min-width: 0; padding: 12px 13px; border: 1px solid var(--dsw-alias-border-l1, #e4e4e7); border-radius: 9px; background: var(--dsw-alias-bg-layer-1, #ffffff); font-size: 13px; line-height: 1.5; cursor: pointer; }\n.ds-tier-on { border-color: #4f46e5; background: color-mix(in srgb, #4f46e5 9%, transparent); }\n.ds-tier-name { font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-primary, #18181b); }\n.ds-tier-hint { flex: 1 1 100%; font-size: 12px; line-height: 1.55; color: #6b7280; }\n.ds-tier-dot { position: absolute; top: 11px; right: 12px; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid var(--dsw-alias-border-l2, #d4d4d8); }\n.ds-tier-on .ds-tier-dot { border-color: #4f46e5; background: #4f46e5; box-shadow: inset 0 0 0 3px var(--dsw-alias-bg-layer-1, #ffffff); }"
+    },
+    {
+      "name": "Pre-Flight Check",
+      "kind": "custom",
+      "refersTo": "preflight-check",
+      "description": "One light per check: 3px rail, 7–8% bed, and a pill that carries the word — grey means did not run.",
+      "html": "<ul class=\"ds-checks\" style=\"max-width:560px\"><li class=\"ds-check ds-check-green\"><span class=\"ds-level\">绿</span><div><div class=\"ds-check-title\">评估模型可用</div><div class=\"ds-check-detail\">gpt-5.6-sol 应答 380 ms。</div></div></li><li class=\"ds-check ds-check-yellow\"><span class=\"ds-level\">黄</span><div><div class=\"ds-check-title\">工作树基础分支</div><div class=\"ds-check-detail\">dev 上有 3 个未提交文件。</div></div><button class=\"ds-check-fix\">一键修补</button></li><li class=\"ds-check ds-check-gray\"><span class=\"ds-level\">跳过</span><div><div class=\"ds-check-title\">视觉取证</div><div class=\"ds-check-detail\">未启用；这一项不算通过。</div></div></li></ul>",
+      "css": ".ds-checks { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }\n.ds-check { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 10px; align-items: start; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #e4e4e7); border-left-width: 3px; border-radius: 7px; background: var(--dsw-alias-bg-layer-1, #ffffff); }\n.ds-check-green { border-left-color: var(--dsw-alias-state-success-primary, #22c55e); }\n.ds-check-yellow { border-left-color: var(--dsw-alias-state-warn-primary, #f59e0b); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 7%, var(--dsw-alias-bg-layer-1, #fff)); }\n.ds-check-red { border-left-color: var(--dsw-alias-state-error-primary, #d92d20); background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d92d20) 8%, var(--dsw-alias-bg-layer-1, #fff)); }\n.ds-check-gray { border-left-color: var(--dsw-alias-border-l2, #d4d4d8); border-style: dashed; }\n.ds-level { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); font-size: 10px; font-weight: 600; line-height: 16px; white-space: nowrap; color: #6b7280; }\n.ds-level::before { content: \"\"; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }\n.ds-check-green .ds-level { color: var(--dsw-alias-state-success-primary, #22c55e); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #22c55e) 45%, transparent); }\n.ds-check-yellow .ds-level { color: #b45309; border-color: color-mix(in srgb, #b45309 45%, transparent); }\n.ds-check-title { font-size: 12.5px; font-weight: 600; line-height: 1.45; color: var(--dsw-alias-label-primary, #18181b); }\n.ds-check-detail { font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary, #52525b); overflow-wrap: anywhere; }\n.ds-check-fix { align-self: center; font: inherit; font-size: 11px; min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-primary, #18181b); cursor: pointer; }"
+    },
+    {
+      "name": "Status Pill",
+      "kind": "chip",
+      "refersTo": "status-chip",
+      "description": "Run state on the card and level on a check: a 6px dot plus the word, tinted at 12% with a 45% border.",
+      "html": "<span class=\"ds-status ds-status-active\"><i></i>进行中</span> <span class=\"ds-status ds-status-blocked\"><i></i>已阻塞</span>",
+      "css": ".ds-status { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 9px; font-size: 10px; font-weight: 600; line-height: 1.3; white-space: nowrap; border-radius: 999px; color: var(--dsw-alias-label-secondary, #52525b); background: var(--dsw-alias-bg-layer-2, #f4f4f5); border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); }\n.ds-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }\n.ds-status-active { color: #15803d; border-color: color-mix(in srgb, #15803d 45%, transparent); background: color-mix(in srgb, #15803d 12%, transparent); }\n.ds-status-blocked { color: #b45309; border-color: color-mix(in srgb, #b45309 45%, transparent); background: color-mix(in srgb, #b45309 12%, transparent); }"
+    },
+    {
+      "name": "Dialog Buttons",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "38px actions at 7px radius; cancel is paper, the primary is the dialog's single brand fill.",
+      "html": "<div class=\"ds-actions\"><button class=\"ds-btn\">取消</button><button class=\"ds-btn ds-btn-primary\">确认创建</button></div>",
+      "css": ".ds-actions { display: flex; align-items: center; gap: 8px; }\n.ds-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 38px; padding: 0 13px; font: inherit; font-size: 12.5px; border-radius: 7px; cursor: pointer; border: 1px solid var(--dsw-alias-border-l2, #d4d4d8); background: var(--dsw-alias-bg-layer-1, #ffffff); color: var(--dsw-alias-label-primary, #18181b); transition: background-color .2s ease; }\n.ds-btn:hover:not(:disabled) { background: rgba(0, 0, 0, .05); }\n.ds-btn-primary { background: #4f46e5; border-color: transparent; color: #ffffff; font-weight: 600; box-shadow: 0 1px 2px rgba(79, 70, 229, .4); }\n.ds-btn-primary:hover:not(:disabled) { background: #4338ca; }\n.ds-btn:focus-visible { outline: 2px solid #4f46e5; outline-offset: 2px; }\n.ds-btn:disabled { opacity: .56; cursor: not-allowed; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Ledger & Lens",
+    "overview": "A dialog in this product is not a form; it is the page you sign before something irreversible happens. The L0 dialog is literally that: a numbered list of clauses and then the exact bytes that will be written. The L2 dialog is the same page one level deeper: a task table, the probes the plugin will run itself, the tier that gets frozen, the model that executes and the model that judges, and a pre-flight that lights green, yellow, red or grey before anything moves. The status card afterwards is the same ledger read back to you.\n\nSo the dialog language is evidence first, verdict second. Prose is one intro sentence; everything else is a clause, a labelled row, a light, or a byte-exact text field. The page itself is recessed one tonal step below its cards — that is the whole depth system, and it is why the same rule survives dark mode without a shadow.",
+    "keyCharacteristics": [
+      "The dialog body is a recessed page: the shell face sits one step below the paper cards inside it, in both themes.",
+      "One fixed skeleton: fixed head, one scrolling body, fixed foot with exactly one primary action.",
+      "Facts as numbered clauses in a bordered list with dashed separators.",
+      "A light system before a commitment: green / yellow / red / grey, with grey meaning does not run.",
+      "Byte-exact editors in monospace; every input starts at two rows and grows to four before it scrolls.",
+      "One indigo for the selected tier and the primary action; state tints at 7–12%.",
+      "Two densities: comfortable by default, compact one step tighter."
+    ],
+    "rules": [
+      {
+        "name": "The One Indigo Rule",
+        "body": "Brand appears on the selected tier and on the primary action, nowhere else.",
+        "section": "colors"
+      },
+      {
+        "name": "The Recessed Page Rule",
+        "body": "The dialog face is always one tonal step below its cards. Structure comes from tone and a hairline, never from a shadow — that is why the same rule survives dark mode unchanged.",
+        "section": "colors"
+      },
+      {
+        "name": "The Rail Rule",
+        "body": "Severity is a 3px left rail plus a 7–8% bed, never a filled card. Yellow warns; red blocks the default launch; grey means nobody checked.",
+        "section": "colors"
+      },
+      {
+        "name": "The Grey Is Not Green Rule",
+        "body": "A skipped check renders grey with the word 跳过. It is never green and never counts as a pass.",
+        "section": "colors"
+      },
+      {
+        "name": "The Exact Bytes Rule",
+        "body": "Anything that will be sent, committed or executed verbatim is monospace and shown in full — no ellipsis, no preview.",
+        "section": "typography"
+      },
+      {
+        "name": "The Hint Stays Visible Rule",
+        "body": "A field hint is part of the field at 12px, not a tooltip. If it cannot fit, the dialog gets taller.",
+        "section": "typography"
+      },
+      {
+        "name": "The Two-Row Rule",
+        "body": "No textarea in this family is shorter than two rows, and none grows past four rows (five for the task table and probes) without an explicit drag.",
+        "section": "layout"
+      },
+      {
+        "name": "The Single Scroller Rule",
+        "body": "One dialog, one scroller — the body. Nothing else in the card scrolls, and the footer is always reachable with a thumb.",
+        "section": "layout"
+      },
+      {
+        "name": "The Cast-Shadow Ban",
+        "body": "Inside a dialog, no card, panel, check or tier carries a shadow. If it needs to separate, the face recedes.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Pill Reserve Rule",
+        "body": "999px is a state or a mode, never a plain button.",
+        "section": "shapes"
+      },
+      {
+        "name": "The Dashed Means Optional Rule",
+        "body": "Dashed means informational, optional or in progress. Solid means an edge you can act on.",
+        "section": "shapes"
+      },
+      {
+        "name": "The One Commitment Rule",
+        "body": "The rightmost footer button is the only brand-filled control in the dialog; everything else is paper, hairline, or a tint.",
+        "section": "components"
+      }
+    ],
+    "dos": [
+      "Do keep the fixed head / one scrolling body / fixed foot skeleton in every dialog.",
+      "Do keep the dialog face one tonal step below its cards, and use tone — not a shadow — to separate layers.",
+      "Do start every textarea at two rows, let it grow to four (five for the task table and probes), then scroll with the drag handle available.",
+      "Do state facts as numbered clauses in one bordered list with dashed separators, and keep prose outside it to a single intro line.",
+      "Do show every verbatim payload in monospace, in full, with wrapping rather than truncation.",
+      "Do use the green / yellow / red / grey light with a word in the pill — grey is never a pass.",
+      "Do tint state beds at 7–12% and put severity on a 3px left rail.",
+      "Do make the rightmost footer button the only brand-filled control.",
+      "Do give inputs a single grey focus border — no ring, no colour, in both themes.",
+      "Do include env(safe-area-inset-bottom) in the footer padding and cap height with 100dvh."
+    ],
+    "donts": [
+      "Don't put a second scroller in a dialog, and never let a textarea trap the page wheel.",
+      "Don't give a card, panel, check or tier a shadow inside a dialog — the recessed page is the whole depth system.",
+      "Don't let a textarea collapse to one row or grow tall enough to push the footer out of reach.",
+      "Don't fill a state colour across a panel; a rail and a bed are the whole budget.",
+      "Don't soften a red light into a continue-by-default; red blocks the launch unless the human explicitly overrides.",
+      "Don't summarise the final message, the probe command or the merge command.",
+      "Don't use a pill for an ordinary button (the probe-template chips are drift to fix).",
+      "Don't introduce a radius outside 6/7/8/9/10/999, a fourth font weight, or a second accent hue.",
+      "Don't hide a field hint in a tooltip or behind an info glyph.",
+      "Don't show a status as colour alone."
+    ]
+  }
+}

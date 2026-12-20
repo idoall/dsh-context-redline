@@ -1,6 +1,6 @@
 <h1 align="center">上下文批改 · Context Redline</h1>
 
-<p align="center">查看、批改并迁移 DeepSeek Harness 会话上下文，再把任务结果原样送回来源会话。</p>
+<p align="center">用确认过的交接 Action Card 发起 L2 督导运行，在输入框上方的 SupervisorDock 里监控与干预，并保留已解耦的上下文体检模块等待后续独立入口。</p>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-context-redline"><img src="https://img.shields.io/npm/v/dsh-context-redline?label=npm&color=CB3837" alt="npm 版本"></a>
@@ -13,6 +13,7 @@
 <p align="center">
   <a href="#维护状态">维护状态</a> ·
   <a href="#能做什么">能做什么</a> ·
+  <a href="#当前状态2026-12-18">当前状态</a> ·
   <a href="#安装">安装</a> ·
   <a href="#使用">使用</a> ·
   <a href="#边界">边界</a> ·
@@ -23,15 +24,7 @@
 
 > DeepSeek Harness 社区插件。它不修改 DSH 源码，也不改写来源会话日志。
 >
-> **版本 `0.9.5` — 支持 DSH `>=0.2.3-alpha.2 <0.3.0-0`。** 使用 `0.2.3-alpha.2` 完成构建与回归测试；要求 Node.js `^24.22.3 || >=26.13.1`。不支持 DSH `0.3.0` 的预发布版本。
-
-本地编辑只写插件目录；确认后，插件在当前工作区创建一个零历史普通会话，逐字发送你确认的最终全文。任务完成后，绑定结果自动回到来源会话。
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/idoall/dsh-context-redline/main/assets/overview.png" width="100%" alt="上下文批改桌面总览：统计、趋势、事件、七类上下文浏览器与承载会话">
-</p>
-
-<p align="center"><sub>当前交互 demo 的桌面总览：左侧看规模与事件，右侧查看、编辑或删除迁移材料。</sub></p>
+> **版本 `0.10.1` — 支持 DSH <!-- dsh-range:start -->`>=0.2.3-alpha.4 <0.4.0-0`<!-- dsh-range:end -->。** 使用 <!-- dsh-baseline:start -->`0.2.3-alpha.4`<!-- dsh-baseline:end --> 完成构建与回归测试；自 `0.10.1` 起支持 DSH `0.3.0` 的预发布版本；要求 Node.js `^24.22.3 || >=26.13.1`。
 
 ## 维护状态
 
@@ -43,20 +36,20 @@
 
 ### 两个插件对比
 
-`dsh-oath` 是同一个插件的新名字和新仓库，不是另一个 fork，也不是要二选一的竞品。它保留了本仓库最后源码版本（`0.10.1`，在 `dev` 分支）的全部能力，并在此基础上继续维护；当前 npm 版本是 `0.10.2`。
+`dsh-oath` 是同一个插件的新名字和新仓库，不是另一个 fork，也不是要二选一的竞品。它保留了本仓库最终发布版本（`0.10.1`）的全部能力，并在此基础上继续维护；当前 npm 版本是 `0.10.2`。
 
 | | 上下文批改（`dsh-context-redline`） | Oath · 守约（`dsh-oath`） |
 | --- | --- | --- |
-| 状态 | 暂停更新，源码停在 `0.10.1` | 当前维护版本，npm 为 `0.10.2` |
+| 状态 | 暂停更新，最终版本 `0.10.1` | 当前维护版本，npm 为 `0.10.2` |
 | 关系 | 旧名称、旧仓库 | 同一插件的新名称、新仓库 |
 | 能力 | 交接 Action Card、SupervisorDock、确定性 L2 验收、本地工作树合并、已解耦的上下文体检模块 | 保留以上全部能力，并继续更新 |
 | 运行时技能 | `context-redline-handoff`、`context-redline-execution` | `oath-handoff`、`oath-execution` |
 | Action Card 动作 | `dsh-context-redline:supervised-handoff` | `dsh-oath:supervised-handoff` |
 | 数据目录 | `$DSH_HOME/dsh-context-redline/` | `$DSH_HOME/dsh-oath/`（旧数据可用符号链接继续访问） |
 | 长跑中的「换个新会话」 | 旧称「换气」 | 「会话接力」 |
-| 安装包 | `dsh-context-redline`（npm 最后发布 `0.9.4`，不再更新） | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath)（当前版本 `0.10.2`） |
+| 安装包 | `dsh-context-redline`（最终版本 `0.10.1`，不再更新） | [`dsh-oath`](https://www.npmjs.com/package/dsh-oath)（当前版本 `0.10.2`） |
 
-本仓库的 `0.10.1` 源码版本从未发布到 npm。
+`0.10.1` 是 `dsh-context-redline` 的最后一个版本，已包含本停更说明。
 
 ### 换到 Oath
 
@@ -71,46 +64,23 @@ dsh plugin --profile web add dsh-oath@0.10.2
 
 ## 能做什么
 
-- **全文查看。** 编辑器读取 durable 全文，不使用列表里的短预览。
-- **本地批改。** 编辑用户消息、注入 / 技能材料、助手迁移副本和已配对工具结果。
-- **可逆删除。** 删除表示“不迁移这条”，来源日志保持 append-only。
-- **最终全文。** 确认框中的文本就是新会话收到的完整第一条用户消息，可直接删段、改字、重排。
-- **交接技能。** 插件自带运行时技能 `context-redline-handoff`：读取当前对话，按需要给出两种交接内容——迁移方式（首条任务 + 每轮运行时规则锚点）或新建带规则对话的四段（首条任务、目标、验收标准、执行纪律），并强制拆任务（每个里程碑一个任务/子会话）、主会话/子会话分工与按需的有头 UAT。它还会每次都给出可选的「目标守卫」整段内容，由用户决定要不要勾选：评估器不看历史也能判定的任务清单、计划文件路径（没有就明确写“不填”），以及评估模型怎么选——不会编造 provider/model 名称。
-- **不迁移上下文的锚定会话。** 用一条首条任务加一套冻结的目标 / 验收标准 / 执行纪律，直接开一个独立的新对话；不搬当前上下文，也不把结果回传。
-- **目标守卫（0.9 Beta，只观察）。** 锚定会话可以选择开启按会话生效的目标守卫：目标、验收、纪律和任务清单冻结成一个 hash；每轮结束后由一个独立评估器（单独一次模型调用，可指定其它模型）按冻结目标卡审计当前任务，在守卫卡上记录判定和纠正建议。0.9.0 不拦截任何工具、也不 steer 会话；拦截版留待下一版。评估器只看冻结目标卡、当前任务和该任务开始后的有界产出片段，看不到完整会话历史。
-- **DNA 指纹模式。** 趋势柱可切换为按模型读取顺序的逐条色带；浏览器的 DNA 开关与趋势开关联动。DNA 模式当前固定为总计语义。
-- **趋势耗时曲线。** 每根趋势柱叠加该步的活跃耗时曲线，读右侧刻度；按轮次时把该轮各步相加。自适应与耗时合并为一组紧凑开关，聚焦分类的旧副标题已移除。
-- **锚点两种生效方式。** 可选的一小段锚点（你自己写的关键词或硬约束）可以放在首条消息首尾，也可以作为每轮运行时规则。运行时规则使用 DSH 的运行时上下文快照：文本不变时不重复写入，压缩后会带“取代旧版本”声明重新声明。两种方式都不改预设拥有的系统提示词，也不改来源会话。
-- **会话级模型。** 一行浮动选择器配置新会话模型和推理等级，不修改来源会话或全局默认。
-- **普通新会话。** 在当前工作区创建零历史 root session，不继承 fork 历史。
-- **自动回程。** 只取与固定 prompt request ID 绑定的结果，原样送回来源会话。
-- **可恢复。** 固定 ID、持久台账、精确正文匹配、flush、冷读和三态恢复共同防止重复或猜测。
+- **交接技能与 Action Card。** 运行时技能 `context-redline-handoff` 把目标变成一份冻结的 L2 督导运行包：首条任务、目标、验收标准、执行纪律、四列任务表（任务 ID、标题、验收、必填写域 scope）、不经 shell 的逐 token 探针，以及每项一句理由的决策表。宿主支持 Action Cards 时，同一条回答末尾附原生 `action-card` 块（`action: dsh-context-redline:supervised-handoff`），在对话内渲染为可点卡片：目标、任务数与探针数，监督/评估模型、执行模型与视觉取证的模型行及推理等级，可展开的高级评估/执行回退模型，以及开关。点「预检并创建」走只读的 `guard.preflight` → `guard.prepare` → `anchor.start`，创建唯一一个零历史 L2 会话；全程不需要复制文本，预检红灯挡住发车，已记录 `launched` 后不会重复创建。一次定时排期（立即执行或仅一次定时）复用同一条管线。宿主不支持 Action Cards 时 JSON 只作为纯文本展示；旧确认框已下线，不再有替代弹窗。
+- **SupervisorDock。** 唯一督导操作面位于输入框上方（`conversation.input.dock`，id `redline-supervisor`）：显示运行状态、阻塞原因行、停机文案、`hostGoal` / 暂停提示、模型与推理等级切换、动作错误提示、任务完成汇总，以及工作树合并与清理区。支持二次确认的继续/人工放行与回退、长跑**换气**（同一个 `runId`、工作树与 `tasks.json` 的干净新指挥会话），以及执行/评估模型切换。写动作受 `mergeActionBus` 并发互斥保护，回合进行中（`turnOpen`）禁用并说明原因。
+- **任务验收是确定性的。** 六项检查决定一个任务，全程没有模型参与：改动不出本任务声明的 scope；验收项点名的证据文件存在且非空；配置的探针全部由插件判定通过：本轮执行，或沿用上一轮结论（工作区没变的重复审计不重跑），退出码 0；项目冒烟命令（卡上有声明时）通过；冻结卡哈希未变（冻结的探针定义一并核对）；本任务在 `evidence/` 之外至少有一条真实改动，且 `kind:'docs'` 的任务，每一处改动只能是 `.md` 或落在 `evidence/` 里。任一项不过，任务保持 `IN_PROGRESS`，缺什么写进台账并追加一条导航消息——`notes.md` 只是自由记录，不再是机器判定依据。L2 运行目录与台账的其余规则见下文「边界」。
+- **上下文体检模块（已解耦、保留）。** 体检卡、Hook 与样式表保留在仓库中，已与旧面板和草稿表彻底解耦。`diagnostic.read` 可额外返回 `overriddenKeys` 与 `turnOpen`（严格校验；省略这些字段的老宿主仍兼容）。模块与完整测试保留，但**本轮不注册临时诊断 UI 入口**，等待后续独立入口挂载。
+- **宿主兼容壳。** 宿主保留旧草稿 / 载体 / 督导 / Action Card / 排期 / 投影 / 诊断 RPC 与 `node.read`，旧浏览器 bundle 仍能调用；`host/config.ts` 的 5 个面板偏好字段保留兼容定义。不再注册任何旧面板 UI。
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/idoall/dsh-context-redline/main/assets/carrier-confirm.png" width="100%" alt="开启普通新会话确认框：任务、模型和推理等级、最终发送全文">
-</p>
+## 当前状态（2026-12-18）
 
-<p align="center"><sub>桌面确认框：任务、模型 / 推理等级和最终发送全文在一次明确授权中冻结。</sub></p>
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/idoall/dsh-context-redline/main/assets/mobile-confirm.png" width="430" alt="移动端普通新会话确认框">
-</p>
-
-<p align="center"><sub>移动端确认框：选择器保持一行，长内容只在最终全文框内滚动。</sub></p>
-
-> 截图来自仓库当前版本的交互 demo，用于说明布局与关键流程，不冒充生产会话数据。
+旧 Context 面板已**正式下线**：顶部 `conversation.view` tab、右侧栏 `sidebar.right.pane.tab`、回复跳转 `conversation.chat.assistant-actions`、`/redline` 斜杠命令与 `conversation.input.overlay` 浮层弹窗、旧弹窗确认框以及 5 项面板专用设置卡全部删除。客户端入口现在只注册双语词典、`makeViewKit`、`SupervisorDock` 与可选的 `actionCards` 交接卡片；原状态卡的督导能力已迁入 `SupervisorDock`。诊断模块已解耦保留，**没有临时诊断入口**；宿主兼容壳保留。门禁提供防回流守卫：`scripts/namespace-contract.mjs` 要求客户端所有 slot id 均为 `redline*` 且不注册 4 个退役 slot；`scripts/css-closure.mjs` 核心闭包检查不弱化、旧标记类白名单清零；`scripts/check-release-ready.mjs` 递归扫描 `src/client` 下全部 `.ts/.tsx` 的临时探针；`scripts/i18n-orphans.mjs` 要求零孤儿键；`scripts/check-docs.mjs` 校验当前文档与双语 README。详见 [docs/26](https://github.com/idoall/dsh-context-redline/blob/main/docs/26-action-card-first.md)。
 
 ## 安装
 
-需要 DeepSeek Harness `0.2.3-alpha.2` 或更新且受支持的 `0.2.x`，以及 Node.js `24.22.3+`（26.x 系列为 `26.13.1+`）。旧版 DSH 请先使用插件 `0.8.4`，升级 DSH 后再更新插件。
-
-安装或升级到本次确切版本：
+需要 DeepSeek Harness <!-- dsh-range:start -->`>=0.2.3-alpha.4 <0.4.0-0`<!-- dsh-range:end -->（最低 <!-- dsh-baseline:start -->`0.2.3-alpha.4`<!-- dsh-baseline:end -->）以及 Node.js `24.22.3+`（26.x 系列为 `26.13.1+`）。安装或升级到本次确切版本：
 
 ```sh
-dsh plugin --profile web add dsh-context-redline@0.9.5
+dsh plugin --profile web add dsh-context-redline@0.10.1
 ```
-
-本次让「只观察」的守卫真正能当进度信号，并加入第一层「短锚点」。守卫不再因为主会话写自己的计划 / 审查记录就短路：每轮都跑评估器，并把写入的路径（不只是工具计数）交给它判断，判定通过就推进任务台账；卡片在「这次没评估」时写明原因，而不是一直挂着旧的失败。同时在完整目标卡之外，把一小段**必须不走样的不变量**重新注入到每轮提示的开头和结尾——目标 hash、当前任务与验收、硬规则、停止条件，状态来自实时台账——让关键约束躲过上下文窗口与压缩。守卫仍然只观察。
 
 本地开发：
 
@@ -120,9 +90,7 @@ pnpm run build
 dsh plugin --profile web add "link:$(pwd)"
 ```
 
-安装或宿主代码更新后，由用户本人重启 `dsh web`。仅客户端改动构建后通常只需硬刷新。
-
-卸载：
+`pnpm install` 会通过 `prepare` 钩子构建，所以被 gitignore 的 `lib/` 在克隆后不会缺。以 `link:` 安装时 pnpm 不会运行被链接包的脚本，改动源码后需手动 `pnpm run build`。安装或宿主代码更新后，由用户本人重启 `dsh web`。卸载：
 
 ```sh
 dsh plugin --profile web remove dsh-context-redline
@@ -132,32 +100,46 @@ dsh plugin --profile web remove dsh-context-redline
 
 ## 使用
 
-1. 打开已有消息的会话，进入「上下文批改」。
-2. 可选：逐条编辑或删除；保存只写本地。
-3. 点击「开启普通新会话」。
-4. 不确定填什么时，先执行 `context-redline-handoff` 技能；它会推荐迁移还是新建带规则对话，强制拆出任务清单并为每个任务派子会话，判断是否需要做有头 UAT，并给出对应字段。锚定会话的标题直接用目标，不再加“新对话”前缀。
-5. 迁移流程里填写任务；可选填写一小段锚点（关键词或硬约束）并选择「放在首条消息」或「每轮运行时规则」，再在「最终发送全文」中完成最后修改。
-6. 选择模型；推理等级可保持「使用模型默认值」。可选开启 **目标守卫（Beta，只观察）**：粘贴任务清单；想要第二意见就选一个评估模型；目标需要计划文件时填上路径。
-7. 确认创建；在左侧打开新会话。
-8. 迁移流程里，新会话结束后结果会自动回到来源会话。
+1. **给目标。** 说清要达成的结果、硬约束与完成标志。
+2. **出卡。** 说“用 context-redline-handoff 技能”。技能先做只读实证，没定的事先问人（每题给推荐答案），输出四字段模板与任务表、探针和决策表；宿主支持 Action Cards 时回答末尾带对话内交接卡。
+3. **核对卡片。** 选择执行/评估模型、推理等级与回退模型，需要时启用视觉取证并选多模态 witness。`danger-full-access` 默认勾选；检测到 git 仓库时独立 worktree 默认勾选、可取消。严格模式只读显示且由宿主按卡片形状判定（含引入声明、两个及以上任务、或使用隔离工作树即开启）。
+4. **预检并创建。** 卡片自动预检，并提供「仅预检」与「预检并创建」；红灯禁用发车，黄灯提示；预检失败或不可读按 fail-closed 处理。也可选择一次未来定时排期。
+5. **执行与监控。** 插件跑探针与六项确定性验收，模型只在里程碑与最终收口出现；在输入框上方的 **SupervisorDock** 查看状态并干预。
+6. **完工。** 全部任务 `DONE` 且运行 `completed` 后，SupervisorDock 显示完成汇总与合并确认：选目标分支、预览、确认本地 `--no-ff` 合并（绝不 `push` / 打 tag）；按提示在主仓重建 `lib/`，并由用户重启 `dsh web`。已合并运行可用 SupervisorDock 的显式清理动作（前置闸门通过才可点）。
+7. L2 是唯一产品路径。L0 / L1 宿主能力仅作兼容与历史台账保留；旧面板下线后，**本轮没有新建 L0 迁移或旧规则卡的界面入口**。
 
-详见[用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)。
+SupervisorDock 操作、发车预检、工作树与合并、体检规则的完整说明见[用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)。
 
-## 图片和附件
+## SupervisorDock 督导卡
 
-- 混合文字 / 图片消息迁移全部文字，并显示「图片 N 个未迁移」。
-- 纯图片消息不生成空白段，但计入遗漏数。
-- 图片引用仍参与来源指纹，图片变化会使旧确认失效。
-- 图片二进制、文件、file-ref 和通用附件当前不迁移；未知媒体明确拒绝，不会静默消失。
+SupervisorDock 是唯一督导界面，位于输入框上方；运行中收起为一行，完成、阻塞或异常时自动展开一次。它只读宿主摘要字段，不复制判据：
+
+- **阻塞原因：** `supervisorControls.tsx` 渲染六类分类（`infra-timeout`、`infra-quota`、`evidence-gap`、`drift-detected`、`scope-violation`、`human-gate`）、建议动作与绑定按钮；未知分类只显示通用文案，不猜按钮。
+- **停机与恢复：** 停机文案逐字来自宿主；继续/人工放行与回退需两次点击确认；审阅阻塞提供「回退并重开任务」与「人工放行本轮」。回合进行中（`redline/turn-open`）禁用动作并写明原因；失败时在错误区保留宿主原因。
+- **模型与换气：** 按建议行切换执行/评估模型；换气用同一个运行开一个干净、零历史的新指挥会话（两次点击确认、重试幂等、失败回滚）。
+- **hostGoal、完成汇总与合并：** 宿主 goal 暂停/停止时显示「继续运行」；完成后汇总主会话与递归子会话的墙钟耗时和 Token（不可读标出且绝不算 0）。内嵌的 `WorktreeMergeArea` 处理预览、本地合并、冲突/脏树/令牌过期提示、清理闸门与合并后的 `lib/` 重建提醒。
+- **并发：** 所有写动作先查 `mergeActionBus` 并取得 owner token；迟到回包按代次丢弃；展开、折叠、轮询与会话切换会清零所有二次确认态。
+
+## 上下文体检
+
+只读的**上下文体检 V1**模块保留并与旧面板、草稿表、`readTurnState` 解耦。卡片与 Hook 消费 `diagnostic.read`（`report` + `decisions`，可选 `overriddenKeys` / `turnOpen`）；未接受的建议不改变投递，只有明确的 trim / keep / dismiss 才写插件本地决定，最终确认的全文仍是唯一投递权威。`onLocate` 纯可选——缺失时定位直接按身份读取全文，不伪造定位成功；「本次不迁移」确认框按 `findingId` + `key` 双匹配，同一来源的多个 finding 不串框。**本轮不注册临时诊断入口**，模块与测试保留，等待后续独立宿主入口挂载。合同见[上下文体检 V1 合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)。
 
 ## 边界
 
 - 不改写或删除来源会话历史。
-- 系统提示词和工具定义由目标预设生成；迁移文字不冒充系统层。
-- 工具结果必须匹配原工具调用。
-- 不提供历史版本、回滚、压缩、团队任务板或会话删除 UI。
-- 目标守卫 0.9.0 只观察：只记录判定和纠正建议，不拦截、不 steer；拦截版留待下一版。
-- 插件保证自身锁内幂等与可恢复，不宣称平台天然 exactly-once。
+- 系统提示词和工具定义由目标预设拥有；迁移文字不冒充系统层。
+- 督导 L2 会话保留源预设；DSH <!-- dsh-baseline:start -->`0.2.3-alpha.4`<!-- dsh-baseline:end --> 起可直接督导 `ptc` 会话（嵌套 `tools.*` 调用逐个受守卫拦截，可执行的破坏性 git 命令被拒，回合末 git diff scope 强检查拒绝越界写入）。
+- 严格模式由宿主按卡片形状判定，不由人设开关决定；卡片只读显示结论。
+- L1 仅为历史兼容：旧规则卡可加载、恢复，只硬拦自改目标，不是新建路径。
+- 体检读取零副作用；不调用模型或 embedding、不自动裁剪、没有健康分或账单节省承诺；未知不是 0。
+- 合并只在本地（`--no-ff`，绝不 `push`/`tag`/`checkout`/`reset`/`clean`/`branch -D`/`worktree remove`）；显式清理由人触发并受闸门保护；插件绝不删除 profile 或已构建的 `lib/`。
+- 子会话护栏禁写台账与破坏性 git 命令；shell 重定向写台账仍靠纪律与主会话审查，不是 shell 级沙箱。
+
+## 图片和附件
+
+- 混合文字 / 图片消息迁移全部文字并报告遗漏图片数；纯图片消息不生成空白迁移段。
+- 图片身份仍参与来源指纹，变化会使旧确认失效。
+- 图片二进制、文件、file-ref 与通用附件目前不迁移；未知媒体明确拒绝，不静默消失。
 
 ## 开发
 
@@ -167,18 +149,29 @@ pnpm run typecheck
 pnpm run lint
 pnpm run test
 ./node_modules/.bin/vitest run
+pnpm run verify
 node scripts/release-check.mjs
 pnpm pack --dry-run
 ```
 
-推送 `v*` tag 后，GitHub Actions 会校验版本和双语发布说明、测试、打包，并通过 npm Trusted Publishing（OIDC，无 `NPM_TOKEN`）发布，再创建 GitHub Release。
+`lib/` 是 tsdown 构建产物，插件必须保留；任何脚本都不许删除已存在的产物。维护规则与强制验证见 [AGENTS.md](https://github.com/idoall/dsh-context-redline/blob/main/AGENTS.md)。
 
 ## 文档
+
+**本分支已实现：** Action Card 交接、SupervisorDock 督导、确定性 L2 运行、本地工作树合并/清理，以及已解耦的体检模块（保留但**无临时诊断入口**）。v4.x 护栏/工作树升级有自动化测试覆盖但尚未发布；生产 `dsh web` 未重启，人工视觉验收尚未发生。
+
+**未实现**（范围外）：AI 重建、语义去重、历史检索、自动裁剪，以及任何面向模型的体检工具。
 
 - [用户指南](https://github.com/idoall/dsh-context-redline/blob/main/docs/12-user-guide.md)
 - [上下文迁移合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/13-context-migration.md)
 - [系统提示词与注入边界](https://github.com/idoall/dsh-context-redline/blob/main/docs/14-system-prompt-and-injection.md)
 - [承载会话生命周期](https://github.com/idoall/dsh-context-redline/blob/main/docs/15-carrier-lifecycle.md)
+- [规则护栏 L1](https://github.com/idoall/dsh-context-redline/blob/main/docs/16-goal-guard.md)
+- [督导运行设计](https://github.com/idoall/dsh-context-redline/blob/main/docs/17-goal-supervisor-design.md)
+- [上下文体检 V1 合同](https://github.com/idoall/dsh-context-redline/blob/main/docs/19-context-diagnostics-v1.md)
+- [Action Card 优先与旧面板下线记录](https://github.com/idoall/dsh-context-redline/blob/main/docs/26-action-card-first.md)
+- [规则执行清单](https://github.com/idoall/dsh-context-redline/blob/main/docs/27-rule-enforcement-table.md)
+- [发车前体检](https://github.com/idoall/dsh-context-redline/blob/main/docs/30-preflight-exam.md)
 - [上游来源与修改记录](https://github.com/idoall/dsh-context-redline/blob/main/UPSTREAM.md)
 
 ## 许可

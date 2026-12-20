@@ -53,6 +53,38 @@ describe('the plan covers every gate the project relies on', () => {
     assert.ok(dump !== undefined, '--with-dsh adds the composition check')
     assert.ok((dump!.command ?? '').includes('--dump-config'))
   })
+
+  test('the two lane steps are complementary: every project runs exactly once', () => {
+    // 这一步曾经是全量 `vitest run`：上面 4 条门禁 lane 已经跑过的东西被原封不动
+    // 再跑一遍，于是总耗时和 flake 概率都翻倍。现在两条步骤互补，而且 project
+    // 清单只有一份（package.json），这里把它与 vitest.config.ts 的真实 lane 对齐。
+    const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> }
+    const projectsIn = (script: string | undefined): string[] =>
+      [...(script ?? '').matchAll(/--project\s+(\S+)/g)].map(match => match[1]!)
+
+    const gateLanes = projectsIn(pkg.scripts.test)
+    const nonGateLanes = projectsIn(pkg.scripts['test:non-gate'])
+    assert.equal(gateLanes.length, 4, 'the gate script keeps exactly the four own lanes')
+    assert.equal(nonGateLanes.length, 3, 'the complementary script keeps host / client / spike')
+
+    const declared = [...readFileSync('vitest.config.ts', 'utf8').matchAll(/name:\s*'([\w-]+)'/g)].map(match => match[1]!)
+    assert.equal(declared.length, 7, 'vitest.config.ts declares all seven projects')
+    assert.deepEqual(
+      [...gateLanes, ...nonGateLanes].sort(),
+      [...declared].sort(),
+      'the two scripts must partition the projects: one run each, nothing missed',
+    )
+
+    // 计划必须调用那两个脚本，而不是再抄一份 project 清单（副本会漂移）。
+    const plan = planSteps({ withDsh: false })
+    assert.equal(plan.find(step => step.gate === 'lanes')?.command, 'pnpm run test')
+    assert.equal(plan.find(step => step.gate === 'non-gate-lanes')?.command, 'pnpm run test:non-gate')
+  })
+
+  test('no step runs the bare full suite (that is the double run)', () => {
+    const bare = planSteps({ withDsh: false }).filter(step => /\.bin\/vitest run$/.test(step.command ?? ''))
+    assert.deepEqual(bare, [], 'a bare `vitest run` re-runs the gate lanes; use the complementary script')
+  })
 })
 
 describe('the script never writes', () => {
